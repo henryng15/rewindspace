@@ -53,9 +53,9 @@ func TestMain(m *testing.M) {
 
 // TestVersionFlag checks that --version prints the injected version.
 func TestVersionFlag(t *testing.T) {
-	out, err := exec.Command(bin, "--version").CombinedOutput()
+	out, err := exec.Command(bin, "--version").Output()
 	if err != nil {
-		t.Fatalf("rewindspaced --version: %v\n%s", err, out)
+		t.Fatalf("rewindspaced --version: %v", err)
 	}
 	if got, want := string(out), "rewindspaced "+testVersion+"\n"; got != want {
 		t.Errorf("rewindspaced --version printed %q, want %q", got, want)
