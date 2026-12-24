@@ -450,7 +450,7 @@ Error codes added in Phase 1 (Rewindspace range `-32000..-32099`, [Phase 0 secti
 | T1.1.6 | Group commit coordinator | `internal/store/commit.go` | Throughput test vs spike S3 numbers |
 | T1.1.7 | Key manager (keychain + file fallback, derive keys); `rws doctor` gains keychain and store directory checks | `internal/store/keys.go`, `internal/doctor` | Tests for both key paths; doctor tests report keychain availability and store directory modes |
 | T1.1.8 | `rws fsck` and `--reindex`; `rws doctor` gains the store integrity summary (result and time of the last `fsck` or scrub) and the daemon version match (CLI version against the `daemon.hello` version) | `cmd/rws`, `internal/doctor` | Corruption and reindex tests; doctor tests for both new checks, including no store yet and a daemon that is not running; the `cmd/rws` status error tests enforce their time bound (issue #17) |
-| T1.1.9 | Failpoints at every durability step + crash tests | `tests/fault/store_*` | Invariants 1, 2 under all failpoints |
+| T1.1.9 | Failpoints at every durability step + crash tests; daemon start cuts an open pack back to the end of its last record referenced in SQLite (new `TruncateOpenPack(offset)` in `internal/store/pack.go`), so an open pack that recovery reports as `ErrPackCorrupt` after a power loss (a hole in unsynced, unreferenced records) is repaired instead of blocking start (issue #26) | `tests/fault/store_*`, `internal/store/pack.go` | Invariants 1, 2 under all failpoints; a power-loss test (LazyFS) leaves a hole in unsynced records and the daemon starts with every referenced record intact; a hole before a referenced record is still reported as corruption, never cut |
 
 ### M1.2 - Capture (≈ 3 weeks)
 
