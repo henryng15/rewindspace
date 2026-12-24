@@ -1,0 +1,213 @@
+package daemon
+
+import (
+	"encoding/json"
+	"io"
+	"log/slog"
+	"strings"
+	"testing"
+
+	"github.com/henryng15/rewindspace/internal/proto"
+)
+
+// rpcReply is a decoded JSON-RPC response as a client sees it.
+type rpcReply struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   *struct {
+		Code    int             `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	} `json:"error"`
+}
+
+func testServer() *server {
+	return newServer("1.2.3-test", slog.New(slog.NewJSONHandler(io.Discard, nil)))
+}
+
+func call(t *testing.T, s *server, line string) rpcReply {
+	t.Helper()
+	raw := s.handle([]byte(line))
+	if raw == nil {
+		t.Fatalf("handle(%s) returned no reply", line)
+	}
+	var r rpcReply
+	if err := json.Unmarshal(raw, &r); err != nil {
+		t.Fatalf("reply %s is not JSON: %v", raw, err)
+	}
+	if r.JSONRPC != "2.0" {
+		t.Errorf("reply %s: jsonrpc = %q, want 2.0", raw, r.JSONRPC)
+	}
+	if (r.Error == nil) == (r.Result == nil) {
+		t.Errorf("reply %s must hold exactly one of result and error", raw)
+	}
+	return r
+}
+
+func wantError(t *testing.T, r rpcReply, code int, id string) {
+	t.Helper()
+	if r.Error == nil {
+		t.Fatalf("got result %s, want error %d", r.Result, code)
+	}
+	if r.Error.Code != code {
+		t.Errorf("error code = %d (%s), want %d", r.Error.Code, r.Error.Message, code)
+	}
+	if string(r.ID) != id {
+		t.Errorf("id = %s, want %s", r.ID, id)
+	}
+}
+
+func TestHelloMatch(t *testing.T) {
+	s := testServer()
+	raw := s.handle([]byte(`{"jsonrpc":"2.0","id":1,"method":"daemon.hello","params":{"client":"test","client_version":"0","protocol":1}}`))
+	if !strings.Contains(string(raw), `"capabilities":[]`) {
+		t.Errorf("reply %s must carry \"capabilities\":[], not null", raw)
+	}
+	r := call(t, s, `{"jsonrpc":"2.0","id":1,"method":"daemon.hello","params":{"client":"test","client_version":"0","protocol":1}}`)
+	if r.Error != nil {
+		t.Fatalf("hello failed: %+v", r.Error)
+	}
+	var got proto.HelloResult
+	if err := json.Unmarshal(r.Result, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.DaemonVersion != "1.2.3-test" || got.Protocol != proto.ProtocolVersion || got.Capabilities == nil {
+		t.Errorf("hello result = %+v", got)
+	}
+	if string(r.ID) != "1" {
+		t.Errorf("id = %s, want 1", r.ID)
+	}
+}
+
+func TestHelloMismatch(t *testing.T) {
+	r := call(t, testServer(), `{"jsonrpc":"2.0","id":"a","method":"daemon.hello","params":{"client":"test","client_version":"0","protocol":2}}`)
+	wantError(t, r, proto.CodeProtocolMismatch, `"a"`)
+	if r.Error == nil {
+		return
+	}
+	var data proto.ProtocolMismatchData
+	if err := json.Unmarshal(r.Error.Data, &data); err != nil {
+		t.Fatalf("error data %s: %v", r.Error.Data, err)
+	}
+	if data != (proto.ProtocolMismatchData{DaemonProtocol: proto.ProtocolVersion, ClientProtocol: 2}) {
+		t.Errorf("error data = %+v", data)
+	}
+}
+
+func TestStatus(t *testing.T) {
+	for _, params := range []string{``, `,"params":{}`, `,"params":null`} {
+		r := call(t, testServer(), `{"jsonrpc":"2.0","id":7,"method":"daemon.status"`+params+`}`)
+		if r.Error != nil {
+			t.Fatalf("status with %q failed: %+v", params, r.Error)
+		}
+		var got proto.StatusResult
+		if err := json.Unmarshal(r.Result, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.DaemonVersion != "1.2.3-test" || got.Protocol != proto.ProtocolVersion || got.PID <= 0 || got.UptimeMS < 0 {
+			t.Errorf("status result = %+v", got)
+		}
+	}
+}
+
+func TestShutdownRepliesAndRequestsStop(t *testing.T) {
+	s := testServer()
+	r := call(t, s, `{"jsonrpc":"2.0","id":3,"method":"daemon.shutdown","params":{"reason":"test"}}`)
+	if r.Error != nil || string(r.Result) != "{}" {
+		t.Fatalf("shutdown reply: result %s error %+v", r.Result, r.Error)
+	}
+	select {
+	case reason := <-s.shutdownReq:
+		if reason != "test" {
+			t.Errorf("shutdown reason = %q, want test", reason)
+		}
+	default:
+		t.Fatal("shutdown was not requested")
+	}
+	// A second shutdown must not block although nobody drains the channel.
+	call(t, s, `{"jsonrpc":"2.0","id":4,"method":"daemon.shutdown"}`)
+	call(t, s, `{"jsonrpc":"2.0","id":5,"method":"daemon.shutdown"}`)
+}
+
+func TestErrors(t *testing.T) {
+	cases := []struct {
+		name, line string
+		code       int
+		id         string
+	}{
+		{"unknown method", `{"jsonrpc":"2.0","id":1,"method":"daemon.nope"}`, proto.CodeMethodNotFound, "1"},
+		{"malformed JSON", `{"jsonrpc":"2.0","id":1,"method":`, proto.CodeParseError, "null"},
+		{"not JSON", `hello`, proto.CodeParseError, "null"},
+		{"batch", `[{"jsonrpc":"2.0","id":1,"method":"daemon.status"}]`, proto.CodeInvalidRequest, "null"},
+		{"scalar", `42`, proto.CodeInvalidRequest, "null"},
+		{"wrong version", `{"jsonrpc":"1.0","id":1,"method":"daemon.status"}`, proto.CodeInvalidRequest, "1"},
+		{"no version", `{"id":1,"method":"daemon.status"}`, proto.CodeInvalidRequest, "1"},
+		{"no method", `{"jsonrpc":"2.0","id":1}`, proto.CodeInvalidRequest, "1"},
+		{"method not a string", `{"jsonrpc":"2.0","id":1,"method":5}`, proto.CodeInvalidRequest, "null"},
+		{"object id", `{"jsonrpc":"2.0","id":{},"method":"daemon.status"}`, proto.CodeInvalidRequest, "null"},
+		{"params array", `{"jsonrpc":"2.0","id":1,"method":"daemon.status","params":[]}`, proto.CodeInvalidParams, "1"},
+		{"params string", `{"jsonrpc":"2.0","id":1,"method":"daemon.shutdown","params":"x"}`, proto.CodeInvalidParams, "1"},
+		{"hello no params", `{"jsonrpc":"2.0","id":1,"method":"daemon.hello"}`, proto.CodeInvalidParams, "1"},
+		{"hello no protocol", `{"jsonrpc":"2.0","id":1,"method":"daemon.hello","params":{"client":"x"}}`, proto.CodeInvalidParams, "1"},
+		{"hello protocol string", `{"jsonrpc":"2.0","id":1,"method":"daemon.hello","params":{"protocol":"1"}}`, proto.CodeInvalidParams, "1"},
+		{"shutdown reason number", `{"jsonrpc":"2.0","id":1,"method":"daemon.shutdown","params":{"reason":1}}`, proto.CodeInvalidParams, "1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testServer()
+			wantError(t, call(t, s, tc.line), tc.code, tc.id)
+			select {
+			case <-s.shutdownReq:
+				t.Error("a rejected request must not stop the daemon")
+			default:
+			}
+		})
+	}
+}
+
+func TestNullIDGetsReply(t *testing.T) {
+	r := call(t, testServer(), `{"jsonrpc":"2.0","id":null,"method":"daemon.nope"}`)
+	wantError(t, r, proto.CodeMethodNotFound, "null")
+}
+
+func TestNotificationGetsNoReply(t *testing.T) {
+	s := testServer()
+	for _, line := range []string{
+		`{"jsonrpc":"2.0","method":"daemon.status"}`,
+		`{"jsonrpc":"2.0","method":"daemon.nope"}`,
+	} {
+		if raw := s.handle([]byte(line)); raw != nil {
+			t.Errorf("notification %s got reply %s", line, raw)
+		}
+	}
+}
+
+func TestDefaultPaths(t *testing.T) {
+	env := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+	cases := []struct {
+		name string
+		env  map[string]string
+		want Paths
+	}{
+		{"xdg", map[string]string{"HOME": "/h", "XDG_RUNTIME_DIR": "/run/user/1", "XDG_STATE_HOME": "/s"},
+			Paths{StateDir: "/run/user/1/rewindspace", LogDir: "/s/rewindspace/logs"}},
+		{"fallback", map[string]string{"HOME": "/h"},
+			Paths{StateDir: "/h/.local/state/rewindspace/run", LogDir: "/h/.local/state/rewindspace/logs"}},
+		{"relative xdg ignored", map[string]string{"HOME": "/h", "XDG_RUNTIME_DIR": "run", "XDG_STATE_HOME": "state"},
+			Paths{StateDir: "/h/.local/state/rewindspace/run", LogDir: "/h/.local/state/rewindspace/logs"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := DefaultPaths(env(tc.env))
+			if err != nil || got != tc.want {
+				t.Errorf("DefaultPaths = %+v, %v; want %+v", got, err, tc.want)
+			}
+		})
+	}
+	if _, err := DefaultPaths(env(nil)); err == nil {
+		t.Error("DefaultPaths with no HOME and no XDG variables must fail")
+	}
+}

@@ -1,25 +1,582 @@
 package main
 
+// Integration tests: each test runs the real rewindspaced binary in its own
+// temp XDG_RUNTIME_DIR and XDG_STATE_HOME and talks to it over the socket.
+
 import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
+
+	"github.com/henryng15/rewindspace/internal/proto"
 )
 
-// TestVersionFlag builds the binary with an injected version and checks
-// that --version prints it.
-func TestVersionFlag(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "rewindspaced")
-	build := exec.Command("go", "build", "-o", bin, "-ldflags", "-X main.version=1.2.3-test", ".")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("go build: %v\n%s", err, out)
-	}
+const testVersion = "1.2.3-test"
 
+// bin is the daemon binary built once by TestMain.
+var bin string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "rwsbin")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	bin = filepath.Join(dir, "rewindspaced")
+	args := []string{"build", "-o", bin, "-ldflags", "-X main.version=" + testVersion}
+	if raceEnabled {
+		args = append(args, "-race")
+	}
+	if out, err := exec.Command("go", append(args, ".")...).CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "go build: %v\n%s", err, out)
+		os.Exit(1)
+	}
+	// Every daemon in these tests inherits the most permissive umask, so the
+	// mode checks prove the daemon sets its modes itself.
+	syscall.Umask(0)
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+// TestVersionFlag checks that --version prints the injected version.
+func TestVersionFlag(t *testing.T) {
 	out, err := exec.Command(bin, "--version").CombinedOutput()
 	if err != nil {
 		t.Fatalf("rewindspaced --version: %v\n%s", err, out)
 	}
-	if got, want := string(out), "rewindspaced 1.2.3-test\n"; got != want {
+	if got, want := string(out), "rewindspaced "+testVersion+"\n"; got != want {
 		t.Errorf("rewindspaced --version printed %q, want %q", got, want)
+	}
+}
+
+// env is one isolated set of XDG directories.
+type env struct{ root string }
+
+func newEnv(t *testing.T) env {
+	t.Helper()
+	// os.MkdirTemp keeps the socket path well below the 108 byte limit,
+	// unlike t.TempDir, whose name includes the test name.
+	root, err := os.MkdirTemp("", "rws")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+	if err := os.Mkdir(filepath.Join(root, "run"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return env{root: root}
+}
+
+func (e env) stateDir() string { return filepath.Join(e.root, "run", "rewindspace") }
+func (e env) sock() string     { return filepath.Join(e.stateDir(), "daemon.sock") }
+func (e env) lock() string     { return filepath.Join(e.stateDir(), "daemon.lock") }
+func (e env) logDir() string   { return filepath.Join(e.root, "state", "rewindspace", "logs") }
+func (e env) logFile() string  { return filepath.Join(e.logDir(), "daemon.log") }
+
+func (e env) command() *exec.Cmd {
+	c := exec.Command(bin)
+	c.Env = append(os.Environ(),
+		"HOME="+filepath.Join(e.root, "home"),
+		"XDG_RUNTIME_DIR="+filepath.Join(e.root, "run"),
+		"XDG_STATE_HOME="+filepath.Join(e.root, "state"),
+	)
+	return c
+}
+
+// proc is a running daemon.
+type proc struct {
+	cmd    *exec.Cmd
+	stderr *bytes.Buffer
+	done   chan struct{}
+	err    error // set when done is closed
+}
+
+// start runs a daemon and waits until its socket accepts connections.
+func start(t *testing.T, e env) *proc {
+	t.Helper()
+	p := &proc{cmd: e.command(), stderr: new(bytes.Buffer), done: make(chan struct{})}
+	p.cmd.Stderr = p.stderr
+	if err := p.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() { p.err = p.cmd.Wait(); close(p.done) }()
+	t.Cleanup(func() {
+		select {
+		case <-p.done:
+		default:
+			p.cmd.Process.Kill()
+			<-p.done
+		}
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c, err := net.Dial("unix", e.sock())
+		if err == nil {
+			c.Close()
+			return p
+		}
+		select {
+		case <-p.done:
+			t.Fatalf("daemon exited before it was ready: %v\nstderr: %s", p.err, p.stderr)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("daemon not ready after 5 s: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// wait waits for the daemon to exit and returns its exit code.
+func (p *proc) wait(t *testing.T) int {
+	t.Helper()
+	select {
+	case <-p.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("daemon did not exit within 10 s")
+	}
+	if p.err == nil {
+		return 0
+	}
+	var ee *exec.ExitError
+	if !errors.As(p.err, &ee) {
+		t.Fatalf("wait: %v", p.err)
+	}
+	return ee.ExitCode()
+}
+
+type rpcReply struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   *struct {
+		Code    int             `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	} `json:"error"`
+}
+
+type client struct {
+	conn net.Conn
+	r    *bufio.Reader
+	id   int
+}
+
+func dial(t *testing.T, e env) *client {
+	t.Helper()
+	c, err := net.Dial("unix", e.sock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return &client{conn: c, r: bufio.NewReader(c)}
+}
+
+func (c *client) send(line string) error {
+	c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, err := io.WriteString(c.conn, line+"\n")
+	return err
+}
+
+// recvRaw reads one reply line.
+func (c *client) recvRaw() (string, error) {
+	c.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	return c.r.ReadString('\n')
+}
+
+func (c *client) call(method string, params any) (rpcReply, string, error) {
+	c.id++
+	req := map[string]any{"jsonrpc": "2.0", "id": c.id, "method": method}
+	if params != nil {
+		req["params"] = params
+	}
+	b, _ := json.Marshal(req)
+	if err := c.send(string(b)); err != nil {
+		return rpcReply{}, "", err
+	}
+	raw, err := c.recvRaw()
+	if err != nil {
+		return rpcReply{}, raw, err
+	}
+	var r rpcReply
+	if err := json.Unmarshal([]byte(raw), &r); err != nil {
+		return r, raw, fmt.Errorf("reply %q: %w", raw, err)
+	}
+	if string(r.ID) != fmt.Sprint(c.id) {
+		return r, raw, fmt.Errorf("reply id %s, want %d", r.ID, c.id)
+	}
+	return r, raw, nil
+}
+
+func mustCall(t *testing.T, c *client, method string, params any) rpcReply {
+	t.Helper()
+	r, _, err := c.call(method, params)
+	if err != nil {
+		t.Fatalf("%s: %v", method, err)
+	}
+	return r
+}
+
+func hello(protocol int) proto.HelloParams {
+	return proto.HelloParams{Client: "test", ClientVersion: "0", Protocol: protocol}
+}
+
+// checkHello fails unless the daemon answers a fresh connection's hello.
+func checkHello(t *testing.T, e env) {
+	t.Helper()
+	r := mustCall(t, dial(t, e), proto.MethodHello, hello(proto.ProtocolVersion))
+	if r.Error != nil {
+		t.Fatalf("hello: %+v", r.Error)
+	}
+}
+
+func mode(t *testing.T, path string) os.FileMode {
+	t.Helper()
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Mode()
+}
+
+// lockFree fails unless nobody holds the daemon lock.
+func lockFree(t *testing.T, e env) {
+	t.Helper()
+	f, err := os.Open(e.lock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("lock still held after exit: %v", err)
+	}
+}
+
+func noSocket(t *testing.T, e env) {
+	t.Helper()
+	if _, err := os.Lstat(e.sock()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("socket left behind after exit: %v", err)
+	}
+}
+
+// logLines returns the daemon log as decoded JSON lines.
+func logLines(t *testing.T, e env) []map[string]any {
+	t.Helper()
+	b, err := os.ReadFile(e.logFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []map[string]any
+	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(l), &m); err != nil {
+			t.Fatalf("log line %q is not JSON: %v", l, err)
+		}
+		lines = append(lines, m)
+	}
+	return lines
+}
+
+func hasLog(lines []map[string]any, msg string, key string, value any) bool {
+	for _, l := range lines {
+		if l["msg"] == msg && (key == "" || l[key] == value) {
+			return true
+		}
+	}
+	return false
+}
+
+// P0-FR-02: a second daemon exits 3 and names the first one's pid.
+func TestSingleInstance(t *testing.T) {
+	e := newEnv(t)
+	first := start(t, e)
+
+	second := e.command()
+	var stderr bytes.Buffer
+	second.Stderr = &stderr
+	err := second.Run()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 3 {
+		t.Fatalf("second daemon: %v, want exit code 3\nstderr: %s", err, stderr.String())
+	}
+	if got, want := stderr.String(), fmt.Sprintf("already running (pid %d)\n", first.cmd.Process.Pid); got != want {
+		t.Errorf("second daemon printed %q, want %q", got, want)
+	}
+	// The loser must not have touched the winner's socket.
+	checkHello(t, e)
+}
+
+// P0-FR-03: modes under umask 000, also when the directories already exist
+// with wider modes. The log holds the startup line.
+func TestModesAndLog(t *testing.T) {
+	e := newEnv(t)
+	for _, d := range []string{e.stateDir(), e.logDir()} {
+		if err := os.MkdirAll(d, 0o777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := start(t, e)
+
+	for _, c := range []struct {
+		path string
+		want os.FileMode
+	}{
+		{e.stateDir(), os.ModeDir | 0o700},
+		{e.sock(), os.ModeSocket | 0o600},
+		{e.lock(), 0o600},
+		{e.logDir(), os.ModeDir | 0o700},
+		{e.logFile(), 0o600},
+	} {
+		if got := mode(t, c.path); got != c.want {
+			t.Errorf("%s: mode %v, want %v", c.path, got, c.want)
+		}
+	}
+	lines := logLines(t, e)
+	if !hasLog(lines, "daemon started", "pid", float64(p.cmd.Process.Pid)) {
+		t.Errorf("log has no startup line with the pid: %v", lines)
+	}
+}
+
+func TestRefusesSymlinkedStateDir(t *testing.T) {
+	e := newEnv(t)
+	target := filepath.Join(e.root, "elsewhere")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, e.stateDir()); err != nil {
+		t.Fatal(err)
+	}
+	out, err := e.command().CombinedOutput()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+		t.Fatalf("daemon on a symlinked state dir: %v, want exit code 1\n%s", err, out)
+	}
+	if _, err := os.Lstat(filepath.Join(target, "daemon.sock")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("daemon bound a socket through the symlink: %v", err)
+	}
+}
+
+// P0-FR-03 stale: a daemon killed with SIGKILL leaves its socket file; the
+// next daemon replaces it.
+func TestStaleSocketAfterKill(t *testing.T) {
+	e := newEnv(t)
+	p := start(t, e)
+	p.cmd.Process.Kill()
+	p.wait(t)
+	if mode(t, e.sock())&os.ModeSocket == 0 {
+		t.Fatal("expected a stale socket file after SIGKILL")
+	}
+	if _, err := net.Dial("unix", e.sock()); err == nil {
+		t.Fatal("stale socket still accepts connections")
+	}
+	start(t, e)
+	checkHello(t, e)
+}
+
+// P0-FR-04 over the socket.
+func TestHelloAndStatus(t *testing.T) {
+	e := newEnv(t)
+	p := start(t, e)
+	c := dial(t, e)
+
+	r, raw, err := c.call(proto.MethodHello, hello(proto.ProtocolVersion))
+	if err != nil || r.Error != nil {
+		t.Fatalf("hello: %v %+v", err, r.Error)
+	}
+	if !strings.Contains(raw, `"capabilities":[]`) {
+		t.Errorf("hello reply %s must carry \"capabilities\":[]", raw)
+	}
+	var h proto.HelloResult
+	if err := json.Unmarshal(r.Result, &h); err != nil {
+		t.Fatal(err)
+	}
+	if h.DaemonVersion != testVersion || h.Protocol != proto.ProtocolVersion {
+		t.Errorf("hello result %+v", h)
+	}
+
+	r = mustCall(t, c, proto.MethodStatus, nil)
+	var s proto.StatusResult
+	if r.Error != nil || json.Unmarshal(r.Result, &s) != nil {
+		t.Fatalf("status: %s %+v", r.Result, r.Error)
+	}
+	if s.DaemonVersion != testVersion || s.Protocol != proto.ProtocolVersion || s.PID != p.cmd.Process.Pid || s.UptimeMS < 0 {
+		t.Errorf("status result %+v, want pid %d", s, p.cmd.Process.Pid)
+	}
+
+	r = mustCall(t, c, proto.MethodHello, hello(2))
+	if r.Error == nil || r.Error.Code != proto.CodeProtocolMismatch {
+		t.Fatalf("hello with protocol 2: %s %+v", r.Result, r.Error)
+	}
+	var d proto.ProtocolMismatchData
+	if err := json.Unmarshal(r.Error.Data, &d); err != nil || d != (proto.ProtocolMismatchData{DaemonProtocol: 1, ClientProtocol: 2}) {
+		t.Errorf("mismatch data %s: %v", r.Error.Data, err)
+	}
+
+	r = mustCall(t, c, "daemon.nope", nil)
+	if r.Error == nil || r.Error.Code != proto.CodeMethodNotFound {
+		t.Errorf("unknown method: %s %+v", r.Result, r.Error)
+	}
+}
+
+// Malformed JSON gets -32700 and the connection stays usable; an oversize
+// line gets -32600 and the connection is closed; the daemon keeps serving.
+func TestBadInput(t *testing.T) {
+	e := newEnv(t)
+	start(t, e)
+	c := dial(t, e)
+
+	if err := c.send(`{"jsonrpc":"2.0","id":1,"method":`); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := c.recvRaw()
+	if err != nil || !strings.Contains(raw, fmt.Sprint(proto.CodeParseError)) {
+		t.Fatalf("malformed JSON: reply %q, %v", raw, err)
+	}
+	if r := mustCall(t, c, proto.MethodStatus, nil); r.Error != nil {
+		t.Fatalf("status after a parse error: %+v", r.Error)
+	}
+
+	big := dial(t, e)
+	go func() {
+		// The daemon may close before it reads all of it; ignore the error.
+		big.send(`{"jsonrpc":"2.0","id":1,"method":"daemon.status","params":{"x":"` + strings.Repeat("a", 2<<20) + `"}}`)
+	}()
+	raw, err = big.recvRaw()
+	if err != nil || !strings.Contains(raw, fmt.Sprint(proto.CodeInvalidRequest)) {
+		t.Fatalf("oversize line: reply %q, %v", raw, err)
+	}
+	if _, err := big.recvRaw(); !errors.Is(err, io.EOF) {
+		t.Errorf("after an oversize line the daemon must close the connection, got %v", err)
+	}
+	checkHello(t, e)
+}
+
+func TestConcurrentClients(t *testing.T) {
+	e := newEnv(t)
+	start(t, e)
+	const clients, calls = 64, 20
+	var wg sync.WaitGroup
+	errs := make(chan error, clients)
+	for range clients {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			conn, err := net.Dial("unix", e.sock())
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer conn.Close()
+			c := &client{conn: conn, r: bufio.NewReader(conn)}
+			for i := range calls {
+				method, params := proto.MethodStatus, any(nil)
+				if i == 0 {
+					method, params = proto.MethodHello, hello(proto.ProtocolVersion)
+				}
+				r, _, err := c.call(method, params)
+				if err == nil && r.Error != nil {
+					err = fmt.Errorf("%s: %+v", method, r.Error)
+				}
+				if err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+}
+
+// P0-FR-04 shutdown: reply, exit 0, socket removed, lock released, idle
+// clients disconnected, and a new daemon can start.
+func TestShutdownRPC(t *testing.T) {
+	e := newEnv(t)
+	p := start(t, e)
+	idle := dial(t, e)
+
+	r := mustCall(t, dial(t, e), proto.MethodShutdown, proto.ShutdownParams{Reason: "test"})
+	if r.Error != nil || string(r.Result) != "{}" {
+		t.Fatalf("shutdown reply: %s %+v", r.Result, r.Error)
+	}
+	if code := p.wait(t); code != 0 {
+		t.Fatalf("exit code %d, want 0\nstderr: %s", code, p.stderr)
+	}
+	noSocket(t, e)
+	lockFree(t, e)
+	if _, err := idle.recvRaw(); !errors.Is(err, io.EOF) {
+		t.Errorf("idle client: %v, want EOF", err)
+	}
+	lines := logLines(t, e)
+	if !hasLog(lines, "daemon stopped", "reason", "test") {
+		t.Errorf("log has no stop line with reason test: %v", lines)
+	}
+
+	start(t, e)
+	checkHello(t, e)
+}
+
+func TestShutdownSignal(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
+		t.Run(sig.String(), func(t *testing.T) {
+			e := newEnv(t)
+			p := start(t, e)
+			dial(t, e) // an idle client must not hold up the exit
+			if err := p.cmd.Process.Signal(sig); err != nil {
+				t.Fatal(err)
+			}
+			if code := p.wait(t); code != 0 {
+				t.Fatalf("exit code %d, want 0\nstderr: %s", code, p.stderr)
+			}
+			noSocket(t, e)
+			lockFree(t, e)
+		})
+	}
+}
+
+// Clients that vanish mid-request must not hurt the daemon.
+func TestClientDisconnects(t *testing.T) {
+	e := newEnv(t)
+	p := start(t, e)
+
+	// Half a request, then gone.
+	c := dial(t, e)
+	io.WriteString(c.conn, `{"jsonrpc":"2.0","id":1,"method":"daemon.st`)
+	c.conn.Close()
+
+	// A full request, gone before the reply.
+	c = dial(t, e)
+	c.send(`{"jsonrpc":"2.0","id":1,"method":"daemon.status"}`)
+	c.conn.Close()
+
+	// Many pipelined requests, never read, then gone: replies hit a closed
+	// socket.
+	c = dial(t, e)
+	c.send(strings.Repeat(`{"jsonrpc":"2.0","id":1,"method":"daemon.status"}`+"\n", 2000))
+	c.conn.Close()
+
+	checkHello(t, e)
+	r := mustCall(t, dial(t, e), proto.MethodShutdown, nil)
+	if r.Error != nil {
+		t.Fatalf("shutdown: %+v", r.Error)
+	}
+	if code := p.wait(t); code != 0 {
+		t.Fatalf("exit code %d, want 0\nstderr: %s", code, p.stderr)
 	}
 }
