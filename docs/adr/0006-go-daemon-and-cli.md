@@ -40,7 +40,9 @@ The budgets that the language must meet:
 ## Consequences
 
 - Good: faster iteration, simple concurrency, static binaries and trivial cross-compilation.
-- Good: mature libraries for shell parsing and MCP that remove two Phase 2-3 spikes.
+- Good: mature libraries for shell parsing (`mvdan.cc/sh`) and MCP (official Go SDK) settle two Phase 2-3 library choices up front; T2.6.1 still checks the parser's coverage.
 - Cost: a garbage collector. Memory is held under the ceiling by the soft limit and by bounded caches, and RSS is measured in every benchmark.
+- Cost: the soft limit only covers the Go heap. `modernc.org/sqlite` allocates its own memory outside it, so the SQLite page cache is bounded with `PRAGMA cache_size` and counted in the RSS budget.
+- Cost: the race detector needs cgo. Tests run with `CGO_ENABLED=1 go test -race`; release binaries are built with `CGO_ENABLED=0`.
 - Cost: no compiler-checked ownership. Data races are caught by `go test -race` in CI instead.
 - Cost: pure Go SQLite is slower than the C library; spike S3 measures whether that matters at the group-commit rates we need.

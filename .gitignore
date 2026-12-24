@@ -1,5 +1,4 @@
 # Rust
-target/
 
 # Node / extension
 node_modules/
@@ -30,3 +29,7 @@ Thumbs.db
 
 # Local agent rules, kept out of the repo
 /AGENTS.md
+
+# Go and packaged binaries
+/bin/
+/extension/bin/

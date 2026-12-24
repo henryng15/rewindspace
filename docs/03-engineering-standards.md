@@ -104,9 +104,11 @@ Exact file counts and sizes are measured and stored with every result.
 
 | Workflow | Trigger | Steps |
 |---|---|---|
-| `ci.yml` | push, PR | `gofmt`, `go vet`, `staticcheck`, `go test -race`, property tests (short), fault subset, extension lint + unit + integration, protocol golden tests, `govulncheck`, `npm audit --omit=dev` |
+| `ci.yml` | push, PR | `gofmt`, `go vet`, `staticcheck`, `go test -race` (with cgo, tests only), property tests (short), fault subset, extension lint + unit + integration, protocol golden tests, `govulncheck`, `npm audit --omit=dev` |
 | `nightly.yml` | schedule | long property tests, all failpoints, LazyFS power-loss suite, benchmarks on REF-CI |
 | `release.yml` | tag `v*` | build daemon + CLI per target, sign, package per-target VSIX, attach to GitHub release, publish to Marketplace and Open VSX |
+
+This table is the target. Each gate is added by the task that creates what it checks: T0.7 starts `ci.yml` with the Go checks, `go test -race`, extension build, lint and unit tests, the protocol golden tests and `govulncheck`. The fault subset joins with T1.1.9, extension integration tests with T1.7.0, and `nightly.yml` with T1.8.0 and T1.8.2.
 
 ### 4.1 Packaging
 

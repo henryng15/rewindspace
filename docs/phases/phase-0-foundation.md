@@ -57,7 +57,7 @@ Out of scope: capture, storage, restore, any UI beyond the status bar.
 | P0-FR-07 | MUST | Status bar shows `Rewindspace: connected` / `starting` / `not running` | Unit test of the state-to-text mapping with a mocked `vscode` module |
 | P0-FR-08 | MUST | `rws status` prints daemon version, protocol, uptime, pid; exit 1 if not running | CLI test |
 | P0-FR-09 | MUST | `rws doctor` reports: OS, kernel, WSL yes/no, filesystem type of a given path, whether the path is a drvfs mount (`/mnt/<x>`), inotify `max_user_watches` and `max_queued_events` | Unit tests for the parsers on fixture files + manual run on REF-WSL |
-| P0-FR-10 | MUST | Go and TypeScript protocol types agree | Golden tests on both sides pass in CI |
+| P0-FR-10 | MUST | Go and TypeScript protocol types agree | Go golden test and `tsc --noEmit` over the fixtures pass in CI |
 | P0-FR-11 | MUST | `release.yml` (manual trigger) builds static `linux-x64` binaries and bundles them into a target-specific VSIX artifact | Workflow artifact installs on REF-WSL and connects |
 
 ### 3.2 Non-functional
@@ -98,7 +98,7 @@ sequenceDiagram
 ### 4.2 Protocol types
 
 - Every method has a `Params` and a `Result` struct in Go (`internal/proto`) and a matching interface in TypeScript (`extension/src/protocol.ts`), both written by hand. Three methods do not justify a code generator.
-- `testdata/protocol/*.json` holds one golden request and response per method. A Go test and a TypeScript test each decode every file and encode it back; any field drift fails one of them.
+- `testdata/protocol/*.json` holds one golden request and response per method. Go decodes each file into its struct with `DisallowUnknownFields`, encodes it back and compares the result as JSON, so a field missing on the Go side fails. TypeScript imports each file with `resolveJsonModule` and assigns it to its interface under `tsc --noEmit`, so a field missing or mistyped on the TypeScript side fails the type check (a runtime round trip alone cannot catch this, because interfaces are erased).
 - Error codes are constants with stable numbers in the `-32000..-32099` range.
 
 ### 4.3 Bundled binaries in the VSIX
@@ -120,7 +120,7 @@ Each task is one pull request. Tasks with behaviour start with a red commit (see
 | T0.5 | Extension: daemon locator, spawn, connect, backoff, status bar | `extension/src/daemon/*` | Tests P0-FR-05..07 |
 | T0.6 | CLI: `status`, `doctor` | `cmd/rws`, `internal/doctor` | Tests P0-FR-08, 09 |
 | T0.7 | `ci.yml`: Go checks, `go test -race`, extension build, lint and tests, `govulncheck` | `.github/workflows/ci.yml` | The workflow is green on the pull request that adds it; then `ci` becomes a required check on `main` |
-| T0.8 | `release.yml` (manual): static build, target VSIX artifact | `.github/workflows/release.yml` | Artifact installs on REF-WSL and shows `connected` (P0-FR-11) |
+| T0.8 | `release.yml` (manual): static build, target VSIX artifact; measure P0-NFR-01..05 | `.github/workflows/release.yml`, NFR numbers in the pull request | Artifact installs on REF-WSL and shows `connected` (P0-FR-11); manual check: closing every VS Code window under Remote - WSL leaves the daemon running; P0-NFR numbers recorded |
 | T0.9 | Spikes S1-S4 (section 7), each written up | `docs/spikes/S*.md`, small Go programs in `bench/spikes/` | All four written with numbers and a decision |
 | T0.10 | `CONTRIBUTING.md` with prerequisites and commands | `CONTRIBUTING.md` | A clean-clone walkthrough works |
 
@@ -167,7 +167,7 @@ Spikes run with a memory cap (REF-WSL has little free RAM) and write their data 
 ## 9. Exit criteria
 
 - [ ] All P0 MUST requirements pass their acceptance tests.
-- [ ] P0-NFR targets measured and recorded (even if some miss, with a note).
+- [ ] P0-NFR targets measured and recorded in T0.8 (even if some miss, with a note).
 - [ ] The packaged VSIX installs on REF-WSL and connects.
 - [ ] Spikes S1-S4 written; spec and Phase 1 plan updated from their findings.
 

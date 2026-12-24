@@ -426,7 +426,7 @@ stateDiagram-v2
 | T1.1.4 | Object put/get with keyed BLAKE3, dedup, bloom filter | `internal/store/object.go` | Dedup test |
 | T1.1.5 | FastCDC chunking + chunk manifests | `internal/store/chunk.go` | Append-to-large-file test |
 | T1.1.6 | Group commit coordinator | `internal/store/commit.go` | Throughput test vs spike S3 numbers |
-| T1.1.7 | Key manager (keychain + file fallback, derive keys); `rws doctor` gains keychain and store directory checks | `internal/store/keys.go` | Tests for both paths |
+| T1.1.7 | Key manager (keychain + file fallback, derive keys); `rws doctor` gains keychain and store directory checks | `internal/store/keys.go`, `internal/doctor` | Tests for both key paths; doctor tests report keychain availability and store directory modes |
 | T1.1.8 | `rws fsck` and `--reindex` | `cmd/rws` | Corruption and reindex tests |
 | T1.1.9 | Failpoints at every durability step + crash tests | `tests/fault/store_*` | Invariants 1, 2 under all failpoints |
 
@@ -511,7 +511,7 @@ stateDiagram-v2
 | T1.8.5 | Sigstore signing in `release.yml`; Marketplace + Open VSX listing (description, screenshots, demo GIF), issue templates | repo + listings | Published as pre-release |
 | T1.8.6 | Dogfooding: owner uses it for 2 weeks on real projects with real agents; issues logged | issue list | No open data-loss bug |
 | T1.8.7 | 5-10 external beta users, feedback form | feedback notes | Collected and triaged |
-| T1.8.8 | Daemon log rotation (10 MiB x 5) and `rws service install` (systemd user unit), if dogfooding shows the need | `internal/daemon`, `cmd/rws` | Rotation unit test; unit starts on a systemd distro |
+| T1.8.8 | Daemon log rotation (10 MiB x 5) and `rws service install` (systemd user unit), if dogfooding shows the need | `internal/daemon`, `cmd/rws` | Rotation unit test and `systemctl --user is-active` reports active on a systemd distro; or, if dogfooding shows no need, a note in this doc that the task was dropped |
 
 ## 8. Test plan
 
