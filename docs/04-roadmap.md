@@ -36,7 +36,7 @@ Rough estimate for **one developer working part-time (~15-20 h/week)**. Re-estim
 
 | Phase | Estimate | Biggest uncertainty |
 |---|---|---|
-| 0 | 2-3 weeks | Per-target VSIX packaging with bundled binaries |
+| 0 | 1-1.5 weeks | Detached daemon spawn under VS Code Remote - WSL |
 | 1 | 10-14 weeks | Capture correctness under churn, restore crash safety |
 | 2 | 5-7 weeks | Hook payload stability across agent versions, attribution accuracy |
 | 3 | 4-6 weeks | Mapping returned Read content to versions; agent adoption of MCP tools |
@@ -46,7 +46,7 @@ Rough estimate for **one developer working part-time (~15-20 h/week)**. Re-estim
 
 | Release | Gate |
 |---|---|
-| Internal alpha (end of Phase 0) | Extension installs, daemon starts, hello round trip, CI green |
+| Internal alpha (end of Phase 0) | Extension installs, daemon starts, hello round trip, CI green (unsigned VSIX) |
 | **Public beta** (end of Phase 1) | Phase 1 exit criteria; guarantee spec published; benchmark report; privacy page; trademark check on the name |
 | Update (Phase 2) | Attribution suite passes; hooks are fail-open and fast |
 | Update (Phase 3) | MCP server passes the client compatibility matrix |

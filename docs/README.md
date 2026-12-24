@@ -20,6 +20,6 @@ Phase plans (requirements, design, tasks, tests, exit criteria):
 | 3 | [Context Change Feed](phases/phase-3-context-change-feed.md) | AI Infra: context management |
 | 4 | [Safe Agent Execution](phases/phase-4-safe-execution.md) | AI Infra: agent runtime |
 
-Decisions: [adr/](adr/). Evidence: [research/market-evidence.md](research/market-evidence.md). Diagrams: [diagrams/](diagrams/) (D2 sources + sketch SVG).
+Decisions: [adr/](adr/). Process: [process/reviewer-prompt.md](process/reviewer-prompt.md) (the fixed prompt for independent pull request review). Evidence: [research/market-evidence.md](research/market-evidence.md). Diagrams: [diagrams/](diagrams/) (D2 sources + sketch SVG).
 
 Requirement ids: `P<phase>-FR-<n>` (functional), `P<phase>-NFR-<n>` (non-functional). Task ids: `T<phase>.<milestone>.<n>`. Spike ids: `S<n>`. Scenario ids: `S-`, `A-`, `C-`, `D-`, `X-` per phase.

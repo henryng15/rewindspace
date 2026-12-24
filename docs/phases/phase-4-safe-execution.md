@@ -261,18 +261,18 @@ Report (`eval-<name>-<date>.json` + `.md`):
 |---|---|---|---|
 | T4.0.1 | Spike S10: bubblewrap + overlay in WSL2 and Ubuntu 24.04 (AppArmor userns restriction), nested sandbox with an agent CLI | `docs/spikes/S10-sandbox.md` | Written, go/no-go per strategy |
 | T4.0.2 | Spike S11: VS Code 3-way merge editor for non-Git files | `docs/spikes/S11-merge-ui.md` | Written |
-| T4.1.1 | Checkpoint manifest query (paths × versions at seq) | `rws-store` | Test |
-| T4.1.2 | Base materializer (store reads, reflink fast path, read-only tree, refcount) | `rws-sandbox::base` | P4-NFR-01/02 |
-| T4.1.3 | Overlay draft creation and change-set walker (whiteouts, opaque dirs) | `rws-sandbox::draft` | Unit tests with crafted upper dirs |
-| T4.2.1 | bubblewrap launcher with profile builder and allow-list | `rws-sandbox::bwrap` | Escape suite |
-| T4.2.2 | Regenerable dir binding and `writableDeps` | `rws-sandbox::deps` | `npm test` scenario |
+| T4.1.1 | Checkpoint manifest query (paths × versions at seq) | `internal/store` | Test |
+| T4.1.2 | Base materializer (store reads, reflink fast path, read-only tree, refcount) | `internal/sandbox/base.go` | P4-NFR-01/02 |
+| T4.1.3 | Overlay draft creation and change-set walker (whiteouts, opaque dirs) | `internal/sandbox/draft.go` | Unit tests with crafted upper dirs |
+| T4.2.1 | bubblewrap launcher with profile builder and allow-list | `internal/sandbox/bwrap.go` | Escape suite |
+| T4.2.2 | Regenerable dir binding and `writableDeps` | `internal/sandbox/deps.go` | `npm test` scenario |
 | T4.2.3 | Hook passthrough and draft tagging | daemon | Trace test |
-| T4.3.1 | 3-way merge engine (diff3 on lines; binary and mode rules) | `rws-sandbox::merge` | Property tests (section 7.2) |
-| T4.3.2 | Sensitive-change classifier | `rws-sandbox::sensitive` | Unit tests |
+| T4.3.1 | 3-way merge engine (diff3 on lines; binary and mode rules) | `internal/sandbox/merge.go` | Property tests (section 7.2) |
+| T4.3.2 | Sensitive-change classifier | `internal/sandbox/sensitive.go` | Unit tests |
 | T4.3.3 | Accept plan → Phase 1 restore plan, apply, undo | daemon | Fault tests at all restore failpoints |
-| T4.4.1 | Fork scheduler with memory cap, systemd scope or watchdog | `rws-sandbox::fork` | P4-NFR-07 |
-| T4.4.2 | JUnit parser and results table | `rws-sandbox::results` | Fixture tests |
-| T4.5.1 | Eval harness CLI and report | `rws-cli::eval` | Dummy-agent test; one real task run |
+| T4.4.1 | Fork scheduler with memory cap, systemd scope or watchdog | `internal/sandbox/fork.go` | P4-NFR-07 |
+| T4.4.2 | JUnit parser and results table | `internal/sandbox/results.go` | Fixture tests |
+| T4.5.1 | Eval harness CLI and report | `cmd/rws/eval.go` | Dummy-agent test; one real task run |
 | T4.6.1 | Extension: Drafts view, preview, conflicts, fork results, terminal integration | extension | Integration tests |
 | T4.7.1 | Benchmarks P4-NFR-01..08 | `bench/results/` | Report |
 | T4.7.2 | Docs: drafts guide, sandbox limits, eval harness guide, threat model update | `docs/user/` | Reviewed |
