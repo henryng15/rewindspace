@@ -25,7 +25,7 @@ The budgets that the language must meet:
 | Need | Candidate | Decided in |
 |---|---|---|
 | SQLite | `modernc.org/sqlite` (pure Go); fall back to `mattn/go-sqlite3` (cgo) only if spike S3 shows it is too slow | S3: decided, `modernc.org/sqlite` ([S3](../spikes/S3.md)) |
-| Keyed BLAKE3 + derive key | `github.com/zeebo/blake3` | T1.1.2: decided, the pack footer hash; keyed mode and derive key in T1.1.4 |
+| Keyed BLAKE3 + derive key | `github.com/zeebo/blake3` | T1.1.2: decided, the pack footer hash; T1.1.7: derive key for the per-purpose keys; keyed mode in T1.1.4 |
 | zstd | `github.com/klauspost/compress/zstd` | T1.1.1 |
 | XChaCha20-Poly1305 | `golang.org/x/crypto/chacha20poly1305` | T1.1.1 |
 | FastCDC | small in-house implementation (about 100 lines) or an existing package | T1.1.5 |

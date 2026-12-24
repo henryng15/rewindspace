@@ -1,9 +1,11 @@
 package doctor
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -294,5 +296,62 @@ func TestWrite(t *testing.T) {
 		"drvfs:             yes. Not supported\n"
 	if err != nil || b.String() != want {
 		t.Errorf("Write printed\n%s(err %v), want\n%s", b.String(), err, want)
+	}
+}
+
+func TestKeychain(t *testing.T) {
+	if got, want := Keychain(nil), (Item{Name: "keychain", Value: "available (Secret Service)"}); got != want {
+		t.Errorf("Keychain(nil) = %+v, want %+v", got, want)
+	}
+	// No keychain is supported (P1-FR-80 file fallback), so it is not a
+	// problem; the line says where the key goes instead.
+	got := Keychain(errors.New("no D-Bus session bus"))
+	if got.Name != "keychain" || got.Problem ||
+		!strings.HasPrefix(got.Value, "not available (no D-Bus session bus)") ||
+		!strings.Contains(got.Value, "0600 file") {
+		t.Errorf("Keychain(err) = %+v", got)
+	}
+}
+
+func TestStoreDir(t *testing.T) {
+	root := t.TempDir()
+	mk := func(name string, mode os.FileMode) string {
+		p := filepath.Join(root, name)
+		if err := os.Mkdir(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, mode); err != nil { // umask may narrow Mkdir
+			t.Fatal(err)
+		}
+		return p
+	}
+	uid := os.Getuid()
+
+	ok := mk("ok", 0o700)
+	if got, want := StoreDir(ok, uid), (Item{Name: "store", Value: ok + ", mode 0700"}); got != want {
+		t.Errorf("ok: %+v, want %+v", got, want)
+	}
+	missing := filepath.Join(root, "missing")
+	if got, want := StoreDir(missing, uid), (Item{Name: "store", Value: missing + " (not created yet)"}); got != want {
+		t.Errorf("missing: %+v, want %+v", got, want)
+	}
+	for _, m := range []os.FileMode{0o755, 0o750, 0o701} {
+		p := mk("wide-"+strconv.FormatUint(uint64(m), 8), m)
+		got := StoreDir(p, uid)
+		if !got.Problem || !strings.HasPrefix(got.Value, p+", mode 0"+strconv.FormatUint(uint64(m), 8)+".") ||
+			!strings.Contains(got.Value, "The history store has wider permissions than 0700 and is not used") ||
+			!strings.Contains(got.Value, "chmod 700 "+p) {
+			t.Errorf("mode %o: %+v, want a problem with the copy and the fix", m, got)
+		}
+	}
+	if got := StoreDir(ok, uid+1); !got.Problem || !strings.Contains(got.Value, "owned by uid "+strconv.Itoa(uid)) {
+		t.Errorf("foreign owner: %+v", got)
+	}
+	file := filepath.Join(root, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := StoreDir(file, uid); !got.Problem || !strings.Contains(got.Value, "not a directory") {
+		t.Errorf("file: %+v", got)
 	}
 }

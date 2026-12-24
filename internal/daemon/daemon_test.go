@@ -200,12 +200,14 @@ func TestDefaultPaths(t *testing.T) {
 		env  map[string]string
 		want Paths
 	}{
-		{"xdg", map[string]string{"HOME": "/h", "XDG_RUNTIME_DIR": "/run/user/1", "XDG_STATE_HOME": "/s"},
-			Paths{StateDir: "/run/user/1/rewindspace", LogDir: "/s/rewindspace/logs"}},
+		{"xdg", map[string]string{"HOME": "/h", "XDG_RUNTIME_DIR": "/run/user/1", "XDG_STATE_HOME": "/s", "XDG_DATA_HOME": "/d"},
+			Paths{StateDir: "/run/user/1/rewindspace", LogDir: "/s/rewindspace/logs", DataDir: "/d/rewindspace"}},
+		{"xdg without HOME", map[string]string{"XDG_RUNTIME_DIR": "/run/user/1", "XDG_STATE_HOME": "/s", "XDG_DATA_HOME": "/d"},
+			Paths{StateDir: "/run/user/1/rewindspace", LogDir: "/s/rewindspace/logs", DataDir: "/d/rewindspace"}},
 		{"fallback", map[string]string{"HOME": "/h"},
-			Paths{StateDir: "/h/.local/state/rewindspace/run", LogDir: "/h/.local/state/rewindspace/logs"}},
-		{"relative xdg ignored", map[string]string{"HOME": "/h", "XDG_RUNTIME_DIR": "run", "XDG_STATE_HOME": "state"},
-			Paths{StateDir: "/h/.local/state/rewindspace/run", LogDir: "/h/.local/state/rewindspace/logs"}},
+			Paths{StateDir: "/h/.local/state/rewindspace/run", LogDir: "/h/.local/state/rewindspace/logs", DataDir: "/h/.local/share/rewindspace"}},
+		{"relative xdg ignored", map[string]string{"HOME": "/h", "XDG_RUNTIME_DIR": "run", "XDG_STATE_HOME": "state", "XDG_DATA_HOME": "data"},
+			Paths{StateDir: "/h/.local/state/rewindspace/run", LogDir: "/h/.local/state/rewindspace/logs", DataDir: "/h/.local/share/rewindspace"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -217,6 +219,12 @@ func TestDefaultPaths(t *testing.T) {
 	}
 	if _, err := DefaultPaths(env(nil)); err == nil {
 		t.Error("DefaultPaths with no HOME and no XDG variables must fail")
+	}
+	// Only commands that use the store need DataDir (review nit on PR 27):
+	// without HOME and XDG_DATA_HOME it stays empty and is no error.
+	got, err := DefaultPaths(env(map[string]string{"XDG_RUNTIME_DIR": "/r", "XDG_STATE_HOME": "/s"}))
+	if want := (Paths{StateDir: "/r/rewindspace", LogDir: "/s/rewindspace/logs"}); err != nil || got != want {
+		t.Errorf("no HOME, no XDG_DATA_HOME: DefaultPaths = %+v, %v; want %+v", got, err, want)
 	}
 }
 
