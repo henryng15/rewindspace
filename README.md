@@ -13,7 +13,7 @@ Rewindspace is a VS Code extension backed by a local daemon. It lets you and you
 
 Local-first. No cloud. No AI API required.
 
-> **Status:** Phase 0 (foundation). The binaries only print their version so far. Start with [docs/](docs/README.md).
+> **Status:** Phase 0 (foundation). The daemon serves `hello`, `status` and `shutdown`; the CLI has `status` and `doctor`. Nothing is protected yet. Start with [docs/](docs/README.md).
 
 ## Build
 
@@ -29,6 +29,16 @@ go test ./...
 go build -ldflags "-X main.version=0.0.0-dev" -o bin/ ./cmd/...
 bin/rws --version
 ```
+
+## Use
+
+```
+bin/rewindspaced &     # the daemon; the extension starts it for you later
+bin/rws status         # daemon version, protocol, uptime and pid; exit 1 if it is not running
+bin/rws doctor [path]  # OS, kernel, WSL, filesystem of path (default: .), drvfs, inotify limits
+```
+
+`rws doctor` exits 1 when a check fails or finds a problem, for example a path on a Windows drive (`/mnt/c`), where WSL reports no file changes.
 
 ![Roadmap](docs/diagrams/roadmap.svg)
 

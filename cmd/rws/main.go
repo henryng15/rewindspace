@@ -42,13 +42,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	switch cmd, rest := flags.Arg(0), flags.Args(); {
 	case cmd == "status" && len(rest) == 1:
-		return status(stdout, stderr)
+		return runStatus(stdout, stderr)
 	case cmd == "doctor" && len(rest) <= 2:
 		path := "."
 		if len(rest) == 2 {
 			path = rest[1]
 		}
-		return doctor(path, stdout, stderr)
+		return runDoctor(path, stdout, stderr)
 	}
 	flags.Usage()
 	return 2
