@@ -1,0 +1,47 @@
+direction: down
+
+agents: AI coding agents {
+  claude: Claude Code
+  codex: Codex
+  other: Copilot / others
+}
+
+vscode: VS Code extension (TypeScript) {
+  timeline: Timeline + diff + restore
+  notify: Risk notifications
+  status: Honest status bar
+}
+
+cli: rws CLI (Rust) {
+  hooks: hook handlers
+  mcp: MCP server (stdio)
+  recover: offline recovery
+}
+
+daemon: rewindspaced (Rust, one per user) {
+  ai: AI Agent Runtime Engine {
+    grid-columns: 2
+    ingest: Agent event ingestion
+    trace: Trace + attribution
+    feed: Context change feed
+    sandbox: Drafts + sandbox
+  }
+  data: Data Infrastructure Engine {
+    grid-columns: 2
+    capture: Change capture
+    store: Object store (CAS packs)
+    journal: Metadata journal (SQLite WAL)
+    restore: Restore engine
+    gc: Resource manager + GC
+  }
+}
+
+workspace: Workspace files {shape: cylinder}
+disk: Store on disk {shape: cylinder}
+
+agents -> cli: hooks, MCP
+cli -> daemon.ai: JSON-RPC
+vscode -> daemon.data: JSON-RPC
+daemon.ai -> daemon.data: versions, barrier, restore
+daemon.data <-> workspace: fs events / journaled writes
+daemon.data -> disk: packs + journal

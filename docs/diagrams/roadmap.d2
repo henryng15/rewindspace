@@ -1,0 +1,30 @@
+direction: right
+
+p0: Phase 0\nFoundation {
+  a: Repo, CI, IPC skeleton
+  b: Signed per-platform VSIX
+}
+p1: Phase 1\nWorkspace Protection {
+  a: Continuous capture + CAS store
+  b: Timeline, diff, selective undo
+  c: Security, resource budgets
+  d: PUBLIC BETA {style.bold: true}
+}
+p2: Phase 2\nAgent Observability {
+  a: Claude Code hooks + barrier
+  b: Trace, attribution, step undo
+}
+p3: Phase 3\nContext Change Feed {
+  a: MCP change feed
+  b: Read receipts, stale alerts
+}
+p4: Phase 4\nSafe Execution {
+  a: Draft workspaces + sandbox
+  b: Accept / discard, 3-way merge
+  c: Minimal forks + eval harness
+}
+
+p0 -> p1: Data Infra core
+p1 -> p2: AI infra starts
+p2 -> p3
+p3 -> p4

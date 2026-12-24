@@ -1,0 +1,28 @@
+# Rewindspace
+
+**A rewindable workspace for developers and AI coding agents.**
+
+Rewindspace is a VS Code extension backed by a local daemon. It lets you and your agents change code, try ideas and recover the workspace safely, without committing all the time.
+
+![Architecture](docs/diagrams/architecture.svg)
+
+- **Protection & recovery:** every in-scope file version that was captured durably can be found on a Timeline, diffed and restored, including untracked and ignored files and changes made by terminal commands.
+- **Agent observability:** see what each agent did, tool call by tool call, and undo one step.
+- **Context change feed:** agents ask "what changed since I last looked" over MCP and get warned before writing on stale content.
+- **Safe execution:** agents work in sandboxed draft workspaces; you accept (3-way merge, undoable) or discard.
+
+Local-first. No cloud. No AI API required.
+
+> **Status:** planning. No code yet. Start with [docs/](docs/README.md).
+
+![Roadmap](docs/diagrams/roadmap.svg)
+
+| Phase | Focus | Release |
+|---|---|---|
+| 0 | Foundation | internal |
+| 1 | Workspace protection (Data Infrastructure) | public beta |
+| 2 | Agent observability (AI Infra) | update |
+| 3 | Context change feed (AI Infra) | update |
+| 4 | Safe execution (AI Infra + Data) | advanced |
+
+Contributor and agent rules: [AGENTS.md](AGENTS.md).
