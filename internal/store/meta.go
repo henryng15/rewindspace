@@ -5,6 +5,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"time"
 
 	_ "modernc.org/sqlite" // registers the pure Go "sqlite" driver
 )
@@ -24,7 +30,90 @@ var migrations = [...]string{
 const SchemaVersion = len(migrations)
 
 // schemaV1 is the schema of record, docs/02-architecture.md section 4.2.
-const schemaV1 = ``
+const schemaV1 = `
+CREATE TABLE workspace(                   -- one row: this database belongs to one workspace
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  paused_at_ms INTEGER                   -- NULL unless paused (P1-FR-93); survives a restart
+);
+
+CREATE TABLE paths(
+  id INTEGER PRIMARY KEY,
+  rel_path TEXT NOT NULL UNIQUE,         -- workspace-relative, '/' separators, NFC
+  first_seen_seq INTEGER NOT NULL
+);
+
+CREATE TABLE objects(
+  id BLOB PRIMARY KEY,                   -- keyed BLAKE3, 32 bytes
+  kind INTEGER NOT NULL,                 -- 0 blob, 1 chunked manifest
+  plain_len INTEGER NOT NULL,
+  pack_id INTEGER, offset INTEGER, stored_len INTEGER,
+  corrupt INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE chunks(                      -- for chunked objects
+  object_id BLOB NOT NULL, idx INTEGER NOT NULL, chunk_id BLOB NOT NULL,
+  PRIMARY KEY(object_id, idx)
+);
+
+CREATE TABLE versions(
+  id INTEGER PRIMARY KEY,
+  path_id INTEGER NOT NULL REFERENCES paths(id),
+  seq INTEGER NOT NULL,                  -- workspace monotonic sequence
+  kind INTEGER NOT NULL,                 -- 0 content, 1 tombstone, 2 symlink, 3 missed-marker
+  object_id BLOB,                        -- NULL for tombstone and missed-marker
+  size INTEGER, mode INTEGER, mtime_ns INTEGER,
+  captured_at_ms INTEGER NOT NULL,       -- wall clock, display only
+  event_id INTEGER,                      -- source event
+  action_id INTEGER
+);
+CREATE INDEX versions_path_seq ON versions(path_id, seq);
+CREATE INDEX versions_action ON versions(action_id);
+
+CREATE TABLE events(
+  id INTEGER PRIMARY KEY,
+  seq INTEGER NOT NULL,
+  source INTEGER NOT NULL,               -- fs, editor, terminal, git, agent, restore, system
+  at_ms INTEGER NOT NULL,
+  action_id INTEGER,
+  payload BLOB                           -- encrypted CBOR
+);
+
+CREATE TABLE actions(
+  id INTEGER PRIMARY KEY,
+  kind INTEGER NOT NULL,                 -- terminal_command, git_op, editor_session, external_burst,
+                                         -- restore, manual_checkpoint, agent_session, agent_turn, tool_call
+  parent_id INTEGER REFERENCES actions(id),
+  started_seq INTEGER NOT NULL, ended_seq INTEGER,
+  started_at_ms INTEGER NOT NULL, ended_at_ms INTEGER,
+  label TEXT,                            -- encrypted at rest when it may contain commands
+  actor TEXT,                            -- user | agent:<kind>:<session> | unknown
+  confidence INTEGER                     -- Phase 2: 3 certain, 2 likely, 1 possible, 0 unknown
+);
+
+CREATE TABLE checkpoints(
+  id INTEGER PRIMARY KEY, seq INTEGER NOT NULL, at_ms INTEGER NOT NULL,
+  reason TEXT NOT NULL, barrier_ok INTEGER NOT NULL
+);
+
+CREATE TABLE gaps(
+  id INTEGER PRIMARY KEY, from_ms INTEGER NOT NULL, to_ms INTEGER,
+  scope TEXT,                            -- NULL whole workspace, else subtree
+  reason TEXT NOT NULL
+);
+
+CREATE TABLE restores(
+  id INTEGER PRIMARY KEY, state INTEGER NOT NULL,  -- planned, applying, committed, rolled_back, failed
+  plan BLOB NOT NULL, pre_checkpoint_id INTEGER, progress INTEGER NOT NULL DEFAULT 0,
+  created_at_ms INTEGER NOT NULL, finished_at_ms INTEGER
+);
+
+CREATE TABLE packs(
+  id INTEGER PRIMARY KEY, path TEXT NOT NULL, size INTEGER NOT NULL,
+  live_bytes INTEGER NOT NULL, sealed INTEGER NOT NULL, scrubbed_at_ms INTEGER
+);
+
+CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);
+`
 
 // busyTimeoutMS is how long a connection waits for a lock before SQLITE_BUSY.
 const busyTimeoutMS = 5000
@@ -46,16 +135,144 @@ type Meta struct {
 }
 
 // OpenMeta opens or creates dir/meta.sqlite3 and migrates it to
-// SchemaVersion.
+// SchemaVersion. A missing dir is created with mode 0700 and a new database
+// file with mode 0600; SQLite gives its -wal and -shm files the mode of the
+// database file. A database with a newer schema is refused with
+// *SchemaTooNewError and left unchanged.
 func OpenMeta(ctx context.Context, dir string) (*Meta, error) {
 	return openMeta(ctx, dir, migrations[:])
 }
 
 func openMeta(ctx context.Context, dir string, migs []string) (*Meta, error) {
-	return nil, errors.New("not implemented")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("create metadata directory: %w", err)
+	}
+	path := filepath.Join(dir, MetaFileName)
+	if err := createFile(path); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", metaDSN(path))
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	if err := migrate(ctx, db, path, migs); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Meta{db: db}, nil
+}
+
+// createFile creates path with mode 0600 unless it exists, and syncs the
+// directory so the new entry is durable. SQLite would create the file with
+// mode 0644 itself, and it syncs the directory only for journal files.
+func createFile(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("create %s: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("create %s: %w", path, err)
+	}
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("sync metadata directory: %w", err)
+	}
+	defer d.Close()
+	if err := d.Sync(); err != nil {
+		return fmt.Errorf("sync metadata directory: %w", err)
+	}
+	return nil
+}
+
+// metaDSN is a SQLite URI for path. The driver applies the underscore
+// parameters on every new connection of the pool: WAL and synchronous=FULL as
+// the durability definition requires (docs/01-protection-guarantees.md
+// section 3), a busy timeout, foreign keys (section 4.2 declares them) and
+// BEGIN IMMEDIATE, so a write transaction takes the write lock when it starts
+// instead of failing with SQLITE_BUSY when it first writes. mode=rw never
+// creates the file, so it keeps the mode createFile gave it.
+func metaDSN(path string) string {
+	q := url.Values{}
+	q.Set("mode", "rw")
+	q.Set("_busy_timeout", strconv.Itoa(busyTimeoutMS))
+	q.Set("_journal_mode", "WAL")
+	q.Set("_synchronous", "FULL")
+	q.Set("_foreign_keys", "1")
+	q.Set("_txlock", "immediate")
+	u := url.URL{Scheme: "file", Path: path, RawQuery: q.Encode()}
+	return u.String()
+}
+
+// migrate applies migs[v:] to a database at version v, one transaction per
+// migration, each recording its version in schema_migrations. The version is
+// read again inside each transaction, so two openers never apply the same
+// migration twice.
+func migrate(ctx context.Context, db *sql.DB, path string, migs []string) error {
+	v, err := schemaVersion(ctx, db)
+	if err != nil {
+		return fmt.Errorf("read schema version of %s: %w", path, err)
+	}
+	for v < len(migs) {
+		next, err := migrateOne(ctx, db, migs)
+		if err != nil {
+			return fmt.Errorf("migrate %s from schema version %d: %w", path, v, err)
+		}
+		v = next
+	}
+	if v > len(migs) {
+		return &SchemaTooNewError{Path: path, Version: v, Known: len(migs)}
+	}
+	return nil
+}
+
+// migrateOne applies the next migration, if any, and returns the version the
+// database is at afterwards.
+func migrateOne(ctx context.Context, db *sql.DB, migs []string) (int, error) {
+	tx, err := db.BeginTx(ctx, nil) // BEGIN IMMEDIATE, see metaDSN
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	v, err := schemaVersion(ctx, tx)
+	if err != nil || v >= len(migs) {
+		return v, err
+	}
+	if _, err := tx.ExecContext(ctx, migs[v]); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at_ms) VALUES (?, ?)`,
+		v+1, time.Now().UnixMilli()); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return v + 1, nil
+}
+
+type queryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// schemaVersion is the highest version in schema_migrations, or 0 when the
+// table does not exist yet.
+func schemaVersion(ctx context.Context, q queryer) (int, error) {
+	var n int
+	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master
+		WHERE type = 'table' AND name = 'schema_migrations'`).Scan(&n); err != nil || n == 0 {
+		return 0, err
+	}
+	var v sql.NullInt64
+	if err := q.QueryRowContext(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&v); err != nil {
+		return 0, err
+	}
+	return int(v.Int64), nil
 }
 
 // Close closes the database.
 func (m *Meta) Close() error {
-	return errors.New("not implemented")
+	return m.db.Close()
 }

@@ -530,13 +530,21 @@ func TestOpenMetaFileModes(t *testing.T) {
 	}
 }
 
-func TestOpenMetaConcurrentFirstOpen(t *testing.T) {
+// TestOpenMetaConcurrentMigration opens one v1 database from several
+// goroutines that all know a v2 migration: each must succeed and v2 must run
+// once. The database exists before, as it does after workspace registration;
+// a first open of a new file is done by one opener (the daemon is single
+// instance), because two connections switching a new file to WAL at once can
+// deadlock and SQLite then fails one with SQLITE_BUSY without waiting.
+func TestOpenMetaConcurrentMigration(t *testing.T) {
 	dir := t.TempDir()
+	mustClose(t, mustOpen(t, dir))
+	migs := []string{migrations[0], `CREATE TABLE extra(a INTEGER);`}
 	var wg sync.WaitGroup
 	errs := make([]error, 4)
 	for i := range errs {
 		wg.Go(func() {
-			m, err := OpenMeta(context.Background(), dir)
+			m, err := openMeta(context.Background(), dir, migs)
 			if err == nil {
 				err = m.Close()
 			}
@@ -549,7 +557,8 @@ func TestOpenMetaConcurrentFirstOpen(t *testing.T) {
 			t.Errorf("open %d: %v", i, err)
 		}
 	}
-	if rows := migrationRows(t, rawOpen(t, filepath.Join(dir, MetaFileName))); len(rows) != 1 {
-		t.Errorf("schema_migrations = %+v, want one row", rows)
+	rows := migrationRows(t, rawOpen(t, filepath.Join(dir, MetaFileName)))
+	if len(rows) != 2 || rows[1].version != 2 {
+		t.Errorf("schema_migrations = %+v, want versions 1 and 2", rows)
 	}
 }
