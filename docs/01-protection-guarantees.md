@@ -139,7 +139,7 @@ A restore **plan** records, for each target path, the **expected current state**
 
 POSIX has no atomic multi-file replace, so multi-file restores are **journaled**:
 
-1. **Pre-restore checkpoint:** capture the current state of every target path (a restore is itself undoable).
+1. **Pre-restore checkpoint:** capture the current state of every target path (a restore is itself undoable). A target path whose current content cannot be captured (over the per-file limit, a secret file not opted in, quota reached, store disk full) is **not covered**: the restore cannot undo the change to that path. The plan MUST list every uncovered path with its reason, and the preview MUST show them before the user confirms.
 2. Write a restore journal record `planned` with the full plan.
 3. Mark `applying`, then apply files in a deterministic order, recording progress per file.
 4. `syncfs` (or per-file `fsync` on platforms without it), then mark `committed`.

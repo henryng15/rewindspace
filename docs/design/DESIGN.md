@@ -1,7 +1,7 @@
 ---
 name: Rewindspace
 description: Visual contract for the Rewindspace VS Code extension. It inherits the VS Code workbench and defines only semantic roles, icons and the few surfaces Rewindspace owns.
-status: final
+status: accepted
 updated: 2026-12-24
 sources:
   - ../00-product-overview.md
@@ -124,7 +124,7 @@ Rewindspace is a **quiet, honest instrument** inside VS Code. It should look lik
 
 - **Posture:** inherit the VS Code workbench. This file defines only deltas: semantic roles mapped to theme colors, Codicon choices, status bar text, row anatomy and one report webview.
 - **No brand palette.** The only brand asset is the activity bar icon: one monochrome SVG rewind glyph (two left-pointing triangles over a folder outline), drawn on a 24 px grid, filled with `currentColor` so VS Code masks it per theme.
-- **Honesty is the style.** The visual system must never look more reassuring than the protection level allows. **Quiet when protected, loud only when something is wrong.** There is no green "all good" state anywhere.
+- **Honesty is the style.** The visual system must never look more reassuring than the protection level allows. **Quiet when protected, loud only when something is wrong.** The overall state is never green. Green appears only as the `pass` icon on a file row that has a verified (L3) copy.
 - `DESIGN.md` and [EXPERIENCE.md](EXPERIENCE.md) win over any mock or sketch. [01-protection-guarantees.md](../01-protection-guarantees.md) wins over both.
 
 ## Colors
@@ -148,7 +148,7 @@ All color values are **VS Code theme color ids** (see frontmatter). The theme de
 | **gap** | `descriptionForeground` | Gap rows on the Timeline | |
 | **risky-action** | `problemsWarningIcon.foreground` | Icon of a risky Timeline row | Row text or background |
 | **conflict** | `problemsWarningIcon.foreground` | Conflict rows after a restore | |
-| **added / modified / deleted** | `gitDecoration.*ResourceForeground` | File decorations on file rows, same meaning as Git | Action rows |
+| **added / modified / deleted** | `gitDecoration.*ResourceForeground` | File decorations on file rows, set by Rewindspace's own decoration provider from the action's change kind | Action rows |
 | **confidence-*** (Phase 2) | `foreground` to `disabledForeground` | Fades as attribution confidence drops | Hiding the actor |
 | **stale-context** (Phase 3) | `problemsWarningIcon.foreground` | Stale alert annotations | |
 | **draft-workspace** (Phase 4) | `charts.purple` | Draft icons, so "where am I writing" is visible | Anything in the live workspace |
@@ -157,7 +157,7 @@ All color values are **VS Code theme color ids** (see frontmatter). The theme de
 
 - **Native surfaces** (trees, status bar, notifications, QuickPick, diff editor) use workbench fonts. Rewindspace sets no font.
 - **Report webview** uses `{typography.body}` for text, `{typography.heading}` for section titles (sentence case, one level only), `{typography.mono}` for paths, commands and hashes.
-- **Numbers:** `en-US` grouping (`1,204`), binary units (`KiB`, `MiB`, `GiB`), one decimal above 10 KiB (`38.2 MiB`).
+- **Numbers:** `en-US` grouping (`1,204`), binary units (`KiB`, `MiB`, `GiB`). Measured sizes from 10 KiB up: one decimal below 100 units (`38.2 MiB`, `1.2 GiB`), whole numbers from 100 up (`340 MiB`). Configured limits show as set (`32 MiB`, `5 GiB`).
 - **Times:** 24 h. `HH:MM` for today, `Mon 15:42` within 7 days, `21 Dec 15:42` older. Tooltips and the report show the full date with seconds.
 
 ## Layout & Spacing
@@ -200,19 +200,21 @@ Use these icons and no others for these meanings. `circle-slash` always means "n
 
 ### Status bar item
 
-One item, left side, priority after Source Control. Click runs **Rewindspace: Show Protection Report**. Multi-root workspaces show the **worst** state across roots; the tooltip lists each root.
+One item, left side, priority after Source Control. Click runs **Rewindspace: Show Protection Report**. Multi-root workspaces show the **worst** state across roots; the tooltip lists each root. Order, worst first: **Unprotected > Degraded > Paused > Catching up > Protected**. This is a design choice (spec section 7 defines the states but no order): faults rank above the user's own pause, and catching up ends on its own.
 
 | State | Exact text | Color | Tooltip first line |
 |---|---|---|---|
 | **Protected** | `$(shield) Protected · 0.3 s` | default | `Rewindspace: Protected. Changes become durable in about 0.3 s (p99).` |
 | **Catching up** | `$(sync~spin) Catching up 62%` | default | `Rewindspace: Catching up. 12,400 of 20,000 files captured. Files not yet captured cannot be restored.` |
-| **Degraded** | `$(warning) Degraded` | `{components.status-degraded}` | `Rewindspace: Degraded. 1,204 folders have no live watch and are checked every 30 s.` |
-| **Paused** | `$(debug-pause) Paused` | default | `Rewindspace: Paused by you at 15:02. New changes are not captured.` |
-| **Unprotected** | `$(circle-slash) Unprotected` | `{components.status-unprotected}` | `Rewindspace: Unprotected. {reason}. New changes are not captured.` |
+| **Degraded** | `$(warning) Degraded` | `{components.status-degraded}` | `Rewindspace: Degraded. {reason}.` |
+| **Paused** | `$(debug-pause) Paused` | default | `Rewindspace: Paused at 15:02. New changes are not captured until you run Resume Protection.` |
+| **Unprotected** | `$(circle-slash) Unprotected` | `{components.status-unprotected}` | `Rewindspace: Unprotected. {reason}.` |
 
+- **`{reason}`** comes from the [status reasons table](EXPERIENCE.md#status-reasons), one row per cause.
 - **Lag** after `Protected` is the current p99 capture lag, one decimal, in seconds. The daemon decides when lag breaks Protected; the extension only displays it.
 - **Unregistered folder** shows `$(circle-slash) Unprotected` with tooltip `This folder is not protected. Click to protect it.` and click runs **Protect This Folder**.
 - **Before the daemon answers:** show nothing for up to 2 s after activation, then `Unprotected` with reason `Background service not reachable`. Never show Protected from cached state.
+- **Phase 0 texts** (P0-FR-07 `connected` / `starting` / `not running`) are an internal-alpha interim. M1.7 (T1.7.5) replaces them with this section.
 - **Tooltip** (MarkdownString) below the first line: last durable time, store usage (`1.2 GiB of 5 GiB`), unprotected counts by reason (`16 excluded · 3 over 32 MiB · secret files not protected`), then a `Show Protection Report` link.
 - **Phase 4:** a second item `$(beaker) 2 drafts running`, shown only while a sandboxed run is active; click focuses the Drafts view.
 
@@ -221,7 +223,7 @@ One item, left side, priority after Source Control. Click runs **Rewindspace: Sh
 Rows are **actions**, newest first, paged by 200. Click on an action row **expands** it; click on a file row **opens the diff**.
 
 ```
-[kind icon]  15:42  Terminal  rm -rf dist/ data/      -214 · 198 of 214 restorable   [diff] [discard]
+[kind icon]  15:42  Terminal  rm -rf dist/ data/      -214 · 38.2 MiB · 198 of 214 restorable · best-effort   [diff] [discard]
  icon         label: time, kind, summary              description                     inline actions
 ```
 
@@ -229,14 +231,14 @@ Rows are **actions**, newest first, paged by 200. Click on an action row **expan
 |---|---|
 | **Icon** | Kind icon. Colored `{colors.risky-action}` when the action is risky, default otherwise |
 | **Label** | `{time}  {Kind}  {summary}`. Summary is the masked command line, the git log label (`checkout: moving from main to fix`), the file name, or `{n} files` |
-| **Description** | Changed counts `+{created} ~{modified} -{deleted}` (zeros omitted), then the protection summary: `all 229 restorable` or `198 of 214 restorable`. Never omit the second part |
+| **Description** | Changed counts `+{created} ~{modified} -{deleted}` (zeros omitted), bytes changed, the protection summary (`all 229 restorable` or `198 of 214 restorable`), then the level in words (`· best-effort` for L1, `· verified copy` for L3). Never omit the summary or the level |
 | **Inline actions** | `$(diff)` Diff and `$(discard)` Undo. Both also in the context menu and the Command Palette |
 | **Tooltip** | Full date and time, full command, cwd, bytes changed, the level (L3 or L1), and every not-restorable reason with its count |
-| **Accessible label** | Full sentence: `15:42, terminal command rm -rf dist/ data/, deleted 214 files, 198 of 214 can be restored, risky` |
+| **Accessible label** | Full sentence: `15:42, terminal command rm -rf dist/ data/, deleted 214 files, 38.2 MiB, 198 of 214 can be restored, best-effort, risky` |
 
-- **Children** of an action are file rows: icon `pass`, `circle-slash` or `eye-closed`; label is the file name; description is the folder path plus the reason when not restorable (`excluded`, `over 32 MiB`, `never captured`). File rows carry a `resourceUri` so the added, modified, deleted decoration colors the name.
+- **Children** of an action are file rows: icon `pass`, `circle-slash` or `eye-closed`; label is the file name; description is the folder path plus the reason when not restorable (`excluded`, `over 32 MiB`, `never captured`). File rows use a `rewindspace:` URI as `resourceUri`, and Rewindspace registers its own `FileDecorationProvider` for that scheme. It sets the added, modified or deleted color and badge from the action's change kind, so Git decorations of the real file never apply.
 - **Gap rows** sit inline between actions: `$(debug-disconnect) Gap 14:02 - 14:31  Daemon not running`. Not expandable.
-- **Restore rows** use `reply` and list skipped conflicts as children: `$(warning) src/auth.py  changed after the plan, skipped`.
+- **Restore rows** use `reply` and list skipped conflicts as children: `$(warning) src/auth.py  changed since the plan or its last capture, skipped` (`changed after this action, skipped` for an action undo).
 - **File History view** rows: `{time}  {Modified | Created | Deleted | Not captured}` with description `{size} · L3`. A missed marker reads `Not captured: newer change at 15:41:55`.
 - **Storage view** rows: `Used 1.2 GiB of 5 GiB`, `Retention 7 days`, then top paths by history size. `Free space now` is a view title action.
 
