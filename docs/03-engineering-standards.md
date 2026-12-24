@@ -17,7 +17,7 @@ These rules apply to every phase. Phase documents add phase-specific tests and t
 
 ### TypeScript (extension)
 
-- `strict: true`. ESLint + Prettier. No `any` without a comment.
+- `strict: true`. ESLint with zero warnings (`--max-warnings 0`); no separate formatter. No `any` without a comment.
 - The extension never touches workspace files for protection purposes; it only calls the daemon.
 - Activation event: `onStartupFinished`. Activation MUST finish in < 200 ms (measured in tests).
 

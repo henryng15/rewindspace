@@ -1,7 +1,7 @@
 {
   "name": "rewindspace",
   "displayName": "Rewindspace",
-  "description": "Local undo history for every change to your workspace.",
+  "description": "A rewindable workspace for developers and AI coding agents.",
   "version": "0.0.0",
   "private": true,
   "engines": {
@@ -19,7 +19,7 @@
   "main": "./dist/extension.js",
   "scripts": {
     "build": "tsc -p . && esbuild src/extension.ts --bundle --platform=node --format=cjs --target=node22 --external:vscode --outfile=dist/extension.js",
-    "lint": "eslint .",
+    "lint": "eslint . --max-warnings 0",
     "test": "vitest run"
   },
   "devDependencies": {
