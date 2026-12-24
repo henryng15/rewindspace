@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -26,7 +27,11 @@ func runDoctor(path string, stdout, stderr io.Writer) int {
 	}
 	items := doctor.Collect(os.DirFS("/"), abs)
 	items = append(items, doctor.Keychain(store.OSKeychain{}.Probe()))
-	if paths, err := daemon.DefaultPaths(os.Getenv); err != nil {
+	paths, err := daemon.DefaultPaths(os.Getenv)
+	if err == nil && paths.DataDir == "" {
+		err = errors.New("cannot find the data directory: set HOME or XDG_DATA_HOME")
+	}
+	if err != nil {
 		items = append(items, doctor.Item{Name: "store", Value: "unknown (" + err.Error() + ")", Problem: true})
 	} else {
 		items = append(items, doctor.StoreDir(paths.DataDir, os.Getuid()))

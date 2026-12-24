@@ -48,8 +48,8 @@ const (
 	KeychainMarkerName = "keychain"
 )
 
-// Key manager errors. Every failure of OpenMasterKey matches one of them
-// with errors.Is, except an invalid store id.
+// Key manager errors. Every failure of OpenMasterKey and CreateMasterKey
+// matches one of them with errors.Is, except an invalid store id.
 var (
 	// ErrKeyUnavailable: the key is neither in a usable keychain nor in a
 	// key file, and no new key could be stored.
@@ -94,19 +94,16 @@ func (s KeySource) String() string {
 	return "KeySource(" + strconv.Itoa(int(s)) + ")"
 }
 
-// OpenMasterKey returns the master key of the store in dataDir ($DATA_DIR),
-// creating it on first use. The caller holds the daemon lock, so no other
-// process creates the key at the same time.
+// OpenMasterKey returns the master key of an initialised store in dataDir
+// ($DATA_DIR). It never creates a key: a store whose key is gone cannot be
+// read with a new one.
 //
 //   - keys/master.key exists: the key is read from it. The keychain is not
 //     asked, even when one works now.
 //   - keys/keychain exists: the key is read from kc under KeychainService
 //     and storeID. A failing keychain or a missing item is
 //     ErrKeyUnavailable; it never falls back to a new key.
-//   - neither: a key already in kc is used (a crash after storing it and
-//     before writing the marker). Otherwise a new random key is stored in
-//     kc and the marker written; when kc fails, the key goes to
-//     keys/master.key instead.
+//   - neither: ErrKeyUnavailable, and nothing is written.
 //
 // The keys directory must be a 0700 directory and the key file a 0600
 // regular file, both owned by this user; anything wider is
@@ -115,7 +112,13 @@ func OpenMasterKey(dataDir, storeID string, kc Keychain) ([MasterKeySize]byte, K
 	return openMasterKey(dataDir, storeID, kc, os.Getuid(), false)
 }
 
-// CreateMasterKey is not implemented yet; it opens like OpenMasterKey.
+// CreateMasterKey makes the master key while a store is first initialised,
+// before its store.toml is written. It is safe to retry: a key that already
+// exists is opened as OpenMasterKey does. When there is none, a key already
+// in kc is used (a crash after storing it and before writing the marker).
+// Otherwise a new random key is stored in kc and the marker written; when kc
+// fails, the key goes to keys/master.key instead. The caller holds the
+// daemon lock, so no other process creates the key at the same time.
 func CreateMasterKey(dataDir, storeID string, kc Keychain) ([MasterKeySize]byte, KeySource, error) {
 	return openMasterKey(dataDir, storeID, kc, os.Getuid(), true)
 }
@@ -152,6 +155,9 @@ func openMasterKey(dataDir, storeID string, kc Keychain, uid int, create bool) (
 			key, err := keyFromKeychain(kc, storeID)
 			return key, KeyInKeychain, err
 		}
+	}
+	if !create {
+		return zero, 0, fmt.Errorf("%w: %s holds neither %s nor %s; the key of this store is lost", ErrKeyUnavailable, keysDir, KeyFileName, KeychainMarkerName)
 	}
 
 	// A new store, or one whose marker a crash did not let us write.
@@ -338,16 +344,25 @@ func makePrivateDir(dir string, uid int) error {
 	return err
 }
 
+// writeMarker writes the keychain marker. Its errors match
+// ErrKeyUnavailable (or ErrKeyPermissions for an unsafe keys dir); the key
+// stays in the keychain, and a retried CreateMasterKey finds it there.
 func writeMarker(keysDir, marker, storeID string, uid int) error {
-	if err := makePrivateDir(keysDir, uid); err != nil {
+	err := makePrivateDir(keysDir, uid)
+	if errors.Is(err, ErrKeyPermissions) {
 		return err
 	}
-	text := "The master key of this store is in the OS keychain: service " + KeychainService + ", account " + storeID + ".\n"
-	err := writeNew(keysDir, marker, []byte(text))
-	if errors.Is(err, fs.ErrExist) {
-		return nil
+	if err == nil {
+		text := "The master key of this store is in the OS keychain: service " + KeychainService + ", account " + storeID + ".\n"
+		err = writeNew(keysDir, marker, []byte(text))
+		if errors.Is(err, fs.ErrExist) {
+			return nil
+		}
 	}
-	return err
+	if err != nil {
+		return fmt.Errorf("%w: key stored in the keychain, but cannot write %s: %w", ErrKeyUnavailable, marker, err)
+	}
+	return nil
 }
 
 // writeNew creates path with mode 0600 holding data, or fails with
