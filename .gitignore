@@ -29,6 +29,7 @@ Thumbs.db
 /AGENTS.md
 
 # Go and packaged binaries
+**/testdata/rapid/
 /bin/
 /rws
 /rewindspaced
