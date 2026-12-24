@@ -13,7 +13,22 @@ Rewindspace is a VS Code extension backed by a local daemon. It lets you and you
 
 Local-first. No cloud. No AI API required.
 
-> **Status:** planning. No code yet. Start with [docs/](docs/README.md).
+> **Status:** Phase 0 (foundation). The binaries only print their version so far. Start with [docs/](docs/README.md).
+
+## Build
+
+Needs the Go toolchain pinned in `go.mod`.
+
+```
+go build ./...
+go vet ./...
+gofmt -l .        # prints nothing when formatted
+go test ./...
+
+# binaries with a version, into ./bin
+go build -ldflags "-X main.version=0.0.0-dev" -o bin/ ./cmd/...
+bin/rws --version
+```
 
 ![Roadmap](docs/diagrams/roadmap.svg)
 
