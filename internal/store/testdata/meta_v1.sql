@@ -1,6 +1,6 @@
 -- Source of the committed fixture meta_v1.sqlite3: a workspace metadata
 -- database at schema version 1, as docs/02-architecture.md section 4.2 defines
--- it, with a few rows in every table. Never regenerate it from newer code: it
+-- it, with a few rows in every table (fixtureCounts in meta_test.go lists them all). Never regenerate it from newer code: it
 -- stands for a database written by a release with schema version 1.
 -- Built with: sqlite3 meta_v1.sqlite3 'PRAGMA journal_mode=WAL' '.read meta_v1.sql'
 PRAGMA foreign_keys = ON;
