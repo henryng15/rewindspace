@@ -32,6 +32,7 @@ const (
 type Paths struct {
 	StateDir string // lock and socket
 	LogDir   string // daemon.log
+	DataDir  string // the store ($DATA_DIR)
 }
 
 // DefaultPaths resolves Paths from the environment. Relative XDG values are

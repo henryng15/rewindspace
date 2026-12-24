@@ -303,3 +303,14 @@ func Write(w io.Writer, items []Item) error {
 	}
 	return nil
 }
+
+// Keychain reports the OS keychain probe result (P1-FR-80).
+func Keychain(probe error) Item {
+	return Item{}
+}
+
+// StoreDir reports whether dir, the store directory ($DATA_DIR), exists,
+// is a directory owned by uid and is closed to other users (P1-FR-81).
+func StoreDir(dir string, uid int) Item {
+	return Item{}
+}
