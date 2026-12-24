@@ -69,8 +69,9 @@ func recordKindOf(k int64) (RecordKind, error) {
 // calls run one at a time, Get calls run alongside them.
 //
 // Each Put that stores a new object is durable on its own: append, fsync
-// the pack, then one transaction (spec section 3). Group commit, which
-// shares one fsync and one transaction between many objects, is T1.1.6.
+// the pack, then one transaction (spec section 3). The group commit
+// coordinator (Committer, commit.go) shares one fsync per pack and one
+// transaction between many writes, through the same stage and commit.
 //
 // A failed pack fsync, or a failed step of a seal, breaks the pack writer
 // for good (the page cache state is unknown), so every later Put returns
@@ -277,6 +278,9 @@ func upsertPack(ctx context.Context, db execer, seq uint64, path string, size in
 	return nil
 }
 
+// errStoreClosed: a write after Close.
+var errStoreClosed = errors.New("object store: closed")
+
 // Put stores content once per workspace and returns its object id, the
 // keyed BLAKE3 of content. Content whose id is already in the objects
 // table is not written again (P1-FR-30). Content shorter than 1 MiB is one
@@ -289,40 +293,130 @@ func upsertPack(ctx context.Context, db execer, seq uint64, path string, size in
 // records stay in the pack unreferenced, which is harmless: Get does not
 // see them and a later Put writes them again.
 //
+// Put is a group of one: it shares stage and commit with the group commit
+// coordinator (commit.go), and commits at once.
+//
 // Put holds the whole content in memory, as Get returns it; the per-file
 // size limit (P1-FR-05, 32 MiB by default) bounds it.
 func (s *ObjectStore) Put(ctx context.Context, content []byte) ([32]byte, error) {
 	id := s.objectID(content)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
-		return [32]byte{}, errors.New("object store: closed")
-	}
-	known, err := s.known(ctx, id)
-	if err != nil {
+	var b batch
+	if err := s.stage(ctx, &b, id, content); err != nil {
 		return [32]byte{}, err
 	}
-	if known {
-		return id, nil
-	}
-	if len(content) >= chunkThreshold {
-		err = s.putChunked(ctx, id, content)
-	} else {
-		err = s.putRecords(ctx, nil, newRecord{id: id, kind: KindBlob, plain: content})
-	}
-	if err != nil {
+	if err := s.commit(ctx, &b); err != nil {
 		return [32]byte{}, err
-	}
-	if s.bloom.full() {
-		// The filter keeps no false negatives when full, only more false
-		// positives, so a failed rebuild keeps it and is tried again on
-		// the next new object.
-		_ = s.rebuildBloom(ctx, 2*s.bloom.capacity)
 	}
 	return id, nil
 }
 
-// newRecord is an object for putRecords to store.
+// batch holds what commits together: the records appended for one or
+// more writes, waiting for their rows, the chunks rows of their manifests
+// and the versions rows of the group commit coordinator.
+type batch struct {
+	placed    []placedRecord
+	manifests []manifestRows
+	versions  []batchVersion
+	ids       map[[32]byte]bool // ids in placed: a batch stores an id once
+}
+
+// manifestRows are the chunks rows of manifest id.
+type manifestRows struct {
+	id      [32]byte
+	entries []manifestEntry
+}
+
+// batchVersion is a versions row waiting for its transaction.
+type batchVersion struct {
+	v      Version
+	obj    [32]byte
+	hasObj bool  // object_id is obj, else NULL
+	rowID  int64 // set by insert
+}
+
+// stage appends the records of content, whose id is id, to the open pack
+// and adds them to b, unless the objects table or b already has id. It
+// does not sync. On error b is unchanged: any record already appended for
+// content stays unreferenced. The caller holds s.mu.
+func (s *ObjectStore) stage(ctx context.Context, b *batch, id [32]byte, content []byte) error {
+	if s.closed {
+		return errStoreClosed
+	}
+	if b.ids[id] {
+		return nil
+	}
+	known, err := s.known(ctx, id)
+	if err != nil || known {
+		return err
+	}
+	recs := []newRecord{{id: id, kind: KindBlob, plain: content}}
+	var entries []manifestEntry
+	if len(content) >= chunkThreshold {
+		if recs, entries, err = s.chunkRecords(ctx, b, id, content); err != nil {
+			return err
+		}
+	}
+	placed, err := s.place(ctx, recs)
+	if err != nil {
+		return err
+	}
+	if b.ids == nil {
+		b.ids = map[[32]byte]bool{}
+	}
+	for _, p := range placed {
+		b.ids[p.id] = true
+	}
+	b.placed = append(b.placed, placed...)
+	if len(entries) > 0 {
+		b.manifests = append(b.manifests, manifestRows{id: id, entries: entries})
+	}
+	return nil
+}
+
+// commit makes b durable in the order of spec section 3: it syncs every
+// pack that b's records went to, once each, then inserts all of b's rows
+// in one transaction. A pack that a rollover sealed was synced by its seal
+// (Sync does nothing then), and a new pack's header and directory entry
+// were synced when it was created (step 2). An empty batch commits
+// nothing. The caller holds s.mu.
+func (s *ObjectStore) commit(ctx context.Context, b *batch) error {
+	if len(b.placed) == 0 && len(b.versions) == 0 {
+		return nil
+	}
+	if s.closed {
+		return errStoreClosed
+	}
+	sync := (*PackWriter).Sync
+	if s.syncPack != nil {
+		sync = s.syncPack
+	}
+	// Step 1: the records are durable before anything references them.
+	synced := map[*PackWriter]bool{}
+	for _, p := range b.placed {
+		if synced[p.w] {
+			continue
+		}
+		synced[p.w] = true
+		if err := sync(p.w); err != nil {
+			return err
+		}
+	}
+	// Step 3.
+	if err := s.insert(ctx, b); err != nil {
+		return err
+	}
+	if s.bloom.full() {
+		// The filter keeps no false negatives when full, only more false
+		// positives, so a failed rebuild keeps it and is tried again on
+		// the next commit.
+		_ = s.rebuildBloom(ctx, 2*s.bloom.capacity)
+	}
+	return nil
+}
+
+// newRecord is an object for place to store.
 type newRecord struct {
 	id    [32]byte
 	kind  RecordKind
@@ -343,15 +437,14 @@ type placedRecord struct {
 	size      int64 // whole record bytes, for packs.live_bytes
 }
 
-// putRecords appends recs, syncs the packs they went to, and inserts
-// their objects rows, plus chunks rows for entries when the last record
-// is their manifest, in one transaction. The caller holds s.mu.
-func (s *ObjectStore) putRecords(ctx context.Context, entries []manifestEntry, recs ...newRecord) error {
+// place encodes recs and appends them to the open pack, without syncing.
+// The caller holds s.mu.
+func (s *ObjectStore) place(ctx context.Context, recs []newRecord) ([]placedRecord, error) {
 	placed := make([]placedRecord, 0, len(recs))
 	for _, r := range recs {
 		kind, err := objectKindOf(r.kind)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		plainLen := int64(len(r.plain))
 		if r.kind == KindManifest {
@@ -359,33 +452,20 @@ func (s *ObjectStore) putRecords(ctx context.Context, entries []manifestEntry, r
 		}
 		rec, err := s.codec.Encode(r.kind, r.id, r.plain)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		h, err := ParseRecordHeader(rec)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		w, off, err := s.append(ctx, rec)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		placed = append(placed, placedRecord{id: r.id, kind: kind, plainLen: plainLen, w: w, off: off,
 			storedLen: int64(h.StoredLen), size: int64(len(rec))})
 	}
-	// Step 1: the records are durable before anything references them. A
-	// pack that a rollover sealed was synced by its seal (Sync does
-	// nothing then), and a new pack's header and directory entry were
-	// synced when it was created (step 2).
-	for i, p := range placed {
-		if i > 0 && p.w == placed[i-1].w {
-			continue
-		}
-		if err := p.w.Sync(); err != nil {
-			return err
-		}
-	}
-	// Step 3.
-	return s.insert(ctx, placed, entries)
+	return placed, nil
 }
 
 // known reports whether the objects table has id. The bloom filter answers
@@ -450,12 +530,12 @@ func (s *ObjectStore) openPack(ctx context.Context) (*PackWriter, error) {
 	return w, nil
 }
 
-// insert commits the objects rows of the placed records, the packs rows of
-// their packs and, when entries is not empty, the chunks rows of the last
-// record (a manifest), in one transaction. An id that already has a row
-// (one the bloom filter did not know) keeps it: its new record stays
-// unreferenced, like the record of a failed transaction.
-func (s *ObjectStore) insert(ctx context.Context, placed []placedRecord, entries []manifestEntry) error {
+// insert commits, in one transaction, the objects rows of b's records,
+// the packs rows of their packs, the chunks rows of b's manifests and b's
+// versions rows, whose ids it sets. An id that already has a row (one the
+// bloom filter did not know) keeps it: its new record stays unreferenced,
+// like the record of a failed transaction.
+func (s *ObjectStore) insert(ctx context.Context, b *batch) error {
 	tx, err := s.meta.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("object store: %w", err)
@@ -463,7 +543,7 @@ func (s *ObjectStore) insert(ctx context.Context, placed []placedRecord, entries
 	defer tx.Rollback()
 	var packs []*PackWriter
 	live := map[*PackWriter]int64{}
-	for _, p := range placed {
+	for _, p := range b.placed {
 		res, err := tx.ExecContext(ctx, `INSERT INTO objects(id, kind, plain_len, pack_id, offset, stored_len)
 			VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
 			p.id[:], p.kind, p.plainLen, int64(p.w.Seq()), p.off, p.storedLen)
@@ -486,13 +566,29 @@ func (s *ObjectStore) insert(ctx context.Context, placed []placedRecord, entries
 			return fmt.Errorf("object store: record pack %d: %w", w.Seq(), err)
 		}
 	}
-	if len(entries) > 0 {
-		m := placed[len(placed)-1].id
-		for i, e := range entries {
+	for _, m := range b.manifests {
+		for i, e := range m.entries {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO chunks(object_id, idx, chunk_id) VALUES (?, ?, ?)
-				ON CONFLICT DO NOTHING`, m[:], i, e.id[:]); err != nil {
+				ON CONFLICT DO NOTHING`, m.id[:], i, e.id[:]); err != nil {
 				return fmt.Errorf("object store: insert chunk: %w", err)
 			}
+		}
+	}
+	for i := range b.versions {
+		bv := &b.versions[i]
+		var obj any // NULL for a version without an object
+		if bv.hasObj {
+			obj = bv.obj[:]
+		}
+		v := bv.v
+		res, err := tx.ExecContext(ctx, `INSERT INTO versions(path_id, seq, kind, object_id, size, mode, mtime_ns,
+			captured_at_ms, event_id, action_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			v.PathID, v.Seq, v.Kind, obj, v.Size, v.Mode, v.MtimeNS, v.CapturedAtMS, v.EventID, v.ActionID)
+		if err != nil {
+			return fmt.Errorf("object store: insert version: %w", err)
+		}
+		if bv.rowID, err = res.LastInsertId(); err != nil {
+			return fmt.Errorf("object store: insert version: %w", err)
 		}
 	}
 	// The ids go into the filter before the commit: a commit that returns
@@ -500,11 +596,11 @@ func (s *ObjectStore) insert(ctx context.Context, placed []placedRecord, entries
 	// rows would make the next Put of the same content append it again.
 	// An id whose commit did fail is a false positive, which costs one
 	// lookup.
-	for _, p := range placed {
+	for _, p := range b.placed {
 		s.bloom.add(p.id)
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("object store: commit object: %w", err)
+		return fmt.Errorf("object store: commit: %w", err)
 	}
 	return nil
 }
@@ -516,8 +612,9 @@ func (s *ObjectStore) insert(ctx context.Context, placed []placedRecord, entries
 // and checked the same way, and the whole content is checked against id.
 // Any mismatch, a missing chunk, and any failure to open the pack or to
 // read or decode a record is ErrObjectCorrupt; the cause, such as
-// fs.ErrNotExist, ErrPackHeader or ErrRecordAuth, stays matchable. An id
-// with no row is ErrObjectNotFound.
+// fs.ErrNotExist, ErrPackHeader or ErrRecordAuth, stays matchable. Only an
+// id with no row is ErrObjectNotFound: a manifest whose chunk has no row
+// is ErrObjectCorrupt and does not match it.
 func (s *ObjectStore) Get(ctx context.Context, id [32]byte) ([]byte, error) {
 	return s.get(ctx, id, false)
 }

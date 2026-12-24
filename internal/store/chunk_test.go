@@ -91,7 +91,7 @@ func TestFastCDCChunkSizes(t *testing.T) {
 
 // Cutting starts afresh at every boundary: the chunks of a suffix that
 // starts at a boundary are the remaining chunks of the whole. Chunk dedup
-// and the manifest rule in putChunked rely on it.
+// and the manifest rule in chunkRecords rely on it.
 func TestFastCDCRestartsAtBoundaries(t *testing.T) {
 	in := goldenInput(24 << 20)
 	ends := chunkEnds(in)

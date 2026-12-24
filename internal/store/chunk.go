@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 
 	"github.com/zeebo/blake3"
@@ -101,7 +102,9 @@ func encodeManifest(entries []manifestEntry) []byte {
 }
 
 // decodeManifest parses a manifest plaintext. A manifest lists at least
-// two chunks, none empty: content that is one chunk is stored as a blob.
+// two chunks, none empty and none longer than chunkMax: content that is
+// one chunk is stored as a blob, and FastCDC cuts at chunkMax at the
+// latest.
 func decodeManifest(b []byte) ([]manifestEntry, error) {
 	if len(b)%manifestEntrySize != 0 || len(b) < 2*manifestEntrySize {
 		return nil, fmt.Errorf("manifest of %d bytes", len(b))
@@ -110,29 +113,30 @@ func decodeManifest(b []byte) ([]manifestEntry, error) {
 	for i := range entries {
 		e := b[i*manifestEntrySize:]
 		entries[i] = manifestEntry{id: [32]byte(e[:32]), len: int(binary.LittleEndian.Uint32(e[32:]))}
-		if entries[i].len == 0 {
-			return nil, fmt.Errorf("manifest chunk %d is empty", i)
+		if entries[i].len == 0 || entries[i].len > chunkMax {
+			return nil, fmt.Errorf("manifest chunk %d has %d bytes", i, entries[i].len)
 		}
 	}
 	return entries, nil
 }
 
-// putChunked stores content, whose id is new, as the chunks that
-// FastCDC cuts it into plus a manifest; content that is one chunk is
-// stored as a blob, since a one-chunk manifest would share its chunk's
-// id. A chunk already stored as a blob or chunk is not written again.
-// It is never equal to the content of a manifest: cutting starts afresh
-// at each chunk boundary, so content that FastCDC cuts into several
-// chunks is cut at the same points inside any larger content. Every new record is appended, the packs are synced,
-// then one transaction inserts their objects rows and the chunks rows.
+// chunkRecords returns the records that store content, whose id is new:
+// the chunks that FastCDC cuts it into, except those already stored (as a
+// blob or a chunk, or in b), plus a manifest, and the manifest's entries.
+// Content that is one chunk is one blob record, since a one-chunk
+// manifest would share its chunk's id.
+//
+// A chunk is never equal to the content of a manifest: cutting starts
+// afresh at each chunk boundary, so content that FastCDC cuts into
+// several chunks is cut at the same points inside any larger content.
 // The caller holds s.mu.
-func (s *ObjectStore) putChunked(ctx context.Context, id [32]byte, content []byte) error {
+func (s *ObjectStore) chunkRecords(ctx context.Context, b *batch, id [32]byte, content []byte) ([]newRecord, []manifestEntry, error) {
 	ends := chunkEnds(content)
 	if len(ends) < 2 {
-		return s.putRecords(ctx, nil, newRecord{id: id, kind: KindBlob, plain: content})
+		return []newRecord{{id: id, kind: KindBlob, plain: content}}, nil, nil
 	}
 	entries := make([]manifestEntry, len(ends))
-	var chunks []newRecord
+	var recs []newRecord
 	seen := map[[32]byte]bool{}
 	start := 0
 	for i, end := range ends {
@@ -140,20 +144,20 @@ func (s *ObjectStore) putChunked(ctx context.Context, id [32]byte, content []byt
 		start = end
 		cid := s.objectID(c)
 		entries[i] = manifestEntry{id: cid, len: len(c)}
-		if seen[cid] {
+		if seen[cid] || b.ids[cid] {
 			continue
 		}
 		seen[cid] = true
 		known, err := s.known(ctx, cid)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		if !known {
-			chunks = append(chunks, newRecord{id: cid, kind: KindChunk, plain: c})
+			recs = append(recs, newRecord{id: cid, kind: KindChunk, plain: c})
 		}
 	}
-	return s.putRecords(ctx, entries, append(chunks,
-		newRecord{id: id, kind: KindManifest, plain: encodeManifest(entries), objLen: int64(len(content))})...)
+	recs = append(recs, newRecord{id: id, kind: KindManifest, plain: encodeManifest(entries), objLen: int64(len(content))})
+	return recs, entries, nil
 }
 
 // getManifest reassembles object id from the manifest plaintext m and
@@ -177,6 +181,11 @@ func (s *ObjectStore) getManifest(ctx context.Context, id [32]byte, plainLen int
 	out := make([]byte, 0, total)
 	for i, e := range entries {
 		c, err := s.get(ctx, e.id, true)
+		if errors.Is(err, ErrObjectNotFound) {
+			// A known id with a missing chunk is damaged, not unknown: it
+			// must not match ErrObjectNotFound.
+			return nil, corrupt("chunk %d: %v", i, err)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: object %x: chunk %d: %w", ErrObjectCorrupt, id, i, err)
 		}

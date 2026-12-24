@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"sync"
 	"time"
 )
 
@@ -29,9 +31,10 @@ const (
 
 // Version is a versions row (docs/02-architecture.md section 4.2) without
 // its id, which SQLite assigns, and its object_id, which is the id of the
-// write's content. The caller gives every other field.
+// write's content. The caller gives every other field; PathID must name a
+// paths row.
 type Version struct {
-	PathID       int64 // a paths row
+	PathID       int64
 	Seq          int64
 	Kind         int64 // VersionContent, VersionTombstone, VersionSymlink or VersionMissed
 	Size         sql.NullInt64
@@ -42,12 +45,31 @@ type Version struct {
 	ActionID     sql.NullInt64
 }
 
-// Write is one item of a group: content to store as an object and, when
-// Version is set, the versions row that references it. A tombstone or a
-// missed marker has no object, so its Content must be nil.
+// Write is one item of a group: Content to store as an object (Put) and,
+// when Version is set, the versions row that references it. A tombstone
+// or a missed marker has no object (object_id NULL), so its Content must
+// be empty.
 type Write struct {
 	Content []byte
 	Version *Version
+}
+
+// hasObject reports whether w stores Content as an object, and refuses a
+// write that the versions kinds do not allow.
+func (w Write) hasObject() (bool, error) {
+	if w.Version == nil {
+		return true, nil
+	}
+	switch w.Version.Kind {
+	case VersionContent, VersionSymlink:
+		return true, nil
+	case VersionTombstone, VersionMissed:
+		if len(w.Content) > 0 {
+			return false, fmt.Errorf("commit: a version of kind %d has no object, but %d bytes of content were given", w.Version.Kind, len(w.Content))
+		}
+		return false, nil
+	}
+	return false, fmt.Errorf("commit: unknown version kind %d", w.Version.Kind)
 }
 
 // Committed is the outcome of a durable write.
@@ -56,40 +78,187 @@ type Committed struct {
 	VersionID int64    // the versions row id; 0 for a write without a version
 }
 
-// Committer is the group commit coordinator (P1-FR-32, T1.1.6).
+// Committer is the group commit coordinator of one object store (P1-FR-32,
+// docs/phases/phase-1-workspace-protection.md section 5.5). Writes join
+// the current group; the group commits when GroupWindow has passed since
+// its first write, when it holds GroupMaxWrites writes, or at Flush or
+// Close, whichever comes first.
+//
+// Submit stages a write at once: its records are appended to the open
+// pack, without a sync. A group commits in the order of spec section 3:
+// every pack its records went to is fsynced once, then one SQLite
+// transaction inserts the objects, chunks and packs rows and the versions
+// rows of all its writes. Only then does each write's Pending report it
+// durable (L3, spec section 2). If the sync or the transaction fails,
+// every write of the group gets the error and none of its rows is
+// committed, so no row references bytes that were not synced; the
+// appended records stay unreferenced, like those of a failed Put, and
+// later groups are not affected. (A COMMIT that returns an error may still
+// have committed; its writes are reported failed, which a retry of the
+// same content resolves.) A failed sync also breaks the pack writer for
+// good, as for Put.
+//
+// It shares the pack writer and the stage and commit steps with
+// ObjectStore.Put, and Put calls may run alongside it. It is safe for
+// concurrent use; writes are staged and groups committed one at a time.
+// Close it before the object store.
 type Committer struct {
-	s *ObjectStore
+	s         *ObjectStore
+	window    time.Duration
+	maxWrites int
+
+	mu      sync.Mutex
+	b       batch      // the current group's records and rows
+	waiting []*Pending // the current group's writes
+	timer   *time.Timer
+	gen     uint64 // counts groups, so a stale timer never commits a newer one
+	closed  bool
 }
 
-// NewCommitter returns a coordinator that commits writes to s in groups.
+// NewCommitter returns a coordinator that commits writes to s in groups,
+// with the limits GroupWindow and GroupMaxWrites have now. It starts no
+// goroutine: a group commits in the Submit that fills it, in Flush or
+// Close, or in a timer when its window ends.
 func NewCommitter(s *ObjectStore) *Committer {
-	return &Committer{s: s}
+	return &Committer{s: s, window: GroupWindow, maxWrites: max(GroupMaxWrites, 1)}
 }
 
 // Submit stages w into the current group and returns a Pending that
-// reports when w is durable.
+// reports when w is durable. When it returns, w's content has been
+// appended to the pack (or found already stored), so the caller may reuse
+// w.Content. An error from Submit concerns w alone: nothing of it joins
+// the group, and the group's other writes are not affected. The Submit
+// that fills a group commits it before it returns. ctx bounds the staging
+// only; the group commits whatever the callers' contexts do.
 func (c *Committer) Submit(ctx context.Context, w Write) (*Pending, error) {
-	return nil, errors.New("not implemented")
+	hasObj, err := w.hasObject()
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var id [32]byte
+	if hasObj {
+		id = c.s.objectID(w.Content)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, ErrCommitterClosed
+	}
+	p := &Pending{done: make(chan struct{}), res: Committed{ObjectID: id}, version: -1}
+	if hasObj {
+		c.s.mu.Lock()
+		err := c.s.stage(ctx, &c.b, id, w.Content)
+		c.s.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		if w.Version == nil && !c.b.ids[id] {
+			// Already durable, and no row to add: nothing to wait for.
+			close(p.done)
+			return p, nil
+		}
+	}
+	if w.Version != nil {
+		p.version = len(c.b.versions)
+		c.b.versions = append(c.b.versions, batchVersion{v: *w.Version, obj: id, hasObj: hasObj})
+	}
+	c.waiting = append(c.waiting, p)
+	switch {
+	case len(c.waiting) >= c.maxWrites:
+		_ = c.commitLocked() // the error goes to every Pending of the group
+	case len(c.waiting) == 1:
+		gen := c.gen
+		c.timer = time.AfterFunc(c.window, func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.gen == gen {
+				_ = c.commitLocked()
+			}
+		})
+	}
+	return p, nil
 }
 
-// Flush commits the current group at once.
+// Flush commits the current group at once, without waiting for its
+// window, and returns its error (nil when nothing was pending). A barrier
+// or a shutdown uses it (spec section 2.2, phase 1 section 5.5).
 func (c *Committer) Flush() error {
-	return errors.New("not implemented")
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return ErrCommitterClosed
+	}
+	return c.commitLocked()
 }
 
-// Close commits the current group and refuses later writes.
+// Close commits the current group, like Flush, and refuses later writes
+// with ErrCommitterClosed. Closing again does nothing.
 func (c *Committer) Close() error {
-	return errors.New("not implemented")
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	c.closed = true
+	return c.commitLocked()
+}
+
+// commitLocked commits the current group, reports the outcome to each of
+// its writes and starts a new group. The caller holds c.mu.
+func (c *Committer) commitLocked() error {
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+	c.gen++
+	if len(c.waiting) == 0 {
+		return nil
+	}
+	// The group's context: no one caller's cancellation may fail the
+	// other writes.
+	c.s.mu.Lock()
+	err := c.s.commit(context.Background(), &c.b)
+	c.s.mu.Unlock()
+	for _, p := range c.waiting {
+		switch {
+		case err != nil:
+			p.err = err
+		case p.version >= 0:
+			p.res.VersionID = c.b.versions[p.version].rowID
+		}
+		close(p.done)
+	}
+	c.b, c.waiting = batch{}, nil
+	return err
 }
 
 // Pending is a submitted write waiting for its group to commit.
 type Pending struct {
-	done chan struct{}
-	res  Committed
-	err  error
+	done    chan struct{}
+	res     Committed
+	err     error
+	version int // index of its row in the group's versions; -1 for none
 }
 
-// Wait returns when the write is durable or its group failed.
+// Wait returns when the write is durable, with its object and version
+// ids, or when its group failed, with the group's error. A ctx that ends
+// first returns ctx.Err(); the write still commits or fails with its
+// group, and Wait may be called again.
 func (p *Pending) Wait(ctx context.Context) (Committed, error) {
-	return Committed{}, errors.New("not implemented")
+	select {
+	case <-p.done:
+	default:
+		select {
+		case <-p.done:
+		case <-ctx.Done():
+			return Committed{}, ctx.Err()
+		}
+	}
+	if p.err != nil {
+		return Committed{}, p.err
+	}
+	return p.res, nil
 }

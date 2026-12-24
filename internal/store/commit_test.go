@@ -423,8 +423,8 @@ func TestCommitVersionRows(t *testing.T) {
 	if _, err := c.Submit(t.Context(), Write{Content: []byte("x"), Version: &Version{PathID: pid, Seq: 10, Kind: VersionTombstone}}); err == nil {
 		t.Fatal("Submit accepted a tombstone with content")
 	}
-	if _, err := c.Submit(t.Context(), Write{Version: &Version{PathID: pid, Seq: 11, Kind: VersionContent}}); err == nil {
-		t.Fatal("Submit accepted a content version without content")
+	if _, err := c.Submit(t.Context(), Write{Version: &Version{PathID: pid, Seq: 11, Kind: 9}}); err == nil {
+		t.Fatal("Submit accepted an unknown version kind")
 	}
 	if err := c.Flush(); err != nil {
 		t.Fatalf("Flush: %v", err)
@@ -610,8 +610,10 @@ func commitRun(t *testing.T, n int) (float64, int) {
 }
 
 // Throughput against spike S3 (T1.1.6 Done when). The short part checks
-// that a fast submitter fills whole groups; the full part measures
-// versions per second, median of 5 runs, and compares it with S3.
+// that a fast submitter fills whole groups; the full part, skipped with
+// -short or -race, measures versions per second, median of 5 runs, and
+// compares it with S3. S3 timed only the pack append, fsync and
+// transaction; this also hashes, compresses and encrypts each version.
 func TestCommitThroughput(t *testing.T) {
 	setGroupLimits(t, 20*time.Millisecond, 256)
 	rate, groups := commitRun(t, 1024)
@@ -621,6 +623,9 @@ func TestCommitThroughput(t *testing.T) {
 	}
 	if testing.Short() {
 		t.Skip("throughput runs skipped in -short mode")
+	}
+	if raceDetector {
+		t.Skip("throughput runs skipped under -race: the race detector, not the store, sets the rate")
 	}
 	const n, runs = 10_000, 5
 	var rates []float64
