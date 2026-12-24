@@ -288,7 +288,22 @@ func TestLineLimitBoundary(t *testing.T) {
 func TestShutdownForceClosesBusyConnection(t *testing.T) {
 	old := shutdownGrace
 	shutdownGrace = 200 * time.Millisecond
-	t.Cleanup(func() { shutdownGrace = old })
+	ctx, cancel := context.WithCancel(context.Background())
+	var serveDone chan struct{} // closed when serve returns; nil until it runs
+	t.Cleanup(func() {
+		// serve reads shutdownGrace: stop it before restoring the value,
+		// also when the test fails early.
+		cancel()
+		if serveDone != nil {
+			select {
+			case <-serveDone:
+			case <-time.After(10 * time.Second):
+				t.Error("serve still running at cleanup; shutdownGrace left short")
+				return
+			}
+		}
+		shutdownGrace = old
+	})
 
 	dir, err := os.MkdirTemp("", "rwsd")
 	if err != nil {
@@ -300,10 +315,12 @@ func TestShutdownForceClosesBusyConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	served := make(chan string, 1)
-	go func() { served <- testServer().serve(ctx, ln) }()
+	serveDone = make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		served <- testServer().serve(ctx, ln)
+	}()
 
 	c, err := net.Dial("unix", sock)
 	if err != nil {
