@@ -104,11 +104,11 @@ Exact file counts and sizes are measured and stored with every result.
 
 | Workflow | Trigger | Steps |
 |---|---|---|
-| `ci.yml` | push, PR | `gofmt`, `go vet`, `staticcheck`, `go test -race` (with cgo, tests only), property tests (short), fault subset, extension lint + unit + integration, protocol golden tests, `govulncheck`, `npm audit --omit=dev` |
+| `ci.yml` | PR, push to `main` | one job named `ci`: `gofmt -l .`, `go vet ./...`, `staticcheck ./...`, `CGO_ENABLED=1 go test -race ./...` (cgo for the race detector, tests only), `CGO_ENABLED=0 go build ./...` (cgo off, as in release), `govulncheck ./...`, extension `npm ci`, build, lint, unit tests and later integration tests, `npm audit --omit=dev`; later property tests (short) and the fault subset. Protocol golden tests run inside `go test` and `npm test` |
 | `nightly.yml` | schedule | long property tests, all failpoints, LazyFS power-loss suite, benchmarks on REF-CI |
 | `release.yml` | tag `v*` | build daemon + CLI per target, sign, package per-target VSIX, attach to GitHub release, publish to Marketplace and Open VSX |
 
-This table is the target. Each gate is added by the task that creates what it checks: T0.7 starts `ci.yml` with exactly the steps listed in its task row, including `npm audit` and a pure Go build matching the release. Short property tests join with the first `rapid` tests in M1.1. The fault subset joins with T1.1.9, extension integration tests with T1.7.0, and `nightly.yml` with T1.8.0 and T1.8.2.
+This table is the target. Each gate is added by the task that creates what it checks: T0.7 starts `ci.yml` with exactly the steps listed in its task row, including `npm audit` and a pure Go build matching the release. Tool versions (`staticcheck`, `govulncheck`) are pinned in the workflow and actions are pinned by major version. Short property tests join with the first `rapid` tests in M1.1. The fault subset joins with T1.1.9, extension integration tests with T1.7.0, and `nightly.yml` with T1.8.0 and T1.8.2.
 
 ### 4.1 Packaging
 
