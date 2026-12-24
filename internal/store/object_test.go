@@ -691,3 +691,51 @@ func TestObjectKindMapping(t *testing.T) {
 		t.Error("recordKindOf(2) accepted an unknown objects.kind")
 	}
 }
+
+// A filter that fills up is rebuilt larger from the objects table and
+// still holds every id.
+func TestObjectBloomGrows(t *testing.T) {
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	s.mu.Lock()
+	s.bloom = newBloomFilter(2)
+	s.mu.Unlock()
+	var ids [][32]byte
+	for i := range 5 {
+		ids = append(ids, mustPut(t, s, fmt.Appendf(nil, "object %d", i)))
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.bloom.capacity <= 2 {
+		t.Fatalf("filter capacity %d after 5 ids, want it grown", s.bloom.capacity)
+	}
+	for i, id := range ids {
+		if !s.bloom.mayContain(id) {
+			t.Fatalf("grown filter lacks id %d", i)
+		}
+	}
+}
+
+// Get finds a record whose pack was sealed after its packs row was last
+// written (the row still has the open name), and the next Put records the
+// seal before it starts a new pack.
+func TestObjectGetAcrossSeal(t *testing.T) {
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	a := []byte("sealed under the row")
+	ida := mustPut(t, s, a)
+	s.mu.Lock()
+	err := s.w.Seal()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, s, ida, a)
+	idb := mustPut(t, s, []byte("next"))
+	if r := readObjectRow(t, s.meta, idb); r.packID != 2 {
+		t.Fatalf("object after the seal in pack %d, want 2", r.packID)
+	}
+	if n := queryInt(t, s.meta, `SELECT count(*) FROM packs WHERE id = 1 AND sealed = 1 AND path = ?`,
+		PackFileName(1, true)); n != 1 {
+		t.Fatal("packs row 1 not recorded as sealed")
+	}
+	mustGet(t, s, ida, a)
+}

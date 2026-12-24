@@ -146,7 +146,7 @@ Byte layout (codec: `internal/store/pack_record.go`, golden records: `internal/s
 - **Compression:** zstd level 3, exactly one frame, used only when it saves at least 5% (P1-FR-33). Decode rejects a payload that is not exactly one frame (a second frame, a skippable frame or trailing bytes) as malformed. Without `zstd`, `plain_len` MUST equal `stored_len`.
 - **Decode order:** structural header checks, exact record length, AEAD open, then zstd. Decompression runs only on authenticated bytes and stops at `plain_len` bytes; output of another length is rejected.
 - **Errors:** truncated, bad magic, unsupported version, malformed (kind, flags, lengths, zstd) and authentication failed (tampering or wrong key).
-- Record `kind` values are not `objects.kind` values (section 4.2); the object store maps one to the other.
+- Record `kind` values are not `objects.kind` values (section 4.2); the object store maps one to the other: record kind `0` blob is `objects.kind` `0`, record kind `2` manifest is `objects.kind` `1`. Chunk records get their mapping with chunking (T1.1.5).
 - Records are self-describing so a pack can be **re-indexed without SQLite** (disaster recovery tool `rws fsck --reindex`).
 - A pack header holds `store_id` and pack sequence; a pack footer (written on seal) holds a record count and a BLAKE3 of the file.
 
@@ -271,6 +271,18 @@ Phase 2-4 tables (`sessions`, `tool_calls`, `read_receipts`, `drafts`) are speci
 - A new `meta.sqlite3` gets mode `0600` (SQLite gives `-wal` and `-shm` the same mode), and a directory that `OpenMeta` creates gets `0700`. Existing modes are checked by P1-FR-81.
 - Migrations are forward-only (P1-FR-38): migration N moves the schema from version N-1 to N in one transaction and records N in `schema_migrations`. A database with a newer version than the binary knows is refused and left unchanged.
 - A test builds a database from the SQL block above and compares it with a new one, so code and this section cannot drift. A committed v1 fixture (`internal/store/testdata/meta_v1.sqlite3`) must keep opening and migrating.
+
+**Object store** (`internal/store/object.go`, T1.1.4):
+
+- **Object id** = keyed BLAKE3-256 of the plaintext with the `object-id` derived key (Phase 1 section 5.9), so the same content has another id in a store with another key (P1-FR-30).
+- **Dedup:** `Put` looks the id up first, in a bloom filter and then in `objects`, and writes nothing when it is there. A bloom filter false positive costs one SQLite lookup; there are no false negatives.
+- **Bloom filter:** built from `objects` when the store opens, sized for twice the object count (at least 1024 ids, 10 bits and 7 probes per id, about 0.8% false positives at capacity). When more ids were added than it is sized for, it is rebuilt from `objects` at twice the size.
+- **Put order** (spec section 3): encode a blob record, append it to the open pack, `fsync` the pack (a new pack's header and directory were synced when it was created), then one transaction inserts the `objects` row and updates the pack's `packs` row. A failed transaction leaves the record in the pack unreferenced: `Get` does not see it and a later `Put` of the same content appends it again. Until group commit (T1.1.6), every new object has its own `fsync` and transaction.
+- **Rows:** `objects.pack_id` is the pack sequence, `offset` the record offset in the pack file and `stored_len` the record's `stored_len` field. `packs.id` is the pack sequence, `packs.path` the file name inside the workspace's pack directory (which the caller picks), `size` the file size when the row was last written, `live_bytes` the bytes of the whole records that `objects` rows reference, and `sealed` 1 once the pack is sealed.
+- **Rollover:** a record that does not fit seals the open pack; its row is updated to the sealed name before the next pack is created.
+- **Get** reads the record its `objects` row points to, authenticates and decodes it, and checks the record kind, id and lengths against the row and the keyed BLAKE3 of the plaintext against the id. Any failure to read or decode the record, and any mismatch, is `ErrObjectCorrupt` (an authentication failure also matches `ErrRecordAuth`); an unknown id is `ErrObjectNotFound`.
+- **Open** reconciles `packs` with the pack files: the newest open pack is recovered (section 4.1.1) and takes the next appends, a pack file without a row gets one (with `live_bytes` 0), and a row that still says open for a pack sealed on disk is updated. A row whose file is missing, and an open pack that is not the newest pack, are errors and are not repaired.
+- **Concurrency:** one process owns a workspace's store. `Put` calls run one at a time; `Get` takes no lock and runs alongside them.
 
 ## 5. IPC protocol
 
