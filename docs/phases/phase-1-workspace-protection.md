@@ -255,14 +255,16 @@ sequenceDiagram
   alt new object
     H->>P: append record(s)
   end
-  Note over P,J: every ≤ 20 ms or 256 versions
+  Note over P,J: every ≤ 20 ms or 256 writes
   P->>P: fsync(pack) (+ fsync(dir) if new pack)
-  P->>J: BEGIN; insert objects, versions, events; COMMIT (synchronous=FULL)
+  P->>J: BEGIN; insert objects, chunks, packs, versions; COMMIT (synchronous=FULL)
   J-->>R: versions durable, Path State → Durable
 ```
 
 - Spike S3 (`modernc.org/sqlite`, WAL, `synchronous=FULL`, REF-WSL): a full group of 256 versions, pack `fsync` included, commits in 5.6 ms p50 and 16 ms p99, about 37k versions/s, so the 20 ms / 256 values stand and the pure Go driver is kept.
 - A barrier (spec section 2.2) or a shutdown commits the pending group at once instead of waiting for the window.
+- **What a group writes** (T1.1.6, architecture section 4.2): the `objects`, `chunks`, `packs` and `versions` rows of its writes, in one transaction. The 256 limit counts writes: a write is content plus an optional versions row, so an object-only write counts too. A retried write adds no second versions row (`UNIQUE(path_id, seq)`).
+- **Events rows are deferred:** their encrypted CBOR payload (P1-FR-82) is not specified yet, and nothing writes them before the event sources of T1.3.1. That task specifies the payload and adds the events rows to the same group transaction as the versions they explain.
 - A **bloom filter** of known object ids avoids a SQLite lookup for most new content.
 - If the commit fails, the appended pack bytes are unreferenced and later reclaimed by compaction (open or sealed pack; an open pack is never truncated, T1.1.9).
 - Back-pressure: when the queue holds > 10k paths or > 256 MiB of pending bytes, low-priority work pauses; above 50k paths, subtrees with the most pending paths switch to scan mode and a gap is recorded.
@@ -515,7 +517,7 @@ Damaged open pack (T1.1.9, issue #26, owner decision of 2026-12-24): since T1.1.
 | T1.5.2 | Compaction with retire protocol | `internal/store/compact.go` | Fault tests |
 | T1.5.3 | Quota pressure policy | daemon | Test with small quota: Degraded at 90%, Unprotected for the largest files at 100% |
 | T1.5.4 | CPU/IO priority, read rate limiter, RSS ceiling | daemon | Benchmark checks |
-| T1.5.5 | Scrubber | `internal/store/scrub.go` | Injected corruption test |
+| T1.5.5 | Scrubber | `internal/store/scrub.go` | Injected corruption test; the scrubber sets `objects.corrupt` and `packs.scrubbed_at_ms` as `rws fsck` does (T1.1.8, issue #23), and a doctor test shows its result and time in the `rws doctor` integrity line |
 
 ### M1.6 - Security (≈ 0.5 week, mostly done inside M1.1)
 
