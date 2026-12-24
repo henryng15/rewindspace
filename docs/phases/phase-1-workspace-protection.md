@@ -264,7 +264,7 @@ sequenceDiagram
 - Spike S3 (`modernc.org/sqlite`, WAL, `synchronous=FULL`, REF-WSL): a full group of 256 versions, pack `fsync` included, commits in 5.6 ms p50 and 16 ms p99, about 37k versions/s, so the 20 ms / 256 values stand and the pure Go driver is kept.
 - A barrier (spec section 2.2) or a shutdown commits the pending group at once instead of waiting for the window.
 - A **bloom filter** of known object ids avoids a SQLite lookup for most new content.
-- If the commit fails, the appended pack bytes are unreferenced and later truncated (open pack) or compacted (sealed pack).
+- If the commit fails, the appended pack bytes are unreferenced and later truncated (open pack, T1.1.9) or compacted (sealed pack).
 - Back-pressure: when the queue holds > 10k paths or > 256 MiB of pending bytes, low-priority work pauses; above 50k paths, subtrees with the most pending paths switch to scan mode and a gap is recorded.
 
 ### 5.6 Timeline grouping
@@ -450,7 +450,9 @@ Error codes added in Phase 1 (Rewindspace range `-32000..-32099`, [Phase 0 secti
 | T1.1.6 | Group commit coordinator | `internal/store/commit.go` | Throughput test vs spike S3 numbers |
 | T1.1.7 | Key manager (keychain + file fallback, derive keys); `rws doctor` gains keychain and store directory checks | `internal/store/keys.go`, `internal/doctor` | Tests for both key paths; doctor tests report keychain availability and store directory modes |
 | T1.1.8 | `rws fsck` and `--reindex`; `rws doctor` gains the store integrity summary (result and time of the last `fsck` or scrub) and the daemon version match (CLI version against the `daemon.hello` version) | `cmd/rws`, `internal/doctor` | Corruption and reindex tests; doctor tests for both new checks, including no store yet and a daemon that is not running; the `cmd/rws` status error tests enforce their time bound (issue #17) |
-| T1.1.9 | Failpoints at every durability step + crash tests; daemon start cuts an open pack back to the end of its last record referenced in SQLite (new `TruncateOpenPack(offset)` in `internal/store/pack.go`), so an open pack that recovery reports as `ErrPackCorrupt` after a power loss (a hole in unsynced, unreferenced records) is repaired instead of blocking start (issue #26) | `tests/fault/store_*`, `internal/store/pack.go` | Invariants 1, 2 under all failpoints; a power-loss test (LazyFS) leaves a hole in unsynced records and the daemon starts with every referenced record intact; a hole before a referenced record is still reported as corruption, never cut |
+| T1.1.9 | Failpoints at every durability step + crash tests; the store open path cuts each open pack back to the end of its last record referenced in SQLite, through a new `TruncateOpenPack(offset)` (see the note below the table) | `tests/fault/store_*`, `internal/store/pack.go`, the store open function in `internal/store` (called at daemon start once T1.2.13 opens workspace stores) | Invariants 1, 2 under all failpoints; a deterministic test references a prefix of an open pack, zeroes bytes after it to make a hole, and the store opens with every referenced record intact and the hole cut; a hole before a referenced record is never cut: the affected objects are marked corrupt and reported, and the workspace status is Degraded (spec sections 3 and 7); `TruncateOpenPack` refuses, changing nothing, an offset past the end of the file, inside the header or not on a record boundary, and a sealed or read-only pack; a referenced record that ends past the end of the file is reported as corruption |
+
+Open pack cut (T1.1.9, issue #26): since T1.1.2, pack recovery refuses to cut a hole in the middle of an open pack (`ErrPackCorrupt`). After a power loss, unsynced records that nothing references can leave such a hole, and spec section 3 says unreferenced pack tails are discarded. The store open path therefore cuts back to the last referenced record before recovery runs.
 
 ### M1.2 - Capture (≈ 3 weeks)
 
@@ -531,7 +533,7 @@ Error codes added in Phase 1 (Rewindspace range `-32000..-32099`, [Phase 0 secti
 |---|---|---|---|
 | T1.8.0 | Benchmark harness: `bench/corpora.toml`, fetch script, result JSON, memory watchdog (deferred from Phase 0) | `bench/harness/` | Harness fetches C-SMALL and writes a result |
 | T1.8.1 | Full scenario suite (section 8.2) automated | `tests/e2e/` | All pass |
-| T1.8.2 | LazyFS power-loss suite; spike S6 first decides whether it runs in CI or only locally | `tests/fault/powerloss` | No invariant violation |
+| T1.8.2 | LazyFS power-loss suite; spike S6 first decides whether it runs in CI or only locally | `tests/fault/powerloss` | No invariant violation; includes the LazyFS variant of the T1.1.9 open pack cut (torn-write mode, so unsynced records leave a hole) |
 | T1.8.3 | Benchmarks on REF-WSL for all P1-NFR | `bench/results/` + report | Targets met or revised with evidence |
 | T1.8.4 | User guide, guarantees page, privacy page, limitations page | `docs/user/` | Reviewed |
 | T1.8.5 | Sigstore signing in `release.yml`; Marketplace + Open VSX listing (description, screenshots, demo GIF), issue templates | repo + listings | Published as pre-release |
