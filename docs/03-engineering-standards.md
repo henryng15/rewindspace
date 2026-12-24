@@ -38,7 +38,7 @@ These rules apply to every phase. Phase documents add phase-specific tests and t
 
 1. **Round trip:** for every durable version `V` of path `P`, restoring `V` yields bytes whose hash equals `V.object_id`.
 2. **No dangling metadata:** every `object_id` referenced by a version exists in a pack with a valid record, after any crash point.
-3. **Conflict safety:** a restore never changes a path whose current hash differs from the plan's expected hash (unless policy `overwrite`).
+3. **Conflict safety:** right before each replace or delete, a restore never changes a path whose current hash differs from the hash its pre-restore checkpoint captured, or from the plan's expected hash unless the policy is `overwrite`.
 4. **Monotonic sequence:** sequence numbers per workspace are strictly increasing across restarts.
 5. **GC safety:** after GC, the newest durable version of every existing path and every in-retention tombstone predecessor is still restorable.
 6. **Idempotent resume:** resuming an interrupted restore any number of times yields the same final state as one uninterrupted run.
@@ -58,7 +58,7 @@ The model is an in-memory map `path → content` plus a list of operations. The 
 
 | Id | Machine | Notes |
 |---|---|---|
-| **REF-WSL** | Owner's Windows PC, WSL2, ext4 VHD, ~10 GiB RAM for WSL | Primary target; record CPU model, disk type |
+| **REF-WSL** | Owner's Windows PC, WSL2, ext4 VHD, 20 GiB RAM for WSL (`MemTotal` 20001 MiB, spike S2) | Primary target; record CPU model, disk type |
 | **REF-CI** | GitHub-hosted `ubuntu-latest` | Noisy; trend only, never a hard gate |
 | **REF-MAC** | Apple Silicon (later) | From Phase 1 macOS port |
 
@@ -104,7 +104,7 @@ Exact file counts and sizes are measured and stored with every result.
 
 | Workflow | Trigger | Steps |
 |---|---|---|
-| `ci.yml` | PR, push to `main` | one job named `ci`: `gofmt -l .`, `go vet ./...`, `staticcheck ./...`, `CGO_ENABLED=1 go test -race ./...` (cgo for the race detector, tests only), `CGO_ENABLED=0 go build ./...` (cgo off, as in release), `govulncheck ./...`, extension `npm ci`, build, lint, unit tests and later integration tests, `npm audit --omit=dev`; later property tests (short) and the fault subset. Protocol golden tests run inside `go test` and `npm test` |
+| `ci.yml` | PR, push to `main` | one job named `ci`: `gofmt -l .`, `go vet ./...`, `staticcheck ./...`, `CGO_ENABLED=1 go test -race ./...` (cgo for the race detector, tests only), `CGO_ENABLED=0 go build ./...` (cgo off, as in release), `govulncheck ./...`, the same `go vet`, `staticcheck` and `govulncheck` in the separate `bench/spikes` module, extension `npm ci`, build, lint, unit tests and later integration tests, `npm audit --omit=dev`; later property tests (short) and the fault subset. Protocol golden tests run inside `go test` and `npm test` |
 | `nightly.yml` | schedule | long property tests, all failpoints, LazyFS power-loss suite, benchmarks on REF-CI |
 | `release.yml` | tag `v*` | build daemon + CLI per target, sign, package per-target VSIX, attach to GitHub release, publish to Marketplace and Open VSX |
 
