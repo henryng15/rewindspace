@@ -1,25 +1,376 @@
 package main
 
+// Integration tests: they build rws and the real rewindspaced, run each
+// daemon in its own temp XDG_RUNTIME_DIR and XDG_STATE_HOME, and run rws
+// against it.
+
 import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/henryng15/rewindspace/internal/proto"
 )
 
-// TestVersionFlag builds the binary with an injected version and checks
-// that --version prints it.
+const testVersion = "1.2.3-test"
+
+// The binaries built once by TestMain.
+var rwsBin, daemonBin string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "rwsbin")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	rwsBin = filepath.Join(dir, "rws")
+	daemonBin = filepath.Join(dir, "rewindspaced")
+	for bin, pkg := range map[string]string{rwsBin: ".", daemonBin: "../rewindspaced"} {
+		args := []string{"build", "-o", bin, "-ldflags", "-X main.version=" + testVersion}
+		if raceEnabled {
+			args = append(args, "-race")
+		}
+		if out, err := exec.Command("go", append(args, pkg)...).CombinedOutput(); err != nil {
+			fmt.Fprintf(os.Stderr, "go build %s: %v\n%s", pkg, err, out)
+			os.Exit(1)
+		}
+	}
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+// env is one isolated set of XDG directories.
+type env struct{ root string }
+
+func newEnv(t *testing.T) env {
+	t.Helper()
+	// os.MkdirTemp keeps the socket path well below the 108 byte limit,
+	// unlike t.TempDir, whose name includes the test name.
+	root, err := os.MkdirTemp("", "rws")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+	if err := os.Mkdir(filepath.Join(root, "run"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return env{root: root}
+}
+
+func (e env) stateDir() string { return filepath.Join(e.root, "run", "rewindspace") }
+func (e env) sock() string     { return filepath.Join(e.stateDir(), "daemon.sock") }
+
+func (e env) environ() []string {
+	return append(os.Environ(),
+		"HOME="+filepath.Join(e.root, "home"),
+		"XDG_RUNTIME_DIR="+filepath.Join(e.root, "run"),
+		"XDG_STATE_HOME="+filepath.Join(e.root, "state"),
+		// A -race build sleeps 1 s at exit by default; a race exits 66.
+		"GORACE=atexit_sleep_ms=0 halt_on_error=1",
+	)
+}
+
+type result struct {
+	stdout, stderr string
+	code           int
+}
+
+// rws runs the CLI in dir (the test's working directory if empty).
+func rws(t *testing.T, e env, dir string, args ...string) result {
+	t.Helper()
+	c := exec.Command(rwsBin, args...)
+	c.Env = e.environ()
+	c.Dir = dir
+	var stdout, stderr bytes.Buffer
+	c.Stdout, c.Stderr = &stdout, &stderr
+	err := c.Run()
+	r := result{stdout: stdout.String(), stderr: stderr.String()}
+	var ee *exec.ExitError
+	switch {
+	case errors.As(err, &ee):
+		r.code = ee.ExitCode()
+	case err != nil:
+		t.Fatalf("rws %v: %v", args, err)
+	}
+	return r
+}
+
+// daemonProc is a running rewindspaced.
+type daemonProc struct {
+	cmd  *exec.Cmd
+	done chan struct{} // closed when the process has exited
+}
+
+// kill stops the daemon with SIGKILL and waits for it.
+func (d daemonProc) kill() {
+	d.cmd.Process.Kill()
+	<-d.done
+}
+
+// startDaemon runs rewindspaced and waits until its socket accepts
+// connections.
+func startDaemon(t *testing.T, e env) daemonProc {
+	t.Helper()
+	c := exec.Command(daemonBin)
+	c.Env = e.environ()
+	var stderr bytes.Buffer
+	c.Stderr = &stderr
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	d := daemonProc{cmd: c, done: make(chan struct{})}
+	go func() { c.Wait(); close(d.done) }()
+	t.Cleanup(d.kill)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		conn, err := net.Dial("unix", e.sock())
+		if err == nil {
+			conn.Close()
+			return d
+		}
+		select {
+		case <-d.done:
+			t.Fatalf("daemon exited before it was ready: %s", stderr.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("daemon not ready after 5 s: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// fields splits "name: value" lines and checks that the names come in
+// order.
+func fields(t *testing.T, out string, names ...string) map[string]string {
+	t.Helper()
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if len(lines) != len(names) {
+		t.Fatalf("got %d lines, want %d (%v):\n%s", len(lines), len(names), names, out)
+	}
+	m := map[string]string{}
+	for i, l := range lines {
+		name, value, ok := strings.Cut(l, ":")
+		if !ok || name != names[i] {
+			t.Fatalf("line %d is %q, want name %q:\n%s", i+1, l, names[i], out)
+		}
+		m[name] = strings.TrimSpace(value)
+	}
+	return m
+}
+
 func TestVersionFlag(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "rws")
-	build := exec.Command("go", "build", "-o", bin, "-ldflags", "-X main.version=1.2.3-test", ".")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("go build: %v\n%s", err, out)
+	out, err := exec.Command(rwsBin, "--version").Output()
+	if err != nil {
+		t.Fatalf("rws --version: %v", err)
+	}
+	if got, want := string(out), "rws "+testVersion+"\n"; got != want {
+		t.Errorf("rws --version printed %q, want %q", got, want)
+	}
+}
+
+func TestUsage(t *testing.T) {
+	e := newEnv(t)
+	for _, args := range [][]string{{}, {"nope"}, {"status", "extra"}, {"doctor", "a", "b"}, {"--nope"}} {
+		r := rws(t, e, "", args...)
+		if r.code != 2 || !strings.Contains(r.stderr, "Usage:") || r.stdout != "" {
+			t.Errorf("rws %v: %+v, want exit 2 and the usage on stderr", args, r)
+		}
+	}
+}
+
+// P0-FR-08 against the real daemon.
+func TestStatus(t *testing.T) {
+	e := newEnv(t)
+	d := startDaemon(t, e)
+	r := rws(t, e, "", "status")
+	if r.code != 0 || r.stderr != "" {
+		t.Fatalf("rws status: %+v", r)
+	}
+	f := fields(t, r.stdout, "daemon_version", "protocol", "uptime", "pid")
+	if f["daemon_version"] != testVersion {
+		t.Errorf("daemon_version %q, want %q", f["daemon_version"], testVersion)
+	}
+	if f["protocol"] != strconv.Itoa(proto.ProtocolVersion) {
+		t.Errorf("protocol %q", f["protocol"])
+	}
+	if pid := d.cmd.Process.Pid; f["pid"] != strconv.Itoa(pid) {
+		t.Errorf("pid %q, want %d", f["pid"], pid)
+	}
+	if !regexp.MustCompile(`^(\d+h)?(\d+m)?\d+s$`).MatchString(f["uptime"]) {
+		t.Errorf("uptime %q, want a duration in whole seconds such as 1h2m3s", f["uptime"])
+	}
+}
+
+// P0-FR-08: exit 1 and a clear message when no daemon answers.
+func TestStatusNotRunning(t *testing.T) {
+	check := func(t *testing.T, e env) {
+		t.Helper()
+		r := rws(t, e, "", "status")
+		if r.code != 1 || r.stdout != "" || !strings.Contains(r.stderr, "the daemon is not running") ||
+			!strings.Contains(r.stderr, e.sock()) {
+			t.Errorf("rws status: %+v, want exit 1 and a not running message naming %s", r, e.sock())
+		}
+	}
+	t.Run("no state dir", func(t *testing.T) { check(t, newEnv(t)) })
+	t.Run("stale socket", func(t *testing.T) {
+		e := newEnv(t)
+		startDaemon(t, e).kill()
+		if _, err := os.Lstat(e.sock()); err != nil {
+			t.Fatalf("expected a stale socket file after SIGKILL: %v", err)
+		}
+		check(t, e)
+	})
+}
+
+// A daemon of another protocol major version: rws says so and exits 1.
+func TestStatusProtocolMismatch(t *testing.T) {
+	e := newEnv(t)
+	if err := os.Mkdir(e.stateDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", e.sock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	hello := make(chan string, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		line, _ := bufio.NewReader(c).ReadString('\n')
+		hello <- line
+		var req struct {
+			ID json.RawMessage `json:"id"`
+		}
+		json.Unmarshal([]byte(line), &req)
+		fmt.Fprintf(c, `{"jsonrpc":"2.0","id":%s,"error":{"code":%d,"message":"protocol_mismatch","data":{"daemon_protocol":2,"client_protocol":1}}}`+"\n",
+			req.ID, proto.CodeProtocolMismatch)
+	}()
+
+	r := rws(t, e, "", "status")
+	if r.code != 1 || r.stdout != "" || !strings.Contains(r.stderr, "the daemon speaks protocol 2, rws speaks protocol 1") {
+		t.Errorf("rws status: %+v, want exit 1 and a protocol mismatch message", r)
+	}
+	select {
+	case line := <-hello:
+		var req struct {
+			Method string            `json:"method"`
+			Params proto.HelloParams `json:"params"`
+		}
+		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			t.Fatalf("first request %q: %v", line, err)
+		}
+		want := proto.HelloParams{Client: "rws", ClientVersion: testVersion, Protocol: proto.ProtocolVersion}
+		if req.Method != proto.MethodHello || req.Params != want {
+			t.Errorf("first request %q, want daemon.hello with %+v", line, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("rws sent no request")
+	}
+}
+
+var doctorNames = []string{"os", "kernel", "wsl", "path", "filesystem", "drvfs", "max_user_watches", "max_queued_events"}
+
+func readProc(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// P0-FR-09 on the machine that runs the tests. The parsers are tested on
+// fixtures in internal/doctor; this checks the command end to end.
+func TestDoctor(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := rws(t, newEnv(t), "", "doctor", dir)
+	if r.code != 0 || r.stderr != "" {
+		t.Fatalf("rws doctor %s: %+v", dir, r)
+	}
+	f := fields(t, r.stdout, doctorNames...)
+	if f["path"] != dir {
+		t.Errorf("path %q, want %q", f["path"], dir)
+	}
+	if f["drvfs"] != "no" {
+		t.Errorf("drvfs %q for a temp dir", f["drvfs"])
+	}
+	wsl := "no"
+	if strings.Contains(strings.ToLower(readProc(t, "/proc/version")), "microsoft") {
+		wsl = "yes"
+	}
+	if f["wsl"] != wsl {
+		t.Errorf("wsl %q, want %q", f["wsl"], wsl)
+	}
+	if got, want := f["kernel"], strings.Fields(readProc(t, "/proc/version"))[2]; got != want {
+		t.Errorf("kernel %q, want %q", got, want)
+	}
+	for _, name := range []string{"max_user_watches", "max_queued_events"} {
+		if got, want := f[name], readProc(t, "/proc/sys/fs/inotify/"+name); got != want {
+			t.Errorf("%s %q, want %q", name, got, want)
+		}
+	}
+	if !strings.Contains(f["filesystem"], ", mounted at /") {
+		t.Errorf("filesystem %q", f["filesystem"])
+	}
+}
+
+func TestDoctorPaths(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "real dir")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	e := newEnv(t)
+	cases := []struct {
+		name, dir string
+		args      []string
+	}{
+		{"default is the working directory", target, []string{"doctor"}},
+		{"relative path", root, []string{"doctor", "real dir"}},
+		{"symlink is resolved", "", []string{"doctor", link}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := rws(t, e, tc.dir, tc.args...)
+			if r.code != 0 {
+				t.Fatalf("rws %v: %+v", tc.args, r)
+			}
+			if got := fields(t, r.stdout, doctorNames...)["path"]; got != target {
+				t.Errorf("path %q, want %q", got, target)
+			}
+		})
 	}
 
-	out, err := exec.Command(bin, "--version").CombinedOutput()
-	if err != nil {
-		t.Fatalf("rws --version: %v\n%s", err, out)
-	}
-	if got, want := string(out), "rws 1.2.3-test\n"; got != want {
-		t.Errorf("rws --version printed %q, want %q", got, want)
+	missing := filepath.Join(root, "missing")
+	r := rws(t, e, "", "doctor", missing)
+	if r.code != 1 || r.stdout != "" || !strings.Contains(r.stderr, missing) {
+		t.Errorf("rws doctor %s: %+v, want exit 1 and an error naming the path", missing, r)
 	}
 }

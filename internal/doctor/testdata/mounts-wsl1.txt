@@ -1,0 +1,5 @@
+rootfs / lxfs rw,noatime 0 0
+none /dev tmpfs rw,noatime,mode=755 0 0
+sysfs /sys sysfs rw,nosuid,nodev,noexec,noatime 0 0
+proc /proc proc rw,nosuid,nodev,noexec,noatime 0 0
+C:\134 /mnt/c drvfs rw,noatime,uid=1000,gid=1000,case=off 0 0
