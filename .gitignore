@@ -1,0 +1,29 @@
+# Rust
+target/
+
+# Node / extension
+node_modules/
+out/
+dist/
+*.vsix
+.vscode-test/
+coverage/
+
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local Rewindspace data and benchmark corpora
+.rewindspace/
+bench/corpora/
+bench/tmp/
+
+# Editors and OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
