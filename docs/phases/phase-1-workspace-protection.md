@@ -235,6 +235,12 @@ stateDiagram-v2
 
 Atomic-save editors (write temp, rename over target) show up as `IN_MOVED_TO` onto an existing path: treated as a modify of the target.
 
+**Watch budget** (spike S2: REF-WSL allows 524288 watches, VS Code already holds about 14k, C-LARGE needs about 6.3k):
+
+- One inotify instance per daemon, shared by every workspace. Every in-scope directory is watched; unwatched subtrees appear only after a real `ENOSPC` (spec section 6.2).
+- `rws doctor` and the registration probe count all inotify watches of the user (from `/proc/*/fdinfo`), not only the daemon's, and warn when the workspace's directories plus the watches in use exceed 80% of `max_user_watches`, printing the `sysctl` command to raise it.
+- Raising `max_queued_events` (16384 on REF-WSL) is suggested only after an `IN_Q_OVERFLOW` gap was recorded.
+
 ### 5.5 Write path and group commit
 
 ```mermaid
@@ -255,6 +261,8 @@ sequenceDiagram
   J-->>R: versions durable, Path State → Durable
 ```
 
+- Spike S3 (`modernc.org/sqlite`, WAL, `synchronous=FULL`, REF-WSL): a full group of 256 versions, pack `fsync` included, commits in 5.6 ms p50 and 16 ms p99, about 37k versions/s, so the 20 ms / 256 values stand and the pure Go driver is kept.
+- A barrier (spec section 2.2) or a shutdown commits the pending group at once instead of waiting for the window.
 - A **bloom filter** of known object ids avoids a SQLite lookup for most new content.
 - If the commit fails, the appended pack bytes are unreferenced and later truncated (open pack) or compacted (sealed pack).
 - Back-pressure: when the queue holds > 10k paths or > 256 MiB of pending bytes, low-priority work pauses; above 50k paths, subtrees with the most pending paths switch to scan mode and a gap is recorded.
@@ -326,10 +334,10 @@ stateDiagram-v2
   RolledBack --> [*]
 ```
 
-- Applying an item: write temp file `.<name>.rws-tmp-<id>` in the target directory, `fsync`, `rename`. For Absent targets: `unlink`. Missing parent directories are created.
-- Progress is persisted every 100 items or 50 ms. On resume, items before `progress` are re-checked with the conflict rule (cheap, and makes resume idempotent).
+- Items are applied in batches of up to 1000 items or 256 MiB (spec section 4.3, spike S4): write the temp file `.<name>.rws-tmp-<id>` of every item in the target directory without `fsync`, `syncfs`, then `rename` each over its target (for Absent targets: `unlink`), then `syncfs` again. Missing parent directories are created.
+- Progress is persisted after each batch, after its second `syncfs`. On resume, the items of the unfinished batch and those before `progress` are re-checked with the conflict rule (cheap, and makes resume idempotent: each target is either in its expected state or already restored).
 - Temp files left by a crash are removed on resume (they match a known pattern and restore id).
-- **Durability of a restore** uses `syncfs` on the workspace filesystem at the end (choice confirmed by spike S4).
+- **Durability of a restore** uses two `syncfs` calls per batch on the workspace filesystem (spike S4: 10k small files in 0.34 s, against 10.3 s with `fsync` per file). A `syncfs` error fails the batch (state Failed; resume retries it).
 
 ### 5.8 GC and compaction
 
@@ -461,7 +469,7 @@ The visual and interaction contract is [DESIGN.md](../design/DESIGN.md) with [EX
 | Id | Task | Output | Done when |
 |---|---|---|---|
 | T1.4.1 | Plan builders: file, selection, action undo, checkpoint, to-copy | `internal/restore/plan.go` | Unit tests |
-| T1.4.2 | Apply engine with conflict check, temp+rename, `syncfs` | `internal/restore/apply.go` | Property invariant 3 |
+| T1.4.2 | Apply engine with conflict check, two-phase batches (temp files, `syncfs`, renames, `syncfs`) | `internal/restore/apply.go` | Property invariant 3 |
 | T1.4.3 | Journal, resume, rollback, temp cleanup | `internal/restore/journal.go` | Fault tests at every restore failpoint; invariant 6 |
 | T1.4.4 | Pre-restore checkpoint and "undo restore" | daemon | Test |
 | T1.4.5 | Suppress self-capture of restore writes but record a `restore` action | capture integration | Test |
@@ -570,7 +578,7 @@ See [engineering standards](../03-engineering-standards.md#2-testing-strategy). 
 | inotify limits on large repos make capture degraded by default | Doctor advice, unwatched-subtree scanning, prioritise by recent activity; later consider fanotify (needs privileges) |
 | Reading files that tools are writing produces torn versions | Stat-before/after check, settle delay, `IN_CLOSE_WRITE` hint |
 | SQLite write contention under churn | Single writer task, group commit, read-only connections for queries |
-| Restore of many small files slow on WSL ext4 | `syncfs` instead of per-file `fsync` (spike S4), parallel writes bounded to 4 |
+| Restore of many small files slow on WSL ext4 | Two-phase batches with `syncfs` instead of per-file `fsync` (spike S4: 30 times faster); no parallel writers needed |
 | Users expect it to protect `node_modules` | Clear default-exclude list in onboarding and report |
 | Secret Service missing on WSL | File fallback with warning; document `gnome-keyring` option |
 

@@ -70,7 +70,7 @@ Honest, short, numeric. The UI states facts the daemon can prove and nothing mor
 | **Unprotected** | error, once per cause per session | Per cause, see [status reasons](#status-reasons) | Per cause |
 | Register folder | information | `Protect this folder? About 20,000 files, 340 MiB.` | `Protect`, `Not now`, `Never` |
 | Secret files | information | `Protect secret files? They are stored encrypted on this machine only.` | `Yes`, `No` |
-| Unsupported filesystem | warning | `Rewindspace cannot protect /mnt/c/work/app: changes made from Windows are not reliably reported there. Move the project into the Linux filesystem, for example ~/projects.` | `Learn more` |
+| Unsupported filesystem | warning | `Rewindspace cannot protect /mnt/c/work/app: WSL does not report file changes on Windows drives. Move the project into the Linux filesystem, for example ~/projects.` | `Learn more` |
 | Pause Protection | information | `Protection paused for app. New changes are not captured until you resume.` | `Resume` |
 | Resume Protection | information | `Protection resumed for app. Checking for changes made while paused.` | none |
 | Purge | modal warning | `Delete all history for app?` Detail: `1.2 GiB of versions will be deleted. This cannot be undone.` | `Delete history` |
@@ -103,7 +103,7 @@ One row per cause. `{reason}` fills the status bar tooltip (`Rewindspace: {State
 | Service not reachable or stopped (spec 7) | Unprotected | `Background service not reachable` | `Rewindspace is not capturing changes: the background service stopped.` | `Restart`, `Show logs` |
 | Store disk full (spec 8) | Unprotected | `The disk holding the history is full` | `Rewindspace stopped capturing new changes: the disk holding its history is full. Existing history is kept.` | `Open Storage` |
 | Store deleted (spec 8) | Unprotected | `The history store was deleted. Earlier history is gone` | none (state row below) | |
-| Unsupported filesystem (spec 6.3) | Unprotected | `Changes made from Windows are not reliably reported on /mnt/c` | Unsupported filesystem row above | `Learn more` |
+| Unsupported filesystem (spec 6.3) | Unprotected | `WSL does not report file changes on /mnt/c` | Unsupported filesystem row above | `Learn more` |
 | Folder not registered | Unprotected | `This folder is not protected` | Register folder row above | `Protect` |
 
 ## State Patterns
