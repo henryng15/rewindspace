@@ -360,8 +360,9 @@ var ErrDaemonNotRunning = errors.New("the daemon is not running")
 // rws fsck and the scrubber (T1.5.5) write (T1.1.8, issue #23): how many
 // stored copies failed verification, when a pack was last checked and how
 // many packs were never checked. A corrupt object is a problem; a store
-// that was never checked is not. The databases are opened read-only and
-// nothing is created. The corrupt copy follows the scrub_corrupt row of
+// that was never checked is not. The databases are opened read-only: no
+// database is created or migrated (SQLite may create the -shm file of a
+// WAL database). The corrupt copy follows the scrub_corrupt row of
 // docs/design/EXPERIENCE.md.
 func Integrity(ctx context.Context, dataDir string) Item {
 	item := func(value string, problem bool) Item {

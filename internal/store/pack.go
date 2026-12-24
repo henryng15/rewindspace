@@ -795,7 +795,14 @@ func (e *BadRegion) Unwrap() error { return e.Err }
 // and also matches ErrPackCorrupt, as does every region of a sealed pack;
 // a torn tail of an open pack (Tail) does not. An I/O error is yielded as
 // it is and ends the scan.
-func (r *PackReader) Scan() iter.Seq2[PackEntry, error] {
+func (r *PackReader) Scan() iter.Seq2[PackEntry, error] { return r.scan(nil) }
+
+// scan is Scan. A non-nil check judges each structurally valid record; a
+// record it rejects is yielded as check's error instead, and the scan
+// resumes at the next record header after the record's start, not after
+// its claimed length: a damaged length that still parses can span intact
+// records, and those are found (PR #38 review).
+func (r *PackReader) scan(check func(PackEntry) error) iter.Seq2[PackEntry, error] {
 	return func(yield func(PackEntry, error) bool) {
 		end, err := r.recordsEnd()
 		if err != nil {
@@ -805,7 +812,30 @@ func (r *PackReader) Scan() iter.Seq2[PackEntry, error] {
 		for off := int64(PackHeaderSize); off < end; {
 			h, rec, err := readRecordAt(r.f, off, end)
 			if err == nil {
-				if !yield(PackEntry{Offset: off, Header: h, Raw: rec}, nil) {
+				e := PackEntry{Offset: off, Header: h, Raw: rec}
+				if check == nil {
+					if !yield(e, nil) {
+						return
+					}
+					off += int64(len(rec))
+					continue
+				}
+				if cerr := check(e); cerr != nil {
+					if !yield(PackEntry{}, cerr) {
+						return
+					}
+					next, ferr := findRecordHeader(r.f, off+1, end)
+					if ferr != nil {
+						yield(PackEntry{}, ferr)
+						return
+					}
+					if next < 0 {
+						return
+					}
+					off = next
+					continue
+				}
+				if !yield(e, nil) {
 					return
 				}
 				off += int64(len(rec))

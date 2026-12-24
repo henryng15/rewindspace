@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"time"
 
 	"github.com/zeebo/blake3"
@@ -50,9 +51,30 @@ type FsckReport struct {
 	// of a failed commit. They are harmless and reclaimed by compaction.
 	Orphans     int
 	OrphanBytes int64
-	// Unindexed lists pack files that have no packs row.
+	// Unindexed lists the pack files that have no packs row. That is not
+	// damage either: a crash can leave a new pack without its row, and
+	// the next open of the store or rws fsck --reindex adds it. Its
+	// records count as orphans unless objects rows point at them.
 	Unindexed []uint64
 }
+
+// ioFailure reports whether err is a failure to read stored data, such as
+// a permission or other I/O error, rather than damage to it. Such an error
+// says nothing about the bytes, so Fsck stops instead of marking anything
+// corrupt (PR #38 review). A missing file is damage, not an I/O failure.
+func ioFailure(err error) bool {
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	var pe *fs.PathError
+	var errno syscall.Errno
+	return errors.As(err, &pe) || errors.As(err, &errno)
+}
+
+// damaged reports whether err from get is damage to the stored data: an
+// authentication, decode or id failure, a mismatch with the row, or a
+// missing or foreign pack.
+func damaged(err error) bool { return errors.Is(err, ErrObjectCorrupt) && !ioFailure(err) }
 
 // OK reports whether Fsck found no corruption. Orphans and torn tails
 // are not corruption.
@@ -114,7 +136,10 @@ type packLoc struct {
 //     keyed BLAKE3 of its plaintext, and a manifest is reassembled from
 //     its chunks. A row that fails is corrupt.
 //   - Records that no objects row points to are orphans: harmless records
-//     of failed commits, reported but not corruption.
+//     of failed commits, reported but not corruption. Pack files without a
+//     packs row are listed in Unindexed, also not corruption.
+//   - A permission or other I/O error is not damage: Fsck returns it,
+//     wrapped, and writes nothing, so no intact object is marked corrupt.
 //
 // In one transaction at the end Fsck sets objects.corrupt to the result of
 // every row it checked (1 corrupt, 0 verified, so a stale mark is cleared)
@@ -144,21 +169,35 @@ func Fsck(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys De
 			problem(seq, fmt.Errorf("pack %d is in the index but not in %s: %w", seq, dir, fs.ErrNotExist))
 		}
 	}
+	for _, seq := range slices.Sorted(maps.Keys(files)) {
+		if !slices.Contains(rowSeqs, seq) {
+			rep.Unindexed = append(rep.Unindexed, seq)
+		}
+	}
+	ioErr := func(seq uint64, err error) error { return fmt.Errorf("fsck: pack %d: %w", seq, err) }
 
 	records := map[packLoc]int64{} // every record found, by location, with its size
 	var checked []uint64
 	for _, seq := range slices.Sorted(maps.Keys(files)) {
 		r, err := OpenPackReader(filepath.Join(dir, files[seq]), storeID)
+		if ioFailure(err) {
+			return rep, ioErr(seq, err)
+		}
 		if err != nil {
 			problem(seq, err)
 			continue
 		}
 		rep.Packs++
-		damaged := false
+		verifyFailed := false
 		if r.Sealed() {
-			if err := r.Verify(); err != nil {
+			err := r.Verify()
+			if ioFailure(err) {
+				r.Close()
+				return rep, ioErr(seq, err)
+			}
+			if err != nil {
 				problem(seq, err)
-				damaged = true
+				verifyFailed = true
 			}
 		}
 		for e, err := range r.Scan() {
@@ -167,9 +206,12 @@ func Fsck(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys De
 			case err == nil:
 				rep.Records++
 				records[packLoc{seq, e.Offset}] = int64(len(e.Raw))
-			case errors.As(err, &region) && region.Tail && !r.Sealed():
+			case !errors.As(err, &region):
+				r.Close()
+				return rep, ioErr(seq, err)
+			case region.Tail && !r.Sealed():
 				rep.TornTails++
-			case !damaged:
+			case !verifyFailed:
 				// A sealed pack that failed Verify is reported once.
 				problem(seq, err)
 			}
@@ -210,11 +252,11 @@ func Fsck(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys De
 		delete(records, o.loc)
 		_, err := s.get(ctx, o.id, false)
 		switch {
-		case errors.Is(err, ErrObjectCorrupt):
+		case damaged(err):
 			corrupt[i] = true
 			rep.Corrupt = append(rep.Corrupt, ObjectProblem{ID: o.id, Err: err})
 		case err != nil:
-			return rep, err
+			return rep, fmt.Errorf("fsck: object %x: %w", o.id, err)
 		}
 	}
 	for _, size := range records {
@@ -297,9 +339,15 @@ type ReindexReport struct {
 // manifest must decode. Records that fail are skipped and reported, never
 // indexed.
 //
-// Rows are only added: a record whose id has no objects row gets one
-// (the first record of an id wins), with the chunks rows of a manifest;
-// existing rows are kept, so a row that points at a damaged record stays
+// A record that fails is reported, and the scan resumes at the next
+// record header after its start, not after its claimed length: a damaged
+// length that still parses can span intact records (PR #38 review).
+//
+// Rows are added: a record whose id has no objects row gets one (the
+// first record of an id wins), with the chunks rows of a manifest. An
+// existing row is kept unless its own record is damaged and this record
+// is an intact copy of the same id; then the row is repointed to the copy
+// and its corrupt mark cleared (Repaired). A row with no intact copy stays
 // for Fsck to report. Every pack file gets its packs row (path, size,
 // sealed), and live_bytes is recomputed from the objects rows. Each pack
 // is fsynced before the transaction that indexes it, so no row ever
@@ -340,27 +388,20 @@ func (s *ObjectStore) reindexPack(ctx context.Context, seq uint64, name string, 
 	rep.Packs++
 	var placed []placedRecord
 	var manifests []manifestRows
-	for e, err := range r.Scan() {
-		if err != nil {
-			skip(err)
-			continue
-		}
+	check := func(e PackEntry) error {
 		h, plain, err := s.codec.Decode(e.Raw)
 		if err != nil {
-			skip(fmt.Errorf("pack %d: record at offset %d: %w", seq, e.Offset, err))
-			continue
+			return fmt.Errorf("pack %d: record at offset %d: %w", seq, e.Offset, err)
 		}
 		kind, err := objectKindOf(h.Kind)
 		if err != nil {
-			skip(err)
-			continue
+			return err
 		}
 		plainLen := int64(len(plain))
 		if h.Kind == KindManifest {
 			entries, err := decodeManifest(plain)
 			if err != nil {
-				skip(fmt.Errorf("pack %d: manifest at offset %d: %w: %v", seq, e.Offset, ErrRecordMalformed, err))
-				continue
+				return fmt.Errorf("pack %d: manifest at offset %d: %w: %v", seq, e.Offset, ErrRecordMalformed, err)
 			}
 			plainLen = 0
 			for _, me := range entries {
@@ -368,11 +409,16 @@ func (s *ObjectStore) reindexPack(ctx context.Context, seq uint64, name string, 
 			}
 			manifests = append(manifests, manifestRows{id: h.ObjectID, entries: entries})
 		} else if s.objectID(plain) != h.ObjectID {
-			skip(fmt.Errorf("pack %d: record at offset %d: plaintext does not hash to its id", seq, e.Offset))
-			continue
+			return fmt.Errorf("pack %d: record at offset %d: plaintext does not hash to its id", seq, e.Offset)
 		}
 		placed = append(placed, placedRecord{id: h.ObjectID, kind: kind, plainLen: plainLen, off: e.Offset,
 			storedLen: int64(h.StoredLen), size: int64(len(e.Raw))})
+		return nil
+	}
+	for _, err := range r.scan(check) {
+		if err != nil {
+			skip(err)
+		}
 	}
 	// Step 1 of spec section 3: the records are durable before any row
 	// references them.
@@ -405,6 +451,15 @@ func (s *ObjectStore) reindexPack(ctx context.Context, seq uint64, name string, 
 		}
 		rep.Records++
 		rep.Added += int(n)
+		if n == 0 {
+			repaired, err := s.repoint(ctx, tx, seq, p)
+			if err != nil {
+				return err
+			}
+			if repaired {
+				rep.Repaired++
+			}
+		}
 	}
 	for _, m := range manifests {
 		for i, e := range m.entries {
@@ -420,6 +475,33 @@ func (s *ObjectStore) reindexPack(ctx context.Context, seq uint64, name string, 
 	return nil
 }
 
+// repoint points the existing objects row of p.id at p, an intact record
+// in pack seq, when the record the row points at is damaged, and reports
+// whether it did. The row's record is read through the committed state, so
+// a row added earlier in tx (an intact record of this pack) is not found
+// there and is kept.
+func (s *ObjectStore) repoint(ctx context.Context, tx *sql.Tx, seq uint64, p placedRecord) (bool, error) {
+	var packID, off sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT pack_id, offset FROM objects WHERE id = ?`, p.id[:]).Scan(&packID, &off); err != nil {
+		return false, fmt.Errorf("reindex: look up object: %w", err)
+	}
+	if packID.Valid && off.Valid && packID.Int64 == int64(seq) && off.Int64 == p.off {
+		return false, nil // the row already points here
+	}
+	_, _, _, err := s.getRecord(ctx, p.id, false)
+	switch {
+	case err == nil, errors.Is(err, ErrObjectNotFound):
+		return false, nil
+	case !damaged(err):
+		return false, fmt.Errorf("reindex: object %x: %w", p.id, err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE objects SET kind = ?, plain_len = ?, pack_id = ?, offset = ?, stored_len = ?,
+		corrupt = 0 WHERE id = ?`, p.kind, p.plainLen, int64(seq), p.off, p.storedLen, p.id[:]); err != nil {
+		return false, fmt.Errorf("reindex: repoint object: %w", err)
+	}
+	return true, nil
+}
+
 // Integrity is the store integrity summary of one workspace, for rws
 // doctor.
 type Integrity struct {
@@ -431,9 +513,10 @@ type Integrity struct {
 
 // ReadIntegrity reads the integrity summary of the workspace store in dir
 // from objects.corrupt and packs.scrubbed_at_ms, which Fsck and the
-// scrubber (T1.5.5) write (issue #23). It opens the database read-only
-// and never creates or migrates it; a missing database is an error
-// matching fs.ErrNotExist.
+// scrubber (T1.5.5) write (issue #23). It opens the database read-only:
+// no database is created or migrated (SQLite may still create the -shm
+// file of a WAL database). A missing database is an error matching
+// fs.ErrNotExist.
 func ReadIntegrity(ctx context.Context, dir string) (Integrity, error) {
 	var in Integrity
 	m, err := openMetaReadOnly(ctx, dir)

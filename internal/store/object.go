@@ -648,57 +648,71 @@ func (s *ObjectStore) Get(ctx context.Context, id [32]byte) ([]byte, error) {
 // object: FastCDC never cuts a chunk equal to content it cuts into more
 // than one chunk (chunk.go), so a manifest there is corruption.
 func (s *ObjectStore) get(ctx context.Context, id [32]byte, inManifest bool) ([]byte, error) {
+	kind, plainLen, plain, err := s.getRecord(ctx, id, inManifest)
+	if err != nil {
+		return nil, err
+	}
+	if kind == KindManifest {
+		return s.getManifest(ctx, id, plainLen, plain)
+	}
+	return plain, nil
+}
+
+// getRecord reads and checks the record that id's objects row points to,
+// as get does, and returns its kind, the row's plain_len and the record
+// plaintext. A manifest is not reassembled: its chunks are not read.
+func (s *ObjectStore) getRecord(ctx context.Context, id [32]byte, inManifest bool) (RecordKind, int64, []byte, error) {
 	var kind, plainLen int64
 	var packID, offset, storedLen sql.NullInt64
 	err := s.meta.db.QueryRowContext(ctx, `SELECT kind, plain_len, pack_id, offset, stored_len FROM objects WHERE id = ?`,
 		id[:]).Scan(&kind, &plainLen, &packID, &offset, &storedLen)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		return nil, fmt.Errorf("%w: %x", ErrObjectNotFound, id)
+		return 0, 0, nil, fmt.Errorf("%w: %x", ErrObjectNotFound, id)
 	case err != nil:
-		return nil, fmt.Errorf("object store: look up object: %w", err)
+		return 0, 0, nil, fmt.Errorf("object store: look up object: %w", err)
 	}
 	corrupt := func(format string, args ...any) error {
 		return fmt.Errorf("%w: object %x: %s", ErrObjectCorrupt, id, fmt.Sprintf(format, args...))
 	}
 	if !packID.Valid || !offset.Valid || !storedLen.Valid || packID.Int64 < 0 {
-		return nil, corrupt("objects row has no pack location")
+		return 0, 0, nil, corrupt("objects row has no pack location")
 	}
 	wantKind, err := recordKindOf(kind)
 	if err != nil {
-		return nil, corrupt("%v", err)
+		return 0, 0, nil, corrupt("%v", err)
 	}
 	if wantKind == KindManifest && inManifest {
-		return nil, corrupt("a manifest lists it as a chunk, but it is a manifest")
+		return 0, 0, nil, corrupt("a manifest lists it as a chunk, but it is a manifest")
 	}
 	r, err := s.openReader(ctx, uint64(packID.Int64))
 	if err != nil {
-		return nil, fmt.Errorf("object %x: %w", id, err)
+		return 0, 0, nil, fmt.Errorf("object %x: %w", id, err)
 	}
 	defer r.Close()
 	rec, err := r.ReadRecord(offset.Int64)
 	if err != nil {
-		return nil, fmt.Errorf("%w: object %x in pack %d at offset %d: %w", ErrObjectCorrupt, id, packID.Int64, offset.Int64, err)
+		return 0, 0, nil, fmt.Errorf("%w: object %x in pack %d at offset %d: %w", ErrObjectCorrupt, id, packID.Int64, offset.Int64, err)
 	}
 	h, plain, err := s.codec.Decode(rec)
 	if err != nil {
-		return nil, fmt.Errorf("%w: object %x in pack %d at offset %d: %w", ErrObjectCorrupt, id, packID.Int64, offset.Int64, err)
+		return 0, 0, nil, fmt.Errorf("%w: object %x in pack %d at offset %d: %w", ErrObjectCorrupt, id, packID.Int64, offset.Int64, err)
 	}
 	switch {
 	case h.Kind != wantKind:
-		return nil, corrupt("record kind %d, objects row says %d", h.Kind, kind)
+		return 0, 0, nil, corrupt("record kind %d, objects row says %d", h.Kind, kind)
 	case h.ObjectID != id:
-		return nil, corrupt("record holds object %x", h.ObjectID)
+		return 0, 0, nil, corrupt("record holds object %x", h.ObjectID)
 	case int64(h.StoredLen) != storedLen.Int64:
-		return nil, corrupt("record stored_len %d, objects row says %d", h.StoredLen, storedLen.Int64)
+		return 0, 0, nil, corrupt("record stored_len %d, objects row says %d", h.StoredLen, storedLen.Int64)
 	case wantKind == KindManifest:
-		return s.getManifest(ctx, id, plainLen, plain)
+		return KindManifest, plainLen, plain, nil
 	case h.PlainLen != uint64(plainLen):
-		return nil, corrupt("record plain_len %d, objects row says %d", h.PlainLen, plainLen)
+		return 0, 0, nil, corrupt("record plain_len %d, objects row says %d", h.PlainLen, plainLen)
 	case s.objectID(plain) != id:
-		return nil, corrupt("plaintext does not hash to the id")
+		return 0, 0, nil, corrupt("plaintext does not hash to the id")
 	}
-	return plain, nil
+	return wantKind, plainLen, plain, nil
 }
 
 // openReader opens pack seq by its packs row. It takes no lock: a pack is
