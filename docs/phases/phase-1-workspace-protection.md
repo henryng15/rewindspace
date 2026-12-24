@@ -235,6 +235,12 @@ stateDiagram-v2
 
 Atomic-save editors (write temp, rename over target) show up as `IN_MOVED_TO` onto an existing path: treated as a modify of the target.
 
+**Watch budget** (spike S2: REF-WSL allows 524288 watches, VS Code already holds about 14k, C-LARGE needs about 6.3k):
+
+- One inotify instance per daemon, shared by every workspace. Every in-scope directory is watched; unwatched subtrees appear only after a real `ENOSPC` (spec section 6.2).
+- `rws doctor` and the registration probe count all inotify watches of the user (from `/proc/*/fdinfo`), not only the daemon's, and warn when the workspace's directories plus the watches in use exceed 80% of `max_user_watches`, printing the `sysctl` command to raise it.
+- Raising `max_queued_events` (16384 on REF-WSL) is suggested only after an `IN_Q_OVERFLOW` gap was recorded.
+
 ### 5.5 Write path and group commit
 
 ```mermaid

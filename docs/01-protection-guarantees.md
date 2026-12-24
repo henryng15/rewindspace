@@ -161,7 +161,7 @@ During a restore, the daemon ignores its own writes for capture purposes but rec
 | Platform | Filesystem | Watcher | Notes |
 |---|---|---|---|
 | Linux x86_64, kernel ≥ 5.10 | ext4, btrfs, xfs | inotify | Primary target |
-| WSL2 (Linux side) | ext4 in the WSL virtual disk | inotify | Workspace must be on the Linux filesystem |
+| WSL2 (Linux side) | ext4 in the WSL virtual disk | inotify | Workspace must be on the Linux filesystem. Edits from Windows programs through `\\wsl.localhost\...` produce normal inotify events (spike S1) |
 
 ### 6.2 Watch limits
 
@@ -175,7 +175,7 @@ If the kernel reports `IN_Q_OVERFLOW`, events were lost: the daemon MUST run a f
 
 ### 6.3 Unsupported, detected and refused
 
-- WSL paths under `/mnt/c` and other drvfs mounts: changes made from Windows do not reliably produce inotify events there. Registration MUST refuse with an explanation. (To verify against current WSL behaviour during Phase 0.)
+- WSL paths under `/mnt/c` and other drvfs mounts: inotify delivers no events there at all, neither for changes made from Windows nor for changes made from WSL, although adding the watch succeeds (spike S1, WSL 3.0.5, kernel 6.18). Registration MUST refuse with an explanation.
 - NFS, SMB, SSHFS and other network filesystems.
 
 ### 6.4 Later
