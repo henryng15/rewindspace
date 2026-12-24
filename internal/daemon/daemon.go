@@ -1,0 +1,214 @@
+// Package daemon runs the Rewindspace daemon: one instance per OS user,
+// serving newline-delimited JSON-RPC 2.0 on an owner-only Unix socket
+// (docs/phases/phase-0-foundation.md section 4.1).
+package daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/henryng15/rewindspace/internal/proto"
+)
+
+// File names inside the state and log directories.
+const (
+	SocketName = "daemon.sock"
+	LockName   = "daemon.lock"
+	LogName    = "daemon.log"
+)
+
+// Paths are the directories the daemon uses (docs/02-architecture.md
+// section 2.2).
+type Paths struct {
+	StateDir string // lock and socket
+	LogDir   string // daemon.log
+}
+
+// DefaultPaths resolves Paths from the environment. Relative XDG values are
+// ignored, as the XDG Base Directory spec requires.
+func DefaultPaths(getenv func(string) string) (Paths, error) {
+	xdg := func(key string) string {
+		if v := getenv(key); filepath.IsAbs(v) {
+			return v
+		}
+		return ""
+	}
+	home := getenv("HOME")
+	var p Paths
+	if d := xdg("XDG_RUNTIME_DIR"); d != "" {
+		p.StateDir = filepath.Join(d, "rewindspace")
+	} else if home != "" {
+		p.StateDir = filepath.Join(home, ".local", "state", "rewindspace", "run")
+	}
+	if d := xdg("XDG_STATE_HOME"); d != "" {
+		p.LogDir = filepath.Join(d, "rewindspace", "logs")
+	} else if home != "" {
+		p.LogDir = filepath.Join(home, ".local", "state", "rewindspace", "logs")
+	}
+	if p.StateDir == "" || p.LogDir == "" {
+		return Paths{}, errors.New("cannot find the state directory: set HOME or XDG_RUNTIME_DIR and XDG_STATE_HOME")
+	}
+	return p, nil
+}
+
+// AlreadyRunningError is returned by Run when another daemon holds the lock.
+type AlreadyRunningError struct {
+	PID int // 0 if the running daemon has not written its pid yet
+}
+
+func (e *AlreadyRunningError) Error() string {
+	if e.PID <= 0 {
+		return "already running (pid unknown)"
+	}
+	return fmt.Sprintf("already running (pid %d)", e.PID)
+}
+
+// Run starts the daemon and serves until ctx is done or a client sends
+// daemon.shutdown. On return the socket is removed and the lock released.
+func Run(ctx context.Context, p Paths, version string) error {
+	if err := privateDir(p.StateDir); err != nil {
+		return err
+	}
+	lock, err := acquireLock(filepath.Join(p.StateDir, LockName))
+	if err != nil {
+		return err
+	}
+	// Closing the file releases the flock. The lock file itself stays:
+	// deleting it would let two daemons lock two different files.
+	defer lock.Close()
+
+	if err := privateDir(p.LogDir); err != nil {
+		return err
+	}
+	logFile, err := openPrivate(filepath.Join(p.LogDir, LogName), os.O_WRONLY|os.O_CREATE|os.O_APPEND)
+	if err != nil {
+		return err
+	}
+	defer logFile.Close()
+	log := slog.New(slog.NewJSONHandler(logFile, nil))
+
+	sockPath := filepath.Join(p.StateDir, SocketName)
+	ln, err := listen(sockPath)
+	if err != nil {
+		log.Error("listen failed", "socket", sockPath, "err", err)
+		return err
+	}
+	log.Info("daemon started", "pid", os.Getpid(), "version", version,
+		"protocol", proto.ProtocolVersion, "socket", sockPath)
+	reason := newServer(version, log).serve(ctx, ln)
+	log.Info("daemon stopped", "reason", reason)
+	return nil
+}
+
+// privateDir creates dir with mode 0700, or tightens an existing one to
+// 0700. It refuses a symlink or a directory owned by another user, so the
+// socket never lands where someone else controls it.
+func privateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%s is not a directory", dir)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
+		return fmt.Errorf("%s is owned by uid %d, not by this user", dir, st.Uid)
+	}
+	if fi.Mode().Perm() != 0o700 {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// openPrivate opens a file with mode 0600, also tightening an existing one.
+func openPrivate(path string, flag int) (*os.File, error) {
+	f, err := os.OpenFile(path, flag, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// acquireLock takes flock(LOCK_EX|LOCK_NB) on path and writes the pid into
+// the file. If another process holds the lock it returns an
+// AlreadyRunningError with that process's pid.
+func acquireLock(path string) (*os.File, error) {
+	f, err := openPrivate(path, os.O_RDWR|os.O_CREATE)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		defer f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, &AlreadyRunningError{PID: lockHolder(f)}
+		}
+		return nil, fmt.Errorf("lock %s: %w", path, err)
+	}
+	// Write first, then truncate: a reader never sees an empty file, only
+	// the new pid on the first line.
+	pid := []byte(strconv.Itoa(os.Getpid()) + "\n")
+	if _, err := f.WriteAt(pid, 0); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Truncate(int64(len(pid))); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// lockHolder reads the pid of the daemon that holds the lock. The holder
+// writes it right after it takes the lock, so a short wait covers a file
+// that is still empty.
+func lockHolder(f *os.File) int {
+	buf := make([]byte, 32)
+	for range 20 {
+		n, _ := f.ReadAt(buf, 0)
+		line, _, _ := strings.Cut(string(buf[:n]), "\n")
+		if pid, err := strconv.Atoi(line); err == nil && pid > 0 {
+			return pid
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return 0
+}
+
+// listen binds the Unix socket with mode 0600. The caller holds the lock,
+// so a socket file left at path has no daemon behind it and is removed.
+func listen(path string) (*net.UnixListener, error) {
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("remove stale socket: %w", err)
+	}
+	// bind creates the socket file with 0777 &^ umask. Narrow the umask so
+	// the file never exists with wider modes. The umask is process wide;
+	// no other goroutine creates files during startup.
+	old := syscall.Umask(0o177)
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	syscall.Umask(old)
+	if err != nil {
+		return nil, err
+	}
+	// Close unlinks the socket file; shutdown relies on that.
+	ln.SetUnlinkOnClose(true)
+	return ln, nil
+}
