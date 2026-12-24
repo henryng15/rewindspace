@@ -1,6 +1,7 @@
 # CI gate for every pull request and every push to main.
 # The job name `ci` is the required status check on main (AGENTS.md).
-# Steps follow T0.7 in docs/phases/phase-0-foundation.md exactly; protocol
+# Steps follow T0.7 in docs/phases/phase-0-foundation.md, plus vet,
+# staticcheck and govulncheck for the bench/spikes module (issue #4); protocol
 # golden tests run inside `go test` and `npm test`, not as a separate step.
 name: ci
 
@@ -36,6 +37,9 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: |
+            go.sum
+            bench/spikes/go.sum
 
       - uses: actions/setup-node@v7
         with:
@@ -65,6 +69,19 @@ jobs:
         run: CGO_ENABLED=0 go build ./...
 
       - name: govulncheck
+        run: go run "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" ./...
+
+      # bench/spikes is a separate module, so ./... at the root skips it.
+      - name: go vet (bench/spikes)
+        working-directory: bench/spikes
+        run: go vet ./...
+
+      - name: staticcheck (bench/spikes)
+        working-directory: bench/spikes
+        run: go run "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}" ./...
+
+      - name: govulncheck (bench/spikes)
+        working-directory: bench/spikes
         run: go run "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" ./...
 
       - name: npm ci
