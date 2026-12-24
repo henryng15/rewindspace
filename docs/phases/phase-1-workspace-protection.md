@@ -310,9 +310,9 @@ For each path `p` touched by action `A`:
 - `expected_current` = `after(p)` content hash (or Absent if `after` is a tombstone). For an action taken while paused, which has no versions, `expected_current` is the state the reconcile scan after resume recorded for `p`, so the plan can only be built after that scan.
 - `target` = `before(p)`.
 - If `before(p)` is a missed marker or not durable: the item is **not restorable**, listed with reason.
-- For an action taken while paused, `before(p)` is the newest copy from before the pause, and the plan is marked `paused_action` so the preview and the Timeline use their paused wording (EXPERIENCE). A file edited while paused after `A` matches `expected_current` and is replaced; the pre-restore checkpoint captures it first (spec 4.3 step 1), so Undo restore brings it back.
+- For an action taken while paused, `before(p)` is the newest copy from before the pause, and the plan is marked `paused_action` so the preview and the Timeline use their paused wording (EXPERIENCE). A file edited while paused after `A` matches `expected_current` and is replaced; the pre-restore checkpoint captures it first (spec 4.3 step 1), so Undo restore brings it back, unless it is listed in `uncovered`. `paused` on an action is derived from the pause gap that contains `A.started_seq`; it is not stored.
 
-At apply time, if `p` changed after `A` (current ≠ `expected_current`), it is a conflict.
+At apply time, if `p` changed after `A` (current ≠ `expected_current`), it is a conflict. For an action taken while paused, that means changed after the reconcile scan at resume.
 
 #### 5.7.3 Restore to a checkpoint
 
@@ -499,10 +499,10 @@ Error codes added in Phase 1 (Rewindspace range `-32000..-32099`, [Phase 0 secti
 
 | Id | Task | Output | Done when |
 |---|---|---|---|
-| T1.4.1 | Plan builders: file, selection, action undo, checkpoint, to-copy; uncovered-path list | `internal/restore/plan.go` | Unit tests, including an over-size target listed in `uncovered`; undo of an action taken while paused gives a `paused_action` plan with pre-pause targets, and a file edited while paused after the action is captured by the pre-restore checkpoint and comes back with Undo restore |
+| T1.4.1 | Plan builders: file, selection, action undo, checkpoint, to-copy; uncovered-path list | `internal/restore/plan.go` | Unit tests, including an over-size target listed in `uncovered`; undo of an action taken while paused gives a `paused_action` plan with pre-pause targets and `expected_current` from the reconcile scan |
 | T1.4.2 | Apply engine with conflict check right before each `rename` / `unlink`, two-phase batches (temp files, `syncfs`, renames, `syncfs`), skip of covered items that cannot be captured at apply time, one-item path (spec section 4.1) | `internal/restore/apply.go` | Property invariant 3; tests: target changed after the first `syncfs` is skipped as a conflict, quota reached at apply time skips a covered target, an `overwrite` conflict that cannot be captured is skipped, an `overwrite` conflict changed again after the pre-restore capture and before its batch renames is skipped and reported, a one-item restore calls no `syncfs` |
 | T1.4.3 | Journal, resume, rollback, temp cleanup; batch redo after a `syncfs` error; second `restore.apply` on a Failed plan | `internal/restore/journal.go` | A Failed restore (journal `failed`) is not resumed on daemon start; fault tests at every restore failpoint, including a `syncfs` error failpoint (the batch is redone from the store); invariant 6; resume after a crash between the renames of a batch treats the already-renamed and already-unlinked items as done, not as conflicts, and runs the batch's second `syncfs` before recording it; at the `syncfs` error failpoint the redo rewrites the already-renamed items from the store, and a daemon kill during that redo leads to a second full redo at the next resume; when the rollback after a failed resume also fails, the restore is marked `failed`; an interrupted restore whose resume fails at daemon start is rolled back, not marked `failed`; a second apply with the same policy returns the same `restore_id`, with another policy `-32602` |
-| T1.4.4 | Pre-restore checkpoint and "undo restore", including undo of a Failed restore (plan built from content) | daemon | Tests; a batch fails after half its renames, Undo restore reverts those items too and closes the restore as RolledBack |
+| T1.4.4 | Pre-restore checkpoint and "undo restore", including undo of a Failed restore (plan built from content) | daemon | Tests; a batch fails after half its renames, Undo restore reverts those items too and closes the restore as RolledBack; undo of an action taken while paused replaces a file edited while paused after the action, and Undo restore brings that edit back |
 | T1.4.5 | Suppress self-capture of restore writes but record a `restore` action | capture integration | Test |
 
 ### M1.5 - Resources (≈ 1 week)
