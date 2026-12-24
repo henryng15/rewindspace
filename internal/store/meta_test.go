@@ -596,3 +596,45 @@ func TestOpenMetaErrors(t *testing.T) {
 		t.Errorf("OpenMeta with a cancelled context: err = %v, want context.Canceled", err)
 	}
 }
+
+// TestOpenMetaRelativeDir is a regression test: a relative dir used to give a
+// file URI whose first path segment SQLite read as the authority, after the
+// directory and an empty file were already created.
+func TestOpenMetaRelativeDir(t *testing.T) {
+	for _, dir := range []string{filepath.Join("rel", "ws"), "ws2"} {
+		t.Run(dir, func(t *testing.T) {
+			cwd := t.TempDir()
+			t.Chdir(cwd)
+			m, err := OpenMeta(context.Background(), dir)
+			if err != nil {
+				t.Fatalf("OpenMeta(%q): %v", dir, err)
+			}
+			mustClose(t, m)
+			db := rawOpen(t, filepath.Join(cwd, dir, MetaFileName))
+			if rows := migrationRows(t, db); len(rows) != 1 || rows[0].version != 1 {
+				t.Errorf("schema_migrations = %+v, want version 1", rows)
+			}
+			// Nothing was created anywhere else under the working directory.
+			var got []string
+			err = filepath.WalkDir(cwd, func(p string, d fs.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				rel, _ := filepath.Rel(cwd, p)
+				if d.IsDir() && rel != "." && !strings.HasPrefix(dir+string(filepath.Separator), rel+string(filepath.Separator)) {
+					got = append(got, rel)
+				}
+				if !d.IsDir() && filepath.Dir(rel) != dir {
+					got = append(got, rel)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 0 {
+				t.Errorf("unexpected entries under the working directory: %v", got)
+			}
+		})
+	}
+}
