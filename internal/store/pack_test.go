@@ -464,6 +464,9 @@ func TestOpenPackRecoveryTruncatesTornTail(t *testing.T) {
 		if int(w.Count()) != n || w.Size() != end || w.Sealed() {
 			t.Fatalf("recovered count %d size %d sealed %v, want %d records ending at %d", w.Count(), w.Size(), w.Sealed(), n, end)
 		}
+		if wantCut := max(int64(len(b))-end, 0); w.TornBytes() != wantCut {
+			t.Fatalf("TornBytes %d, want %d", w.TornBytes(), wantCut)
+		}
 		if got := fileSize(t, path); got != end {
 			t.Fatalf("file is %d bytes after recovery, want %d", got, end)
 		}
@@ -507,10 +510,142 @@ func TestOpenPackRecoveryTruncatesTornTail(t *testing.T) {
 			recoverTo(t, append(bytes.Clone(full), g...), 8, int64(len(full)), true)
 		})
 	}
-	t.Run("first malformed record ends the prefix", func(t *testing.T) {
+}
+
+// TestOpenPackRecoveryRefusesCorruptMiddle: a bad record with a valid
+// record after it is corruption, not a torn tail. Recovery reports it and
+// keeps every byte (PR #25 review, blocking 1).
+func TestOpenPackRecoveryRefusesCorruptMiddle(t *testing.T) {
+	c := mustCodec(t, testKey)
+	w := mustCreate(t, t.TempDir(), 1)
+	recs := appendRecords(t, w, c, 0, 8)
+	w.Close()
+	full := readFile(t, w.Path())
+	r3 := recs[3].off
+	edit := func(f func(b []byte)) []byte {
 		b := bytes.Clone(full)
-		b[recs[3].off] ^= 0xff // magic of record 3
-		recoverTo(t, b, 3, recs[3].off, true)
+		f(b)
+		return b
+	}
+	storedLen := func(b []byte, v uint32) { binary.LittleEndian.PutUint32(b[r3+46:], v) }
+	cases := map[string][]byte{
+		"bad magic":        edit(func(b []byte) { b[r3] ^= 0xff }),
+		"unknown flag bit": edit(func(b []byte) { b[r3+50] |= 0x80 }),
+		"length points inside a record": edit(func(b []byte) {
+			storedLen(b, binary.LittleEndian.Uint32(b[r3+46:])+1000)
+		}),
+		"length points past the end":   edit(func(b []byte) { storedLen(b, 1<<30) }),
+		"zeroed record, torn after it": edit(func(b []byte) { clear(b[r3:recs[4].off]) })[:len(full)-10],
+	}
+	for name, b := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := writePack(t, PackFileName(1, false), b, 0o600)
+			w, err := OpenPackWriter(path, testStoreID)
+			if !errors.Is(err, ErrPackCorrupt) {
+				if err == nil {
+					w.Close()
+					t.Fatalf("OpenPackWriter recovered %d records and cut %d bytes, want ErrPackCorrupt", w.Count(), w.TornBytes())
+				}
+				t.Fatalf("OpenPackWriter: %v, want ErrPackCorrupt", err)
+			}
+			if !bytes.Equal(readFile(t, path), b) {
+				t.Fatal("corrupt open pack was changed")
+			}
+		})
+	}
+}
+
+// TestSealedPackNeverReplaced: reusing the sequence of a sealed pack must
+// not overwrite it (PR #25 review, blocking 2).
+func TestSealedPackNeverReplaced(t *testing.T) {
+	c := mustCodec(t, testKey)
+	dir := t.TempDir()
+	sealed, good := sealedPack(t, c, dir, 5)
+	openName := filepath.Join(dir, PackFileName(1, false))
+	unchanged := func(t *testing.T) {
+		t.Helper()
+		if !bytes.Equal(readFile(t, sealed), good) {
+			t.Fatal("sealed pack was changed")
+		}
+	}
+
+	t.Run("CreatePack of a sealed sequence", func(t *testing.T) {
+		if w, err := CreatePack(dir, testStoreID, 1); !errors.Is(err, fs.ErrExist) {
+			if err == nil {
+				w.Close()
+			}
+			t.Fatalf("CreatePack: %v, want fs.ErrExist", err)
+		}
+		if _, err := os.Stat(openName); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("CreatePack left an open pack: %v", err)
+		}
+		unchanged(t)
+	})
+
+	// An open pack of the same sequence next to the sealed one, as a buggy
+	// caller or a restored backup could leave it.
+	other := t.TempDir()
+	ow := mustCreate(t, other, 1)
+	appendRecords(t, ow, c, 100, 1)
+	ow.Close()
+	openBytes := readFile(t, ow.Path())
+
+	t.Run("Seal onto a sealed pack", func(t *testing.T) {
+		if err := os.WriteFile(openName, openBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(openName)
+		w, err := OpenPackWriter(openName, testStoreID)
+		if err != nil {
+			t.Fatalf("OpenPackWriter: %v", err)
+		}
+		defer w.Close()
+		if err := w.Seal(); !errors.Is(err, fs.ErrExist) {
+			t.Fatalf("Seal: %v, want fs.ErrExist", err)
+		}
+		unchanged(t)
+		if _, err := os.Stat(openName); err != nil {
+			t.Fatalf("open pack gone after a refused seal: %v", err)
+		}
+	})
+
+	t.Run("finish a seal onto a sealed pack", func(t *testing.T) {
+		// Another sealed pack 1, read-only under the open name: a seal that
+		// stopped before its rename.
+		_, otherSealed := sealedPack(t, c, t.TempDir(), 3)
+		if err := os.WriteFile(openName, otherSealed, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(openName, 0o400); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(openName)
+		before := readFile(t, openName)
+		if _, err := OpenPackWriter(openName, testStoreID); !errors.Is(err, fs.ErrExist) {
+			t.Fatalf("OpenPackWriter: %v, want fs.ErrExist", err)
+		}
+		unchanged(t)
+		if !bytes.Equal(readFile(t, openName), before) {
+			t.Fatal("read-only open pack was changed")
+		}
+	})
+
+	t.Run("finish a seal that linked but did not unlink", func(t *testing.T) {
+		if err := os.Link(sealed, openName); err != nil {
+			t.Fatal(err)
+		}
+		w, err := OpenPackWriter(openName, testStoreID)
+		if err != nil {
+			t.Fatalf("OpenPackWriter: %v", err)
+		}
+		defer w.Close()
+		if !w.Sealed() || w.Path() != sealed {
+			t.Fatalf("sealed %v path %q, want the sealed pack", w.Sealed(), w.Path())
+		}
+		if _, err := os.Stat(openName); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("open name still present: %v", err)
+		}
+		unchanged(t)
 	})
 }
 

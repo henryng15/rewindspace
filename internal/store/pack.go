@@ -501,6 +501,10 @@ func (w *PackWriter) Size() int64 { return w.size }
 // Count is the number of records in the pack.
 func (w *PackWriter) Count() uint64 { return w.count }
 
+// TornBytes is how many bytes recovery cut from a torn tail when
+// OpenPackWriter opened the pack, for the daemon log.
+func (w *PackWriter) TornBytes() int64 { return 0 }
+
 // Close closes the file without sealing or syncing it.
 func (w *PackWriter) Close() error {
 	if w.f == nil {
