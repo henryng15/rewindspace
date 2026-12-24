@@ -132,6 +132,7 @@ Restoring file `F` to version `V`:
 A restore **plan** records, for each target path, the **expected current state** (content hash or "absent") at plan time. When applying:
 
 - The check runs for each path right before it is replaced or deleted (`lstat`, then the content hash), not only when the restore starts. It compares the current state with the state the pre-restore checkpoint captured for that path (section 4.3 step 1) and, unless the policy is `overwrite`, with the expected state. A path the checkpoint did not cover is compared with the expected state only.
+- A path that already holds the restore's target content (for example renamed before a crash or a `syncfs` error) is **done**: it is not written again and not reported as a conflict. This is what makes resume idempotent.
 - If every comparison matches, apply.
 - If not, that path is a **conflict**. Default policy: skip the path and report it. Other policies: `ask`, `overwrite` (only with explicit user confirmation per restore). A mismatch with the checkpoint state is always skipped and reported, whatever the policy, because that content has no copy.
 
@@ -145,7 +146,7 @@ POSIX has no atomic multi-file replace, so multi-file restores are **journaled**
 2. Write a restore journal record `planned` with the full plan.
 3. Mark `applying`, then apply files in a deterministic order, in batches (spike S4): write the temporary file of every item in the batch, `syncfs`, rename each over its target (or delete it for an absent target), `syncfs` again, then record the batch as done. Content is durable before any rename, so a crash leaves each target either in its state before the restore or fully restored, never partly written. On platforms without `syncfs`, each temporary file and each touched directory is `fsync`ed instead.
 4. After the last batch, mark `committed`.
-5. On daemon start, any restore in `applying` state (interrupted by a crash) MUST be either **resumed** (default, idempotent per file because of the conflict rule) or **rolled back** to the pre-restore checkpoint if resume fails.
+5. On daemon start, any restore in `applying` state (interrupted by a crash) MUST be either **resumed** (default, idempotent per file because of the conflict rule) or **rolled back** to the pre-restore checkpoint if resume fails. At daemon start this step wins over step 6: a resume that hits an error is rolled back, and the restore is marked `failed` only if the rollback fails too.
 6. A restore that stopped on an error is marked `failed` and shown as partial. It is not resumed on daemon start: it stays partial until the user resumes it or undoes it. Undo reverts every target whose current content equals the restore's target content to its pre-restore copy, including items renamed inside the failed batch (the conflict rule skips anything changed since), and closes the failed restore as `rolled_back`.
 
 During a restore, the daemon ignores its own writes for capture purposes but records them as a `restore` action in the Timeline.
@@ -203,8 +204,8 @@ Every period that was not **Protected** is stored as a **gap** with start, end a
 **Pause** (provisional decision of 2026-12-24; the owner can override it):
 
 - A pause applies to one workspace and survives a daemon restart.
-- While paused, no content is read or stored, so every change is L0. The watcher keeps running, so risky actions are still detected and notified, with the explicit note that no copy was made of changes since the pause. Files whose copy from before the pause is still their latest version count as restorable.
-- `checkpoint.create` and `checkpoint.barrier` fail with error `workspace_paused` instead of returning a checkpoint that protects nothing. `restore.plan`, `restore.apply` and `restore.undo` fail the same way, because a restore needs a pre-restore checkpoint.
+- While paused, no content is read or stored, so every change is L0. The watcher keeps running, so risky actions are still detected and notified, with the explicit note that no copy was made of changes since the pause. A file counts as restorable only if the watcher saw no change to it since the pause and it has a version from before the pause. A file changed during the pause does not count, because restoring it would lose the changes made while paused (section 9).
+- `checkpoint.create` and `checkpoint.barrier` fail with error `workspace_paused` instead of returning a checkpoint that protects nothing. `restore.plan`, `restore.apply` and `restore.undo` fail the same way, because applying a restore reads and writes workspace content, which a pause stops. This holds for `to_copy` plans too, so the rule has no exception.
 - A pause is refused (error `restore_applying`) while a restore of the workspace is `applying`, and allowed while one is `failed`.
 - On resume, a reconcile scan runs (Catching up) before the state can return to Protected.
 
