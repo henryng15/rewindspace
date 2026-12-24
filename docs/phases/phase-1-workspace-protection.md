@@ -264,7 +264,7 @@ sequenceDiagram
 - Spike S3 (`modernc.org/sqlite`, WAL, `synchronous=FULL`, REF-WSL): a full group of 256 versions, pack `fsync` included, commits in 5.6 ms p50 and 16 ms p99, about 37k versions/s, so the 20 ms / 256 values stand and the pure Go driver is kept.
 - A barrier (spec section 2.2) or a shutdown commits the pending group at once instead of waiting for the window.
 - A **bloom filter** of known object ids avoids a SQLite lookup for most new content.
-- If the commit fails, the appended pack bytes are unreferenced and later truncated (open pack) or compacted (sealed pack).
+- If the commit fails, the appended pack bytes are unreferenced and later reclaimed by compaction (open or sealed pack; an open pack is never truncated, T1.1.9).
 - Back-pressure: when the queue holds > 10k paths or > 256 MiB of pending bytes, low-priority work pauses; above 50k paths, subtrees with the most pending paths switch to scan mode and a gap is recorded.
 
 ### 5.6 Timeline grouping
@@ -310,7 +310,7 @@ For each path `p` touched by action `A`:
 - `expected_current` = `after(p)` content hash (or Absent if `after` is a tombstone). For an action taken while paused, which has no versions, `expected_current` is the state the reconcile scan after resume recorded for `p`, so the plan can only be built after that scan.
 - `target` = `before(p)`.
 - If `before(p)` is a missed marker or not durable: the item is **not restorable**, listed with reason.
-- For an action taken while paused, `before(p)` is the newest copy from before the pause, and the plan is marked `paused_action` so the preview and the Timeline use their paused wording (EXPERIENCE). A file edited while paused after `A` matches `expected_current` and is replaced; the pre-restore checkpoint captures it first (spec 4.3 step 1), so Undo restore brings it back, unless it is listed in `uncovered`. `paused` on an action is derived from the pause gap that contains `A.started_seq`; it is not stored.
+- For an action taken while paused, `before(p)` is the newest copy from before the pause, and the plan is marked `paused_action` so the preview and the Timeline use their paused wording (EXPERIENCE). A file edited while paused after `A` matches `expected_current` and is replaced; the pre-restore checkpoint captures it first (spec 4.3 step 1), so Undo restore brings it back, unless it is listed in `uncovered`. `paused` on an action is derived, not stored: it is true when `A.started_at_ms` falls inside `[from_ms, to_ms)` of a gap whose reason is `paused`.
 
 At apply time, if `p` changed after `A` (current ≠ `expected_current`), it is a conflict. For an action taken while paused, that means changed after the reconcile scan at resume.
 
@@ -464,7 +464,9 @@ Error codes added in Phase 1 (Rewindspace range `-32000..-32099`, [Phase 0 secti
 | T1.1.6 | Group commit coordinator | `internal/store/commit.go` | Throughput test vs spike S3 numbers |
 | T1.1.7 | Key manager (keychain + file fallback, derive keys); `rws doctor` gains keychain and store directory checks | `internal/store/keys.go`, `internal/doctor` | Tests for both key paths; doctor tests report keychain availability and store directory modes |
 | T1.1.8 | `rws fsck` and `--reindex`; `rws doctor` gains the store integrity summary (result and time of the last `fsck` or scrub) and the daemon version match (CLI version against the `daemon.hello` version) | `cmd/rws`, `internal/doctor` | Corruption and reindex tests; doctor tests for both new checks, including no store yet and a daemon that is not running; the `cmd/rws` status error tests enforce their time bound (issue #17) |
-| T1.1.9 | Failpoints at every durability step + crash tests | `tests/fault/store_*` | Invariants 1, 2 under all failpoints |
+| T1.1.9 | Failpoints at every durability step + crash tests; damaged open pack handling (see the note below the table): the store opens, keeps a damaged open pack read-only, and writes new records to a new open pack | `tests/fault/store_*`, `internal/store/pack.go`, `internal/store/object.go` | Invariants 1, 2 under all failpoints; a sync failpoint proves `Put` syncs the pack before it commits the metadata; a deterministic test zeroes bytes in the middle of an open pack: the store opens, every record before and after the hole stays readable by offset, objects whose records overlap the hole get `objects.corrupt = 1` and `Get` returns `ErrObjectCorrupt` for them, new `Put` calls go to a new open pack, and nothing is truncated; `rws fsck --reindex` (T1.1.8) on that store finds the records after the hole |
+
+Damaged open pack (T1.1.9, issue #26, owner decision of 2026-12-24): since T1.1.2, pack recovery refuses to cut a hole in the middle of an open pack (`ErrPackCorrupt`). After a power loss, unsynced records can leave such a hole. Nothing is ever cut: the pack is kept read-only and takes no more appends, a new open pack takes new records, and the dead bytes are reclaimed later by compaction like any unreferenced record. This keeps every byte that `--reindex` might need. Corrupt objects found this way are counted by the existing `scrub_corrupt` status cause (EXPERIENCE), which counts every object with `corrupt = 1`, whatever found it.
 
 ### M1.2 - Capture (≈ 3 weeks)
 
@@ -545,7 +547,7 @@ Error codes added in Phase 1 (Rewindspace range `-32000..-32099`, [Phase 0 secti
 |---|---|---|---|
 | T1.8.0 | Benchmark harness: `bench/corpora.toml`, fetch script, result JSON, memory watchdog (deferred from Phase 0) | `bench/harness/` | Harness fetches C-SMALL and writes a result |
 | T1.8.1 | Full scenario suite (section 8.2) automated | `tests/e2e/` | All pass |
-| T1.8.2 | LazyFS power-loss suite; spike S6 first decides whether it runs in CI or only locally | `tests/fault/powerloss` | No invariant violation |
+| T1.8.2 | LazyFS power-loss suite; spike S6 first decides whether it runs in CI or only locally | `tests/fault/powerloss` | No invariant violation; includes the LazyFS variant of the T1.1.9 damaged open pack test (torn-write mode, so unsynced records leave a hole) |
 | T1.8.3 | Benchmarks on REF-WSL for all P1-NFR | `bench/results/` + report | Targets met or revised with evidence |
 | T1.8.4 | User guide, guarantees page, privacy page, limitations page | `docs/user/` | Reviewed |
 | T1.8.5 | Sigstore signing in `release.yml`; Marketplace + Open VSX listing (description, screenshots, demo GIF), issue templates | repo + listings | Published as pre-release |
