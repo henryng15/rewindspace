@@ -427,7 +427,8 @@ func copyFixture(t *testing.T) string {
 // fixtureCounts are the row counts of testdata/meta_v1.sql.
 var fixtureCounts = map[string]int{
 	"workspace": 1, "paths": 3, "objects": 3, "chunks": 1, "versions": 3, "events": 1,
-	"actions": 1, "checkpoints": 1, "gaps": 1, "restores": 1, "packs": 1, "schema_migrations": 1,
+	"actions": 1, "checkpoints": 1, "gaps": 1, "restores": 2, "packs": 1, "schema_migrations": 1,
+	"paused_changes": 1,
 }
 
 func TestOpenMetaV1Fixture(t *testing.T) {
@@ -440,6 +441,13 @@ func TestOpenMetaV1Fixture(t *testing.T) {
 		t.Errorf("schema_migrations = %+v, want version 1 from the fixture up to %d", rows, SchemaVersion)
 	}
 	assertSchemaMatchesDoc(t, db)
+	var tables int
+	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables); err != nil {
+		t.Fatal(err)
+	}
+	if tables != len(fixtureCounts) {
+		t.Errorf("fixture has %d tables, fixtureCounts lists %d", tables, len(fixtureCounts))
+	}
 	for table, want := range fixtureCounts {
 		if table == "schema_migrations" {
 			want = SchemaVersion
