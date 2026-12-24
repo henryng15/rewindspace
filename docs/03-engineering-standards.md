@@ -162,6 +162,9 @@ Exact file counts and sizes are measured and stored with every result.
 
 ## 8. Definition of Done (any task)
 
+- [ ] Task traced to a plan id in `docs/phases/` or an ADR.
+- [ ] Test written first and seen failing for the expected reason; red and green runs in the pull request.
+- [ ] Landed through a pull request with an independent reviewer pass and every finding answered (see `AGENTS.md`).
 - [ ] Code merged with tests that would fail without the change.
 - [ ] Invariant and fault tests still green.
 - [ ] Docs updated (user guide, spec, phase doc status).
