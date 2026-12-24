@@ -76,17 +76,29 @@ func exists(t *testing.T, p string) bool {
 	return err == nil
 }
 
+type keyFunc func(dataDir, storeID string, kc Keychain) ([MasterKeySize]byte, KeySource, error)
+
 func openKey(t *testing.T, dataDir string, kc Keychain, want KeySource) [MasterKeySize]byte {
 	t.Helper()
-	key, src, err := OpenMasterKey(dataDir, testStoreID, kc)
+	return checkKey(t, "OpenMasterKey", OpenMasterKey, dataDir, kc, want)
+}
+
+func createKey(t *testing.T, dataDir string, kc Keychain, want KeySource) [MasterKeySize]byte {
+	t.Helper()
+	return checkKey(t, "CreateMasterKey", CreateMasterKey, dataDir, kc, want)
+}
+
+func checkKey(t *testing.T, name string, f keyFunc, dataDir string, kc Keychain, want KeySource) [MasterKeySize]byte {
+	t.Helper()
+	key, src, err := f(dataDir, testStoreID, kc)
 	if err != nil {
-		t.Fatalf("OpenMasterKey: %v", err)
+		t.Fatalf("%s: %v", name, err)
 	}
 	if src != want {
-		t.Fatalf("OpenMasterKey source %v, want %v", src, want)
+		t.Fatalf("%s source %v, want %v", name, src, want)
 	}
 	if key == ([MasterKeySize]byte{}) {
-		t.Fatal("OpenMasterKey returned the zero key")
+		t.Fatalf("%s returned the zero key", name)
 	}
 	return key
 }
@@ -96,7 +108,7 @@ func openKey(t *testing.T, dataDir string, kc Keychain, want KeySource) [MasterK
 func TestMasterKeyKeychainPath(t *testing.T) {
 	dir := newDataDir(t)
 	kc := availableKeychain()
-	first := openKey(t, dir, kc, KeyInKeychain)
+	first := createKey(t, dir, kc, KeyInKeychain)
 	if _, ok := kc.items[KeychainService+"\x00"+testStoreID]; !ok || len(kc.items) != 1 {
 		t.Fatalf("keychain items %v, want one under %q/%q", kc.items, KeychainService, testStoreID)
 	}
@@ -125,7 +137,7 @@ func TestMasterKeyKeychainPath(t *testing.T) {
 // 0700 directory and is reloaded from there.
 func TestMasterKeyFilePath(t *testing.T) {
 	dir := newDataDir(t)
-	first := openKey(t, dir, unavailableKeychain(), KeyInFile)
+	first := createKey(t, dir, unavailableKeychain(), KeyInFile)
 	if m := mode(t, keyPath(dir)); m != 0o600 {
 		t.Errorf("key file mode %v, want 0600", m)
 	}
@@ -160,7 +172,7 @@ func TestMasterKeyKeychainSetFails(t *testing.T) {
 	dir := newDataDir(t)
 	kc := availableKeychain()
 	kc.setErr = errors.New("collection is locked")
-	first := openKey(t, dir, kc, KeyInFile)
+	first := createKey(t, dir, kc, KeyInFile)
 	if exists(t, markerPath(dir)) {
 		t.Error("keychain marker written although Set failed")
 	}
@@ -174,7 +186,7 @@ func TestMasterKeyKeychainSetFails(t *testing.T) {
 // history written with the old one.
 func TestMasterKeyKeychainFailsLater(t *testing.T) {
 	dir := newDataDir(t)
-	openKey(t, dir, availableKeychain(), KeyInKeychain)
+	createKey(t, dir, availableKeychain(), KeyInKeychain)
 
 	_, _, err := OpenMasterKey(dir, testStoreID, unavailableKeychain())
 	if !errors.Is(err, ErrKeyUnavailable) || !errors.Is(err, errNoBus) {
@@ -194,11 +206,16 @@ func TestMasterKeyKeychainFailsLater(t *testing.T) {
 func TestMasterKeyKeychainWithoutMarker(t *testing.T) {
 	dir := newDataDir(t)
 	kc := availableKeychain()
-	first := openKey(t, dir, kc, KeyInKeychain)
+	first := createKey(t, dir, kc, KeyInKeychain)
 	if err := os.Remove(markerPath(dir)); err != nil {
 		t.Fatal(err)
 	}
-	if again := openKey(t, dir, kc, KeyInKeychain); again != first {
+	// Opening an initialised store never guesses: the marker is gone.
+	if _, _, err := OpenMasterKey(dir, testStoreID, kc); !errors.Is(err, ErrKeyUnavailable) {
+		t.Errorf("open without marker: err %v, want ErrKeyUnavailable", err)
+	}
+	// Store initialisation is retried after the crash and finds the key.
+	if again := createKey(t, dir, kc, KeyInKeychain); again != first {
 		t.Error("open without marker returned a different key")
 	}
 	if !exists(t, markerPath(dir)) {
@@ -207,8 +224,8 @@ func TestMasterKeyKeychainWithoutMarker(t *testing.T) {
 }
 
 func TestMasterKeyRandomPerStore(t *testing.T) {
-	a := openKey(t, newDataDir(t), unavailableKeychain(), KeyInFile)
-	b := openKey(t, newDataDir(t), unavailableKeychain(), KeyInFile)
+	a := createKey(t, newDataDir(t), unavailableKeychain(), KeyInFile)
+	b := createKey(t, newDataDir(t), unavailableKeychain(), KeyInFile)
 	if a == b {
 		t.Error("two new stores got the same key")
 	}
@@ -254,7 +271,7 @@ func TestMasterKeyPermissions(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := newDataDir(t)
-			openKey(t, dir, unavailableKeychain(), KeyInFile)
+			createKey(t, dir, unavailableKeychain(), KeyInFile)
 			tc.setup(t, dir)
 			_, _, err := OpenMasterKey(dir, testStoreID, unavailableKeychain())
 			if !errors.Is(err, ErrKeyPermissions) {
@@ -282,8 +299,8 @@ func TestMasterKeyForeignOwner(t *testing.T) {
 		t.Run(src.name, func(t *testing.T) {
 			dir := newDataDir(t)
 			kc := src.kc()
-			openKey(t, dir, kc, src.want)
-			_, _, err := openMasterKey(dir, testStoreID, kc, os.Getuid()+1)
+			createKey(t, dir, kc, src.want)
+			_, _, err := openMasterKey(dir, testStoreID, kc, os.Getuid()+1, false)
 			if !errors.Is(err, ErrKeyPermissions) || !strings.Contains(err.Error(), "owned by uid") {
 				t.Errorf("err %v, want ErrKeyPermissions naming the owner", err)
 			}
@@ -294,7 +311,7 @@ func TestMasterKeyForeignOwner(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, KeysDirName), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err := openMasterKey(dir, testStoreID, unavailableKeychain(), os.Getuid()+1)
+	_, _, err := openMasterKey(dir, testStoreID, unavailableKeychain(), os.Getuid()+1, true)
 	if !errors.Is(err, ErrKeyPermissions) {
 		t.Errorf("new store, foreign keys dir: err %v, want ErrKeyPermissions", err)
 	}
@@ -305,7 +322,7 @@ func TestMasterKeyForeignOwner(t *testing.T) {
 
 func TestMasterKeyCorruptFile(t *testing.T) {
 	dir := newDataDir(t)
-	openKey(t, dir, unavailableKeychain(), KeyInFile)
+	createKey(t, dir, unavailableKeychain(), KeyInFile)
 	good, err := os.ReadFile(keyPath(dir))
 	if err != nil {
 		t.Fatal(err)
@@ -350,7 +367,7 @@ func TestMasterKeyCorruptKeychainItem(t *testing.T) {
 	dir := newDataDir(t)
 	kc := availableKeychain()
 	kc.items[KeychainService+"\x00"+testStoreID] = "garbage"
-	if _, _, err := OpenMasterKey(dir, testStoreID, kc); !errors.Is(err, ErrKeyCorrupt) {
+	if _, _, err := CreateMasterKey(dir, testStoreID, kc); !errors.Is(err, ErrKeyCorrupt) {
 		t.Errorf("err %v, want ErrKeyCorrupt", err)
 	}
 	if kc.sets != 0 || exists(t, keyPath(dir)) {
@@ -361,7 +378,7 @@ func TestMasterKeyCorruptKeychainItem(t *testing.T) {
 // A key file and a keychain marker together are ambiguous: refuse.
 func TestMasterKeyFileAndMarker(t *testing.T) {
 	dir := newDataDir(t)
-	openKey(t, dir, unavailableKeychain(), KeyInFile)
+	createKey(t, dir, unavailableKeychain(), KeyInFile)
 	if err := os.WriteFile(markerPath(dir), []byte("x\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -377,7 +394,7 @@ func TestMasterKeyNeitherPathWorks(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(file, "rewindspace")
-	_, _, err := OpenMasterKey(dir, testStoreID, unavailableKeychain())
+	_, _, err := CreateMasterKey(dir, testStoreID, unavailableKeychain())
 	if !errors.Is(err, ErrKeyUnavailable) || !errors.Is(err, errNoBus) || !strings.Contains(err.Error(), dir) {
 		t.Errorf("err %v, want ErrKeyUnavailable with the keychain error and the path", err)
 	}
@@ -385,7 +402,81 @@ func TestMasterKeyNeitherPathWorks(t *testing.T) {
 
 func TestMasterKeyRejectsEmptyStoreID(t *testing.T) {
 	if _, _, err := OpenMasterKey(newDataDir(t), "", availableKeychain()); err == nil {
-		t.Error("empty store id accepted")
+		t.Error("OpenMasterKey: empty store id accepted")
+	}
+	if _, _, err := CreateMasterKey(newDataDir(t), "", availableKeychain()); err == nil {
+		t.Error("CreateMasterKey: empty store id accepted")
+	}
+}
+
+// Review finding 1: opening a store whose key is gone is an error and
+// writes nothing. Only CreateMasterKey, at store initialisation, makes a
+// key; a new key could not read the existing history.
+func TestOpenMasterKeyNeverCreates(t *testing.T) {
+	keysDir := func(dir string) string { return filepath.Join(dir, KeysDirName) }
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, dir string)
+	}{
+		{"no store yet", func(t *testing.T, dir string) {}},
+		{"key file removed", func(t *testing.T, dir string) {
+			createKey(t, dir, unavailableKeychain(), KeyInFile)
+			if err := os.Remove(keyPath(dir)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"keys dir removed", func(t *testing.T, dir string) {
+			createKey(t, dir, unavailableKeychain(), KeyInFile)
+			if err := os.RemoveAll(keysDir(dir)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := newDataDir(t)
+			tc.setup(t, dir)
+			before := exists(t, keysDir(dir))
+			for _, kc := range []*fakeKeychain{availableKeychain(), unavailableKeychain()} {
+				_, _, err := OpenMasterKey(dir, testStoreID, kc)
+				if !errors.Is(err, ErrKeyUnavailable) {
+					t.Errorf("err %v, want ErrKeyUnavailable", err)
+				}
+				if kc.sets != 0 {
+					t.Error("OpenMasterKey stored a new key in the keychain")
+				}
+			}
+			if exists(t, keyPath(dir)) || exists(t, markerPath(dir)) || exists(t, keysDir(dir)) != before {
+				t.Error("OpenMasterKey wrote to the keys dir")
+			}
+		})
+	}
+}
+
+// Review finding 2: the key went to the keychain but the marker cannot be
+// written ($DATA_DIR is read-only). The error matches ErrKeyUnavailable,
+// and the next CreateMasterKey recovers the key from the keychain.
+func TestMasterKeyMarkerWriteFails(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root ignores directory modes")
+	}
+	dir := newDataDir(t)
+	if err := os.Mkdir(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	kc := availableKeychain()
+	_, _, err := CreateMasterKey(dir, testStoreID, kc)
+	if !errors.Is(err, ErrKeyUnavailable) || kc.sets != 1 {
+		t.Fatalf("err %v after %d sets, want ErrKeyUnavailable after storing the key", err, kc.sets)
+	}
+	stored, err := decodeKey([]byte(kc.items[KeychainService+"\x00"+testStoreID]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chmod(t, dir, 0o700)
+	if got := createKey(t, dir, kc, KeyInKeychain); got != stored {
+		t.Error("retry did not recover the key stored in the keychain")
 	}
 }
 
@@ -424,7 +515,7 @@ func TestDeriveKeysGolden(t *testing.T) {
 
 // The AEAD key works with the record codec.
 func TestDerivedAEADKeyOpensCodec(t *testing.T) {
-	k := DeriveKeys(openKey(t, newDataDir(t), unavailableKeychain(), KeyInFile))
+	k := DeriveKeys(createKey(t, newDataDir(t), unavailableKeychain(), KeyInFile))
 	if _, err := NewRecordCodec(k.AEAD[:]); err != nil {
 		t.Fatal(err)
 	}
@@ -450,7 +541,7 @@ func TestOSKeychainWithMock(t *testing.T) {
 
 	// The whole key manager over OSKeychain.
 	dir := newDataDir(t)
-	first := openKey(t, dir, kc, KeyInKeychain)
+	first := createKey(t, dir, kc, KeyInKeychain)
 	if again := openKey(t, dir, kc, KeyInKeychain); again != first {
 		t.Error("second open returned a different key")
 	}
@@ -478,6 +569,10 @@ func TestHaveSessionBus(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(withBus, "bus"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	withSession := t.TempDir()
+	if err := os.WriteFile(filepath.Join(withSession, "dbus-session"), []byte("DBUS_SESSION_BUS_ADDRESS=unix:abstract=/tmp/x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct {
 		name, addr, dir string
 		want            bool
@@ -486,6 +581,7 @@ func TestHaveSessionBus(t *testing.T) {
 		{"no address, no bus socket", "", empty, false},
 		{"autolaunch is not an address", "autolaunch:", empty, false},
 		{"bus socket in the user runtime dir", "", withBus, true},
+		{"dbus-session file in the user runtime dir", "", withSession, true},
 	}
 	for _, tc := range cases {
 		if got := haveSessionBus(env(tc.addr), tc.dir); got != tc.want {

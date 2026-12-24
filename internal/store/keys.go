@@ -112,10 +112,15 @@ func (s KeySource) String() string {
 // regular file, both owned by this user; anything wider is
 // ErrKeyPermissions and is never tightened silently (P1-FR-81).
 func OpenMasterKey(dataDir, storeID string, kc Keychain) ([MasterKeySize]byte, KeySource, error) {
-	return openMasterKey(dataDir, storeID, kc, os.Getuid())
+	return openMasterKey(dataDir, storeID, kc, os.Getuid(), false)
 }
 
-func openMasterKey(dataDir, storeID string, kc Keychain, uid int) ([MasterKeySize]byte, KeySource, error) {
+// CreateMasterKey is not implemented yet; it opens like OpenMasterKey.
+func CreateMasterKey(dataDir, storeID string, kc Keychain) ([MasterKeySize]byte, KeySource, error) {
+	return openMasterKey(dataDir, storeID, kc, os.Getuid(), true)
+}
+
+func openMasterKey(dataDir, storeID string, kc Keychain, uid int, create bool) ([MasterKeySize]byte, KeySource, error) {
 	var zero [MasterKeySize]byte
 	if storeID == "" {
 		return zero, 0, errors.New("master key: empty store id")

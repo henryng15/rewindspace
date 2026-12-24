@@ -52,7 +52,11 @@ func TestMain(m *testing.M) {
 }
 
 // env is one isolated set of XDG directories.
-type env struct{ root string }
+type env struct {
+	root string
+	// noData drops HOME and XDG_DATA_HOME, so no data directory resolves.
+	noData bool
+}
 
 func newEnv(t *testing.T) env {
 	t.Helper()
@@ -74,6 +78,19 @@ func (e env) sock() string     { return filepath.Join(e.stateDir(), "daemon.sock
 func (e env) dataDir() string  { return filepath.Join(e.root, "data", "rewindspace") }
 
 func (e env) environ() []string {
+	if e.noData {
+		var out []string
+		for _, kv := range e.withData() {
+			if !strings.HasPrefix(kv, "HOME=") && !strings.HasPrefix(kv, "XDG_DATA_HOME=") {
+				out = append(out, kv)
+			}
+		}
+		return out
+	}
+	return e.withData()
+}
+
+func (e env) withData() []string {
 	return append(os.Environ(),
 		"HOME="+filepath.Join(e.root, "home"),
 		"XDG_RUNTIME_DIR="+filepath.Join(e.root, "run"),
@@ -222,6 +239,27 @@ func TestStatus(t *testing.T) {
 }
 
 // P0-FR-08: exit 1 and a clear message when no daemon answers.
+// rws status needs no data directory: it worked without HOME and
+// XDG_DATA_HOME before T1.1.7 and still does. rws doctor reports the store
+// as unknown there.
+func TestWithoutDataDir(t *testing.T) {
+	e := newEnv(t)
+	e.noData = true
+	startDaemon(t, e)
+	if r := rws(t, e, "", "status"); r.code != 0 || r.stderr != "" {
+		t.Errorf("rws status without HOME and XDG_DATA_HOME: %+v", r)
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := rws(t, e, "", "doctor", dir)
+	if got := fields(t, r.stdout, doctorNames...)["store"]; r.code != 1 ||
+		!strings.HasPrefix(got, "unknown (") || !strings.Contains(got, "XDG_DATA_HOME") {
+		t.Errorf("rws doctor without a data dir: %+v, want exit 1 and store unknown", r)
+	}
+}
+
 func TestStatusNotRunning(t *testing.T) {
 	check := func(t *testing.T, e env) {
 		t.Helper()

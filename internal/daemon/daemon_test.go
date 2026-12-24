@@ -220,8 +220,11 @@ func TestDefaultPaths(t *testing.T) {
 	if _, err := DefaultPaths(env(nil)); err == nil {
 		t.Error("DefaultPaths with no HOME and no XDG variables must fail")
 	}
-	if _, err := DefaultPaths(env(map[string]string{"XDG_RUNTIME_DIR": "/r", "XDG_STATE_HOME": "/s"})); err == nil {
-		t.Error("DefaultPaths with no HOME and no XDG_DATA_HOME must fail")
+	// Only commands that use the store need DataDir (review nit on PR 27):
+	// without HOME and XDG_DATA_HOME it stays empty and is no error.
+	got, err := DefaultPaths(env(map[string]string{"XDG_RUNTIME_DIR": "/r", "XDG_STATE_HOME": "/s"}))
+	if want := (Paths{StateDir: "/r/rewindspace", LogDir: "/s/rewindspace/logs"}); err != nil || got != want {
+		t.Errorf("no HOME, no XDG_DATA_HOME: DefaultPaths = %+v, %v; want %+v", got, err, want)
 	}
 }
 
