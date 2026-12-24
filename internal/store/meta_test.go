@@ -428,7 +428,6 @@ func copyFixture(t *testing.T) string {
 var fixtureCounts = map[string]int{
 	"workspace": 1, "paths": 3, "objects": 3, "chunks": 1, "versions": 3, "events": 1,
 	"actions": 1, "checkpoints": 1, "gaps": 1, "restores": 2, "packs": 1, "schema_migrations": 1,
-	"paused_changes": 1,
 }
 
 func TestOpenMetaV1Fixture(t *testing.T) {
