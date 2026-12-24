@@ -28,6 +28,9 @@ const (
 	// names a sealed, read-only pack.
 	OpenPackExt   = ".pack.open"
 	SealedPackExt = ".pack"
+	// DamagedPackExt names an open pack set aside because it has a hole
+	// in the middle (T1.1.9): read-only, never appended to again.
+	DamagedPackExt = ".pack.damaged"
 
 	packMagic   = "RWSP"
 	footerMagic = "RWSF"
@@ -67,6 +70,15 @@ func PackFileName(seq uint64, sealed bool) string {
 		ext = SealedPackExt
 	}
 	return fmt.Sprintf("%010d%s", seq, ext)
+}
+
+// packName is the file name of pack seq with extension ext.
+func packName(seq uint64, ext string) string { return "" }
+
+// parsePackFileName returns the sequence and the extension of a pack file
+// name, which must be exactly packName(seq, ext).
+func parsePackFileName(path string) (uint64, string, error) {
+	return 0, "", errors.New("not implemented")
 }
 
 // parsePackName returns the sequence of a pack file name and whether the

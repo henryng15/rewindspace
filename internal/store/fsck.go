@@ -325,6 +325,9 @@ type ReindexReport struct {
 	// Repaired counts objects rows repointed from a damaged record to an
 	// intact copy of the same id.
 	Repaired int
+	// Cleared counts stale corrupt marks cleared on rows whose own
+	// record Reindex authenticated (issue #39).
+	Cleared int
 	// Skipped lists the bytes that hold no valid record and the records
 	// that failed authentication or their id check.
 	Skipped []PackProblem
