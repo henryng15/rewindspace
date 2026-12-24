@@ -33,16 +33,18 @@ var (
 const (
 	objectKindBlob     int64 = 0
 	objectKindManifest int64 = 1
+	objectKindChunk    int64 = 2
 )
 
-// objectKindOf maps a record kind to its objects.kind value. Chunk records
-// get theirs with chunking (T1.1.5).
+// objectKindOf maps a record kind to its objects.kind value.
 func objectKindOf(k RecordKind) (int64, error) {
 	switch k {
 	case KindBlob:
 		return objectKindBlob, nil
 	case KindManifest:
 		return objectKindManifest, nil
+	case KindChunk:
+		return objectKindChunk, nil
 	}
 	return 0, fmt.Errorf("object: record kind %d has no objects.kind", k)
 }
@@ -54,6 +56,8 @@ func recordKindOf(k int64) (RecordKind, error) {
 		return KindBlob, nil
 	case objectKindManifest:
 		return KindManifest, nil
+	case objectKindChunk:
+		return KindChunk, nil
 	}
 	return 0, fmt.Errorf("object: unknown objects.kind %d", k)
 }
@@ -67,6 +71,11 @@ func recordKindOf(k int64) (RecordKind, error) {
 // Each Put that stores a new object is durable on its own: append, fsync
 // the pack, then one transaction (spec section 3). Group commit, which
 // shares one fsync and one transaction between many objects, is T1.1.6.
+//
+// A failed pack fsync, or a failed step of a seal, breaks the pack writer
+// for good (the page cache state is unknown), so every later Put returns
+// that error until the store is closed and opened again; opening recovers
+// the open pack.
 type ObjectStore struct {
 	meta    *Meta
 	dir     string
@@ -89,9 +98,10 @@ type ObjectStore struct {
 // pack is recovered (OpenPackWriter) and takes the next appends, a pack
 // with no row (every insert into it failed, or the process died first) gets
 // one, and a row that still says open for a pack sealed on disk is updated.
-// A row whose pack file is missing is an error matching fs.ErrNotExist, and
-// an open pack that is not the newest pack is an error; neither is
-// repaired. Then the bloom filter is built from the objects table.
+// A row whose pack file is missing is an error matching fs.ErrNotExist,
+// and a writable open pack that is not the newest pack is an error; both
+// are refused before any pack is changed. Then the bloom filter is built
+// from the objects table.
 func OpenObjectStore(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys DerivedKeys) (*ObjectStore, error) {
 	codec, err := NewRecordCodec(keys.AEAD[:])
 	if err != nil {
@@ -180,6 +190,22 @@ func (s *ObjectStore) openPacks(ctx context.Context) error {
 		}
 	}
 
+	// A writable open pack that is not the newest is refused before
+	// recovery could cut its tail. A read-only one is a seal that stopped
+	// before its rename, which OpenPackWriter finishes.
+	for seq, f := range files {
+		if !f.open || f.sealed || seq == newest {
+			continue
+		}
+		fi, err := os.Stat(filepath.Join(s.dir, PackFileName(seq, false)))
+		if err != nil {
+			return fmt.Errorf("object store: %w", err)
+		}
+		if fi.Mode().Perm()&0o200 != 0 {
+			return fmt.Errorf("object store: open pack %d is not the newest pack %d", seq, newest)
+		}
+	}
+
 	tx, err := s.meta.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("object store: %w", err)
@@ -249,12 +275,18 @@ func upsertPack(ctx context.Context, db execer, seq uint64, path string, size in
 
 // Put stores content once per workspace and returns its object id, the
 // keyed BLAKE3 of content. Content whose id is already in the objects
-// table is not written again (P1-FR-30). A new object is appended to the
-// open pack as a blob record, the pack is fsynced, and only then are its
-// objects row and the pack's packs row written in one transaction, so no
-// row ever references bytes that are not durable (spec section 3). If that
-// transaction fails, the record stays in the pack unreferenced, which is
-// harmless: Get does not see it and a later Put writes the object again.
+// table is not written again (P1-FR-30). Content shorter than 1 MiB is one
+// blob record; longer content is cut into FastCDC chunks, each stored once
+// as a chunk record, plus a manifest record that lists them (P1-FR-35,
+// chunk.go). New records are appended to the open pack, the pack is
+// fsynced, and only then are their objects rows, the chunks rows and the
+// packs rows written in one transaction, so no row ever references bytes
+// that are not durable (spec section 3). If that transaction fails, the
+// records stay in the pack unreferenced, which is harmless: Get does not
+// see them and a later Put writes them again.
+//
+// Put holds the whole content in memory, as Get returns it; the per-file
+// size limit (P1-FR-05, 32 MiB by default) bounds it.
 func (s *ObjectStore) Put(ctx context.Context, content []byte) ([32]byte, error) {
 	id := s.objectID(content)
 	s.mu.Lock()
@@ -269,25 +301,14 @@ func (s *ObjectStore) Put(ctx context.Context, content []byte) ([32]byte, error)
 	if known {
 		return id, nil
 	}
-	rec, err := s.codec.Encode(KindBlob, id, content)
+	if len(content) >= chunkThreshold {
+		err = s.putChunked(ctx, id, content)
+	} else {
+		err = s.putRecords(ctx, nil, newRecord{id: id, kind: KindBlob, plain: content})
+	}
 	if err != nil {
 		return [32]byte{}, err
 	}
-	w, off, err := s.append(ctx, rec)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	// Step 1: the record is durable before anything references it. A new
-	// pack's header and directory entry were synced when it was created
-	// (step 2).
-	if err := w.Sync(); err != nil {
-		return [32]byte{}, err
-	}
-	// Step 3.
-	if err := s.insert(ctx, id, w, off, rec); err != nil {
-		return [32]byte{}, err
-	}
-	s.bloom.add(id)
 	if s.bloom.full() {
 		// The filter keeps no false negatives when full, only more false
 		// positives, so a failed rebuild keeps it and is tried again on
@@ -295,6 +316,72 @@ func (s *ObjectStore) Put(ctx context.Context, content []byte) ([32]byte, error)
 		_ = s.rebuildBloom(ctx, 2*s.bloom.capacity)
 	}
 	return id, nil
+}
+
+// newRecord is an object for putRecords to store.
+type newRecord struct {
+	id    [32]byte
+	kind  RecordKind
+	plain []byte // the record plaintext
+	// objLen is the objects.plain_len of a manifest: the length of the
+	// whole content, not of the manifest. Other kinds use len(plain).
+	objLen int64
+}
+
+// placedRecord is a record appended to a pack, waiting for its row.
+type placedRecord struct {
+	id        [32]byte
+	kind      int64 // objects.kind
+	plainLen  int64 // objects.plain_len
+	w         *PackWriter
+	off       int64
+	storedLen int64
+	size      int64 // whole record bytes, for packs.live_bytes
+}
+
+// putRecords appends recs, syncs the packs they went to, and inserts
+// their objects rows, plus chunks rows for entries when the last record
+// is their manifest, in one transaction. The caller holds s.mu.
+func (s *ObjectStore) putRecords(ctx context.Context, entries []manifestEntry, recs ...newRecord) error {
+	placed := make([]placedRecord, 0, len(recs))
+	for _, r := range recs {
+		kind, err := objectKindOf(r.kind)
+		if err != nil {
+			return err
+		}
+		plainLen := int64(len(r.plain))
+		if r.kind == KindManifest {
+			plainLen = r.objLen
+		}
+		rec, err := s.codec.Encode(r.kind, r.id, r.plain)
+		if err != nil {
+			return err
+		}
+		h, err := ParseRecordHeader(rec)
+		if err != nil {
+			return err
+		}
+		w, off, err := s.append(ctx, rec)
+		if err != nil {
+			return err
+		}
+		placed = append(placed, placedRecord{id: r.id, kind: kind, plainLen: plainLen, w: w, off: off,
+			storedLen: int64(h.StoredLen), size: int64(len(rec))})
+	}
+	// Step 1: the records are durable before anything references them. A
+	// pack that a rollover sealed was synced by its seal (Sync does
+	// nothing then), and a new pack's header and directory entry were
+	// synced when it was created (step 2).
+	for i, p := range placed {
+		if i > 0 && p.w == placed[i-1].w {
+			continue
+		}
+		if err := p.w.Sync(); err != nil {
+			return err
+		}
+	}
+	// Step 3.
+	return s.insert(ctx, placed, entries)
 }
 
 // known reports whether the objects table has id. The bloom filter answers
@@ -359,30 +446,58 @@ func (s *ObjectStore) openPack(ctx context.Context) (*PackWriter, error) {
 	return w, nil
 }
 
-// insert commits the objects row of a blob record appended at off in w,
-// and w's packs row, in one transaction.
-func (s *ObjectStore) insert(ctx context.Context, id [32]byte, w *PackWriter, off int64, rec []byte) error {
-	h, err := ParseRecordHeader(rec)
-	if err != nil {
-		return err
-	}
-	kind, err := objectKindOf(h.Kind)
-	if err != nil {
-		return err
-	}
+// insert commits the objects rows of the placed records, the packs rows of
+// their packs and, when entries is not empty, the chunks rows of the last
+// record (a manifest), in one transaction. An id that already has a row
+// (one the bloom filter did not know) keeps it: its new record stays
+// unreferenced, like the record of a failed transaction.
+func (s *ObjectStore) insert(ctx context.Context, placed []placedRecord, entries []manifestEntry) error {
 	tx, err := s.meta.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("object store: %w", err)
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO packs(id, path, size, live_bytes, sealed) VALUES (?, ?, ?, ?, 0)
-		ON CONFLICT(id) DO UPDATE SET size = excluded.size, live_bytes = live_bytes + excluded.live_bytes`,
-		int64(w.Seq()), filepath.Base(w.Path()), w.Size(), len(rec)); err != nil {
-		return fmt.Errorf("object store: record pack %d: %w", w.Seq(), err)
+	var packs []*PackWriter
+	live := map[*PackWriter]int64{}
+	for _, p := range placed {
+		res, err := tx.ExecContext(ctx, `INSERT INTO objects(id, kind, plain_len, pack_id, offset, stored_len)
+			VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+			p.id[:], p.kind, p.plainLen, int64(p.w.Seq()), p.off, p.storedLen)
+		if err != nil {
+			return fmt.Errorf("object store: insert object: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("object store: insert object: %w", err)
+		}
+		if _, ok := live[p.w]; !ok {
+			packs = append(packs, p.w)
+		}
+		live[p.w] += n * p.size
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO objects(id, kind, plain_len, pack_id, offset, stored_len)
-		VALUES (?, ?, ?, ?, ?, ?)`, id[:], kind, int64(h.PlainLen), int64(w.Seq()), off, int64(h.StoredLen)); err != nil {
-		return fmt.Errorf("object store: insert object: %w", err)
+	for _, w := range packs {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO packs(id, path, size, live_bytes, sealed) VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT(id) DO UPDATE SET size = excluded.size, live_bytes = live_bytes + excluded.live_bytes`,
+			int64(w.Seq()), filepath.Base(w.Path()), w.Size(), live[w], w.Sealed()); err != nil {
+			return fmt.Errorf("object store: record pack %d: %w", w.Seq(), err)
+		}
+	}
+	if len(entries) > 0 {
+		m := placed[len(placed)-1].id
+		for i, e := range entries {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO chunks(object_id, idx, chunk_id) VALUES (?, ?, ?)
+				ON CONFLICT DO NOTHING`, m[:], i, e.id[:]); err != nil {
+				return fmt.Errorf("object store: insert chunk: %w", err)
+			}
+		}
+	}
+	// The ids go into the filter before the commit: a commit that returns
+	// an error may still have committed, and a filter that missed those
+	// rows would make the next Put of the same content append it again.
+	// An id whose commit did fail is a false positive, which costs one
+	// lookup.
+	for _, p := range placed {
+		s.bloom.add(p.id)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("object store: commit object: %w", err)
@@ -393,9 +508,20 @@ func (s *ObjectStore) insert(ctx context.Context, id [32]byte, w *PackWriter, of
 // Get returns the content of object id. It reads the record its objects
 // row points to, authenticates and decodes it, and checks that the record
 // matches the row (kind, id, lengths) and that the keyed BLAKE3 of the
-// plaintext is id; any mismatch, and any failure to read or decode the
-// record, is ErrObjectCorrupt. An id with no row is ErrObjectNotFound.
+// plaintext is id. A manifest is reassembled from its chunks, each read
+// and checked the same way, and the whole content is checked against id.
+// Any mismatch, a missing chunk, and any failure to open the pack or to
+// read or decode a record is ErrObjectCorrupt; the cause, such as
+// fs.ErrNotExist, ErrPackHeader or ErrRecordAuth, stays matchable. An id
+// with no row is ErrObjectNotFound.
 func (s *ObjectStore) Get(ctx context.Context, id [32]byte) ([]byte, error) {
+	return s.get(ctx, id, false)
+}
+
+// get is Get. A chunk of a manifest (inManifest) must be a blob or chunk
+// object: FastCDC never cuts a chunk equal to content it cuts into more
+// than one chunk (chunk.go), so a manifest there is corruption.
+func (s *ObjectStore) get(ctx context.Context, id [32]byte, inManifest bool) ([]byte, error) {
 	var kind, plainLen int64
 	var packID, offset, storedLen sql.NullInt64
 	err := s.meta.db.QueryRowContext(ctx, `SELECT kind, plain_len, pack_id, offset, stored_len FROM objects WHERE id = ?`,
@@ -416,9 +542,12 @@ func (s *ObjectStore) Get(ctx context.Context, id [32]byte) ([]byte, error) {
 	if err != nil {
 		return nil, corrupt("%v", err)
 	}
+	if wantKind == KindManifest && inManifest {
+		return nil, corrupt("a manifest lists it as a chunk, but it is a manifest")
+	}
 	r, err := s.openReader(ctx, uint64(packID.Int64))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("object %x: %w", id, err)
 	}
 	defer r.Close()
 	rec, err := r.ReadRecord(offset.Int64)
@@ -434,8 +563,12 @@ func (s *ObjectStore) Get(ctx context.Context, id [32]byte) ([]byte, error) {
 		return nil, corrupt("record kind %d, objects row says %d", h.Kind, kind)
 	case h.ObjectID != id:
 		return nil, corrupt("record holds object %x", h.ObjectID)
-	case h.PlainLen != uint64(plainLen) || int64(h.StoredLen) != storedLen.Int64:
-		return nil, corrupt("record lengths %d/%d, objects row says %d/%d", h.PlainLen, h.StoredLen, plainLen, storedLen.Int64)
+	case int64(h.StoredLen) != storedLen.Int64:
+		return nil, corrupt("record stored_len %d, objects row says %d", h.StoredLen, storedLen.Int64)
+	case wantKind == KindManifest:
+		return s.getManifest(ctx, id, plainLen, plain)
+	case h.PlainLen != uint64(plainLen):
+		return nil, corrupt("record plain_len %d, objects row says %d", h.PlainLen, plainLen)
 	case s.objectID(plain) != id:
 		return nil, corrupt("plaintext does not hash to the id")
 	}
@@ -444,7 +577,8 @@ func (s *ObjectStore) Get(ctx context.Context, id [32]byte) ([]byte, error) {
 
 // openReader opens pack seq by its packs row. It takes no lock: a pack is
 // renamed from its open name to its sealed name once, and never back, so
-// when the open name is gone the sealed one is tried.
+// when the open name is gone the sealed one is tried. A pack that cannot
+// be opened (missing, bad header, another store) is ErrObjectCorrupt.
 func (s *ObjectStore) openReader(ctx context.Context, seq uint64) (*PackReader, error) {
 	var name string
 	err := s.meta.db.QueryRowContext(ctx, `SELECT path FROM packs WHERE id = ?`, int64(seq)).Scan(&name)
@@ -455,14 +589,14 @@ func (s *ObjectStore) openReader(ctx context.Context, seq uint64) (*PackReader, 
 		return nil, fmt.Errorf("object store: look up pack %d: %w", seq, err)
 	}
 	if name != PackFileName(seq, true) && name != PackFileName(seq, false) {
-		return nil, fmt.Errorf("object store: packs row %d has path %q", seq, name)
+		return nil, fmt.Errorf("%w: packs row %d has path %q", ErrObjectCorrupt, seq, name)
 	}
 	r, err := OpenPackReader(filepath.Join(s.dir, name), s.storeID)
 	if errors.Is(err, fs.ErrNotExist) && strings.HasSuffix(name, OpenPackExt) {
 		r, err = OpenPackReader(filepath.Join(s.dir, PackFileName(seq, true)), s.storeID)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("object store: %w", err)
+		return nil, fmt.Errorf("%w: pack %d: %w", ErrObjectCorrupt, seq, err)
 	}
 	return r, nil
 }

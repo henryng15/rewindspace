@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -672,11 +673,11 @@ func TestObjectOpenRefusesMissingPack(t *testing.T) {
 
 func TestObjectKindMapping(t *testing.T) {
 	// docs/02-architecture.md: record kind 0 blob, 1 chunk, 2 manifest;
-	// objects.kind 0 blob, 1 chunked manifest.
+	// objects.kind 0 blob, 1 chunked manifest, 2 chunk.
 	for _, tc := range []struct {
 		rec RecordKind
 		obj int64
-	}{{KindBlob, 0}, {KindManifest, 1}} {
+	}{{KindBlob, 0}, {KindManifest, 1}, {KindChunk, 2}} {
 		if got, err := objectKindOf(tc.rec); err != nil || got != tc.obj {
 			t.Errorf("objectKindOf(%d) = %d, %v; want %d", tc.rec, got, err, tc.obj)
 		}
@@ -684,11 +685,11 @@ func TestObjectKindMapping(t *testing.T) {
 			t.Errorf("recordKindOf(%d) = %d, %v; want %d", tc.obj, got, err, tc.rec)
 		}
 	}
-	if _, err := objectKindOf(KindChunk); err == nil {
-		t.Error("objectKindOf(KindChunk) has no objects.kind before T1.1.5, want an error")
+	if _, err := objectKindOf(3); err == nil {
+		t.Error("objectKindOf(3) accepted an unknown record kind")
 	}
-	if _, err := recordKindOf(2); err == nil {
-		t.Error("recordKindOf(2) accepted an unknown objects.kind")
+	if _, err := recordKindOf(3); err == nil {
+		t.Error("recordKindOf(3) accepted an unknown objects.kind")
 	}
 }
 
@@ -738,4 +739,172 @@ func TestObjectGetAcrossSeal(t *testing.T) {
 		t.Fatal("packs row 1 not recorded as sealed")
 	}
 	mustGet(t, s, ida, a)
+}
+
+// A missing pack file and a pack with a bad header make Get fail with
+// ErrObjectCorrupt, and the cause stays matchable.
+func TestObjectGetUnreadablePackIsCorrupt(t *testing.T) {
+	dir := t.TempDir()
+	s := openObjStore(t, dir, testKeys(1))
+	c := []byte("content in a damaged pack")
+	id := mustPut(t, s, c)
+	path := openPackPath(dir, readObjectRow(t, s.meta, id))
+	orig, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bad := bytes.Clone(orig)
+	copy(bad, "ZZZZ")
+	if err := os.WriteFile(path, bad, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Get(t.Context(), id); !errors.Is(err, ErrObjectCorrupt) || !errors.Is(err, ErrPackHeader) {
+		t.Fatalf("Get from a pack with a bad header: %v, want ErrObjectCorrupt and ErrPackHeader", err)
+	}
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Get(t.Context(), id); !errors.Is(err, ErrObjectCorrupt) || !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Get from a missing pack: %v, want ErrObjectCorrupt and fs.ErrNotExist", err)
+	}
+	if err := os.WriteFile(path, orig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, s, id, c)
+}
+
+// An objects row that the bloom filter does not know (a commit that
+// returned an error after it committed) makes Put a dedup hit, not a
+// UNIQUE constraint error, and later Puts append nothing.
+func TestObjectPutRowUnknownToBloomIsDedupHit(t *testing.T) {
+	dir := t.TempDir()
+	s := openObjStore(t, dir, testKeys(1))
+	c := incompressible(3000)
+	id := mustPut(t, s, c)
+	live := queryInt(t, s.meta, `SELECT live_bytes FROM packs WHERE id = 1`)
+	s.mu.Lock()
+	s.bloom = newBloomFilter(bloomMinCapacity)
+	s.mu.Unlock()
+
+	if got, err := s.Put(t.Context(), c); err != nil || got != id {
+		t.Fatalf("Put of content whose row the filter lacks: %x, %v; want the id and no error", got[:4], err)
+	}
+	recs := packRecords(t, dir)
+	if recs > 2 {
+		t.Fatalf("%d records after the dedup hit, want at most one unreferenced copy", recs)
+	}
+	for range 2 {
+		if mustPut(t, s, c) != id {
+			t.Fatal("id changed")
+		}
+		if n := packRecords(t, dir); n != recs {
+			t.Fatalf("Put appended %d more records once the row was found", n-recs)
+		}
+	}
+	if n := objectRows(t, s.meta); n != 1 {
+		t.Fatalf("%d objects rows, want 1", n)
+	}
+	if n := queryInt(t, s.meta, `SELECT live_bytes FROM packs WHERE id = 1`); n != live {
+		t.Fatalf("packs.live_bytes %d, want %d: an unreferenced copy is not live", n, live)
+	}
+	mustGet(t, s, id, c)
+}
+
+// The ids of a transaction go into the bloom filter before its commit, so
+// a commit that fails (and might have committed) cannot leave a row the
+// filter does not know.
+func TestObjectFailedCommitKeepsIDInBloom(t *testing.T) {
+	dir := t.TempDir()
+	s := openObjStore(t, dir, testKeys(1))
+	// A deferred foreign key fails the transaction at COMMIT, after every
+	// statement succeeded.
+	for _, q := range []string{
+		`CREATE TABLE fail_parent(id INTEGER PRIMARY KEY)`,
+		`CREATE TABLE fail_commit(parent INTEGER REFERENCES fail_parent(id) DEFERRABLE INITIALLY DEFERRED)`,
+		`CREATE TRIGGER fail_commit AFTER INSERT ON objects BEGIN INSERT INTO fail_commit VALUES (1); END`,
+	} {
+		if _, err := s.meta.db.ExecContext(t.Context(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := []byte("commit fails")
+	if _, err := s.Put(t.Context(), c); err == nil {
+		t.Fatal("Put succeeded although its commit failed")
+	}
+	id := keyedID(t, s.keys.ObjectID, c)
+	s.mu.Lock()
+	inBloom := s.bloom.mayContain(id)
+	s.mu.Unlock()
+	if !inBloom {
+		t.Fatal("the id of the failed commit is not in the bloom filter")
+	}
+	if n := objectRows(t, s.meta); n != 0 {
+		t.Fatalf("%d objects rows after the failed commit, want 0", n)
+	}
+	if _, err := s.meta.db.ExecContext(t.Context(), `DROP TRIGGER fail_commit`); err != nil {
+		t.Fatal(err)
+	}
+	// The false positive costs a lookup; the content is written again.
+	if mustPut(t, s, c) != id {
+		t.Fatal("id changed")
+	}
+	mustGet(t, s, id, c)
+}
+
+// An open pack that is not the newest is refused before recovery touches
+// it: its torn tail is not cut.
+func TestObjectOpenRefusesOpenPackNotNewest(t *testing.T) {
+	dir := t.TempDir()
+	keys := testKeys(1)
+	c := mustCodec(t, keys.AEAD[:])
+	var path1 string
+	for seq := uint64(1); seq <= 2; seq++ {
+		w, err := CreatePack(objPacksDir(dir), testStoreID, seq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := w.Append(mustEncode(t, c, KindBlob, idFor(int(seq)), []byte("record"))); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		if seq == 1 {
+			path1 = w.Path()
+		}
+		w.Close()
+	}
+	torn := mustEncode(t, c, KindBlob, idFor(9), []byte("torn"))
+	f, err := os.OpenFile(path1, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(torn[:len(torn)/2]); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	before, err := os.ReadFile(path1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	meta := mustOpen(t, dir)
+	defer mustClose(t, meta)
+	os2, err := OpenObjectStore(t.Context(), meta, objPacksDir(dir), testStoreID, keys)
+	if err == nil {
+		os2.Close()
+		t.Fatal("OpenObjectStore accepted two open packs")
+	}
+	if !strings.Contains(err.Error(), "not the newest") {
+		t.Fatalf("OpenObjectStore: %v, want the open pack 1 refused as not the newest", err)
+	}
+	after, err := os.ReadFile(path1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(after, before) {
+		t.Fatalf("pack 1 changed from %d to %d bytes, want it left alone", len(before), len(after))
+	}
 }
