@@ -132,6 +132,11 @@ record := magic(u32 "RWSR") | version(u8) | kind(u8: blob|chunk|manifest)
 ### 4.2 Metadata schema (SQLite, version 1)
 
 ```sql
+CREATE TABLE workspace(                   -- one row: this database belongs to one workspace
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  paused_at_ms INTEGER                   -- NULL unless paused (P1-FR-93); survives a restart
+);
+
 CREATE TABLE paths(
   id INTEGER PRIMARY KEY,
   rel_path TEXT NOT NULL UNIQUE,         -- workspace-relative, '/' separators, NFC
@@ -244,8 +249,9 @@ rewindspace/
     sandbox/                    # Phase 4
   testdata/protocol/            # golden JSON shared by Go and TypeScript tests
   extension/                    # VS Code extension (TypeScript, esbuild)
+    test/e2e/                   # VS Code integration tests (@vscode/test-electron, T1.7.0)
   tests/
-    e2e/                        # VS Code integration tests
+    e2e/                        # end-to-end scenario suite (Phase 1 section 8.2)
     fault/                      # fault injection harness
     scenarios/                  # labelled agent scenarios (Phase 2-3)
   bench/

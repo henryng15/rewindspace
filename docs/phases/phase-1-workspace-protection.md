@@ -112,8 +112,8 @@ Priority: **MUST** blocks the beta. **SHOULD** is planned for the beta but can s
 | P1-FR-63 | MUST | Restore workspace (or a subtree) to a checkpoint or time; files created after the point are **kept** unless "exact" is chosen | Scenario test both modes |
 | P1-FR-64 | MUST | "Restore to a copy": write a version to a chosen path without touching the original | Test |
 | P1-FR-65 | MUST | Conflict rule as spec section 4.2, checked for each item right before its `rename` or `unlink`, with a conflict list in the UI | Property test invariant 3; test: a target changed after the batch's first `syncfs` is skipped as a conflict |
-| P1-FR-66 | MUST | Journaled multi-file restore with resume/rollback as spec section 4.3; a one-item restore follows spec section 4.1 | Fault tests at every restore failpoint, including a `syncfs` error; one-item restore test with failpoints between temp `fsync`, `rename` and directory `fsync` |
-| P1-FR-67 | MUST | Every restore is itself undoable ("Undo restore") for the paths its pre-restore checkpoint covers; uncovered paths are listed in the preview with the reason (spec section 4.3). A covered target that cannot be captured at apply time, or a conflict to overwrite whose current content cannot be captured, is skipped and reported with its reason. Undo restore also works on a Failed restore (spec section 4.3 step 6) | Test, including an over-size target shown as not undoable; test with the quota reached at apply time: the covered target is skipped, not overwritten; test: Undo restore on a Failed restore reverts its applied batches and the restore is not resumed on the next daemon start |
+| P1-FR-66 | MUST | Journaled multi-file restore with resume/rollback as spec section 4.3; a one-item restore follows spec section 4.1 and is journaled like a batch of one | Fault tests at every restore failpoint, including a `syncfs` error; one-item restore (replace and delete) with a crash at each failpoint (after temp `fsync`, after `rename` or `unlink`, after directory `fsync`): the path holds its old or its new content, never a partial file, and no temp file survives the next daemon start |
+| P1-FR-67 | MUST | Every restore is itself undoable ("Undo restore") for the paths its pre-restore checkpoint covers; uncovered paths are listed in the preview with the reason (spec section 4.3). A covered target that cannot be captured at apply time, or a conflict to overwrite whose current content cannot be captured, is skipped and reported with its reason. Undo restore also works on a Failed restore (spec section 4.3 step 6) | Test, including an over-size target shown as not undoable; test with the quota reached at apply time: the covered target is skipped, not overwritten; test: a batch fails after half its renames, Undo restore reverts those items too, and a Failed restore is never resumed on daemon start |
 | P1-FR-68 | MUST | Preview before apply: number of files, conflicts, bytes; user confirms | Integration test |
 | P1-FR-69 | MUST | CLI recovery: `rws timeline`, `rws history`, `rws restore` work with VS Code closed | CLI tests |
 
@@ -144,7 +144,7 @@ Priority: **MUST** blocks the beta. **SHOULD** is planned for the beta but can s
 | P1-FR-90 | MUST | Status states and gap recording exactly as spec section 7 | Unit tests on state machine |
 | P1-FR-91 | MUST | Status bar shows state + lag; tooltip shows last durable time, store usage, unprotected counts by reason | Integration test |
 | P1-FR-92 | MUST | `Rewindspace: Show Protection Report`: in-scope count, protected count, excluded count by rule, over-size list, unwatched subtrees | Integration test |
-| P1-FR-93 | MUST | Pause and resume protection per workspace (`Rewindspace: Pause Protection`, `Rewindspace: Resume Protection`) as spec section 7 (Pause, provisional). While paused, capture stops for that workspace, status is Paused (never Protected) with `paused_at`, and the paused interval is recorded as a gap. The pause survives a daemon restart. Risky actions are still detected and notified with the note that no copy was made. `checkpoint.create` and `checkpoint.barrier` fail with `workspace_paused`. On resume, a reconcile scan runs (status Catching up) before the status can return to Protected. The commands act on the workspace folder of the active editor; in a multi-root workspace with no active editor in a registered folder, they ask with a QuickPick | Daemon integration test: pause, change files, restart the daemon (still Paused), `checkpoint.barrier` returns `workspace_paused`, delete 20 files (`action.risky` with no versions), resume; check the gap record covers the pause and the reconcile scan captures the changes. Extension test `extension/test/e2e/pause.test.ts` (T1.7.8) |
+| P1-FR-93 | MUST | Pause and resume protection per workspace (`Rewindspace: Pause Protection`, `Rewindspace: Resume Protection`) as spec section 7 (Pause, provisional). While paused, capture stops for that workspace, status is Paused (never Protected) with `paused_at`, and the paused interval is recorded as a gap. The pause survives a daemon restart. Risky actions are still detected and notified with the note that no copy was made since the pause; files whose pre-pause copy is still their latest version count as restorable. `checkpoint.create`, `checkpoint.barrier`, `restore.plan`, `restore.apply` and `restore.undo` fail with `workspace_paused`. `workspace.pause` fails with `restore_applying` while a restore of the workspace is Applying; it is allowed while one is Failed. On resume, a reconcile scan runs (status Catching up) before the status can return to Protected. The commands act on the workspace folder of the active editor; in a multi-root workspace with no active editor in a registered folder, they ask with a QuickPick | Daemon integration test: pause, change files, restart the daemon (still Paused), `checkpoint.barrier` and `restore.plan` return `workspace_paused`, delete 20 files of which 5 were captured before the pause (`action.risky` with no new versions and 5 restorable), resume; pausing during an Applying restore returns `restore_applying`; check the gap record covers the pause and the reconcile scan captures the changes. Extension test `extension/test/e2e/pause.test.ts` (T1.7.8) |
 
 ## 4. Non-functional requirements
 
@@ -329,22 +329,22 @@ stateDiagram-v2
   Applying --> Applying: batch done (second syncfs ok), progress = batch
   Applying --> Committed: last batch done
   Applying --> Failed: unrecoverable error (e.g. ENOSPC, syncfs error)
-  Failed --> Applying: resume (restore.apply again with the same plan_id, or daemon start)
-  Failed --> RolledBack: restore.undo plan applied (reverts the applied batches)
+  Failed --> Applying: resume (restore.apply again with the same plan_id)
+  Failed --> RolledBack: restore.undo apply started
   Applying --> RolledBack: resume impossible, rollback to pre-restore checkpoint
   Committed --> [*]
   RolledBack --> [*]
 ```
 
 - Items are applied in batches of up to 1000 items or 256 MiB (spec section 4.3, spike S4): write the temp file `.<name>.rws-tmp-<id>` of every item in the target directory without `fsync`, `syncfs`, then `rename` each over its target (for Absent targets: `unlink`), then `syncfs` again. Missing parent directories are created.
-- **Re-check before each replace:** right before an item's `rename` or `unlink`, its current state is checked again (`lstat` + hash, spec section 4.2, invariant 3). If it changed since the plan, the item is skipped as a conflict and its temp file is removed.
+- **Re-check before each replace:** right before an item's `rename` or `unlink`, its current state (`lstat` + hash) is compared with the state the pre-restore checkpoint captured for it and, unless the policy is `overwrite`, with the plan's expected state (spec section 4.2, invariant 3). Any mismatch skips the item as a conflict, reports it and removes its temp file.
 - **Pre-restore checkpoint at apply:** an item the plan showed as covered whose current content cannot be captured now (quota, store disk full, unstable file) is skipped and reported with its reason, never overwritten. Under `overwrite`, a conflict is replaced only after its current content was captured (spec section 4.3 step 1).
-- **One-item restore** (a plan with one item, for example Restore File To...) follows spec section 4.1: temp file, `fsync`, `rename`, `fsync` of the directory; no batch and no `syncfs`. It still takes the pre-restore checkpoint and records the restore, so Undo restore works.
+- **One-item restore** (a plan with one item, for example Restore File To...) follows spec section 4.1: temp file, `fsync`, `rename`, `fsync` of the directory, or for an Absent target `unlink`, then `fsync` of the directory; no `syncfs`. It is journaled like a batch of one (same pre-restore checkpoint, journal record, temp naming and cleanup on start), so resume and Undo restore work the same way.
 - Progress is persisted after each batch, after its second `syncfs`. On resume, the items of the unfinished batch and those before `progress` are re-checked with the conflict rule (cheap, and makes resume idempotent: each target is either in its expected state or already restored).
-- Temp files left by a crash are removed on resume (they match a known pattern and restore id).
+- Temp files left by a crash or a failed batch are removed on daemon start and on resume (they match a known pattern and restore id).
 - **Durability of a restore** uses two `syncfs` calls per batch on each mounted filesystem inside the workspace that the batch writes to, usually one (spike S4: 10k small files in 0.34 s, against 10.3 s with `fsync` per file). A `syncfs` error fails the batch (state Failed). Because the error can mean that written data was lost, resume redoes the whole batch from the store: it deletes and rewrites the batch's temp files, runs both `syncfs` calls again, and renames every item of the batch that is in its expected state or already holds its target content.
 - **Second `restore.apply` on a Failed plan** resumes with the original `conflict_policy` and returns the same `restore_id`; a different `conflict_policy` is rejected with `-32602` invalid params.
-- **Leaving Failed:** resume as above, or `restore.undo` on the restore: its plan reverts only the applied batches from the pre-restore checkpoint, and once that plan's apply starts, the failed restore is closed as RolledBack and never resumed. Doing nothing leaves it Failed: the Timeline shows it as a partial restore and the next daemon start resumes it (spec section 4.3 step 6).
+- **Leaving Failed:** the journal records `failed` (architecture section 4.2), and a Failed restore is never resumed on daemon start; it shows as a partial restore until the user picks Resume (above) or Undo restore. `restore.undo` builds its plan from content: every target whose current content equals the restore's target content is reverted to its pre-restore checkpoint copy, including items renamed inside the failed batch. Once that plan's apply starts, the failed restore is closed as RolledBack (spec section 4.3 step 6).
 
 ### 5.8 GC and compaction
 
@@ -409,7 +409,7 @@ The visual and interaction contract is [DESIGN.md](../design/DESIGN.md) with [EX
 | `workspace.probe` | `{root}` | `{fs_type, supported, reason?, estimate}` |
 | `workspace.register` | `{root, protect_secrets}` | `{workspace_id}` |
 | `workspace.unregister` | `{workspace_id, keep_history}` | `{}` |
-| `workspace.pause` / `workspace.resume` | `{workspace_id}` | `{state}` (P1-FR-93) |
+| `workspace.pause` / `workspace.resume` | `{workspace_id}` | `{state}` (P1-FR-93); `workspace.pause` fails with `restore_applying` while a restore is Applying |
 | `workspace.list` | `{}` | `[{workspace_id, root, status}]` |
 | `workspace.status` | `{workspace_id}` | `{state, reasons: [{cause, count?}], paused_at?, lag_ms_p99, queue_depth, ingest?, store_bytes, quota_bytes, unprotected: {excluded, oversize, unwatched_dirs}, gaps_recent}`. `cause` is a cause id from [EXPERIENCE.md status reasons](../design/EXPERIENCE.md#status-reasons); `paused_at` is set while Paused |
 | `workspace.report` | `{workspace_id}` | Protection report |
@@ -422,7 +422,7 @@ The visual and interaction contract is [DESIGN.md](../design/DESIGN.md) with [EX
 | `checkpoint.barrier` | `{workspace_id, timeout_ms}` | `{checkpoint_id, barrier_ok, duration_ms}`; error `workspace_paused` while paused |
 | `restore.plan` | `{workspace_id, kind, …}` | `{plan_id, summary, items_preview[], not_restorable[], uncovered: [{path, reason}]}` |
 | `restore.apply` | `{plan_id, conflict_policy}` | `{restore_id}` (progress via notifications). Called again on a plan whose restore is `Failed`, it resumes from the journal (invariant 6) with the original `conflict_policy` and returns the same `restore_id`; a different `conflict_policy` is rejected with `-32602` |
-| `restore.undo` | `{restore_id}` | `{plan_id}`. On a Failed restore the plan reverts only its applied batches (section 5.7.4) |
+| `restore.undo` | `{restore_id}` | `{plan_id}`. On a Failed restore the plan reverts every target that holds its restore target content (section 5.7.4) |
 | `storage.usage` | `{workspace_id}` | usage breakdown |
 | `storage.gc` | `{workspace_id, aggressive}` | `{freed_bytes}` |
 | `history.purge` | `{workspace_id \| all, confirm_token}` | `{}` |
@@ -432,7 +432,8 @@ Error codes added in Phase 1 (Rewindspace range `-32000..-32099`, [Phase 0 secti
 
 | Code | Name | Returned by | Error data |
 |---|---|---|---|
-| `-32002` | `workspace_paused` | `checkpoint.create`, `checkpoint.barrier` on a paused workspace (P1-FR-93) | `{workspace_id, paused_at}` |
+| `-32002` | `workspace_paused` | `checkpoint.create`, `checkpoint.barrier`, `restore.plan`, `restore.apply`, `restore.undo` on a paused workspace (P1-FR-93) | `{workspace_id, paused_at}` |
+| `-32003` | `restore_applying` | `workspace.pause` while a restore of the workspace is Applying (P1-FR-93) | `{workspace_id, restore_id}` |
 
 ## 7. Milestones and tasks
 
@@ -464,7 +465,7 @@ Error codes added in Phase 1 (Rewindspace range `-32000..-32099`, [Phase 0 secti
 | T1.2.8 | Initial ingest with Git classification and resumable cursor | `internal/capture/ingest.go` | Resume test |
 | T1.2.9 | Barrier implementation | `internal/capture/barrier.go` | Spec 2.2 tests |
 | T1.2.10 | Model-based property test of capture | `tests/model/` | 10k random sequences pass nightly |
-| T1.2.11 | Pause and resume (P1-FR-93): stop capture but keep the watcher for risky-action detection, store the pause per workspace so it survives a restart, record the gap, `workspace_paused` on `checkpoint.create` / `checkpoint.barrier`, reconcile scan on resume; IPC `workspace.pause` / `workspace.resume` | daemon, `internal/capture/scan.go` | P1-FR-93 daemon integration test passes |
+| T1.2.11 | Pause and resume (P1-FR-93): stop capture but keep the watcher for risky-action detection, store `paused_at_ms` in the `workspace` table (architecture section 4.2) so the pause survives a restart, record the gap, `workspace_paused` on checkpoint and restore calls, `restore_applying` on pause during an Applying restore, reconcile scan on resume; IPC `workspace.pause` / `workspace.resume` | daemon, `internal/capture/scan.go` | P1-FR-93 daemon integration test passes; golden files `testdata/protocol/error.workspace_paused.data.json` and `error.restore_applying.data.json` |
 | T1.2.12 | Status engine: spec section 7 states and gap records; `workspace.status` and `status.changed` with `reasons` and `paused_at` | `internal/daemon/status.go` | Unit tests on the state machine (P1-FR-90), one per cause id, including `quota_near` at 90% of the quota; golden files for both messages |
 
 ### M1.3 - Timeline (≈ 1.5 weeks)
@@ -474,7 +475,7 @@ Error codes added in Phase 1 (Rewindspace range `-32000..-32099`, [Phase 0 secti
 | T1.3.1 | Event sources from extension: saves, shell integration, git API → `events.ingest` method | `extension/src/sources/*`, IPC method | Integration tests |
 | T1.3.2 | Grouper with precedence rules and windows | `internal/store/timeline.go` | Unit tests per rule |
 | T1.3.3 | Git op detector (`.git` changes + reflog label) | `internal/capture/git.go` | Scenario tests checkout/reset/rebase |
-| T1.3.4 | Risky action detector + notification, rate limit and badge (P1-FR-46), paused variant (P1-FR-93) | daemon + extension | Scenario S-01; `extension/src/notify/risky.test.ts` passes; while paused, `action.risky` arrives with no versions and the notification says no copy was made |
+| T1.3.4 | Risky action detector + notification, rate limit and badge (P1-FR-46), paused variant (P1-FR-93) | daemon + extension | Scenario S-01; `extension/src/notify/risky.test.ts` passes; while paused, `action.risky` has no new versions, counts files with a pre-pause copy as restorable, and the notification says no copy was made |
 | T1.3.5 | Command-line secret masking | `internal/store/mask.go` | Unit tests with token fixtures |
 | T1.3.6 | Timeline queries with paging and filters | IPC `timeline.list` | 100k actions benchmark |
 
@@ -483,9 +484,9 @@ Error codes added in Phase 1 (Rewindspace range `-32000..-32099`, [Phase 0 secti
 | Id | Task | Output | Done when |
 |---|---|---|---|
 | T1.4.1 | Plan builders: file, selection, action undo, checkpoint, to-copy; uncovered-path list | `internal/restore/plan.go` | Unit tests, including an over-size target listed in `uncovered` |
-| T1.4.2 | Apply engine with conflict check right before each `rename` / `unlink`, two-phase batches (temp files, `syncfs`, renames, `syncfs`), skip of covered items that cannot be captured at apply time, one-item path (spec section 4.1) | `internal/restore/apply.go` | Property invariant 3; tests: target changed after the first `syncfs` is skipped as a conflict, quota reached at apply time skips a covered target, an `overwrite` conflict that cannot be captured is skipped, a one-item restore calls no `syncfs` |
-| T1.4.3 | Journal, resume, rollback, temp cleanup; batch redo after a `syncfs` error; second `restore.apply` on a Failed plan | `internal/restore/journal.go` | Fault tests at every restore failpoint, including a `syncfs` error failpoint (the batch is redone from the store); invariant 6; a second apply with the same policy returns the same `restore_id`, with another policy `-32602` |
-| T1.4.4 | Pre-restore checkpoint and "undo restore", including undo of a Failed restore | daemon | Tests; Undo restore on a Failed restore reverts its applied batches and closes it as RolledBack |
+| T1.4.2 | Apply engine with conflict check right before each `rename` / `unlink`, two-phase batches (temp files, `syncfs`, renames, `syncfs`), skip of covered items that cannot be captured at apply time, one-item path (spec section 4.1) | `internal/restore/apply.go` | Property invariant 3; tests: target changed after the first `syncfs` is skipped as a conflict, quota reached at apply time skips a covered target, an `overwrite` conflict that cannot be captured is skipped, an `overwrite` conflict changed again after the pre-restore capture and before its batch renames is skipped and reported, a one-item restore calls no `syncfs` |
+| T1.4.3 | Journal, resume, rollback, temp cleanup; batch redo after a `syncfs` error; second `restore.apply` on a Failed plan | `internal/restore/journal.go` | A Failed restore (journal `failed`) is not resumed on daemon start; fault tests at every restore failpoint, including a `syncfs` error failpoint (the batch is redone from the store); invariant 6; a second apply with the same policy returns the same `restore_id`, with another policy `-32602` |
+| T1.4.4 | Pre-restore checkpoint and "undo restore", including undo of a Failed restore (plan built from content) | daemon | Tests; a batch fails after half its renames, Undo restore reverts those items too and closes the restore as RolledBack |
 | T1.4.5 | Suppress self-capture of restore writes but record a `restore` action | capture integration | Test |
 
 ### M1.5 - Resources (≈ 1 week)
@@ -520,7 +521,7 @@ Error codes added in Phase 1 (Rewindspace range `-32000..-32099`, [Phase 0 secti
 | T1.7.5 | Status bar (reason row picked by `cause`, `Paused at` from `paused_at`), Protection Report, Storage view | extension | Tests |
 | T1.7.6 | Notifications (risky, degraded) | extension | Scenario tests |
 | T1.7.7 | Walkthrough with restore demo | extension | Manual + test |
-| T1.7.8 | Pause Protection and Resume Protection commands (active editor's folder, QuickPick in multi-root), Paused status bar state, message when Create Checkpoint gets `workspace_paused` | extension | `extension/test/e2e/pause.test.ts` passes: single root, multi-root QuickPick, `Paused at {time}`, checkpoint refused message |
+| T1.7.8 | Pause Protection and Resume Protection commands (active editor's folder, QuickPick in multi-root), Paused status bar state, messages when a checkpoint or restore command gets `workspace_paused` | extension | `extension/test/e2e/pause.test.ts` passes: single root, multi-root QuickPick, `Paused at {time}`, checkpoint and restore refused messages |
 
 ### M1.8 - Hardening and beta (≈ 2 weeks)
 
