@@ -163,7 +163,7 @@ Exact file counts and sizes are measured and stored with every result.
 ## 8. Definition of Done (any task)
 
 - [ ] Task traced to a plan id in `docs/phases/` or an ADR, or a named exemption from `AGENTS.md`.
-- [ ] Tests written first and seen failing on the base commit, red and green runs in the pull request. Bootstrap tasks: the `Done when` output instead. Docs-only: n/a, stated in the pull request.
+- [ ] Tests written first in a red commit that compiles and fails, red and green runs in the pull request. Bootstrap tasks: the `Done when` output instead. Docs-only: n/a, stated in the pull request.
 - [ ] Landed through a pull request with an `## Independent review` comment on the final head commit and every finding answered (see `AGENTS.md`).
 - [ ] Invariant and fault tests still green.
 - [ ] Docs updated (user guide, spec, phase doc status).

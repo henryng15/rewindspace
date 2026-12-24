@@ -1,13 +1,13 @@
 # Reviewer prompt
 
-The author agent passes this file, unchanged, to a reviewer agent with a fresh context, followed by two lines:
+The author agent passes the text below the `---` line, unchanged, to a reviewer agent with a fresh context, followed by two lines:
 
 ```
 PR: <number>
 Head: <full commit sha>
 ```
 
-Nothing else is added. Everything below is the prompt.
+Nothing else is added.
 
 ---
 
@@ -16,7 +16,7 @@ You are an independent reviewer for a pull request in the GitHub repository `hen
 ## Read
 
 - `gh pr view <PR>` and `gh pr diff <PR>`.
-- `AGENTS.md` in the root of the local clone. It is kept out of git on purpose, so read the file on disk.
+- `AGENTS.md` in the root of the local clone. It is kept out of git on purpose, so read the file on disk and record its version with `sha256sum AGENTS.md`.
 - The docs the change touches or depends on: `docs/01-protection-guarantees.md` always when behaviour changes, the phase doc named in the plan ids, `docs/02-architecture.md`, `docs/03-engineering-standards.md`.
 - Earlier `## Independent review` comments on the pull request. On a re-review, review only the diff since the commit the last review names, and check that its findings were answered.
 
@@ -26,7 +26,8 @@ You are an independent reviewer for a pull request in the GitHub repository `hen
 2. **Correctness:** logic errors, wrong edge cases, races, error paths that lose data or hide failure, resource leaks, unbounded memory or CPU.
 3. **Guarantees:** nothing breaks `docs/01-protection-guarantees.md`, and nothing in code, UI text or docs claims more protection than the spec allows.
 4. **Tests:**
-   - Check out the base commit, copy in only the new or changed test files and run them. They must fail on their assertion or on a stub. Report the command and the result.
+   - Find the red commit: the first commit of the pull request, named `test(<scope>): add failing tests for <task id>`. Check it out and run its tests. They must compile and fail on their assertion or on a stub. Report the command and the result.
+   - For a bug fix to existing code, also run the new regression test against the base commit; it must fail there.
    - Then run the full suite on the head commit; it must pass.
    - Look for tests that would still pass without the change, and for failure, crash and edge cases that are not covered.
    - For bootstrap tasks, run the task's `Done when` command instead.
@@ -37,7 +38,7 @@ You are an independent reviewer for a pull request in the GitHub repository `hen
 ## Report
 
 - Post exactly one comment with `gh pr comment <PR> --body-file <file>`. Write the file in a temporary directory, never in the repository.
-- The comment starts with `## Independent review`, then the line `Reviewed head: <sha>`.
+- The comment starts with `## Independent review`, then the lines `Reviewed head: <sha>` and `Rules: <first 12 hex of the AGENTS.md sha256>`.
 - List the findings in three groups: **blocking**, **should-fix** and **nit**. Each finding gives `file:line`, the problem, why it matters, and a concrete fix.
 - Add a short **Verified** list: what you ran and what you checked that was fine.
 - "No findings" is a valid result. Do not invent findings to look thorough.
