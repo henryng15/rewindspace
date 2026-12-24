@@ -38,7 +38,7 @@ These rules apply to every phase. Phase documents add phase-specific tests and t
 
 1. **Round trip:** for every durable version `V` of path `P`, restoring `V` yields bytes whose hash equals `V.object_id`.
 2. **No dangling metadata:** every `object_id` referenced by a version exists in a pack with a valid record, after any crash point.
-3. **Conflict safety:** a restore never changes a path whose current hash differs from the plan's expected hash (unless policy `overwrite`).
+3. **Conflict safety:** a restore never changes a path whose current hash differs from the plan's expected hash, checked right before each replace or delete (unless policy `overwrite`, and then only after its current content was captured).
 4. **Monotonic sequence:** sequence numbers per workspace are strictly increasing across restarts.
 5. **GC safety:** after GC, the newest durable version of every existing path and every in-retention tombstone predecessor is still restorable.
 6. **Idempotent resume:** resuming an interrupted restore any number of times yields the same final state as one uninterrupted run.
@@ -58,7 +58,7 @@ The model is an in-memory map `path → content` plus a list of operations. The 
 
 | Id | Machine | Notes |
 |---|---|---|
-| **REF-WSL** | Owner's Windows PC, WSL2, ext4 VHD, ~10 GiB RAM for WSL | Primary target; record CPU model, disk type |
+| **REF-WSL** | Owner's Windows PC, WSL2, ext4 VHD, 20 GiB RAM for WSL (`MemTotal` 20001 MiB, spike S2) | Primary target; record CPU model, disk type |
 | **REF-CI** | GitHub-hosted `ubuntu-latest` | Noisy; trend only, never a hard gate |
 | **REF-MAC** | Apple Silicon (later) | From Phase 1 macOS port |
 

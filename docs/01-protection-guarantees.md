@@ -65,7 +65,7 @@ Every restorable version and every time range carries a level. The UI MUST show 
 | **L3** | **Durable** | Version content and metadata committed to stable storage (section 3) | Restorable byte-for-byte, verified by hash |
 | **L2** | **Barrier** | Applies to the moment just before an integrated action (Phase 2), when its barrier completed | The workspace state at that moment is fully L3 for every in-scope file the daemon knew about |
 | **L1** | **Best-effort** | Changes from non-integrated sources (user terminal, other apps, unintegrated agents) | The latest version that the daemon captured before a deletion or overwrite is L3. Intermediate versions may be missed |
-| **L0** | **Unprotected** | Out of scope, excluded, over size, budget exhausted, daemon not running, unsupported filesystem | Nothing |
+| **L0** | **Unprotected** | Out of scope, excluded, over size, budget exhausted, daemon not running, workspace paused, unsupported filesystem | Nothing |
 
 ### 2.1 The loss window (L1)
 
@@ -125,11 +125,13 @@ Restoring file `F` to version `V`:
 - Write the content to a temporary file in the same directory, `fsync` it, `rename` it over `F` (atomic replace on POSIX), then `fsync` the directory so the rename is durable.
 - If `V` is a tombstone, `F` is deleted.
 - Mode bits and mtime are restored.
+- A restore with a single target path uses this path, not the batches of section 4.3. It still applies the conflict rule (section 4.2) and takes the pre-restore checkpoint of section 4.3 step 1.
 
 ### 4.2 Conflict rule
 
 A restore **plan** records, for each target path, the **expected current state** (content hash or "absent") at plan time. When applying:
 
+- The check runs for each path right before it is replaced or deleted (`lstat`, then the content hash), not only when the restore starts.
 - If the actual current state equals the expected state, apply.
 - If not, that path is a **conflict**. Default policy: skip the path and report it. Other policies: `ask`, `overwrite` (only with explicit user confirmation per restore).
 
@@ -139,11 +141,12 @@ A restore **plan** records, for each target path, the **expected current state**
 
 POSIX has no atomic multi-file replace, so multi-file restores are **journaled**:
 
-1. **Pre-restore checkpoint:** capture the current state of every target path (a restore is itself undoable). A target path whose current content cannot be captured (over the per-file limit, a secret file not opted in, quota reached, store disk full) is **not covered**: the restore cannot undo the change to that path. The plan MUST list every uncovered path with its reason, and the preview MUST show them before the user confirms.
+1. **Pre-restore checkpoint:** capture the current state of every target path (a restore is itself undoable). A target path whose current content cannot be captured (for example over the per-file limit, a secret file not opted in, quota reached, store disk full) is **not covered**: the restore cannot undo the change to that path. The plan MUST list every uncovered path with its reason, and the preview MUST show them before the user confirms. The checkpoint is taken when the apply starts; a path the plan showed as covered that cannot be captured then (for example quota reached, store disk full, file unstable) is **skipped, not overwritten**, and reported with its reason. A conflict is overwritten (section 4.2, `overwrite`) only after its current content was captured; otherwise it is skipped the same way. No path the plan showed as covered is ever changed without a pre-restore copy. (Provisional decision of 2026-12-24; the owner can override it.)
 2. Write a restore journal record `planned` with the full plan.
 3. Mark `applying`, then apply files in a deterministic order, in batches (spike S4): write the temporary file of every item in the batch, `syncfs`, rename each over its target (or delete it for an absent target), `syncfs` again, then record the batch as done. Content is durable before any rename, so a crash leaves each target either in its state before the restore or fully restored, never partly written. On platforms without `syncfs`, each temporary file and each touched directory is `fsync`ed instead.
 4. After the last batch, mark `committed`.
 5. On daemon start, any restore in `applying` state MUST be either **resumed** (default, idempotent per file because of the conflict rule) or **rolled back** to the pre-restore checkpoint if resume fails.
+6. A restore that stopped on an error stays `applying` in the journal and is shown as partial. The user can resume it, or undo it, which restores the pre-restore copies of the batches already applied and closes it as rolled back. If the user does neither, the next daemon start resumes it (step 5).
 
 During a restore, the daemon ignores its own writes for capture purposes but records them as a `restore` action in the Timeline.
 
@@ -191,11 +194,18 @@ The extension MUST show one of these states, computed by the daemon:
 |---|---|
 | **Protected** | Daemon running, watches healthy, lag p99 under target, budget OK |
 | **Catching up** | Initial ingest or reconcile scan in progress; shows progress and what is already protected |
-| **Degraded** | Unwatched subtrees, queue backpressure, budget near limit, or scrub found corruption |
-| **Paused** | User paused protection |
+| **Degraded** | Unwatched subtrees, queue backpressure, budget near limit (store at or above 90% of the disk quota), or scrub found corruption |
+| **Paused** | User paused protection (see below) |
 | **Unprotected** | Daemon down, unsupported filesystem, or budget exhausted |
 
 Every period that was not **Protected** is stored as a **gap** with start, end and reason, and gaps are shown on the Timeline.
+
+**Pause** (provisional decision of 2026-12-24; the owner can override it):
+
+- A pause applies to one workspace and survives a daemon restart.
+- While paused, no content is read or stored, so every change is L0. The watcher keeps running, so risky actions are still detected and notified, with the explicit note that no copy was made.
+- `checkpoint.create` and `checkpoint.barrier` fail with error `workspace_paused` instead of returning a checkpoint that protects nothing.
+- On resume, a reconcile scan runs (Catching up) before the state can return to Protected.
 
 ## 8. Failure model
 

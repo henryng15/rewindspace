@@ -210,7 +210,7 @@ One item, left side, priority after Source Control. Click runs **Rewindspace: Sh
 | **Paused** | `$(debug-pause) Paused` | default | `Rewindspace: Paused at 15:02. New changes are not captured until you run Resume Protection.` |
 | **Unprotected** | `$(circle-slash) Unprotected` | `{components.status-unprotected}` | `Rewindspace: Unprotected. {reason}.` |
 
-- **`{reason}`** comes from the [status reasons table](EXPERIENCE.md#status-reasons), one row per cause.
+- **`{reason}`** comes from the [status reasons table](EXPERIENCE.md#status-reasons), one row per cause, picked by the cause id in `workspace.status.reasons`. The Paused time comes from `paused_at`.
 - **Lag** after `Protected` is the current p99 capture lag, one decimal, in seconds. The daemon decides when lag breaks Protected; the extension only displays it.
 - **Unregistered folder** shows `$(circle-slash) Unprotected` with tooltip `This folder is not protected. Click to protect it.` and click runs **Protect This Folder**.
 - **Before the daemon answers:** show nothing for up to 2 s after activation, then `Unprotected` with reason `Background service not reachable`. Never show Protected from cached state.
@@ -231,14 +231,14 @@ Rows are **actions**, newest first, paged by 200. Click on an action row **expan
 |---|---|
 | **Icon** | Kind icon. Colored `{colors.risky-action}` when the action is risky, default otherwise |
 | **Label** | `{time}  {Kind}  {summary}`. Summary is the masked command line, the git log label (`checkout: moving from main to fix`), the file name, or `{n} files` |
-| **Description** | Changed counts `+{created} ~{modified} -{deleted}` (zeros omitted), bytes changed, the protection summary (`all 229 restorable` or `198 of 214 restorable`), then the level in words (`· best-effort` for L1, `· verified copy` for L3). Never omit the summary or the level |
+| **Description** | Changed counts `+{created} ~{modified} -{deleted}` (zeros omitted), bytes changed, the protection summary (`all 229 restorable` or `198 of 214 restorable`), then the level in words (`· not copied` for L0, `· best-effort` for L1, `· checkpoint` for L2, `· verified copy` for L3). Never omit the summary or the level |
 | **Inline actions** | `$(diff)` Diff and `$(discard)` Undo. Both also in the context menu and the Command Palette |
-| **Tooltip** | Full date and time, full command, cwd, bytes changed, the level (L3 or L1), and every not-restorable reason with its count |
+| **Tooltip** | Full date and time, full command, cwd, bytes changed, the level (L0 to L3), and every not-restorable reason with its count |
 | **Accessible label** | Full sentence: `15:42, terminal command rm -rf dist/ data/, deleted 214 files, 38.2 MiB, 198 of 214 can be restored, best-effort, risky` |
 
 - **Children** of an action are file rows: icon `pass`, `circle-slash` or `eye-closed`; label is the file name; description is the folder path plus the reason when not restorable (`excluded`, `over 32 MiB`, `never captured`). File rows use a `rewindspace:` URI as `resourceUri`, and Rewindspace registers its own `FileDecorationProvider` for that scheme. It sets the added, modified or deleted color and badge from the action's change kind, so Git decorations of the real file never apply.
 - **Gap rows** sit inline between actions: `$(debug-disconnect) Gap 14:02 - 14:31  Daemon not running`. Not expandable.
-- **Restore rows** use `reply` and list skipped conflicts as children: `$(warning) src/auth.py  changed since the plan or its last capture, skipped` (`changed after this action, skipped` for an action undo).
+- **Restore rows** use `reply` and list skipped conflicts as children: `$(warning) src/auth.py  changed since the plan or its last capture, skipped` (`changed after this action, skipped` for an action undo). A file whose current state could not be saved first reads `$(warning) data/big.bin  current state could not be saved (history quota reached), skipped`. A failed restore row reads `Restore stopped at 120 of 198 files: the disk is full` with inline `Resume` and `Undo restore`.
 - **File History view** rows: `{time}  {Modified | Created | Deleted | Not captured}` with description `{size} · L3`. A missed marker reads `Not captured: newer change at 15:41:55`.
 - **Storage view** rows: `Used 1.2 GiB of 5 GiB`, `Retention 7 days`, then top paths by history size. `Free space now` is a view title action.
 
