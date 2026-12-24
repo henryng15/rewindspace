@@ -239,6 +239,13 @@ CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at_ms INTEGE
 
 Phase 2-4 tables (`sessions`, `tool_calls`, `read_receipts`, `drafts`) are specified in their phase documents.
 
+**Connection setup and migrations** (`internal/store/meta.go`, T1.1.3):
+
+- Every connection runs `journal_mode=WAL`, `synchronous=FULL`, `busy_timeout=5000` and `foreign_keys=ON`; write transactions start with `BEGIN IMMEDIATE`.
+- A new `meta.sqlite3` gets mode `0600` (SQLite gives `-wal` and `-shm` the same mode), and a directory that `OpenMeta` creates gets `0700`. Existing modes are checked by P1-FR-81.
+- Migrations are forward-only (P1-FR-38): migration N moves the schema from version N-1 to N in one transaction and records N in `schema_migrations`. A database with a newer version than the binary knows is refused and left unchanged.
+- A test builds a database from the SQL block above and compares it with a new one, so code and this section cannot drift. A committed v1 fixture (`internal/store/testdata/meta_v1.sqlite3`) must keep opening and migrating.
+
 ## 5. IPC protocol
 
 - **Transport:** JSON-RPC 2.0, newline-delimited, over a Unix domain socket at `$STATE_DIR/daemon.sock` with mode `0600`. Windows later: named pipe with an ACL for the current user.
