@@ -434,6 +434,7 @@ Error codes added in Phase 1 (Rewindspace range `-32000..-32099`, [Phase 0 secti
 |---|---|---|---|
 | `-32002` | `workspace_paused` | `checkpoint.create`, `checkpoint.barrier`, `restore.plan`, `restore.apply`, `restore.undo` on a paused workspace (P1-FR-93) | `{workspace_id, paused_at}` |
 | `-32003` | `restore_applying` | `workspace.pause` while a restore of the workspace is Applying (P1-FR-93) | `{workspace_id, restore_id}` |
+| `-32004` | `unsupported_filesystem` | `workspace.register` on a path the mount classifier refuses (P1-FR-02) | `{root, fs_type, reason}` |
 
 ## 7. Milestones and tasks
 
@@ -448,7 +449,7 @@ Error codes added in Phase 1 (Rewindspace range `-32000..-32099`, [Phase 0 secti
 | T1.1.5 | FastCDC chunking + chunk manifests | `internal/store/chunk.go` | Append-to-large-file test |
 | T1.1.6 | Group commit coordinator | `internal/store/commit.go` | Throughput test vs spike S3 numbers |
 | T1.1.7 | Key manager (keychain + file fallback, derive keys); `rws doctor` gains keychain and store directory checks | `internal/store/keys.go`, `internal/doctor` | Tests for both key paths; doctor tests report keychain availability and store directory modes |
-| T1.1.8 | `rws fsck` and `--reindex` | `cmd/rws` | Corruption and reindex tests |
+| T1.1.8 | `rws fsck` and `--reindex`; `rws doctor` gains the store integrity summary (result and time of the last `fsck` or scrub) and the daemon version match (CLI version against the `daemon.hello` version) | `cmd/rws`, `internal/doctor` | Corruption and reindex tests; doctor tests for both new checks, including no store yet and a daemon that is not running; the `cmd/rws` status error tests enforce their time bound (issue #17) |
 | T1.1.9 | Failpoints at every durability step + crash tests | `tests/fault/store_*` | Invariants 1, 2 under all failpoints |
 
 ### M1.2 - Capture (≈ 3 weeks)
@@ -456,7 +457,7 @@ Error codes added in Phase 1 (Rewindspace range `-32000..-32099`, [Phase 0 secti
 | Id | Task | Output | Done when |
 |---|---|---|---|
 | T1.2.1 | Exclude engine (defaults with positive identification + gitignore-syntax user rules + secret policy) | `internal/capture/scope.go` | Rule tests |
-| T1.2.2 | Mount classifier (drvfs, network, FUSE), built on the `/proc/self/mounts` parser, `MountFor` and `Mount.Drvfs` that T0.6 added to `internal/doctor`: move them and their fixtures into one shared package (for example `internal/mounts`) that registration and `rws doctor` both call, so the two never disagree about a path. No second parser | The shared package; `internal/doctor` calls it | Parser tests with the fixture mounts files (the T0.6 fixtures move with the code); a test runs registration and doctor on the same fixture and both classify drvfs the same way |
+| T1.2.2 | Mount classifier (drvfs, network, FUSE), built on the `/proc/self/mounts` parser, `MountFor` and `Mount.Drvfs` that T0.6 added to `internal/doctor`: move them and their fixtures into one shared package (for example `internal/mounts`) that registration and `rws doctor` both call, so the two never disagree about a path. No second parser | The shared package; `internal/doctor` calls it | Parser tests with the fixture mounts files (the T0.6 fixtures move with the code); `rws doctor` and the shared classifier give the same answer on every fixture (the registration half of this check is in T1.2.13) |
 | T1.2.3 | inotify watcher with watch registry, one instance per workspace, `ENOSPC` handling, overflow handling; doctor watch count (section 5.4) | `internal/capture/inotify.go`, `internal/doctor` | Fault tests with lowered limits; an overflow in one of two workspaces gaps only that one; doctor test with a fixture `/proc` counts each watch once |
 | T1.2.4 | Reconcile scanner (full and subtree) | `internal/capture/scan.go` | Changes-while-down test |
 | T1.2.5 | Path State Table with interning + memory accounting | `internal/capture/state.go` | Memory test: 100k paths ≤ 15 MiB |
@@ -467,6 +468,7 @@ Error codes added in Phase 1 (Rewindspace range `-32000..-32099`, [Phase 0 secti
 | T1.2.10 | Model-based property test of capture | `tests/model/` | 10k random sequences pass nightly |
 | T1.2.11 | Pause and resume (P1-FR-93): stop capture but keep the watcher for risky-action detection, store `paused_at_ms` in the `workspace` table (architecture section 4.2) so the pause survives a restart, record the gap, `workspace_paused` on checkpoint and restore calls, `restore_applying` on pause during an Applying restore, reconcile scan on resume; IPC `workspace.pause` / `workspace.resume` | daemon, `internal/capture/scan.go` | P1-FR-93 daemon integration test passes; golden files `testdata/protocol/error.workspace_paused.data.json` and `error.restore_applying.data.json` |
 | T1.2.12 | Status engine: spec section 7 states and gap records; `workspace.status` and `status.changed` with `reasons` and `paused_at` | `internal/daemon/status.go` | Unit tests on the state machine (P1-FR-90), one per cause id, including `quota_near` at 90% of the quota; golden files for both messages |
+| T1.2.13 | Daemon side of registration (P1-FR-01, P1-FR-02): `workspace.register` resolves `root` to an absolute real path, refuses a path that is not an existing directory (`-32602`) and a filesystem the T1.2.2 classifier refuses (`unsupported_filesystem`, with the EXPERIENCE copy as reason), creates the workspace store directory and its `meta.sqlite3` (T1.1.3), and returns the same `workspace_id` when the same root is registered again | `internal/daemon/register.go` | Daemon integration tests: register an ext4 directory, register it again (same id), a missing path, a file, a symlink to a directory (resolved); registration and `rws doctor` classify every T1.2.2 fixture the same way; golden `error.unsupported_filesystem.data.json` |
 
 ### M1.3 - Timeline (≈ 1.5 weeks)
 
