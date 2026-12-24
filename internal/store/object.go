@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,8 @@ import (
 	"sync"
 
 	"github.com/zeebo/blake3"
+
+	"github.com/henryng15/rewindspace/internal/failpoint"
 )
 
 // Object store errors, matched with errors.Is.
@@ -107,6 +110,15 @@ type ObjectStore struct {
 // and a writable open pack that is not the newest pack is an error; both
 // are refused before any pack is changed. Then the bloom filter is built
 // from the objects table.
+//
+// A newest open pack with a hole in the middle is never cut: it is set
+// aside as damaged (setAsideDamaged, T1.1.9) and the next Put creates a
+// new open pack. In one transaction its packs row gets the damaged name,
+// every objects row whose record in it does not read back as Get reads it
+// gets corrupt = 1, and so does every manifest that lists one of those as
+// a chunk. A damaged pack whose row does not have the damaged name yet (a
+// crash came between the rename and that transaction) is checked the
+// same way.
 func OpenObjectStore(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys DerivedKeys) (*ObjectStore, error) {
 	s, err := readStore(meta, dir, storeID, keys)
 	if err != nil {
@@ -135,7 +147,7 @@ func (s *ObjectStore) objectID(content []byte) [32]byte {
 // openPacks reconciles the packs table with the files in s.dir and opens
 // the newest open pack for appends.
 func (s *ObjectStore) openPacks(ctx context.Context) error {
-	type packFile struct{ open, sealed bool }
+	type packFile struct{ open, sealed, damaged bool }
 	files := map[uint64]*packFile{}
 	var newest uint64
 	ents, err := os.ReadDir(s.dir)
@@ -143,7 +155,7 @@ func (s *ObjectStore) openPacks(ctx context.Context) error {
 		return fmt.Errorf("object store: list packs: %w", err)
 	}
 	for _, e := range ents {
-		seq, sealed, err := parsePackName(e.Name())
+		seq, ext, err := parsePackFileName(e.Name())
 		if err != nil {
 			continue // not a pack file
 		}
@@ -152,11 +164,15 @@ func (s *ObjectStore) openPacks(ctx context.Context) error {
 			f = &packFile{}
 			files[seq] = f
 		}
-		if sealed {
+		switch ext {
+		case SealedPackExt:
 			f.sealed = true
-		} else {
+		case DamagedPackExt:
+			f.damaged = true
+		default:
 			f.open = true
 		}
+		// Damaged packs count too: their sequence is never used again.
 		newest = max(newest, seq)
 	}
 
@@ -192,8 +208,12 @@ func (s *ObjectStore) openPacks(ctx context.Context) error {
 
 	// A writable open pack that is not the newest is refused before
 	// recovery could cut its tail. A read-only one is a seal that stopped
-	// before its rename, which OpenPackWriter finishes.
+	// before its rename, which OpenPackWriter finishes. A damaged pack is
+	// renamed, never linked, so it has no other name.
 	for seq, f := range files {
+		if f.damaged && (f.open || f.sealed) {
+			return fmt.Errorf("object store: pack %d has a damaged name and another name", seq)
+		}
 		if !f.open || f.sealed || seq == newest {
 			continue
 		}
@@ -206,24 +226,49 @@ func (s *ObjectStore) openPacks(ctx context.Context) error {
 		}
 	}
 
-	tx, err := s.meta.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("object store: %w", err)
+	// Recovery and setting aside change files; the rows follow in one
+	// transaction.
+	type update struct {
+		seq    uint64
+		name   string
+		size   int64
+		sealed bool
+		check  bool // a damaged pack whose objects are to be checked
 	}
-	defer tx.Rollback()
-	seqs := make([]uint64, 0, len(files))
-	for seq := range files {
-		seqs = append(seqs, seq)
-	}
-	slices.Sort(seqs)
-	for _, seq := range seqs {
+	var ups []update
+	for _, seq := range slices.Sorted(maps.Keys(files)) {
 		f := files[seq]
-		sealed := !f.open
-		var size int64
-		if f.open {
+		row, hasRow := rows[seq]
+		switch {
+		case f.damaged:
+			name := packName(seq, DamagedPackExt)
+			if hasRow && row.path == name {
+				continue // set aside and recorded
+			}
+			fi, err := os.Stat(filepath.Join(s.dir, name))
+			if err != nil {
+				return fmt.Errorf("object store: %w", err)
+			}
+			ups = append(ups, update{seq, name, fi.Size(), false, true})
+		case f.open:
 			// Recovers a torn tail, or finishes a seal that stopped before
 			// its rename (both names on one file included).
-			w, err := OpenPackWriter(filepath.Join(s.dir, PackFileName(seq, false)), s.storeID)
+			path := filepath.Join(s.dir, PackFileName(seq, false))
+			w, err := OpenPackWriter(path, s.storeID)
+			if errors.Is(err, errPackHole) {
+				// Only the newest pack gets here: an older writable one was
+				// refused above.
+				damaged, err := setAsideDamaged(path)
+				if err != nil {
+					return fmt.Errorf("object store: %w", err)
+				}
+				fi, err := os.Stat(damaged)
+				if err != nil {
+					return fmt.Errorf("object store: %w", err)
+				}
+				ups = append(ups, update{seq, filepath.Base(damaged), fi.Size(), false, true})
+				continue
+			}
 			if err != nil {
 				return fmt.Errorf("object store: %w", err)
 			}
@@ -231,29 +276,96 @@ func (s *ObjectStore) openPacks(ctx context.Context) error {
 				w.Close()
 				return fmt.Errorf("object store: open pack %d is not the newest pack %d", seq, newest)
 			}
-			sealed, size = w.Sealed(), w.Size()
-			if !sealed {
+			if !w.Sealed() {
 				s.w = w
 			}
-		} else {
-			fi, err := os.Stat(filepath.Join(s.dir, PackFileName(seq, true)))
+			ups = append(ups, update{seq, filepath.Base(w.Path()), w.Size(), w.Sealed(), false})
+		default:
+			name := PackFileName(seq, true)
+			if hasRow && row.sealed && row.path == name {
+				continue // a sealed pack already recorded as such
+			}
+			fi, err := os.Stat(filepath.Join(s.dir, name))
 			if err != nil {
 				return fmt.Errorf("object store: %w", err)
 			}
-			size = fi.Size()
+			ups = append(ups, update{seq, name, fi.Size(), true, false})
 		}
-		if r, ok := rows[seq]; ok && sealed && r.sealed && r.path == PackFileName(seq, true) {
-			continue // a sealed pack already recorded as such
+	}
+	var corrupt [][32]byte
+	for _, u := range ups {
+		if u.check {
+			ids, err := s.damagedObjects(ctx, u.seq)
+			if err != nil {
+				return err
+			}
+			corrupt = append(corrupt, ids...)
 		}
-		if err := upsertPack(ctx, tx, seq, PackFileName(seq, sealed), size, sealed); err != nil {
+	}
+
+	tx, err := s.meta.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("object store: %w", err)
+	}
+	defer tx.Rollback()
+	for _, u := range ups {
+		if err := upsertPack(ctx, tx, u.seq, u.name, u.size, u.sealed); err != nil {
 			return err
 		}
+	}
+	for _, id := range corrupt {
+		// The object, and every manifest that lists it as a chunk.
+		if _, err := tx.ExecContext(ctx, `UPDATE objects SET corrupt = 1 WHERE corrupt = 0 AND
+			(id = ?1 OR id IN (SELECT object_id FROM chunks WHERE chunk_id = ?1))`, id[:]); err != nil {
+			return fmt.Errorf("object store: mark damaged object: %w", err)
+		}
+	}
+	if err := failpoint.Inject("object-open-commit"); err != nil {
+		return fmt.Errorf("object store: record packs: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("object store: record packs: %w", err)
 	}
 	s.nextSeq = newest + 1
 	return nil
+}
+
+// damagedObjects returns the ids of the objects rows that point into the
+// damaged pack seq and whose record does not read back as Get reads it
+// (its kind, id and lengths checked against the row, authenticated and
+// hashed). A manifest's chunks are not read here. A failure to read the
+// pack, such as a permission or other I/O error, is returned, not taken
+// for damage, as in Fsck.
+func (s *ObjectStore) damagedObjects(ctx context.Context, seq uint64) ([][32]byte, error) {
+	rows, err := s.meta.db.QueryContext(ctx, `SELECT id FROM objects WHERE pack_id = ? ORDER BY offset`, int64(seq))
+	if err != nil {
+		return nil, fmt.Errorf("object store: read objects of pack %d: %w", seq, err)
+	}
+	var ids [][32]byte
+	for rows.Next() {
+		var id []byte
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("object store: read objects of pack %d: %w", seq, err)
+		}
+		ids = append(ids, [32]byte(padID(id)))
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("object store: read objects of pack %d: %w", seq, err)
+	}
+	var bad [][32]byte
+	for _, id := range ids {
+		_, _, _, err := s.getRecord(ctx, id, false)
+		switch {
+		case err == nil:
+		case damaged(err):
+			bad = append(bad, id)
+		default:
+			return nil, fmt.Errorf("object store: check damaged pack %d: %w", seq, err)
+		}
+	}
+	return bad, nil
 }
 
 type execer interface {
@@ -278,7 +390,9 @@ var errStoreClosed = errors.New("object store: closed")
 
 // Put stores content once per workspace and returns its object id, the
 // keyed BLAKE3 of content. Content whose id is already in the objects
-// table is not written again (P1-FR-30). Content shorter than 1 MiB is one
+// table is not written again (P1-FR-30), unless that row is marked
+// corrupt: then the content is stored again and the row repointed at the
+// new record, with the mark cleared (issue #35). Content shorter than 1 MiB is one
 // blob record; longer content is cut into FastCDC chunks, each stored once
 // as a chunk record, plus a manifest record that lists them (P1-FR-35,
 // chunk.go). New records are appended to the open pack, the pack is
@@ -293,7 +407,7 @@ var errStoreClosed = errors.New("object store: closed")
 //
 // Put holds the whole content in memory, as Get returns it, so it is for
 // small content only; the per-file size limit (P1-FR-05) is configurable
-// and does not bound memory. Large files go through the streaming
+// up to 1 GiB, so it does not bound memory to the chunk size. Large files go through the streaming
 // PutReader and GetWriter (T1.2.7, issue #34).
 func (s *ObjectStore) Put(ctx context.Context, content []byte) ([32]byte, error) {
 	id := s.objectID(content)
@@ -334,7 +448,9 @@ type batchVersion struct {
 }
 
 // stage appends the records of content, whose id is id, to the open pack
-// and adds them to b, unless the objects table or b already has id. It
+// and adds them to b, unless the objects table or b already has id. A row
+// with corrupt = 1 does not count: the content is stored again and the
+// row is pointed at the new record when b commits. It
 // does not sync. On error b is unchanged: any record already appended for
 // content stays unreferenced. The caller holds s.mu.
 func (s *ObjectStore) stage(ctx context.Context, b *batch, id [32]byte, content []byte) error {
@@ -344,8 +460,8 @@ func (s *ObjectStore) stage(ctx context.Context, b *batch, id [32]byte, content 
 	if b.ids[id] {
 		return nil
 	}
-	known, err := s.known(ctx, id)
-	if err != nil || known {
+	known, corrupt, err := s.lookup(ctx, id)
+	if err != nil || known && !corrupt {
 		return err
 	}
 	recs := []newRecord{{id: id, kind: KindBlob, plain: content}}
@@ -355,6 +471,9 @@ func (s *ObjectStore) stage(ctx context.Context, b *batch, id [32]byte, content 
 			return err
 		}
 	}
+	// The last record is id's own: a blob or the manifest. A row marked
+	// corrupt is not a dedup hit; the new record replaces it (issue #35).
+	recs[len(recs)-1].replace = corrupt
 	placed, err := s.place(ctx, recs)
 	if err != nil {
 		return err
@@ -421,6 +540,9 @@ type newRecord struct {
 	// objLen is the objects.plain_len of a manifest: the length of the
 	// whole content, not of the manifest. Other kinds use len(plain).
 	objLen int64
+	// replace: id has an objects row marked corrupt, which the new
+	// record replaces.
+	replace bool
 }
 
 // placedRecord is a record appended to a pack, waiting for its row.
@@ -432,6 +554,7 @@ type placedRecord struct {
 	off       int64
 	storedLen int64
 	size      int64 // whole record bytes, for packs.live_bytes
+	replace   bool  // newRecord.replace
 }
 
 // place encodes recs and appends them to the open pack, without syncing.
@@ -460,26 +583,26 @@ func (s *ObjectStore) place(ctx context.Context, recs []newRecord) ([]placedReco
 			return nil, err
 		}
 		placed = append(placed, placedRecord{id: r.id, kind: kind, plainLen: plainLen, w: w, off: off,
-			storedLen: int64(h.StoredLen), size: int64(len(rec))})
+			storedLen: int64(h.StoredLen), size: int64(len(rec)), replace: r.replace})
 	}
 	return placed, nil
 }
 
-// known reports whether the objects table has id. The bloom filter answers
-// most new ids without a query; its false positives cost one lookup.
-func (s *ObjectStore) known(ctx context.Context, id [32]byte) (bool, error) {
+// lookup reports whether the objects table has id and whether that row is
+// marked corrupt. The bloom filter answers most new ids without a query;
+// its false positives cost one lookup.
+func (s *ObjectStore) lookup(ctx context.Context, id [32]byte) (known, corrupt bool, err error) {
 	if !s.bloom.mayContain(id) {
-		return false, nil
+		return false, false, nil
 	}
-	var one int
-	err := s.meta.db.QueryRowContext(ctx, `SELECT 1 FROM objects WHERE id = ?`, id[:]).Scan(&one)
+	err = s.meta.db.QueryRowContext(ctx, `SELECT corrupt <> 0 FROM objects WHERE id = ?`, id[:]).Scan(&corrupt)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		return false, nil
+		return false, false, nil
 	case err != nil:
-		return false, fmt.Errorf("object store: look up object: %w", err)
+		return false, false, fmt.Errorf("object store: look up object: %w", err)
 	}
-	return true, nil
+	return true, corrupt, nil
 }
 
 // append writes rec to the open pack, rolling over to a new pack when the
@@ -513,6 +636,9 @@ func (s *ObjectStore) openPack(ctx context.Context) (*PackWriter, error) {
 		return s.w, nil
 	}
 	if s.w != nil {
+		if err := failpoint.Inject("object-rollover"); err != nil {
+			return nil, fmt.Errorf("object store: record pack %d: %w", s.w.Seq(), err)
+		}
 		if err := upsertPack(ctx, s.meta.db, s.w.Seq(), filepath.Base(s.w.Path()), s.w.Size(), true); err != nil {
 			return nil, err
 		}
@@ -531,7 +657,8 @@ func (s *ObjectStore) openPack(ctx context.Context) (*PackWriter, error) {
 // the packs rows of their packs, the chunks rows of b's manifests and b's
 // versions rows, whose ids it sets. An id that already has a row (one the
 // bloom filter did not know) keeps it: its new record stays unreferenced,
-// like the record of a failed transaction.
+// like the record of a failed transaction. A row marked corrupt is
+// replaced instead (replaceCorrupt).
 func (s *ObjectStore) insert(ctx context.Context, b *batch) error {
 	tx, err := s.meta.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -541,15 +668,22 @@ func (s *ObjectStore) insert(ctx context.Context, b *batch) error {
 	var packs []*PackWriter
 	live := map[*PackWriter]int64{}
 	for _, p := range b.placed {
-		res, err := tx.ExecContext(ctx, `INSERT INTO objects(id, kind, plain_len, pack_id, offset, stored_len)
-			VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
-			p.id[:], p.kind, p.plainLen, int64(p.w.Seq()), p.off, p.storedLen)
-		if err != nil {
-			return fmt.Errorf("object store: insert object: %w", err)
+		var n int64
+		if p.replace {
+			if n, err = replaceCorrupt(ctx, tx, p); err != nil {
+				return err
+			}
 		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("object store: insert object: %w", err)
+		if n == 0 {
+			res, err := tx.ExecContext(ctx, `INSERT INTO objects(id, kind, plain_len, pack_id, offset, stored_len)
+				VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+				p.id[:], p.kind, p.plainLen, int64(p.w.Seq()), p.off, p.storedLen)
+			if err != nil {
+				return fmt.Errorf("object store: insert object: %w", err)
+			}
+			if n, err = res.RowsAffected(); err != nil {
+				return fmt.Errorf("object store: insert object: %w", err)
+			}
 		}
 		if _, ok := live[p.w]; !ok {
 			packs = append(packs, p.w)
@@ -589,10 +723,40 @@ func (s *ObjectStore) insert(ctx context.Context, b *batch) error {
 	for _, p := range b.placed {
 		s.bloom.add(p.id)
 	}
+	if err := failpoint.Inject("object-commit"); err != nil {
+		return fmt.Errorf("object store: commit: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("object store: commit: %w", err)
 	}
 	return nil
+}
+
+// replaceCorrupt points the objects row of p.id at p if that row is
+// marked corrupt, clears the mark, and takes the old record out of its
+// pack's live_bytes. It returns 1 if it replaced the row, 0 if the row is
+// gone or no longer marked.
+func replaceCorrupt(ctx context.Context, tx *sql.Tx, p placedRecord) (int64, error) {
+	var oldPack, oldStored sql.NullInt64
+	err := tx.QueryRowContext(ctx, `SELECT pack_id, stored_len FROM objects WHERE id = ? AND corrupt <> 0`, p.id[:]).
+		Scan(&oldPack, &oldStored)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return 0, nil
+	case err != nil:
+		return 0, fmt.Errorf("object store: look up corrupt object: %w", err)
+	}
+	if oldPack.Valid && oldStored.Valid {
+		if _, err := tx.ExecContext(ctx, `UPDATE packs SET live_bytes = max(live_bytes - ?, 0) WHERE id = ?`,
+			oldStored.Int64+RecordHeaderSize+RecordTagSize, oldPack.Int64); err != nil {
+			return 0, fmt.Errorf("object store: record pack %d: %w", oldPack.Int64, err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE objects SET kind = ?, plain_len = ?, pack_id = ?, offset = ?, stored_len = ?,
+		corrupt = 0 WHERE id = ?`, p.kind, p.plainLen, int64(p.w.Seq()), p.off, p.storedLen, p.id[:]); err != nil {
+		return 0, fmt.Errorf("object store: replace corrupt object: %w", err)
+	}
+	return 1, nil
 }
 
 // insertVersion inserts bv's versions row with object_id obj and sets its
@@ -717,9 +881,10 @@ func (s *ObjectStore) getRecord(ctx context.Context, id [32]byte, inManifest boo
 }
 
 // openReader opens pack seq by its packs row. It takes no lock: a pack is
-// renamed from its open name to its sealed name once, and never back, so
-// when the open name is gone the sealed one is tried. A pack that cannot
-// be opened (missing, bad header, another store) is ErrObjectCorrupt.
+// renamed from its open name to its sealed or its damaged name once, and
+// never back, so when the open name is gone those are tried. A pack that
+// cannot be opened (missing, bad header, another store) is
+// ErrObjectCorrupt.
 func (s *ObjectStore) openReader(ctx context.Context, seq uint64) (*PackReader, error) {
 	var name string
 	err := s.meta.db.QueryRowContext(ctx, `SELECT path FROM packs WHERE id = ?`, int64(seq)).Scan(&name)
@@ -729,12 +894,15 @@ func (s *ObjectStore) openReader(ctx context.Context, seq uint64) (*PackReader, 
 	case err != nil:
 		return nil, fmt.Errorf("object store: look up pack %d: %w", seq, err)
 	}
-	if name != PackFileName(seq, true) && name != PackFileName(seq, false) {
+	if name != PackFileName(seq, true) && name != PackFileName(seq, false) && name != packName(seq, DamagedPackExt) {
 		return nil, fmt.Errorf("%w: packs row %d has path %q", ErrObjectCorrupt, seq, name)
 	}
 	r, err := OpenPackReader(filepath.Join(s.dir, name), s.storeID)
-	if errors.Is(err, fs.ErrNotExist) && strings.HasSuffix(name, OpenPackExt) {
-		r, err = OpenPackReader(filepath.Join(s.dir, PackFileName(seq, true)), s.storeID)
+	for _, ext := range []string{SealedPackExt, DamagedPackExt} {
+		if !errors.Is(err, fs.ErrNotExist) || !strings.HasSuffix(name, OpenPackExt) {
+			break
+		}
+		r, err = OpenPackReader(filepath.Join(s.dir, packName(seq, ext)), s.storeID)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: pack %d: %w", ErrObjectCorrupt, seq, err)

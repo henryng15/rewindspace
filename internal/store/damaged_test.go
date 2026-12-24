@@ -65,8 +65,13 @@ func checkDamaged(t *testing.T, s *objStore, o *ObjectStore, ids [][32]byte, con
 	if _, err := os.Stat(filepath.Join(objPacksDir(s.dir), PackFileName(1, false))); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("open name of the damaged pack: %v, want it gone", err)
 	}
-	if got := tableText(t, s.meta, `SELECT path, sealed FROM packs WHERE id = 1`); !slices.Equal(got, []string{packName(1, DamagedPackExt) + "|0"}) {
-		t.Fatalf("packs row of pack 1: %q, want the damaged name, not sealed", got)
+	var name string
+	var sealed int
+	if err := s.meta.db.QueryRowContext(t.Context(), `SELECT path, sealed FROM packs WHERE id = 1`).Scan(&name, &sealed); err != nil {
+		t.Fatal(err)
+	}
+	if name != packName(1, DamagedPackExt) || sealed != 0 {
+		t.Fatalf("packs row of pack 1: path %q, sealed %d; want the damaged name, not sealed", name, sealed)
 	}
 	want := map[[32]byte]bool{ids[2]: true, ids[3]: true, ids[4]: true}
 	if got := markedCorrupt(t, s.meta); !maps.Equal(got, want) {
@@ -201,7 +206,7 @@ func TestDamagedPackName(t *testing.T) {
 	}
 	seq, ext, err := parsePackFileName(name)
 	if err != nil || seq != 7 || ext != DamagedPackExt {
-		t.Fatalf("parsePackName(%q) = %d, %q, %v", name, seq, ext, err)
+		t.Fatalf("parsePackFileName(%q) = %d, %q, %v", name, seq, ext, err)
 	}
 	if _, _, err := parsePackFileName("7.pack.damaged"); !errors.Is(err, ErrPackHeader) {
 		t.Fatalf("non-canonical damaged name: %v, want ErrPackHeader", err)
@@ -343,9 +348,10 @@ func TestReindexClearsStaleCorruptMark(t *testing.T) {
 	s, contents := multiPackStore(t)
 	var blob, manifest [32]byte
 	for id, c := range contents {
-		if len(c) > chunkThreshold {
+		switch {
+		case len(c) > chunkThreshold:
 			manifest = id
-		} else {
+		case bytes.Equal(c, detBytes(200, 1000)): // the first blob, in pack 1 with two others
 			blob = id
 		}
 	}
