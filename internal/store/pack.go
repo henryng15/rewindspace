@@ -70,7 +70,7 @@ func PackFileName(seq uint64, sealed bool) string {
 }
 
 // parsePackName returns the sequence of a pack file name and whether the
-// name is a sealed one.
+// name is a sealed one. The name must be exactly PackFileName(seq, sealed).
 func parsePackName(path string) (seq uint64, sealed bool, err error) {
 	base := filepath.Base(path)
 	stem, ok := strings.CutSuffix(base, OpenPackExt)
@@ -80,8 +80,10 @@ func parsePackName(path string) (seq uint64, sealed bool, err error) {
 			return 0, false, fmt.Errorf("%w: %q is not a pack file name", ErrPackHeader, base)
 		}
 	}
+	// Exactly one open and one sealed name per sequence: no other spelling
+	// of the same number, so no two files can stand for one pack.
 	seq, err = strconv.ParseUint(stem, 10, 64)
-	if err != nil {
+	if err != nil || base != PackFileName(seq, sealed) {
 		return 0, false, fmt.Errorf("%w: %q is not a pack file name", ErrPackHeader, base)
 	}
 	return seq, sealed, nil
@@ -558,6 +560,7 @@ func (w *PackWriter) Seal() error {
 		w.err = err // the running hash now includes the footer
 		return err
 	}
+	openPath := w.path
 	steps := []struct {
 		what string
 		do   func() error
@@ -565,8 +568,8 @@ func (w *PackWriter) Seal() error {
 		{"sync", w.f.Sync},
 		{"make read-only", func() error { return w.f.Chmod(sealedMode) }},
 		{"sync", w.f.Sync},
-		{"link sealed name", func() error { return os.Link(w.path, sealedPath) }},
-		{"remove open name", func() error { return os.Remove(filepath.Join(dir, PackFileName(w.seq, false))) }},
+		{"link sealed name", func() error { return os.Link(openPath, sealedPath) }},
+		{"remove open name", func() error { return os.Remove(openPath) }},
 		{"sync directory", func() error { return syncDir(dir) }},
 	}
 	for _, s := range steps {

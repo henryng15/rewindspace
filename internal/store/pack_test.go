@@ -970,3 +970,45 @@ func TestPackNonCanonicalNameNeverTouchesAnotherPack(t *testing.T) {
 		}
 	})
 }
+
+// TestFindRecordHeaderWindows places one record header before, at and
+// across the 1 MiB read window of findRecordHeader (PR #25 review 2, nit).
+func TestFindRecordHeaderWindows(t *testing.T) {
+	const W, H = 1 << 20, RecordHeaderSize
+	c := mustCodec(t, testKey)
+	hdr := mustEncode(t, c, KindBlob, idFor(0), plainFor(1))[:H]
+	find := func(b []byte, from int64) int64 {
+		t.Helper()
+		at, err := findRecordHeader(bytes.NewReader(b), from, int64(len(b)))
+		if err != nil {
+			t.Fatalf("findRecordHeader: %v", err)
+		}
+		return at
+	}
+	for _, off := range []int{0, 5, W - H, W - H + 1, W - 3, W - 1, W, W + 1, 2*W - 2, 3 * W} {
+		for _, trail := range []int{0, 1, 100} {
+			b := make([]byte, off+H+trail)
+			copy(b[off:], hdr)
+			if got := find(b, 0); got != int64(off) {
+				t.Errorf("header at %d, %d bytes after it: found %d", off, trail, got)
+			}
+			if got := find(b, int64(off)+1); got != -1 {
+				t.Errorf("header at %d, search from after it: found %d", off, got)
+			}
+		}
+		cut := make([]byte, off+H-1)
+		copy(cut[off:], hdr)
+		if got := find(cut, 0); got != -1 {
+			t.Errorf("header at %d cut short by EOF: found %d", off, got)
+		}
+	}
+	// Decoy magics with bad headers before a real one across the boundary.
+	b := make([]byte, 2*W+H)
+	for _, d := range []int{10, W - 40, W - 30} {
+		copy(b[d:], "RWSR")
+	}
+	copy(b[W-20:], hdr)
+	if got := find(b, 0); got != W-20 {
+		t.Errorf("decoys then a header at %d: found %d", W-20, got)
+	}
+}
