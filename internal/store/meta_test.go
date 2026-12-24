@@ -562,3 +562,37 @@ func TestOpenMetaConcurrentMigration(t *testing.T) {
 		t.Errorf("schema_migrations = %+v, want versions 1 and 2", rows)
 	}
 }
+
+func TestOpenMetaErrors(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+
+	file := filepath.Join(root, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenMeta(ctx, filepath.Join(file, "ws")); err == nil {
+		t.Error("OpenMeta under a regular file succeeded")
+	}
+
+	garbage := filepath.Join(root, "garbage")
+	if err := os.MkdirAll(garbage, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	junk := []byte(strings.Repeat("not a database ", 512))
+	if err := os.WriteFile(filepath.Join(garbage, MetaFileName), junk, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenMeta(ctx, garbage); err == nil {
+		t.Error("OpenMeta on a file that is not SQLite succeeded")
+	}
+	if b, _ := os.ReadFile(filepath.Join(garbage, MetaFileName)); string(b) != string(junk) {
+		t.Error("OpenMeta changed a file that is not SQLite")
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := OpenMeta(cancelled, t.TempDir()); !errors.Is(err, context.Canceled) {
+		t.Errorf("OpenMeta with a cancelled context: err = %v, want context.Canceled", err)
+	}
+}
