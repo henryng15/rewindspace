@@ -1,11 +1,15 @@
 package daemon
 
 import (
+	"bufio"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/henryng15/rewindspace/internal/proto"
 )
@@ -209,5 +213,67 @@ func TestDefaultPaths(t *testing.T) {
 	}
 	if _, err := DefaultPaths(env(nil)); err == nil {
 		t.Error("DefaultPaths with no HOME and no XDG variables must fail")
+	}
+}
+
+// pipeConn serves one end of an in-memory connection and returns the other.
+func pipeConn(t *testing.T, s *server) net.Conn {
+	t.Helper()
+	client, srv := net.Pipe()
+	s.wg.Add(1)
+	go s.serveConn(srv)
+	t.Cleanup(func() {
+		client.Close()
+		s.wg.Wait()
+	})
+	client.SetDeadline(time.Now().Add(5 * time.Second))
+	return client
+}
+
+// statusLine returns a daemon.status request exactly n bytes long, without
+// the newline.
+func statusLine(n int) string {
+	prefix := `{"jsonrpc":"2.0","id":1,"method":"daemon.status","params":{"pad":"`
+	suffix := `"}}`
+	return prefix + strings.Repeat("a", n-len(prefix)-len(suffix)) + suffix
+}
+
+// A request line of exactly maxLineBytes (newline not counted) is served;
+// one byte more gets CodeInvalidRequest and the connection is closed.
+func TestLineLimitBoundary(t *testing.T) {
+	cases := []struct {
+		name string
+		n    int
+		ok   bool
+	}{
+		{"exactly the limit", maxLineBytes, true},
+		{"one byte over", maxLineBytes + 1, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := pipeConn(t, testServer())
+			// The daemon stops reading an oversize line, so this write may
+			// fail when it closes the connection.
+			go io.WriteString(c, statusLine(tc.n)+"\n")
+			r := bufio.NewReader(c)
+			raw, err := r.ReadString('\n')
+			if err != nil {
+				t.Fatalf("no reply to a %d byte line: %v", tc.n, err)
+			}
+			var reply rpcReply
+			if err := json.Unmarshal([]byte(raw), &reply); err != nil {
+				t.Fatalf("reply %q: %v", raw, err)
+			}
+			if tc.ok {
+				if reply.Error != nil {
+					t.Fatalf("%d byte line rejected: %+v", tc.n, reply.Error)
+				}
+				return
+			}
+			wantError(t, reply, proto.CodeInvalidRequest, "null")
+			if _, err := r.ReadString('\n'); !errors.Is(err, io.EOF) {
+				t.Errorf("after an oversize line the connection must close, got %v", err)
+			}
+		})
 	}
 }
