@@ -1,0 +1,293 @@
+package proto
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// goldenDir is shared with the TypeScript tests (extension/src/protocol.test.ts).
+const goldenDir = "../../testdata/protocol"
+
+// goldens maps every golden file to the Go type it must decode into.
+var goldens = []struct {
+	file  string
+	value func() any
+}{
+	{MethodHello + ".params.json", func() any { return new(HelloParams) }},
+	{MethodHello + ".result.json", func() any { return new(HelloResult) }},
+	{MethodStatus + ".params.json", func() any { return new(StatusParams) }},
+	{MethodStatus + ".result.json", func() any { return new(StatusResult) }},
+	{MethodShutdown + ".params.json", func() any { return new(ShutdownParams) }},
+	{MethodShutdown + ".result.json", func() any { return new(ShutdownResult) }},
+	{"error.protocol_mismatch.data.json", func() any { return new(ProtocolMismatchData) }},
+}
+
+func TestGoldenFiles(t *testing.T) {
+	for _, g := range goldens {
+		t.Run(g.file, func(t *testing.T) {
+			if err := checkGolden(filepath.Join(goldenDir, g.file), g.value()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A golden file without a Go type would be checked by TypeScript only.
+func TestEveryGoldenFileHasAType(t *testing.T) {
+	paths, err := filepath.Glob(filepath.Join(goldenDir, "*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var onDisk, inTable []string
+	for _, p := range paths {
+		onDisk = append(onDisk, filepath.Base(p))
+	}
+	for _, g := range goldens {
+		inTable = append(inTable, g.file)
+	}
+	slices.Sort(onDisk)
+	slices.Sort(inTable)
+	if !slices.Equal(onDisk, inTable) {
+		t.Fatalf("golden files %v, Go table %v", onDisk, inTable)
+	}
+}
+
+func TestGoldenCheckRejectsUnknownField(t *testing.T) {
+	for _, g := range goldens {
+		t.Run(g.file, func(t *testing.T) {
+			obj := readObject(t, filepath.Join(goldenDir, g.file))
+			obj["unknown_field"] = true
+			if err := checkGolden(writeTemp(t, obj), g.value()); err == nil {
+				t.Fatal("check passed with an extra field in the golden file")
+			}
+		})
+	}
+}
+
+func TestGoldenCheckRejectsMissingField(t *testing.T) {
+	for _, g := range goldens {
+		for key := range readObject(t, filepath.Join(goldenDir, g.file)) {
+			t.Run(g.file+"/"+key, func(t *testing.T) {
+				obj := readObject(t, filepath.Join(goldenDir, g.file))
+				delete(obj, key)
+				if err := checkGolden(writeTemp(t, obj), g.value()); err == nil {
+					t.Fatalf("check passed without field %q", key)
+				}
+			})
+		}
+	}
+}
+
+// The protocol types have no nested structs yet, so the recursion of the
+// field check is tested on local types.
+type inner struct {
+	Name string `json:"name"`
+	Note string `json:"note,omitempty"`
+}
+
+type outer struct {
+	ID      int      `json:"id"`
+	Inner   inner    `json:"inner"`
+	Ptr     *inner   `json:"ptr"`
+	List    []inner  `json:"list"`
+	Tags    []string `json:",omitempty"`
+	Skipped string   `json:"-"`
+}
+
+func TestGoldenCheckNested(t *testing.T) {
+	const full = `{"id": 1, "inner": {"name": "a", "note": "b"}, "ptr": {"name": "c", "note": "d"},
+		"list": [{"name": "e", "note": "f"}, {"name": "g", "note": "h"}], "Tags": ["x"]}`
+	tests := []struct {
+		name    string
+		golden  string
+		wantErr string
+	}{
+		{"complete", full, ""},
+		{"nested unknown field", strings.Replace(full, `"note": "b"`, `"x": 0`, 1), "decode"},
+		{"nested omitempty missing", strings.Replace(full, `"name": "a", "note": "b"`, `"name": "a"`, 1), "$.inner.note"},
+		{"pointer field missing", strings.Replace(full, `"name": "c", "note": "d"`, `"name": "c"`, 1), "$.ptr.note"},
+		{"pointer null", strings.Replace(full, `{"name": "c", "note": "d"}`, `null`, 1), "$.ptr"},
+		{"second slice element missing", strings.Replace(full, `"name": "g", "note": "h"`, `"name": "g"`, 1), "$.list[1].note"},
+		{"struct slice empty", strings.Replace(full, `[{"name": "e", "note": "f"}, {"name": "g", "note": "h"}]`, `[]`, 1), "$.list"},
+		{"tag without name uses Go name", strings.Replace(full, `, "Tags": ["x"]`, ``, 1), "$.Tags"},
+		{"json:\"-\" field present", strings.Replace(full, `"id": 1`, `"id": 1, "Skipped": "x"`, 1), "decode"},
+		{"key in other case", strings.Replace(full, `"id"`, `"ID"`, 1), "round trip"},
+		{"trailing data", full + ` {}`, "trailing"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "golden.json")
+			if err := os.WriteFile(path, []byte(tt.golden), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := checkGolden(path, new(outer))
+			switch {
+			case tt.wantErr == "" && err != nil:
+				t.Fatalf("unexpected error: %v", err)
+			case tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)):
+				t.Fatalf("error %v, want one containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestProtocolVersion(t *testing.T) {
+	if ProtocolVersion != 1 {
+		t.Fatalf("ProtocolVersion = %d, want 1", ProtocolVersion)
+	}
+}
+
+func TestErrorCodes(t *testing.T) {
+	codes := []struct {
+		name      string
+		got, want int
+	}{
+		{"CodeParseError", CodeParseError, -32700},
+		{"CodeInvalidRequest", CodeInvalidRequest, -32600},
+		{"CodeMethodNotFound", CodeMethodNotFound, -32601},
+		{"CodeInvalidParams", CodeInvalidParams, -32602},
+		{"CodeProtocolMismatch", CodeProtocolMismatch, -32001},
+	}
+	for _, c := range codes {
+		if c.got != c.want {
+			t.Errorf("%s = %d, want %d", c.name, c.got, c.want)
+		}
+	}
+	// Codes we define ourselves stay in the JSON-RPC server error range.
+	for _, code := range []int{CodeProtocolMismatch} {
+		if code < -32099 || code > -32000 {
+			t.Errorf("custom code %d outside -32099..-32000", code)
+		}
+	}
+}
+
+// checkGolden decodes the golden file at path into v, which must be a
+// pointer to a zero value, and fails if the file holds a field v lacks, if
+// encoding v again does not give the same JSON, or if v has a JSON field the
+// file lacks.
+func checkGolden(path string, v any) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("decode: %w", err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("trailing data after the JSON value")
+	}
+	encoded, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("encode: %w", err)
+	}
+	var golden, again any
+	if err := json.Unmarshal(data, &golden); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(encoded, &again); err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(golden, again) {
+		return fmt.Errorf("round trip differs:\ngolden  %s\nencoded %s", bytes.Join(bytes.Fields(data), nil), encoded)
+	}
+	return coversFields(reflect.TypeOf(v), golden, "$")
+}
+
+// coversFields reports the first JSON field of typ that val lacks or holds
+// as null. It walks nested structs, pointers and slice elements; maps and
+// scalars are leaves. Fields tagged json:"-" and unexported fields are
+// skipped. Embedded structs are not used by the protocol and are rejected.
+func coversFields(typ reflect.Type, val any, path string) error {
+	for typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	switch typ.Kind() {
+	case reflect.Struct:
+		obj, ok := val.(map[string]any)
+		if !ok {
+			return fmt.Errorf("%s: want an object, got %T", path, val)
+		}
+		for i := range typ.NumField() {
+			f := typ.Field(i)
+			if !f.IsExported() {
+				continue
+			}
+			if f.Anonymous {
+				return fmt.Errorf("%s: embedded field %s is not supported", path, f.Name)
+			}
+			tag := f.Tag.Get("json")
+			if tag == "-" {
+				continue
+			}
+			name, _, _ := strings.Cut(tag, ",")
+			if name == "" {
+				name = f.Name
+			}
+			fieldVal, ok := obj[name]
+			if !ok || fieldVal == nil {
+				return fmt.Errorf("%s.%s: missing or null in the golden file", path, name)
+			}
+			if err := coversFields(f.Type, fieldVal, path+"."+name); err != nil {
+				return err
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		if typ.Elem().Kind() == reflect.Uint8 {
+			return nil // []byte is a base64 string
+		}
+		arr, ok := val.([]any)
+		if !ok {
+			return fmt.Errorf("%s: want an array, got %T", path, val)
+		}
+		elem := typ.Elem()
+		for elem.Kind() == reflect.Pointer {
+			elem = elem.Elem()
+		}
+		if len(arr) == 0 && elem.Kind() == reflect.Struct {
+			return fmt.Errorf("%s: empty array, its element fields are not covered", path)
+		}
+		for i, e := range arr {
+			if err := coversFields(typ.Elem(), e, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func readObject(t *testing.T, path string) map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(data, &obj); err != nil {
+		t.Fatal(err)
+	}
+	return obj
+}
+
+func writeTemp(t *testing.T, obj map[string]any) string {
+	t.Helper()
+	data, err := json.Marshal(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "golden.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
