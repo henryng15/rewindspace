@@ -33,3 +33,6 @@ Thumbs.db
 /rws
 /rewindspaced
 /extension/bin/
+
+# BMAD working output (drafts; the plan of record is docs/phases/)
+/_bmad-output/
