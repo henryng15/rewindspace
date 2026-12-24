@@ -1,0 +1,86 @@
+# CI gate for every pull request and every push to main.
+# The job name `ci` is the required status check on main (AGENTS.md).
+# Steps follow T0.7 in docs/phases/phase-0-foundation.md exactly; protocol
+# golden tests run inside `go test` and `npm test`, not as a separate step.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # Cancel stale runs on a pull request; let every push to main finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      STATICCHECK_VERSION: v0.8.2 # staticcheck 2026.2.2
+      GOVULNCHECK_VERSION: v1.11.0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: staticcheck
+        run: go run "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}" ./...
+
+      - name: go test (race, cgo on)
+        run: CGO_ENABLED=1 go test -race ./...
+
+      - name: go build (cgo off, as in release)
+        run: CGO_ENABLED=0 go build ./...
+
+      - name: govulncheck
+        run: go run "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" ./...
+
+      - name: npm ci
+        working-directory: extension
+        run: npm ci
+
+      - name: extension build
+        working-directory: extension
+        run: npm run build
+
+      - name: extension lint
+        working-directory: extension
+        run: npm run lint
+
+      - name: extension unit tests
+        working-directory: extension
+        run: npm test
+
+      - name: npm audit
+        working-directory: extension
+        run: npm audit --omit=dev
