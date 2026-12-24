@@ -1,7 +1,8 @@
 # CI gate for every pull request and every push to main.
 # The job name `ci` is the required status check on main (AGENTS.md).
 # Steps follow T0.7 in docs/phases/phase-0-foundation.md, plus vet,
-# staticcheck and govulncheck for the bench/spikes module (issue #4); protocol
+# staticcheck and govulncheck for the bench/spikes module (issue #4), and
+# the fault tests with the failpoint build tag (T1.1.9); protocol
 # golden tests run inside `go test` and `npm test`, not as a separate step.
 name: ci
 
@@ -64,6 +65,17 @@ jobs:
 
       - name: go test (race, cgo on)
         run: CGO_ENABLED=1 go test -race ./...
+
+      # Fault tests (T1.1.9): failpoints exist only with the build tag
+      # failpoint, so the code behind the tag is vetted and tested here.
+      - name: go vet (failpoint tag)
+        run: go vet -tags failpoint ./...
+
+      - name: staticcheck (failpoint tag)
+        run: go run "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}" -tags failpoint ./...
+
+      - name: fault tests (failpoint tag)
+        run: go test -tags failpoint ./internal/failpoint/... ./tests/fault/...
 
       - name: go build (cgo off, as in release)
         run: CGO_ENABLED=0 go build ./...
