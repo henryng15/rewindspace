@@ -92,6 +92,8 @@ func (e env) command() *exec.Cmd {
 		"HOME="+filepath.Join(e.root, "home"),
 		"XDG_RUNTIME_DIR="+filepath.Join(e.root, "run"),
 		"XDG_STATE_HOME="+filepath.Join(e.root, "state"),
+		// A -race build sleeps 1 s at exit by default; a race exits 66.
+		"GORACE=atexit_sleep_ms=0 halt_on_error=1",
 	)
 	return c
 }
@@ -458,7 +460,9 @@ func TestBadInput(t *testing.T) {
 	if err != nil || !strings.Contains(raw, fmt.Sprint(proto.CodeInvalidRequest)) {
 		t.Fatalf("oversize line: reply %q, %v", raw, err)
 	}
-	if _, err := big.recvRaw(); !errors.Is(err, io.EOF) {
+	// The daemon closes with unread input, so the kernel may report a
+	// reset instead of EOF; both mean closed.
+	if _, err := big.recvRaw(); !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
 		t.Errorf("after an oversize line the daemon must close the connection, got %v", err)
 	}
 	checkHello(t, e)

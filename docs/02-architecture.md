@@ -216,6 +216,7 @@ Phase 2-4 tables (`sessions`, `tool_calls`, `read_receipts`, `drafts`) are speci
 ## 5. IPC protocol
 
 - **Transport:** JSON-RPC 2.0, newline-delimited, over a Unix domain socket at `$STATE_DIR/daemon.sock` with mode `0600`. Windows later: named pipe with an ACL for the current user.
+- **Framing limits:** one request per line, at most 1 MiB. A longer line gets `-32600` and the daemon closes the connection; malformed JSON gets `-32700` and the connection stays open. Requests on one connection are answered in order; batches are not supported (`-32600`).
 - **Handshake:** `daemon.hello {client, client_version, protocol: 1}` → `{daemon_version, protocol, capabilities[]}`. Mismatched major protocol MUST fail clearly.
 - **Large payloads:** file contents for diffs are fetched through `object.read` in base64 chunks of ≤ 1 MiB, or written to a `0600` temp file and the path returned (faster for large files).
 - **Notifications** (daemon → client): `status.changed`, `action.risky`, `restore.progress`, `ingest.progress`.
