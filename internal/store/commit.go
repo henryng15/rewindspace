@@ -113,6 +113,10 @@ type Committer struct {
 	timer   *time.Timer
 	gen     uint64 // counts groups, so a stale timer never commits a newer one
 	closed  bool
+
+	// afterFunc starts a group's window timer; tests replace it to fire a
+	// stale timer on purpose.
+	afterFunc func(time.Duration, func()) *time.Timer
 }
 
 // NewCommitter returns a coordinator that commits writes to s in groups,
@@ -120,7 +124,7 @@ type Committer struct {
 // goroutine: a group commits in the Submit that fills it, in Flush or
 // Close, or in a timer when its window ends.
 func NewCommitter(s *ObjectStore) *Committer {
-	return &Committer{s: s, window: GroupWindow, maxWrites: max(GroupMaxWrites, 1)}
+	return &Committer{s: s, window: GroupWindow, maxWrites: max(GroupMaxWrites, 1), afterFunc: time.AfterFunc}
 }
 
 // Submit stages w into the current group and returns a Pending that
@@ -171,7 +175,7 @@ func (c *Committer) Submit(ctx context.Context, w Write) (*Pending, error) {
 		_ = c.commitLocked() // the error goes to every Pending of the group
 	case len(c.waiting) == 1:
 		gen := c.gen
-		c.timer = time.AfterFunc(c.window, func() {
+		c.timer = c.afterFunc(c.window, func() {
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			if c.gen == gen {

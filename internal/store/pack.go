@@ -768,6 +768,27 @@ func (r *PackReader) Records() iter.Seq2[PackEntry, error] {
 	}
 }
 
+// BadRegion is the error Scan yields for the bytes [Start, End) of a pack
+// that hold no valid record. Tail is set when no record header follows,
+// which in an open pack is a torn write. Err is the record error at Start.
+type BadRegion struct {
+	Start, End int64
+	Tail       bool
+	Err        error
+}
+
+func (e *BadRegion) Error() string { return "not implemented" }
+
+func (e *BadRegion) Unwrap() error { return e.Err }
+
+// Scan yields every record in file order, like Records, but it does not
+// stop at a bad record.
+func (r *PackReader) Scan() iter.Seq2[PackEntry, error] {
+	return func(yield func(PackEntry, error) bool) {
+		yield(PackEntry{}, errors.New("not implemented"))
+	}
+}
+
 // Verify checks a sealed pack: its records fill the space up to the
 // footer exactly, their number matches the footer count, and the BLAKE3
 // of the file matches the footer hash. It reads the whole file and does

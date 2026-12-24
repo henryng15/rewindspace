@@ -38,9 +38,9 @@ CREATE TABLE versions(
   size INTEGER, mode INTEGER, mtime_ns INTEGER,
   captured_at_ms INTEGER NOT NULL,       -- wall clock, display only
   event_id INTEGER,                      -- source event
-  action_id INTEGER
+  action_id INTEGER,
+  UNIQUE(path_id, seq)                   -- one version per path and seq: a retried write is not a second row
 );
-CREATE INDEX versions_path_seq ON versions(path_id, seq);
 CREATE INDEX versions_action ON versions(action_id);
 
 CREATE TABLE events(

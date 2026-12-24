@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -36,6 +37,7 @@ func runDoctor(path string, stdout, stderr io.Writer) int {
 	} else {
 		items = append(items, doctor.StoreDir(paths.DataDir, os.Getuid()))
 	}
+	items = append(items, doctor.Integrity(context.Background(), paths.DataDir), doctor.Daemon(version, "", nil))
 	if err := doctor.Write(stdout, items); err != nil {
 		fmt.Fprintln(stderr, "rws:", err)
 		return 1

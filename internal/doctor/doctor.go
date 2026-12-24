@@ -9,6 +9,7 @@ package doctor
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -343,4 +344,20 @@ func StoreDir(dir string, uid int) Item {
 			"Fix it with: chmod 700 %s", dir, perm, dir), true)
 	}
 	return item(fmt.Sprintf("%s, mode %04o", dir, perm), false)
+}
+
+// ErrDaemonNotRunning is the error Daemon gets when nothing listens on the
+// daemon socket.
+var ErrDaemonNotRunning = errors.New("the daemon is not running")
+
+// Integrity summarises the integrity of the workspace stores under
+// dataDir (T1.1.8).
+func Integrity(ctx context.Context, dataDir string) Item {
+	return Item{Name: "integrity", Value: "not implemented", Problem: true}
+}
+
+// Daemon compares the daemon version from daemon.hello with the CLI
+// version (T1.1.8).
+func Daemon(cliVersion, daemonVersion string, err error) Item {
+	return Item{Name: "daemon", Value: "not implemented", Problem: true}
 }

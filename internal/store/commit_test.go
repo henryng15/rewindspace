@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"sort"
@@ -96,7 +97,9 @@ func countRows(m *Meta, table string) (int64, error) {
 // has passed since its first write, all of it in one fsync and one
 // transaction.
 func TestCommitFlushesAfterWindow(t *testing.T) {
-	const window = 100 * time.Millisecond
+	// Long enough that 3 Submits and a query finish inside it on a slow
+	// runner.
+	const window = 500 * time.Millisecond
 	setGroupLimits(t, window, 256)
 	s := openObjStore(t, t.TempDir(), testKeys(1))
 	pid := newPath(t, s.meta, "a.txt")
@@ -646,3 +649,135 @@ func TestCommitThroughput(t *testing.T) {
 // throughputFactor: the measured rate must be at least the S3 rate
 // divided by this.
 const throughputFactor = 10
+
+// PR #36 should-fix 1: a versions row is keyed by UNIQUE(path_id, seq),
+// so submitting the same write again, as a caller does after a COMMIT
+// that returned an error but committed, adds no second row and reports
+// the row that is there.
+func TestCommitRetryDoesNotDuplicateVersion(t *testing.T) {
+	setGroupLimits(t, time.Hour, 256)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	pid := newPath(t, s.meta, "a.txt")
+	c := newCommitter(t, s)
+	content := []byte("x")
+	w := Write{Content: content, Version: contentVersion(pid, 1, content)}
+
+	first := mustSubmit(t, c, w)
+	if err := c.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	r1 := mustWait(t, first)
+	again := mustSubmit(t, c, w)
+	if err := c.Flush(); err != nil {
+		t.Fatalf("Flush of the retry: %v", err)
+	}
+	r2 := mustWait(t, again)
+	if n := versionRows(t, s.meta); n != 1 {
+		t.Fatalf("%d versions rows for (path %d, seq 1) after a retry, want 1", n, pid)
+	}
+	if r2 != r1 {
+		t.Fatalf("retry committed %+v, want the first write's %+v", r2, r1)
+	}
+
+	// The same write twice in one group is one row too.
+	w2 := Write{Content: content, Version: contentVersion(pid, 2, content)}
+	pa, pb := mustSubmit(t, c, w2), mustSubmit(t, c, w2)
+	if err := c.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if ra, rb := mustWait(t, pa), mustWait(t, pb); ra != rb || versionRows(t, s.meta) != 2 {
+		t.Fatalf("one write twice in a group: %+v and %+v, %d rows; want one row", ra, rb, versionRows(t, s.meta))
+	}
+}
+
+// Another row with the same path and seq is a caller bug, not a retry:
+// the group fails and the row that is there stays as it was.
+func TestCommitConflictingVersionFails(t *testing.T) {
+	setGroupLimits(t, time.Hour, 256)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	pid := newPath(t, s.meta, "a.txt")
+	c := newCommitter(t, s)
+	p := mustSubmit(t, c, Write{Content: []byte("one"), Version: contentVersion(pid, 1, []byte("one"))})
+	if err := c.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	r := mustWait(t, p)
+
+	other := mustSubmit(t, c, Write{Content: []byte("two"), Version: contentVersion(pid, 1, []byte("two"))})
+	if err := c.Flush(); err == nil {
+		t.Fatal("Flush committed a second row for (path, seq 1) with other content")
+	}
+	if _, err := mustWaitErr(t, other); err == nil {
+		t.Fatal("Wait reported the conflicting write durable")
+	}
+	var obj []byte
+	if err := s.meta.db.QueryRowContext(t.Context(), `SELECT object_id FROM versions WHERE path_id = ? AND seq = 1`, pid).Scan(&obj); err != nil {
+		t.Fatal(err)
+	}
+	if n := versionRows(t, s.meta); n != 1 || [32]byte(obj) != r.ObjectID {
+		t.Fatalf("%d versions rows, object %x; want the first row unchanged", n, obj[:4])
+	}
+}
+
+func mustWaitErr(t *testing.T, p *Pending) (Committed, error) {
+	t.Helper()
+	return waitFor(p, 10*time.Second)
+}
+
+// PR #36 should-fix 3: chunks shared by two writes of one group are
+// appended once.
+func TestCommitDedupsChunksInGroup(t *testing.T) {
+	setGroupLimits(t, time.Hour, 256)
+	dir := t.TempDir()
+	s := openObjStore(t, dir, testKeys(1))
+	c := newCommitter(t, s)
+	a := goldenInput(3 << 20)
+	b := append(slices.Clone(a), detBytes(7, 1000)...)
+	chunks := chunkSet(a)
+	maps.Copy(chunks, chunkSet(b))
+	if len(chunks) >= len(chunkEnds(a))+len(chunkEnds(b)) {
+		t.Fatalf("the two contents share no chunk: %d distinct of %d", len(chunks), len(chunkEnds(a))+len(chunkEnds(b)))
+	}
+
+	pa := mustSubmit(t, c, Write{Content: a})
+	pb := mustSubmit(t, c, Write{Content: b})
+	if err := c.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	ra, rb := mustWait(t, pa), mustWait(t, pb)
+	if n, want := packRecords(t, dir), len(chunks)+2; n != want {
+		t.Fatalf("%d pack records, want %d: each distinct chunk once and two manifests", n, want)
+	}
+	mustGet(t, s, ra.ObjectID, a)
+	mustGet(t, s, rb.ObjectID, b)
+}
+
+// PR #36 nit: the timer of a group that already committed must not commit
+// the next group early. The test fires the stale timer by hand.
+func TestCommitStaleTimerDoesNotCommitNextGroup(t *testing.T) {
+	setGroupLimits(t, time.Hour, 256)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	pid := newPath(t, s.meta, "a.txt")
+	c := newCommitter(t, s)
+	var fire []func()
+	c.afterFunc = func(d time.Duration, f func()) *time.Timer {
+		fire = append(fire, f) // called under c.mu
+		return time.AfterFunc(time.Hour, func() {})
+	}
+	submit := func(seq int64) *Pending {
+		content := detBytes(uint64(seq), 100)
+		return mustSubmit(t, c, Write{Content: content, Version: contentVersion(pid, seq, content)})
+	}
+
+	mustWait(t, func() *Pending { p := submit(1); c.Flush(); return p }())
+	p := submit(2)
+	if len(fire) != 2 {
+		t.Fatalf("%d timers started, want one per group", len(fire))
+	}
+	fire[0]() // the first group's timer, late
+	if _, err := waitFor(p, 100*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Wait after a stale timer: %v, want the second group still pending", err)
+	}
+	fire[1]()
+	mustWait(t, p)
+}

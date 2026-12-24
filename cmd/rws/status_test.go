@@ -76,14 +76,19 @@ func TestStatusMisbehavingDaemon(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeDaemon(t, tc.answer)
+			// runStatus runs on its own goroutine, so a hang fails the test
+			// after 3 s instead of blocking it (issue #17).
 			var stdout, stderr strings.Builder
-			start := time.Now()
-			code := runStatus(&stdout, &stderr)
+			done := make(chan int, 1)
+			go func() { done <- runStatus(&stdout, &stderr) }()
+			var code int
+			select {
+			case code = <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("runStatus did not return within 3 s; the exchange must be bounded by rpcTimeout")
+			}
 			if code != 1 || stdout.String() != "" || !strings.HasPrefix(stderr.String(), tc.want) {
 				t.Errorf("runStatus = %d, stdout %q, stderr %q; want 1, nothing, %q", code, stdout.String(), stderr.String(), tc.want)
-			}
-			if elapsed := time.Since(start); elapsed > 3*time.Second {
-				t.Errorf("runStatus took %v; the exchange must be bounded by rpcTimeout", elapsed)
 			}
 		})
 	}
