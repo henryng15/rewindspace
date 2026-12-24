@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/henryng15/rewindspace/internal/daemon"
+	"github.com/henryng15/rewindspace/internal/doctor"
 	"github.com/henryng15/rewindspace/internal/proto"
 )
 
@@ -25,33 +26,14 @@ var rpcTimeout = 5 * time.Second
 // runStatus prints the running daemon's version, protocol, uptime and pid
 // (P0-FR-08). It returns 1 when no daemon answers.
 func runStatus(stdout, stderr io.Writer) int {
-	paths, err := daemon.DefaultPaths(os.Getenv)
+	c, _, err := hello()
 	if err != nil {
-		fmt.Fprintln(stderr, "rws:", err)
+		fmt.Fprintln(stderr, "rws:", describe(err))
 		return 1
 	}
-	sock := filepath.Join(paths.StateDir, daemon.SocketName)
-	conn, err := net.DialTimeout("unix", sock, rpcTimeout)
-	if err != nil {
-		// No socket file, or a stale one that a killed daemon left behind.
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
-			fmt.Fprintf(stderr, "rws: the daemon is not running (nothing listens on %s)\n", sock)
-		} else {
-			fmt.Fprintf(stderr, "rws: cannot connect to the daemon at %s: %v\n", sock, err)
-		}
-		return 1
-	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(rpcTimeout))
-	c := &client{conn: conn, r: bufio.NewReader(conn)}
-
-	var h proto.HelloResult
+	defer c.conn.Close()
 	var s proto.StatusResult
-	err = c.call(proto.MethodHello, proto.HelloParams{Client: "rws", ClientVersion: version, Protocol: proto.ProtocolVersion}, &h)
-	if err == nil {
-		err = c.call(proto.MethodStatus, nil, &s)
-	}
-	if err != nil {
+	if err := c.call(proto.MethodStatus, nil, &s); err != nil {
 		fmt.Fprintln(stderr, "rws:", describe(err))
 		return 1
 	}
@@ -59,6 +41,35 @@ func runStatus(stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "daemon_version: %s\nprotocol:       %d\nuptime:         %s\npid:            %d\n",
 		s.DaemonVersion, s.Protocol, uptime, s.PID)
 	return 0
+}
+
+// hello connects to the daemon and opens the exchange with daemon.hello.
+// The whole exchange on the returned client is bounded by rpcTimeout; the
+// caller closes c.conn. No daemon listening is an error matching
+// doctor.ErrDaemonNotRunning.
+func hello() (*client, proto.HelloResult, error) {
+	var h proto.HelloResult
+	paths, err := daemon.DefaultPaths(os.Getenv)
+	if err != nil {
+		return nil, h, err
+	}
+	sock := filepath.Join(paths.StateDir, daemon.SocketName)
+	conn, err := net.DialTimeout("unix", sock, rpcTimeout)
+	if err != nil {
+		// No socket file, or a stale one that a killed daemon left behind.
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
+			return nil, h, fmt.Errorf("%w (nothing listens on %s)", doctor.ErrDaemonNotRunning, sock)
+		}
+		return nil, h, fmt.Errorf("cannot connect to the daemon at %s: %w", sock, err)
+	}
+	conn.SetDeadline(time.Now().Add(rpcTimeout))
+	c := &client{conn: conn, r: bufio.NewReader(conn)}
+	err = c.call(proto.MethodHello, proto.HelloParams{Client: "rws", ClientVersion: version, Protocol: proto.ProtocolVersion}, &h)
+	if err != nil {
+		conn.Close()
+		return nil, h, err
+	}
+	return c, h, nil
 }
 
 // describe turns an error from the exchange into a message for the user.

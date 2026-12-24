@@ -108,15 +108,10 @@ type ObjectStore struct {
 // are refused before any pack is changed. Then the bloom filter is built
 // from the objects table.
 func OpenObjectStore(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys DerivedKeys) (*ObjectStore, error) {
-	codec, err := NewRecordCodec(keys.AEAD[:])
+	s, err := readStore(meta, dir, storeID, keys)
 	if err != nil {
 		return nil, err
 	}
-	idHash, err := blake3.NewKeyed(keys.ObjectID[:])
-	if err != nil {
-		return nil, fmt.Errorf("object id key: %w", err)
-	}
-	s := &ObjectStore{meta: meta, dir: dir, storeID: storeID, idHash: idHash, codec: codec}
 	if err := s.openPacks(ctx); err != nil {
 		s.Close()
 		return nil, err
@@ -297,7 +292,8 @@ var errStoreClosed = errors.New("object store: closed")
 // coordinator (commit.go), and commits at once.
 //
 // Put holds the whole content in memory, as Get returns it; the per-file
-// size limit (P1-FR-05, 32 MiB by default) bounds it.
+// size limit (P1-FR-05, 32 MiB by default) bounds it only while it stays
+// at its default (streaming or a hard cap: issue #34).
 func (s *ObjectStore) Put(ctx context.Context, content []byte) ([32]byte, error) {
 	id := s.objectID(content)
 	s.mu.Lock()
@@ -580,15 +576,8 @@ func (s *ObjectStore) insert(ctx context.Context, b *batch) error {
 		if bv.hasObj {
 			obj = bv.obj[:]
 		}
-		v := bv.v
-		res, err := tx.ExecContext(ctx, `INSERT INTO versions(path_id, seq, kind, object_id, size, mode, mtime_ns,
-			captured_at_ms, event_id, action_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			v.PathID, v.Seq, v.Kind, obj, v.Size, v.Mode, v.MtimeNS, v.CapturedAtMS, v.EventID, v.ActionID)
-		if err != nil {
-			return fmt.Errorf("object store: insert version: %w", err)
-		}
-		if bv.rowID, err = res.LastInsertId(); err != nil {
-			return fmt.Errorf("object store: insert version: %w", err)
+		if err := insertVersion(ctx, tx, bv, obj); err != nil {
+			return err
 		}
 	}
 	// The ids go into the filter before the commit: a commit that returns
@@ -601,6 +590,42 @@ func (s *ObjectStore) insert(ctx context.Context, b *batch) error {
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("object store: commit: %w", err)
+	}
+	return nil
+}
+
+// insertVersion inserts bv's versions row with object_id obj and sets its
+// row id. versions is keyed by UNIQUE(path_id, seq), so the same row
+// submitted again, as after a COMMIT that returned an error but did
+// commit, adds nothing and gets the id of the row that is there. A row
+// with the same path and seq but other fields is a caller error.
+func insertVersion(ctx context.Context, tx *sql.Tx, bv *batchVersion, obj any) error {
+	v := bv.v
+	args := []any{v.PathID, v.Seq, v.Kind, obj, v.Size, v.Mode, v.MtimeNS, v.CapturedAtMS, v.EventID, v.ActionID}
+	res, err := tx.ExecContext(ctx, `INSERT INTO versions(path_id, seq, kind, object_id, size, mode, mtime_ns,
+		captured_at_ms, event_id, action_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(path_id, seq) DO NOTHING`, args...)
+	if err != nil {
+		return fmt.Errorf("object store: insert version: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("object store: insert version: %w", err)
+	}
+	if n == 1 {
+		if bv.rowID, err = res.LastInsertId(); err != nil {
+			return fmt.Errorf("object store: insert version: %w", err)
+		}
+		return nil
+	}
+	err = tx.QueryRowContext(ctx, `SELECT id FROM versions WHERE path_id = ? AND seq = ? AND kind = ? AND object_id IS ?
+		AND size IS ? AND mode IS ? AND mtime_ns IS ? AND captured_at_ms = ? AND event_id IS ? AND action_id IS ?`,
+		args...).Scan(&bv.rowID)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("object store: path %d already has a version with seq %d and other fields", v.PathID, v.Seq)
+	case err != nil:
+		return fmt.Errorf("object store: look up version: %w", err)
 	}
 	return nil
 }
@@ -623,57 +648,71 @@ func (s *ObjectStore) Get(ctx context.Context, id [32]byte) ([]byte, error) {
 // object: FastCDC never cuts a chunk equal to content it cuts into more
 // than one chunk (chunk.go), so a manifest there is corruption.
 func (s *ObjectStore) get(ctx context.Context, id [32]byte, inManifest bool) ([]byte, error) {
+	kind, plainLen, plain, err := s.getRecord(ctx, id, inManifest)
+	if err != nil {
+		return nil, err
+	}
+	if kind == KindManifest {
+		return s.getManifest(ctx, id, plainLen, plain)
+	}
+	return plain, nil
+}
+
+// getRecord reads and checks the record that id's objects row points to,
+// as get does, and returns its kind, the row's plain_len and the record
+// plaintext. A manifest is not reassembled: its chunks are not read.
+func (s *ObjectStore) getRecord(ctx context.Context, id [32]byte, inManifest bool) (RecordKind, int64, []byte, error) {
 	var kind, plainLen int64
 	var packID, offset, storedLen sql.NullInt64
 	err := s.meta.db.QueryRowContext(ctx, `SELECT kind, plain_len, pack_id, offset, stored_len FROM objects WHERE id = ?`,
 		id[:]).Scan(&kind, &plainLen, &packID, &offset, &storedLen)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		return nil, fmt.Errorf("%w: %x", ErrObjectNotFound, id)
+		return 0, 0, nil, fmt.Errorf("%w: %x", ErrObjectNotFound, id)
 	case err != nil:
-		return nil, fmt.Errorf("object store: look up object: %w", err)
+		return 0, 0, nil, fmt.Errorf("object store: look up object: %w", err)
 	}
 	corrupt := func(format string, args ...any) error {
 		return fmt.Errorf("%w: object %x: %s", ErrObjectCorrupt, id, fmt.Sprintf(format, args...))
 	}
 	if !packID.Valid || !offset.Valid || !storedLen.Valid || packID.Int64 < 0 {
-		return nil, corrupt("objects row has no pack location")
+		return 0, 0, nil, corrupt("objects row has no pack location")
 	}
 	wantKind, err := recordKindOf(kind)
 	if err != nil {
-		return nil, corrupt("%v", err)
+		return 0, 0, nil, corrupt("%v", err)
 	}
 	if wantKind == KindManifest && inManifest {
-		return nil, corrupt("a manifest lists it as a chunk, but it is a manifest")
+		return 0, 0, nil, corrupt("a manifest lists it as a chunk, but it is a manifest")
 	}
 	r, err := s.openReader(ctx, uint64(packID.Int64))
 	if err != nil {
-		return nil, fmt.Errorf("object %x: %w", id, err)
+		return 0, 0, nil, fmt.Errorf("object %x: %w", id, err)
 	}
 	defer r.Close()
 	rec, err := r.ReadRecord(offset.Int64)
 	if err != nil {
-		return nil, fmt.Errorf("%w: object %x in pack %d at offset %d: %w", ErrObjectCorrupt, id, packID.Int64, offset.Int64, err)
+		return 0, 0, nil, fmt.Errorf("%w: object %x in pack %d at offset %d: %w", ErrObjectCorrupt, id, packID.Int64, offset.Int64, err)
 	}
 	h, plain, err := s.codec.Decode(rec)
 	if err != nil {
-		return nil, fmt.Errorf("%w: object %x in pack %d at offset %d: %w", ErrObjectCorrupt, id, packID.Int64, offset.Int64, err)
+		return 0, 0, nil, fmt.Errorf("%w: object %x in pack %d at offset %d: %w", ErrObjectCorrupt, id, packID.Int64, offset.Int64, err)
 	}
 	switch {
 	case h.Kind != wantKind:
-		return nil, corrupt("record kind %d, objects row says %d", h.Kind, kind)
+		return 0, 0, nil, corrupt("record kind %d, objects row says %d", h.Kind, kind)
 	case h.ObjectID != id:
-		return nil, corrupt("record holds object %x", h.ObjectID)
+		return 0, 0, nil, corrupt("record holds object %x", h.ObjectID)
 	case int64(h.StoredLen) != storedLen.Int64:
-		return nil, corrupt("record stored_len %d, objects row says %d", h.StoredLen, storedLen.Int64)
+		return 0, 0, nil, corrupt("record stored_len %d, objects row says %d", h.StoredLen, storedLen.Int64)
 	case wantKind == KindManifest:
-		return s.getManifest(ctx, id, plainLen, plain)
+		return KindManifest, plainLen, plain, nil
 	case h.PlainLen != uint64(plainLen):
-		return nil, corrupt("record plain_len %d, objects row says %d", h.PlainLen, plainLen)
+		return 0, 0, nil, corrupt("record plain_len %d, objects row says %d", h.PlainLen, plainLen)
 	case s.objectID(plain) != id:
-		return nil, corrupt("plaintext does not hash to the id")
+		return 0, 0, nil, corrupt("plaintext does not hash to the id")
 	}
-	return plain, nil
+	return wantKind, plainLen, plain, nil
 }
 
 // openReader opens pack seq by its packs row. It takes no lock: a pack is

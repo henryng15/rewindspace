@@ -64,9 +64,9 @@ CREATE TABLE versions(
   size INTEGER, mode INTEGER, mtime_ns INTEGER,
   captured_at_ms INTEGER NOT NULL,       -- wall clock, display only
   event_id INTEGER,                      -- source event
-  action_id INTEGER
+  action_id INTEGER,
+  UNIQUE(path_id, seq)                   -- one version per path and seq: a retried write is not a second row
 );
-CREATE INDEX versions_path_seq ON versions(path_id, seq);
 CREATE INDEX versions_action ON versions(action_id);
 
 CREATE TABLE events(
@@ -211,6 +211,43 @@ func metaDSN(path string) string {
 	q.Set("_txlock", "immediate")
 	u := url.URL{Scheme: "file", Path: path, RawQuery: q.Encode()}
 	return u.String()
+}
+
+// openMetaReadOnly opens dir/meta.sqlite3 for reading only: it never
+// creates the file (a missing one is an error matching fs.ErrNotExist)
+// and never migrates it. A schema newer than SchemaVersion is refused with
+// *SchemaTooNewError.
+func openMetaReadOnly(ctx context.Context, dir string) (*Meta, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve metadata directory: %w", err)
+	}
+	path := filepath.Join(dir, MetaFileName)
+	if _, err := os.Stat(path); err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	q.Set("mode", "ro")
+	q.Set("_busy_timeout", strconv.Itoa(busyTimeoutMS))
+	u := url.URL{Scheme: "file", Path: path, RawQuery: q.Encode()}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	v, err := schemaVersion(ctx, db)
+	switch {
+	case err != nil:
+		err = fmt.Errorf("read schema version of %s: %w", path, err)
+	case v > SchemaVersion:
+		err = &SchemaTooNewError{Path: path, Version: v, Known: SchemaVersion}
+	case v < SchemaVersion:
+		err = fmt.Errorf("%s has schema version %d, older than version %d: open the store with the daemon first", path, v, SchemaVersion)
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Meta{db: db}, nil
 }
 
 // migrate applies migs[v:] to a database at version v, one transaction per

@@ -93,10 +93,14 @@ type Committed struct {
 // every write of the group gets the error and none of its rows is
 // committed, so no row references bytes that were not synced; the
 // appended records stay unreferenced, like those of a failed Put, and
-// later groups are not affected. (A COMMIT that returns an error may still
-// have committed; its writes are reported failed, which a retry of the
-// same content resolves.) A failed sync also breaks the pack writer for
-// good, as for Put.
+// later groups are not affected. A failed sync also breaks the pack writer
+// for good, as for Put.
+//
+// A COMMIT that returns an error may still have committed; its writes are
+// reported failed. Submitting such a write again is safe: its content is a
+// dedup hit, and its versions row, keyed by UNIQUE(path_id, seq), is not
+// inserted twice; the retry reports the id of the row already there. A
+// row with the same path and seq but other fields fails its group.
 //
 // It shares the pack writer and the stage and commit steps with
 // ObjectStore.Put, and Put calls may run alongside it. It is safe for
@@ -113,6 +117,10 @@ type Committer struct {
 	timer   *time.Timer
 	gen     uint64 // counts groups, so a stale timer never commits a newer one
 	closed  bool
+
+	// afterFunc starts a group's window timer; tests replace it to fire a
+	// stale timer on purpose.
+	afterFunc func(time.Duration, func()) *time.Timer
 }
 
 // NewCommitter returns a coordinator that commits writes to s in groups,
@@ -120,7 +128,7 @@ type Committer struct {
 // goroutine: a group commits in the Submit that fills it, in Flush or
 // Close, or in a timer when its window ends.
 func NewCommitter(s *ObjectStore) *Committer {
-	return &Committer{s: s, window: GroupWindow, maxWrites: max(GroupMaxWrites, 1)}
+	return &Committer{s: s, window: GroupWindow, maxWrites: max(GroupMaxWrites, 1), afterFunc: time.AfterFunc}
 }
 
 // Submit stages w into the current group and returns a Pending that
@@ -171,7 +179,7 @@ func (c *Committer) Submit(ctx context.Context, w Write) (*Pending, error) {
 		_ = c.commitLocked() // the error goes to every Pending of the group
 	case len(c.waiting) == 1:
 		gen := c.gen
-		c.timer = time.AfterFunc(c.window, func() {
+		c.timer = c.afterFunc(c.window, func() {
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			if c.gen == gen {

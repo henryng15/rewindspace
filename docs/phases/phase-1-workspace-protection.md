@@ -255,14 +255,16 @@ sequenceDiagram
   alt new object
     H->>P: append record(s)
   end
-  Note over P,J: every ≤ 20 ms or 256 versions
+  Note over P,J: every ≤ 20 ms or 256 writes
   P->>P: fsync(pack) (+ fsync(dir) if new pack)
-  P->>J: BEGIN; insert objects, versions, events; COMMIT (synchronous=FULL)
+  P->>J: BEGIN; insert objects, chunks, packs, versions; COMMIT (synchronous=FULL)
   J-->>R: versions durable, Path State → Durable
 ```
 
 - Spike S3 (`modernc.org/sqlite`, WAL, `synchronous=FULL`, REF-WSL): a full group of 256 versions, pack `fsync` included, commits in 5.6 ms p50 and 16 ms p99, about 37k versions/s, so the 20 ms / 256 values stand and the pure Go driver is kept.
 - A barrier (spec section 2.2) or a shutdown commits the pending group at once instead of waiting for the window.
+- **What a group writes** (T1.1.6, architecture section 4.2): the `objects`, `chunks`, `packs` and `versions` rows of its writes, in one transaction. The 256 limit counts writes: a write is content plus an optional versions row, so an object-only write counts too. A retried write adds no second versions row (`UNIQUE(path_id, seq)`).
+- **Events rows are deferred:** their encrypted CBOR payload (P1-FR-82) is not specified yet, and nothing writes them before the event sources of T1.3.1. That task specifies the payload and adds the events rows to the same group transaction as the versions they explain.
 - A **bloom filter** of known object ids avoids a SQLite lookup for most new content.
 - If the commit fails, the appended pack bytes are unreferenced and later reclaimed by compaction (open or sealed pack; an open pack is never truncated, T1.1.9).
 - Back-pressure: when the queue holds > 10k paths or > 256 MiB of pending bytes, low-priority work pauses; above 50k paths, subtrees with the most pending paths switch to scan mode and a gap is recorded.
@@ -463,8 +465,8 @@ Error codes added in Phase 1 (Rewindspace range `-32000..-32099`, [Phase 0 secti
 | T1.1.5 | FastCDC chunking + chunk manifests | `internal/store/chunk.go` | Append-to-large-file test |
 | T1.1.6 | Group commit coordinator | `internal/store/commit.go` | Throughput test vs spike S3 numbers |
 | T1.1.7 | Key manager (keychain + file fallback, derive keys); `rws doctor` gains keychain and store directory checks | `internal/store/keys.go`, `internal/doctor` | Tests for both key paths; doctor tests report keychain availability and store directory modes |
-| T1.1.8 | `rws fsck` and `--reindex`; `rws doctor` gains the store integrity summary (result and time of the last `fsck` or scrub) and the daemon version match (CLI version against the `daemon.hello` version) | `cmd/rws`, `internal/doctor` | Corruption and reindex tests; doctor tests for both new checks, including no store yet and a daemon that is not running; the `cmd/rws` status error tests enforce their time bound (issue #17) |
-| T1.1.9 | Failpoints at every durability step + crash tests; damaged open pack handling (see the note below the table): the store opens, keeps a damaged open pack read-only, and writes new records to a new open pack | `tests/fault/store_*`, `internal/store/pack.go`, `internal/store/object.go` | Invariants 1, 2 under all failpoints; a sync failpoint proves `Put` syncs the pack before it commits the metadata; a deterministic test zeroes bytes in the middle of an open pack: the store opens, every record before and after the hole stays readable by offset, objects whose records overlap the hole get `objects.corrupt = 1` and `Get` returns `ErrObjectCorrupt` for them, new `Put` calls go to a new open pack, and nothing is truncated; `rws fsck --reindex` (T1.1.8) on that store finds the records after the hole |
+| T1.1.8 | Store-level `Fsck` and `Reindex` (P1-FR-36; the `rws fsck [--reindex]` CLI moved to T1.2.13 by issue #37); `rws doctor` gains the store integrity summary (result and time of the last `fsck` or scrub) and the daemon version match (CLI version against the `daemon.hello` version) | `internal/store/fsck.go`, `internal/doctor`, `cmd/rws` | Corruption and reindex tests; doctor tests for both new checks, including no store yet and a daemon that is not running; the `cmd/rws` status error tests enforce their time bound (issue #17) |
+| T1.1.9 | Failpoints at every durability step + crash tests; damaged open pack handling (see the note below the table): the store opens, keeps a damaged open pack read-only, and writes new records to a new open pack | `tests/fault/store_*`, `internal/store/pack.go`, `internal/store/object.go` | Invariants 1, 2 under all failpoints; a sync failpoint proves `Put` syncs the pack before it commits the metadata; a deterministic test zeroes bytes in the middle of an open pack: the store opens, every record before and after the hole stays readable by offset, objects whose records overlap the hole get `objects.corrupt = 1` and `Get` returns `ErrObjectCorrupt` for them, new `Put` calls go to a new open pack, and nothing is truncated; `store.Reindex` (T1.1.8) on that store finds the records after the hole |
 
 Damaged open pack (T1.1.9, issue #26, owner decision of 2026-12-24): since T1.1.2, pack recovery refuses to cut a hole in the middle of an open pack (`ErrPackCorrupt`). After a power loss, unsynced records can leave such a hole. Nothing is ever cut: the pack is kept read-only and takes no more appends, a new open pack takes new records, and the dead bytes are reclaimed later by compaction like any unreferenced record. This keeps every byte that `--reindex` might need. Corrupt objects found this way are counted by the existing `scrub_corrupt` status cause (EXPERIENCE), which counts every object with `corrupt = 1`, whatever found it.
 
@@ -484,7 +486,7 @@ Damaged open pack (T1.1.9, issue #26, owner decision of 2026-12-24): since T1.1.
 | T1.2.10 | Model-based property test of capture | `tests/model/` | 10k random sequences pass nightly |
 | T1.2.11 | Pause and resume (P1-FR-93): stop capture but keep the watcher for risky-action detection, store `paused_at_ms` in the `workspace` table (architecture section 4.2) so the pause survives a restart, record the gap, `workspace_paused` on checkpoint and restore calls, `restore_applying` on pause during an Applying restore, reconcile scan on resume; IPC `workspace.pause` / `workspace.resume` | daemon, `internal/capture/scan.go` | P1-FR-93 daemon integration test passes; golden files `testdata/protocol/error.workspace_paused.data.json` and `error.restore_applying.data.json` |
 | T1.2.12 | Status engine: spec section 7 states and gap records; `workspace.status` and `status.changed` with `reasons` and `paused_at` | `internal/daemon/status.go` | Unit tests on the state machine (P1-FR-90), one per cause id, including `quota_near` at 90% of the quota; golden files for both messages |
-| T1.2.13 | Daemon side of registration (P1-FR-01, P1-FR-02): `workspace.register` resolves `root` to an absolute real path, refuses a path that is not an existing directory (`-32602`) and a filesystem the T1.2.2 classifier refuses (`unsupported_filesystem`, with the EXPERIENCE copy as reason), creates the workspace store directory and its `meta.sqlite3` (T1.1.3), and returns the same `workspace_id` when the same root is registered again | `internal/daemon/register.go` | Daemon integration tests: register an ext4 directory, register it again (same id), a missing path, a file, a symlink to a directory (resolved); registration and `rws doctor` classify every T1.2.2 fixture the same way; golden `error.unsupported_filesystem.data.json` |
+| T1.2.13 | Daemon side of registration (P1-FR-01, P1-FR-02): `workspace.register` resolves `root` to an absolute real path, refuses a path that is not an existing directory (`-32602`) and a filesystem the T1.2.2 classifier refuses (`unsupported_filesystem`, with the EXPERIENCE copy as reason), creates the workspace store directory and its `meta.sqlite3` (T1.1.3), and returns the same `workspace_id` when the same root is registered again; the `rws fsck [--reindex]` CLI over `store.Fsck` and `store.Reindex` (T1.1.8, moved here by issue #37), which finds the store id from `store.toml` and does not run against a store a live daemon holds (both settled with issue #23 item 1) | `internal/daemon/register.go`, `cmd/rws` | Daemon integration tests: register an ext4 directory, register it again (same id), a missing path, a file, a symlink to a directory (resolved); registration and `rws doctor` classify every T1.2.2 fixture the same way; golden `error.unsupported_filesystem.data.json`; `rws fsck` on a registered store reports it clean, and after its `objects` rows are deleted `rws fsck --reindex` restores them (P1-FR-36); `rws fsck` while the daemon holds the store is refused |
 
 ### M1.3 - Timeline (≈ 1.5 weeks)
 
@@ -515,7 +517,7 @@ Damaged open pack (T1.1.9, issue #26, owner decision of 2026-12-24): since T1.1.
 | T1.5.2 | Compaction with retire protocol | `internal/store/compact.go` | Fault tests |
 | T1.5.3 | Quota pressure policy | daemon | Test with small quota: Degraded at 90%, Unprotected for the largest files at 100% |
 | T1.5.4 | CPU/IO priority, read rate limiter, RSS ceiling | daemon | Benchmark checks |
-| T1.5.5 | Scrubber | `internal/store/scrub.go` | Injected corruption test |
+| T1.5.5 | Scrubber | `internal/store/scrub.go` | Injected corruption test; the scrubber sets `objects.corrupt` and `packs.scrubbed_at_ms` as `store.Fsck` does (T1.1.8, issue #23), and a doctor test shows its result and time in the `rws doctor` integrity line |
 
 ### M1.6 - Security (≈ 0.5 week, mostly done inside M1.1)
 

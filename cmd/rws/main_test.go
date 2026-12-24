@@ -7,6 +7,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/henryng15/rewindspace/internal/proto"
+	"github.com/henryng15/rewindspace/internal/store"
 )
 
 const testVersion = "1.2.3-test"
@@ -254,9 +256,17 @@ func TestWithoutDataDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := rws(t, e, "", "doctor", dir)
-	if got := fields(t, r.stdout, doctorNames...)["store"]; r.code != 1 ||
+	f := fields(t, r.stdout, doctorNames...)
+	if got := f["store"]; r.code != 1 ||
 		!strings.HasPrefix(got, "unknown (") || !strings.Contains(got, "XDG_DATA_HOME") {
 		t.Errorf("rws doctor without a data dir: %+v, want exit 1 and store unknown", r)
+	}
+	if got := f["integrity"]; !strings.HasPrefix(got, "unknown (") || !strings.Contains(got, "XDG_DATA_HOME") {
+		t.Errorf("integrity without a data dir: %q, want unknown", got)
+	}
+	// The daemon line needs no data directory.
+	if want := testVersion + " (same as rws)"; f["daemon"] != want {
+		t.Errorf("daemon %q, want %q", f["daemon"], want)
 	}
 }
 
@@ -330,7 +340,7 @@ func TestStatusProtocolMismatch(t *testing.T) {
 	}
 }
 
-var doctorNames = []string{"os", "kernel", "wsl", "path", "filesystem", "drvfs", "max_user_watches", "max_queued_events", "keychain", "store"}
+var doctorNames = []string{"os", "kernel", "wsl", "path", "filesystem", "drvfs", "max_user_watches", "max_queued_events", "keychain", "store", "integrity", "daemon"}
 
 func readProc(t *testing.T, name string) string {
 	t.Helper()
@@ -361,6 +371,13 @@ func TestDoctor(t *testing.T) {
 	}
 	if want := e.dataDir() + " (not created yet)"; f["store"] != want {
 		t.Errorf("store %q, want %q", f["store"], want)
+	}
+	// T1.1.8: no store yet and a daemon that is not running are both fine.
+	if f["integrity"] != "no store yet" {
+		t.Errorf("integrity %q, want no store yet", f["integrity"])
+	}
+	if f["daemon"] != "not running" {
+		t.Errorf("daemon %q, want not running", f["daemon"])
 	}
 	if f["path"] != dir {
 		t.Errorf("path %q, want %q", f["path"], dir)
@@ -450,5 +467,102 @@ func TestDoctorPaths(t *testing.T) {
 	r := rws(t, e, "", "doctor", missing)
 	if r.code != 1 || r.stdout != "" || !strings.Contains(r.stderr, missing) {
 		t.Errorf("rws doctor %s: %+v, want exit 1 and an error naming the path", missing, r)
+	}
+}
+
+// T1.1.8: rws doctor compares its version with the running daemon's
+// daemon.hello version.
+func TestDoctorDaemonVersion(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("same release", func(t *testing.T) {
+		e := newEnv(t)
+		startDaemon(t, e)
+		r := rws(t, e, "", "doctor", dir)
+		if got, want := fields(t, r.stdout, doctorNames...)["daemon"], testVersion+" (same as rws)"; r.code != 0 || got != want {
+			t.Errorf("rws doctor: %+v, want exit 0 and daemon %q", r, want)
+		}
+	})
+	t.Run("other release", func(t *testing.T) {
+		e := newEnv(t)
+		helloDaemon(t, e, "0.9.0")
+		r := rws(t, e, "", "doctor", dir)
+		got := fields(t, r.stdout, doctorNames...)["daemon"]
+		if r.code != 1 || !strings.HasPrefix(got, "0.9.0, but rws is "+testVersion+". ") {
+			t.Errorf("rws doctor: %+v, want exit 1 and a version mismatch", r)
+		}
+	})
+}
+
+// helloDaemon answers every daemon.hello on e's socket with daemonVersion.
+func helloDaemon(t *testing.T, e env, daemonVersion string) {
+	t.Helper()
+	if err := os.Mkdir(e.stateDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", e.sock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					var req struct {
+						ID json.RawMessage `json:"id"`
+					}
+					json.Unmarshal([]byte(line), &req)
+					fmt.Fprintf(c, `{"jsonrpc":"2.0","id":%s,"result":{"daemon_version":%q,"protocol":%d,"capabilities":[]}}`+"\n",
+						req.ID, daemonVersion, proto.ProtocolVersion)
+				}
+			}()
+		}
+	}()
+}
+
+// T1.1.8: a corrupt object in a workspace store fails rws doctor.
+func TestDoctorIntegrity(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newEnv(t)
+	ws := filepath.Join(e.dataDir(), "workspaces", "w1")
+	m, err := store.OpenMeta(t.Context(), ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Close()
+	db, err := sql.Open("sqlite", filepath.Join(ws, store.MetaFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO packs(id, path, size, live_bytes, sealed, scrubbed_at_ms) VALUES (1, '0000000001.pack', 1, 1, 1, 1766600000000)`); err != nil {
+		t.Fatal(err)
+	}
+	r := rws(t, e, "", "doctor", dir)
+	if got := fields(t, r.stdout, doctorNames...)["integrity"]; r.code != 0 || !strings.HasPrefix(got, "no stored copy failed verification; last check ") {
+		t.Errorf("rws doctor on a clean store: %+v", r)
+	}
+	if _, err := db.Exec(`INSERT INTO objects(id, kind, plain_len, pack_id, offset, stored_len, corrupt) VALUES (x'01', 0, 1, 1, 29, 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	r = rws(t, e, "", "doctor", dir)
+	if got := fields(t, r.stdout, doctorNames...)["integrity"]; r.code != 1 || !strings.HasPrefix(got, "1 stored copy failed verification and cannot be restored") {
+		t.Errorf("rws doctor with a corrupt object: %+v, want exit 1", r)
 	}
 }
