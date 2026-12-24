@@ -3,9 +3,15 @@
 package store
 
 import (
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
+	"sync"
 
+	"github.com/klauspost/compress/zstd"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
@@ -22,6 +28,8 @@ const (
 // Record format constants (docs/02-architecture.md section 4.1).
 const (
 	RecordVersion = 1
+	// recordMagic is the first four bytes of every record.
+	recordMagic = "RWSR"
 
 	// FlagZstd marks a zstd-compressed payload.
 	FlagZstd uint8 = 1 << 0
@@ -44,7 +52,7 @@ const (
 )
 
 // Decode errors. Every rejected record matches exactly one of them with
-// errors.Is.
+// errors.Is. ErrRecordAuth covers tampering and a wrong key alike.
 var (
 	ErrRecordTruncated = errors.New("pack record: truncated")
 	ErrRecordMagic     = errors.New("pack record: bad magic")
@@ -69,36 +77,164 @@ func (h RecordHeader) Size() int {
 }
 
 // ParseRecordHeader reads and checks the header at the start of b. It does
-// not authenticate anything; only Decode does.
+// not authenticate anything; only Decode does. A pack reader uses it to
+// learn a record's Size before reading the rest.
 func ParseRecordHeader(b []byte) (RecordHeader, error) {
-	return RecordHeader{}, nil
+	var h RecordHeader
+	if len(b) < RecordHeaderSize {
+		return h, fmt.Errorf("%w: %d of %d header bytes", ErrRecordTruncated, len(b), RecordHeaderSize)
+	}
+	if string(b[0:4]) != recordMagic {
+		return h, fmt.Errorf("%w: %q", ErrRecordMagic, b[0:4])
+	}
+	if b[4] != RecordVersion {
+		return h, fmt.Errorf("%w: %d", ErrRecordVersion, b[4])
+	}
+	h.Kind = RecordKind(b[5])
+	copy(h.ObjectID[:], b[6:38])
+	h.PlainLen = binary.LittleEndian.Uint64(b[38:46])
+	h.StoredLen = binary.LittleEndian.Uint32(b[46:50])
+	h.Flags = b[50]
+	copy(h.Nonce[:], b[recordADSize:RecordHeaderSize])
+	switch {
+	case h.Kind > KindManifest:
+		return RecordHeader{}, fmt.Errorf("%w: unknown kind %d", ErrRecordMalformed, h.Kind)
+	case h.Flags&^(FlagZstd|FlagEncrypted) != 0:
+		return RecordHeader{}, fmt.Errorf("%w: unknown flags %#x", ErrRecordMalformed, h.Flags)
+	case h.Flags&FlagEncrypted == 0:
+		return RecordHeader{}, fmt.Errorf("%w: record is not encrypted", ErrRecordMalformed)
+	case h.PlainLen > MaxPlainLen:
+		return RecordHeader{}, fmt.Errorf("%w: plain_len %d exceeds %d", ErrRecordMalformed, h.PlainLen, uint64(MaxPlainLen))
+	case h.Flags&FlagZstd == 0 && h.PlainLen != uint64(h.StoredLen):
+		return RecordHeader{}, fmt.Errorf("%w: uncompressed plain_len %d differs from stored_len %d", ErrRecordMalformed, h.PlainLen, h.StoredLen)
+	}
+	return h, nil
+}
+
+// put writes the header into b[:RecordHeaderSize].
+func (h RecordHeader) put(b []byte) {
+	copy(b[0:4], recordMagic)
+	b[4] = RecordVersion
+	b[5] = byte(h.Kind)
+	copy(b[6:38], h.ObjectID[:])
+	binary.LittleEndian.PutUint64(b[38:46], h.PlainLen)
+	binary.LittleEndian.PutUint32(b[46:50], h.StoredLen)
+	b[50] = h.Flags
+	copy(b[recordADSize:RecordHeaderSize], h.Nonce[:])
 }
 
 // RecordCodec encodes and decodes pack records with one AEAD key. It is
 // safe for concurrent use.
-type RecordCodec struct{}
-
-// NewRecordCodec returns a codec for a 32-byte XChaCha20-Poly1305 key.
-func NewRecordCodec(key []byte) (*RecordCodec, error) {
-	return &RecordCodec{}, nil
+type RecordCodec struct {
+	aead cipher.AEAD
 }
 
-// Encode builds one record holding plaintext under a random nonce.
+// NewRecordCodec returns a codec for a 32-byte XChaCha20-Poly1305 key (the
+// "aead" key of the key manager, phase 1 section 5.9).
+func NewRecordCodec(key []byte) (*RecordCodec, error) {
+	aead, err := chacha20poly1305.NewX(key)
+	if err != nil {
+		return nil, fmt.Errorf("pack record key: %w", err)
+	}
+	return &RecordCodec{aead: aead}, nil
+}
+
+// Encode builds one record holding plaintext under a random 192-bit
+// nonce. The payload is zstd-compressed when that saves at least 5%.
 func (c *RecordCodec) Encode(kind RecordKind, id [32]byte, plaintext []byte) ([]byte, error) {
-	return nil, nil
+	var nonce [chacha20poly1305.NonceSizeX]byte
+	rand.Read(nonce[:]) // never returns an error; crashes the process if the OS has no randomness
+	return c.encode(kind, id, plaintext, nonce)
 }
 
 func (c *RecordCodec) encode(kind RecordKind, id [32]byte, plaintext []byte, nonce [chacha20poly1305.NonceSizeX]byte) ([]byte, error) {
-	return nil, nil
+	if kind > KindManifest {
+		return nil, fmt.Errorf("pack record: unknown kind %d", kind)
+	}
+	if uint64(len(plaintext)) > MaxPlainLen {
+		return nil, fmt.Errorf("pack record: %d plaintext bytes exceed %d", len(plaintext), uint64(MaxPlainLen))
+	}
+	h := RecordHeader{Kind: kind, ObjectID: id, PlainLen: uint64(len(plaintext)), Flags: FlagEncrypted, Nonce: nonce}
+	payload := plaintext
+	if len(plaintext) > 0 {
+		enc, err := zstdEncoder()
+		if err != nil {
+			return nil, err
+		}
+		if comp := enc.EncodeAll(plaintext, nil); worthCompressing(len(plaintext), len(comp)) {
+			payload = comp
+			h.Flags |= FlagZstd
+		}
+	}
+	h.StoredLen = uint32(len(payload))
+
+	rec := make([]byte, RecordHeaderSize, h.Size())
+	h.put(rec)
+	// Seal appends after the header; the associated data is copied so it
+	// does not alias the output buffer.
+	var ad [recordADSize]byte
+	copy(ad[:], rec[:recordADSize])
+	return c.aead.Seal(rec, nonce[:], payload, ad[:]), nil
 }
 
-// Decode authenticates and decodes exactly one record.
+// Decode authenticates and decodes exactly one record: rec must be as long
+// as the header says. The header, including both lengths, is associated
+// data, so any change to it fails authentication. A compressed payload is
+// decoded only after authentication and never past plain_len bytes.
 func (c *RecordCodec) Decode(rec []byte) (RecordHeader, []byte, error) {
-	return RecordHeader{}, nil, nil
+	h, err := ParseRecordHeader(rec)
+	if err != nil {
+		return RecordHeader{}, nil, err
+	}
+	switch size := h.Size(); {
+	case len(rec) < size:
+		return RecordHeader{}, nil, fmt.Errorf("%w: %d of %d bytes", ErrRecordTruncated, len(rec), size)
+	case len(rec) > size:
+		return RecordHeader{}, nil, fmt.Errorf("%w: %d bytes after the record", ErrRecordMalformed, len(rec)-size)
+	}
+	payload, err := c.aead.Open(nil, h.Nonce[:], rec[RecordHeaderSize:], rec[:recordADSize])
+	if err != nil {
+		return RecordHeader{}, nil, fmt.Errorf("%w: %v", ErrRecordAuth, err)
+	}
+	if h.Flags&FlagZstd == 0 {
+		return h, payload, nil
+	}
+	dec, err := zstdDecoder()
+	if err != nil {
+		return RecordHeader{}, nil, err
+	}
+	// With WithDecodeAllCapLimit, DecodeAll stops at cap(dst).
+	plain, err := dec.DecodeAll(payload, make([]byte, 0, h.PlainLen))
+	if err != nil {
+		return RecordHeader{}, nil, fmt.Errorf("%w: zstd: %v", ErrRecordMalformed, err)
+	}
+	if uint64(len(plain)) != h.PlainLen {
+		return RecordHeader{}, nil, fmt.Errorf("%w: decoded %d bytes, plain_len %d", ErrRecordMalformed, len(plain), h.PlainLen)
+	}
+	return h, plain, nil
 }
 
 // worthCompressing reports whether a compressed size saves at least 5%
 // of the plain size (P1-FR-33).
 func worthCompressing(plainLen, compLen int) bool {
-	return false
+	return plainLen > 0 && 20*uint64(compLen) <= 19*uint64(plainLen)
 }
+
+// One zstd encoder and decoder for the process; EncodeAll and DecodeAll
+// are safe for concurrent use.
+var (
+	zstdEncoder = sync.OnceValues(func() (*zstd.Encoder, error) {
+		enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(3)))
+		if err != nil {
+			return nil, fmt.Errorf("pack record: zstd encoder: %w", err)
+		}
+		return enc, nil
+	})
+	zstdDecoder = sync.OnceValues(func() (*zstd.Decoder, error) {
+		dec, err := zstd.NewReader(nil, zstd.WithDecodeAllCapLimit(true))
+		if err != nil {
+			return nil, fmt.Errorf("pack record: zstd decoder: %w", err)
+		}
+		return dec, nil
+	})
+)
