@@ -733,7 +733,7 @@ func TestPackHeaderRejected(t *testing.T) {
 		}
 	})
 	t.Run("bad file names", func(t *testing.T) {
-		for _, name := range []string{"pack.open", "x1.pack.open", "0000000001.pak", "-1.pack"} {
+		for _, name := range []string{"pack.open", "x1.pack.open", "0000000001.pak", "-1.pack", "1.pack.open", "01.pack.open", "1.pack", "+000000001.pack.open", "00000000001.pack.open"} {
 			path := writePack(t, name, good, 0o600)
 			if _, err := OpenPackWriter(path, testStoreID); err == nil {
 				t.Errorf("OpenPackWriter(%q) accepted a bad name", name)
@@ -919,4 +919,54 @@ func TestPackCrashKill(t *testing.T) {
 		synced = count
 	}
 	t.Logf("%d of %d kills tore a record", torn, round)
+}
+
+// TestPackNonCanonicalNameNeverTouchesAnotherPack: a pack file under a
+// name that is not PackFileName (here 01.pack.open next to
+// 0000000001.pack.open) is refused, so sealing it can never remove the
+// other pack (PR #25 review 2, blocking 1).
+func TestPackNonCanonicalNameNeverTouchesAnotherPack(t *testing.T) {
+	c := mustCodec(t, testKey)
+	dir := t.TempDir()
+	w := mustCreate(t, dir, 1)
+	appendRecords(t, w, c, 0, 3)
+	w.Close()
+	canonical := w.Path()
+	good := readFile(t, canonical)
+
+	t.Run("single file under a short name", func(t *testing.T) {
+		d := t.TempDir()
+		path := filepath.Join(d, "1.pack.open")
+		if err := os.WriteFile(path, good, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		w, err := OpenPackWriter(path, testStoreID)
+		if err == nil {
+			defer w.Close()
+			t.Fatalf("OpenPackWriter(1.pack.open) accepted a non-canonical name")
+		}
+		if !errors.Is(err, ErrPackHeader) {
+			t.Fatalf("OpenPackWriter: %v, want ErrPackHeader", err)
+		}
+		if !bytes.Equal(readFile(t, path), good) {
+			t.Fatal("refused pack was changed")
+		}
+	})
+
+	t.Run("two names for one sequence", func(t *testing.T) {
+		other := filepath.Join(dir, "01.pack.open")
+		if err := os.WriteFile(other, good, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if w, err := OpenPackWriter(other, testStoreID); err == nil {
+			appendRecords(t, w, c, 3, 1)
+			sealErr := w.Seal()
+			w.Close()
+			t.Errorf("OpenPackWriter(01.pack.open) accepted a non-canonical name; Seal: %v", sealErr)
+		}
+		got, err := os.ReadFile(canonical)
+		if err != nil || !bytes.Equal(got, good) {
+			t.Fatalf("the canonical open pack was changed or removed: %v", err)
+		}
+	})
 }
