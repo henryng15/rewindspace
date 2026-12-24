@@ -144,6 +144,12 @@ func OpenMeta(ctx context.Context, dir string) (*Meta, error) {
 }
 
 func openMeta(ctx context.Context, dir string, migs []string) (*Meta, error) {
+	// metaDSN needs an absolute path: in a relative file URI SQLite reads the
+	// first segment as the authority.
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve metadata directory: %w", err)
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create metadata directory: %w", err)
 	}
@@ -187,7 +193,7 @@ func createFile(path string) error {
 	return nil
 }
 
-// metaDSN is a SQLite URI for path. The driver applies the underscore
+// metaDSN is a SQLite URI for the absolute path. The driver applies the underscore
 // parameters on every new connection of the pool: WAL and synchronous=FULL as
 // the durability definition requires (docs/01-protection-guarantees.md
 // section 3), a busy timeout, foreign keys (section 4.2 declares them) and
