@@ -1,5 +1,3 @@
-# Rust
-
 # Node / extension
 node_modules/
 out/
@@ -32,4 +30,6 @@ Thumbs.db
 
 # Go and packaged binaries
 /bin/
+/rws
+/rewindspaced
 /extension/bin/
