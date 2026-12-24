@@ -1,0 +1,577 @@
+# Phase 1 - Workspace Protection & Recovery
+
+| | |
+|---|---|
+| **Goal** | Any in-scope file version that was captured durably can be found on a Timeline, compared, and restored safely, whatever changed it |
+| **Engine** | Data Infrastructure Engine |
+| **Skills shown** | Storage engine design, crash consistency, journaled recovery, incremental capture, resource management, benchmarking |
+| **Release** | **Public beta** on VS Code Marketplace and Open VSX (`linux-x64`, WSL2) |
+| **Estimate** | 10-14 weeks part-time |
+| **Contract** | [01-protection-guarantees.md](../01-protection-guarantees.md) (L1, L3 levels; L2 barrier API is built here, wired to agents in Phase 2) |
+
+## 1. User stories
+
+| Id | As a... | I want... | So that... |
+|---|---|---|---|
+| US-1.1 | developer | my untracked and ignored files to be protected without doing anything | an agent's `rm -rf` does not cost me my data |
+| US-1.2 | developer | to see what changed, grouped into understandable actions | I can find "the thing that broke it" quickly |
+| US-1.3 | developer | to diff any captured version with the current file | I can check before restoring |
+| US-1.4 | developer | to undo one file, a set of files, or a whole action | I fix exactly what went wrong |
+| US-1.5 | developer | to restore the workspace to a point in time | I can recover from a large mistake |
+| US-1.6 | developer | restores to never overwrite work I did afterwards | restoring is not a new risk |
+| US-1.7 | developer | a notification when something deletes or rewrites many files | I notice the damage while it is fresh |
+| US-1.8 | developer | to know honestly what is and is not protected | I am never falsely reassured |
+| US-1.9 | developer on a small machine | Rewindspace to stay light | VS Code and my tools stay fast |
+| US-1.10 | developer | my secrets to stay private and history deletable | I can trust a tool that copies my files |
+| US-1.11 | developer | to recover even when VS Code is closed or broken | recovery does not depend on the editor |
+
+## 2. Scope
+
+In scope: everything in Group 1 of the product overview, for Linux and WSL2.
+
+Out of scope (later phases): agent hooks and attribution (Phase 2), MCP (Phase 3), drafts (Phase 4), macOS and Windows (ports after beta), remote copy.
+
+## 3. Functional requirements
+
+Priority: **MUST** blocks the beta. **SHOULD** is planned for the beta but can slip to a beta update. **MAY** is optional.
+
+### 3.1 Registration and scope
+
+| Id | Pri | Requirement | Acceptance |
+|---|---|---|---|
+| P1-FR-01 | MUST | Opening a folder in VS Code offers to protect it (one prompt per folder, remembered). Multi-root workspaces register each root | Integration test |
+| P1-FR-02 | MUST | Registration refuses unsupported filesystems (drvfs `/mnt/<x>`, NFS, SMB, SSHFS, FUSE) with a specific explanation | Unit test on mount classification; manual on REF-WSL |
+| P1-FR-03 | MUST | Default excludes exactly as spec section 1.3; user excludes via `rewindspace.exclude` (gitignore syntax) | Unit tests per rule |
+| P1-FR-04 | MUST | Secret-file policy as spec section 1.4: ask once, excluded until opted in | Integration test |
+| P1-FR-05 | MUST | Per-file size limit (default 32 MiB); over-limit files listed in status as unprotected | Test with 33 MiB file |
+| P1-FR-06 | MUST | The store lives outside the workspace; deleting the workspace does not delete history | Test: `rm -rf` workspace root, history still listed via `rws` |
+| P1-FR-07 | SHOULD | `.git/` protection as spec section 1.5 (mutable files versioned, immutable objects hard-linked) | Scenario S-16 |
+| P1-FR-08 | SHOULD | Unregister a workspace keeps or deletes history (user choice) | Integration test |
+
+### 3.2 Capture
+
+| Id | Pri | Requirement | Acceptance |
+|---|---|---|---|
+| P1-FR-10 | MUST | Initial ingest captures every in-scope file, with priority order (section 5.3), at low IO priority, resumable after restart | Kill daemon at 50% ingest, restart, ingest completes without re-reading finished files |
+| P1-FR-11 | MUST | Continuous capture via inotify for creates, modifies, deletes, renames, attribute changes | Model-based test |
+| P1-FR-12 | MUST | Settle delay per path (default 150 ms) before reading | Unit test on scheduler |
+| P1-FR-13 | MUST | Torn-read detection and retry (spec section 8) | Test with a writer appending during reads |
+| P1-FR-14 | MUST | Deletion produces a tombstone version that points back to the last durable content version | Unit test |
+| P1-FR-15 | MUST | When content changed or vanished before it could be read, record a missed-version marker with the time of the last seen event | Churn test produces markers, never silent loss |
+| P1-FR-16 | MUST | Renames (`IN_MOVED_FROM`/`IN_MOVED_TO` with cookie) recorded as a pair; content is not re-stored | Test: rename 1 GiB file, store grows by metadata only |
+| P1-FR-17 | MUST | Directory moves and recursive deletes handled: watches updated for moved subtrees; recursive delete yields one tombstone per known file | Test with 10k-file tree |
+| P1-FR-18 | MUST | Watch limit (`ENOSPC`) and queue overflow (`IN_Q_OVERFLOW`) handled as spec section 6.2, with gaps recorded | Fault tests with lowered limits in a container |
+| P1-FR-19 | MUST | Reconcile scan on daemon start and after overflow detects changes made while the daemon was down; downtime recorded as a gap | Test: stop daemon, change files, start, versions appear with `source=reconcile` |
+| P1-FR-20 | MUST | `checkpoint.barrier` API exactly as spec section 2.2 | Unit + integration; latency in benchmarks |
+| P1-FR-21 | MUST | Symlinks recorded as link targets, never followed | Test with a symlink loop |
+| P1-FR-22 | SHOULD | Editor-originated saves (from the extension) are tagged so the Timeline can say "edited in VS Code" | Integration test |
+
+### 3.3 Store
+
+| Id | Pri | Requirement | Acceptance |
+|---|---|---|---|
+| P1-FR-30 | MUST | Content-addressed objects with keyed BLAKE3 id; identical content stored once per workspace | Test: two copies of a file cost one object |
+| P1-FR-31 | MUST | Pack format v1 as architecture section 4.1; packs sealed at 64 MiB; sealed packs immutable | Unit tests; file-mode check |
+| P1-FR-32 | MUST | Durability order exactly as spec section 3; group commit | Fault + LazyFS tests |
+| P1-FR-33 | MUST | zstd compression when it saves ≥ 5% | Unit test |
+| P1-FR-34 | MUST | XChaCha20-Poly1305 encryption of every record; tampered record fails authentication | Unit test flips one byte |
+| P1-FR-35 | MUST | FastCDC chunking for files ≥ 1 MiB; chunk-level dedup | Test: append 1 KiB to a 100 MiB file stores ≈ 1 chunk |
+| P1-FR-36 | MUST | `rws fsck`: verify every pack record, cross-check SQLite, report orphans and corruption; `--reindex` rebuilds the object index from packs | Test: delete `objects` rows, reindex restores them |
+| P1-FR-37 | MUST | Background scrubber as spec section 3 | Test with injected corruption |
+| P1-FR-38 | MUST | Forward-only schema migrations with a version table | Migration test from v1 fixture |
+
+### 3.4 Timeline
+
+| Id | Pri | Requirement | Acceptance |
+|---|---|---|---|
+| P1-FR-40 | MUST | Group versions into actions using the rules of section 5.6 | Unit tests per rule; scenario tests |
+| P1-FR-41 | MUST | Each action shows: time, kind, label, counts (created / modified / deleted), bytes changed, protection summary (how many affected files have restorable versions) | Integration test on tree items |
+| P1-FR-42 | MUST | Gaps shown inline on the Timeline | Integration test |
+| P1-FR-43 | MUST | Filter by path (glob), kind, time range | Integration test |
+| P1-FR-44 | MUST | File history view: all versions of one path, including tombstones and missed markers | Integration test |
+| P1-FR-45 | MUST | Manual checkpoint with a label (`Rewindspace: Create Checkpoint`) | Integration test |
+| P1-FR-46 | MUST | Risky-action notification (thresholds in settings) with **Restore** and **Show** buttons, at most once per action | Scenario S-01 |
+| P1-FR-47 | SHOULD | Timeline paging handles 100k actions without UI lag (virtualized tree, page size 200) | Benchmark |
+
+### 3.5 Diff
+
+| Id | Pri | Requirement | Acceptance |
+|---|---|---|---|
+| P1-FR-50 | MUST | Open any version vs current file, vs previous version, or vs any other version in the native diff editor | Integration test |
+| P1-FR-51 | MUST | Action diff: list of files with per-file diff | Integration test |
+| P1-FR-52 | MUST | Binary files: show size and hash summary, offer "Restore to a copy" instead of diff | Test with PNG |
+| P1-FR-53 | MUST | Secret files: diff hidden behind an explicit "Reveal" click | Test |
+
+### 3.6 Restore
+
+| Id | Pri | Requirement | Acceptance |
+|---|---|---|---|
+| P1-FR-60 | MUST | Restore one file to a version | Scenario tests |
+| P1-FR-61 | MUST | Undo an action (section 5.7.2) | Scenario S-01, S-04 |
+| P1-FR-62 | MUST | Restore selected files from an action | Integration test |
+| P1-FR-63 | MUST | Restore workspace (or a subtree) to a checkpoint or time; files created after the point are **kept** unless "exact" is chosen | Scenario test both modes |
+| P1-FR-64 | MUST | "Restore to a copy": write a version to a chosen path without touching the original | Test |
+| P1-FR-65 | MUST | Conflict rule as spec section 4.2, with a conflict list in the UI | Property test invariant 3 |
+| P1-FR-66 | MUST | Journaled multi-file restore with resume/rollback as spec section 4.3 | Fault tests at every restore failpoint |
+| P1-FR-67 | MUST | Every restore is itself undoable ("Undo restore") | Test |
+| P1-FR-68 | MUST | Preview before apply: number of files, conflicts, bytes; user confirms | Integration test |
+| P1-FR-69 | MUST | CLI recovery: `rws timeline`, `rws history`, `rws restore` work with VS Code closed | CLI tests |
+
+### 3.7 Resources
+
+| Id | Pri | Requirement | Acceptance |
+|---|---|---|---|
+| P1-FR-70 | MUST | Disk quota, retention and GC rules exactly as spec section 5 | GC property test invariant 5 |
+| P1-FR-71 | MUST | Compaction of packs with < 50% live bytes, crash-safe (section 5.8) | Fault tests |
+| P1-FR-72 | MUST | Initial ingest and compaction at low CPU and IO priority, read rate limit | Measure with `pidstat` in benchmark |
+| P1-FR-73 | MUST | RSS ceiling (default 256 MiB): caches shrink before the ceiling; if still exceeded, ingest pauses and status is Degraded | Test with tiny ceiling |
+| P1-FR-74 | MUST | Storage usage view: per workspace bytes, top paths by history size, "free space now" action | Integration test |
+
+### 3.8 Security
+
+| Id | Pri | Requirement | Acceptance |
+|---|---|---|---|
+| P1-FR-80 | MUST | Master key in OS keychain (Secret Service) when available, else `0600` key file with a visible warning | Test both paths |
+| P1-FR-81 | MUST | Store directories `0700`, files `0600`; daemon refuses a store with wider permissions and explains | Test |
+| P1-FR-82 | MUST | Event payloads that may contain commands are encrypted | Unit test: payload bytes not plaintext |
+| P1-FR-83 | MUST | `rws purge` (workspace or all) with interactive confirmation; extension command with modal confirmation | Test |
+| P1-FR-84 | MUST | No network calls (enforced by a test that runs the daemon in a network namespace with no interfaces and checks nothing fails) | CI test |
+
+### 3.9 Status
+
+| Id | Pri | Requirement | Acceptance |
+|---|---|---|---|
+| P1-FR-90 | MUST | Status states and gap recording exactly as spec section 7 | Unit tests on state machine |
+| P1-FR-91 | MUST | Status bar shows state + lag; tooltip shows last durable time, store usage, unprotected counts by reason | Integration test |
+| P1-FR-92 | MUST | `Rewindspace: Show Protection Report`: in-scope count, protected count, excluded count by rule, over-size list, unwatched subtrees | Integration test |
+
+## 4. Non-functional requirements
+
+Targets are **initial**. They are validated in M1.8 and may be revised with evidence (record the change in this file).
+
+| Id | Metric (see engineering standards section 3.3) | Corpus | Target on REF-WSL |
+|---|---|---|---|
+| P1-NFR-01 | `ingest_time_s` | C-MEDIUM | ≤ 120 s |
+| P1-NFR-02 | `ingest_time_s` | C-LARGE | ≤ 15 min |
+| P1-NFR-03 | `capture_latency_ms` p99 | C-CHURN 100 changes/s, 4 KiB-1 MiB files | ≤ 1000 ms |
+| P1-NFR-04 | `missed_versions` | C-CHURN where each file is rewritten no faster than every 500 ms | 0 |
+| P1-NFR-05 | `barrier_latency_ms` p95 / p99 | C-LARGE idle | ≤ 150 / 1000 |
+| P1-NFR-06 | `idle_cpu_pct` | C-LARGE | < 1% |
+| P1-NFR-07 | `idle_rss_mib` | C-LARGE | ≤ 150 |
+| P1-NFR-08 | `busy_rss_mib` | C-CHURN | ≤ 256 |
+| P1-NFR-09 | `restore_time_s` (all files after `rm -rf`) | C-MEDIUM | ≤ 30 |
+| P1-NFR-10 | `store_ratio` after ingest | C-MEDIUM (text heavy) | ≤ 0.5 |
+| P1-NFR-11 | Timeline first page load | 100k actions | ≤ 300 ms |
+| P1-NFR-12 | Extension activation (with daemon running) | - | < 200 ms |
+
+## 5. Design
+
+### 5.1 Registration flow
+
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant E as Extension
+  participant D as Daemon
+  E->>D: workspace.probe {root}
+  D-->>E: {fs_type, supported, reason?, estimate: files, bytes, dirs}
+  alt unsupported
+    E->>U: explain (e.g. "/mnt/c is not supported, move the project to ~/")
+  else supported
+    E->>U: "Protect this folder? ~N files, ~X MiB" [Protect] [Not now] [Never]
+    U->>E: Protect
+    E->>U: "Protect secret files? (encrypted, local only)" [Yes] [No]
+    E->>D: workspace.register {root, protect_secrets}
+    D-->>E: {workspace_id}
+    D-->>E: notifications ingest.progress ... status.changed(Protected)
+  end
+```
+
+### 5.2 Per-path capture state machine
+
+```mermaid
+stateDiagram-v2
+  [*] --> Clean
+  Clean --> Dirty: fs event or scan mismatch
+  Dirty --> Dirty: new event (settle deadline reset)
+  Dirty --> Reading: settle deadline reached and dequeued
+  Reading --> Durable: stat unchanged before/after read and commit done
+  Reading --> Dirty: stat changed during read (retry < 3)
+  Reading --> Unstable: changed during 3 reads
+  Unstable --> Dirty: quiet for 2 s
+  Reading --> Missed: file vanished or replaced before read
+  Missed --> Clean: marker recorded (and tombstone if absent)
+  Durable --> Clean
+```
+
+- The **Path State Table** stores per path: interned path id, last stat tuple, last durable version id, state, settle deadline.
+- **Memory budget:** ~100 bytes per path target, so 100k paths ≈ 10 MiB. Paths are interned in a single arena with parent-pointer encoding to avoid repeating prefixes.
+
+### 5.3 Initial ingest
+
+1. **Walk** the tree with a parallel walker (bounded to 2 threads by default on REF-WSL), applying excludes; record `(size, mtime, ctime, inode)` per file and add watches per directory as it goes (so changes during ingest are not missed).
+2. **Classify** with Git when the root is a repository: one `git status --porcelain=v2 -z --ignored=matching --untracked-files=all` call.
+3. **Queue** files by priority:
+   1. untracked and ignored (in-scope) files: Git cannot recover them;
+   2. modified tracked files: Git has an older version only;
+   3. clean tracked files: Git can recover them while `.git` exists.
+4. **Persist progress:** ingest cursor (priority class + last path id) is committed with each batch, so a restart continues.
+5. Status is **Catching up** with "N of M files protected; untracked files done" so the user sees the important part finish first.
+
+### 5.4 Event handling details (inotify)
+
+| Event | Handling |
+|---|---|
+| `IN_CREATE` (dir) | Add watch, then scan the new directory (files may have been created before the watch existed) |
+| `IN_CREATE`, `IN_CLOSE_WRITE`, `IN_MODIFY` (file) | Mark Dirty; `IN_CLOSE_WRITE` shortens settle to 50 ms |
+| `IN_ATTRIB` | Mark Dirty only if mode changed (stat compare) |
+| `IN_DELETE` | If last durable version exists: tombstone; if Dirty with no durable version: missed marker |
+| `IN_DELETE_SELF` / `IN_IGNORED` (dir) | Drop watch; descendants without explicit delete events get tombstones after a 200 ms grace scan |
+| `IN_MOVED_FROM` + `IN_MOVED_TO` (same cookie, ≤ 100 ms) | Rename: new path gets a content version pointing to the same object; old path gets a tombstone with `renamed_to` |
+| `IN_MOVED_FROM` without pair | Treated as delete (moved out of scope) |
+| `IN_MOVED_TO` without pair | Treated as create (moved into scope) and read |
+| `IN_Q_OVERFLOW` | Gap start; full reconcile scan; gap end when scan completes |
+
+Atomic-save editors (write temp, rename over target) show up as `IN_MOVED_TO` onto an existing path: treated as a modify of the target.
+
+### 5.5 Write path and group commit
+
+```mermaid
+sequenceDiagram
+  participant R as Reader pool
+  participant H as Hash/compress/encrypt
+  participant P as Pack writer
+  participant J as Journal (SQLite)
+  R->>H: bytes + stat
+  H->>H: object_id = keyed BLAKE3(plaintext)
+  H->>J: lookup object_id (read txn, cached bloom filter first)
+  alt new object
+    H->>P: append record(s)
+  end
+  Note over P,J: every ≤ 20 ms or 256 versions
+  P->>P: fsync(pack) (+ fsync(dir) if new pack)
+  P->>J: BEGIN; insert objects, versions, events; COMMIT (synchronous=FULL)
+  J-->>R: versions durable, Path State → Durable
+```
+
+- A **bloom filter** of known object ids avoids a SQLite lookup for most new content.
+- If the commit fails, the appended pack bytes are unreferenced and later truncated (open pack) or compacted (sealed pack).
+- Back-pressure: when the queue holds > 10k paths or > 256 MiB of pending bytes, low-priority work pauses; above 50k paths, subtrees with the most pending paths switch to scan mode and a gap is recorded.
+
+### 5.6 Timeline grouping
+
+Every version belongs to exactly one action. Sources, by precedence (higher wins when windows overlap):
+
+| Precedence | Action kind | Source | Window |
+|---|---|---|---|
+| 1 | `restore` | Daemon's own restore | Exact: versions written by the restore |
+| 2 | `git_op` | Changes to `.git/HEAD`, `.git/index`, refs, plus the newest `.git/logs/HEAD` line for the label ("checkout: moving from main to fix") | From first `.git` change until 1 s after the last |
+| 3 | `terminal_command` | VS Code shell integration start/end events, with command line and cwd | `[start, end + 500 ms]`, paths under cwd preferred |
+| 4 | `editor_session` | Saves from VS Code for the same file, merged while saves are < 5 min apart | Per file |
+| 5 | `external_burst` | Anything else | Events with gaps < 2 s, closed after 2 s quiet or 60 s total |
+| - | `manual_checkpoint` | User command | Point in time |
+
+Rules:
+
+- If two terminal commands overlap in time, versions go to a combined action "2 terminal commands" (Phase 2 improves this with agent hooks).
+- Labels never contain secret values: command lines are stored encrypted and shown with known token patterns masked (`ghp_…`, `sk-…`, `AKIA…`, `xox…`, long base64 strings after `=`).
+- **Risky action:** an action is risky when `deleted ≥ minDeletedFiles` or `changed bytes ≥ minChangedMiB` or it deletes an entire directory with ≥ 10 files. The notification is sent when the action closes, or after 3 s of an open action.
+
+### 5.7 Restore planning
+
+#### 5.7.1 Plan structure
+
+```
+RestorePlan {
+  id, created_at, kind: file | action_undo | selection | checkpoint | to_copy,
+  items: [ { path, target: VersionRef | Absent, expected_current: Hash | Absent | Any, mode, mtime } ],
+  options: { conflict_policy: skip | ask | overwrite, exact: bool },
+  summary: { files, bytes, deletes, conflicts_at_plan_time }
+}
+```
+
+#### 5.7.2 Undo an action
+
+For each path `p` touched by action `A`:
+
+- `before(p)` = newest durable version of `p` with `seq < A.started_seq` (or Absent if `p` did not exist).
+- `after(p)` = newest version of `p` inside `A`.
+- `expected_current` = `after(p)` content hash (or Absent if `after` is a tombstone).
+- `target` = `before(p)`.
+- If `before(p)` is a missed marker or not durable: the item is **not restorable**, listed with reason.
+
+At apply time, if `p` changed after `A` (current ≠ `expected_current`), it is a conflict.
+
+#### 5.7.3 Restore to a checkpoint
+
+For each path known at or after the checkpoint:
+
+- `target` = newest durable version with `seq ≤ checkpoint.seq`, or Absent if the path did not exist then.
+- Paths created after the checkpoint: kept by default; deleted only with `exact = true`.
+- `expected_current` = current durable version at plan time.
+
+#### 5.7.4 Restore state machine
+
+```mermaid
+stateDiagram-v2
+  [*] --> Planned: restore.plan
+  Planned --> Applying: restore.apply (pre-restore checkpoint taken)
+  Applying --> Applying: item applied, progress++
+  Applying --> Committed: all items done, syncfs ok
+  Applying --> Failed: unrecoverable error (e.g. ENOSPC)
+  Failed --> Applying: resume
+  Applying --> RolledBack: resume impossible, rollback to pre-restore checkpoint
+  Committed --> [*]
+  RolledBack --> [*]
+```
+
+- Applying an item: write temp file `.<name>.rws-tmp-<id>` in the target directory, `fsync`, `rename`. For Absent targets: `unlink`. Missing parent directories are created.
+- Progress is persisted every 100 items or 50 ms. On resume, items before `progress` are re-checked with the conflict rule (cheap, and makes resume idempotent).
+- Temp files left by a crash are removed on resume (they match a known pattern and restore id).
+- **Durability of a restore** uses `syncfs` on the workspace filesystem at the end (choice confirmed by spike S4).
+
+### 5.8 GC and compaction
+
+1. **Retention mark:** versions older than retention become **expired**, except:
+   - the newest durable version of every existing path;
+   - the newest durable content version before each tombstone younger than retention;
+   - versions referenced by an unfinished restore or a manual checkpoint younger than its own retention (default 30 days).
+2. **Object liveness:** an object is live if any non-expired version (or chunk manifest of one) references it.
+3. **Sweep:** dead objects are removed from the index in one transaction; `packs.live_bytes` updated.
+4. **Compaction** of a sealed pack with live ratio < 50%:
+   1. copy live records into a new pack, `fsync` it and its directory;
+   2. in one transaction, repoint object rows to the new pack and mark the old pack `retired`;
+   3. after commit, delete the old pack file; on crash before deletion, the next GC deletes retired packs; on crash before commit, the new pack is unreferenced and deleted.
+5. **Quota pressure:** when over quota after GC, shorten effective retention step by step (7 d → 3 d → 1 d) and notify. Never below "newest version" rule.
+
+### 5.9 Keys
+
+- On first use generate a 32-byte **master key**; store it in Secret Service (`keyring` crate) under service `rewindspace`, account = store id. Fallback: `$DATA_DIR/keys/master.key` with `0600` and a warning in status.
+- Derive per-purpose keys with BLAKE3 `derive_key`: context strings `"rewindspace 2026 object-id v1"`, `"rewindspace 2026 aead v1"`, `"rewindspace 2026 payload v1"`.
+- Losing the master key means losing history. `rws key export` writes a recovery file after confirmation; the user guide explains the trade-off.
+
+### 5.10 Extension UX
+
+**View container "Rewindspace"** (activity bar icon) with three views:
+
+1. **Timeline** (main): actions, newest first. Each row:
+   `15:42  Terminal  rm -rf dist/ data/   −214   198 restorable   [Diff] [Undo]`
+   Expanding a row lists files with per-file restorability.
+2. **File History** (follows the active editor): versions of the current file.
+3. **Storage**: usage, top paths, retention, "Free space now".
+
+**Status bar:** `$(shield) Protected · 0.3 s` / `$(sync~spin) Catching up 62%` / `$(warning) Degraded` / `$(circle-slash) Unprotected`. Click opens the Protection Report.
+
+**Commands** (`Rewindspace: …`): Protect This Folder, Stop Protecting, Create Checkpoint, Restore Workspace To…, Undo Last Risky Action, Show Protection Report, Show File History, Restore File To…, Open Storage, Purge History, Diagnostics.
+
+**Notifications:**
+
+- Risky action: "**Terminal command deleted 214 files** (38 MiB). 198 can be restored, 16 were never captured." [Restore 198 files] [Show]
+- Degraded: "Rewindspace cannot watch 1,204 folders (inotify limit). They are checked every 30 s instead." [How to fix]
+
+**Wording rules:** follow spec section 9. Never "safe", always counts.
+
+**Empty and first-run states:** first-run walkthrough (VS Code `walkthroughs` contribution) with three steps: protect folder, try a safe demo (creates and deletes a demo file in a temp folder, then restores it), learn about limits.
+
+### 5.11 CLI (recovery without VS Code)
+
+| Command | Purpose |
+|---|---|
+| `rws list` | Registered workspaces, status |
+| `rws timeline [--workspace P] [--since 1h] [--kind terminal]` | Actions |
+| `rws history <path>` | Versions of a path |
+| `rws show <version>` | Print content to stdout |
+| `rws restore <version> [--to <path>]` | Restore one version |
+| `rws undo <action>` | Undo an action (prints plan, asks to confirm) |
+| `rws restore-checkpoint <id\|time> [--subtree P] [--exact]` | Workspace restore |
+| `rws checkpoint [--label L]` | Manual checkpoint |
+| `rws fsck [--reindex]` | Integrity check |
+| `rws purge [--workspace P \| --all]` | Delete history (confirmation) |
+| `rws doctor` | Environment checks |
+
+## 6. IPC methods added in Phase 1
+
+| Method | Params | Result |
+|---|---|---|
+| `workspace.probe` | `{root}` | `{fs_type, supported, reason?, estimate}` |
+| `workspace.register` | `{root, protect_secrets}` | `{workspace_id}` |
+| `workspace.unregister` | `{workspace_id, keep_history}` | `{}` |
+| `workspace.list` | `{}` | `[{workspace_id, root, status}]` |
+| `workspace.status` | `{workspace_id}` | `{state, lag_ms_p99, queue_depth, ingest?, store_bytes, quota_bytes, unprotected: {excluded, oversize, unwatched_dirs}, gaps_recent}` |
+| `workspace.report` | `{workspace_id}` | Protection report |
+| `settings.set` | `{workspace_id?, key, value}` | `{}` |
+| `timeline.list` | `{workspace_id, before_seq?, limit ≤ 500, filter?}` | `{actions[], next_before_seq?}` |
+| `action.get` | `{action_id}` | `{action, files: [{path, change, before?, after?, restorable, reason?}]}` |
+| `file.history` | `{workspace_id, path, limit}` | `{versions[]}` |
+| `object.read` | `{version_id, offset, length}` | `{data_b64, eof}` or `{temp_path}` |
+| `checkpoint.create` | `{workspace_id, label}` | `{checkpoint_id, seq}` |
+| `checkpoint.barrier` | `{workspace_id, timeout_ms}` | `{checkpoint_id, barrier_ok, duration_ms}` |
+| `restore.plan` | `{workspace_id, kind, …}` | `{plan_id, summary, items_preview[], not_restorable[]}` |
+| `restore.apply` | `{plan_id, conflict_policy}` | `{restore_id}` (progress via notifications) |
+| `restore.undo` | `{restore_id}` | `{plan_id}` |
+| `storage.usage` | `{workspace_id}` | usage breakdown |
+| `storage.gc` | `{workspace_id, aggressive}` | `{freed_bytes}` |
+| `history.purge` | `{workspace_id \| all, confirm_token}` | `{}` |
+| Notifications | `status.changed`, `action.risky`, `ingest.progress`, `restore.progress` | |
+
+## 7. Milestones and tasks
+
+### M1.1 - Store core (≈ 2.5 weeks)
+
+| Id | Task | Output | Done when |
+|---|---|---|---|
+| T1.1.1 | Pack record codec (encode, decode, AEAD, zstd flag) | `rws-store::pack::record` | Round-trip + tamper tests |
+| T1.1.2 | Pack writer/reader, seal, footer, open-pack recovery (truncate torn tail) | `rws-store::pack` | Crash test: kill mid-append, reopen, valid prefix kept |
+| T1.1.3 | SQLite schema v1, migrations, connection setup (WAL, `synchronous=FULL`, busy timeout) | `rws-store::meta` | Migration tests |
+| T1.1.4 | Object put/get with keyed BLAKE3, dedup, bloom filter | `rws-store::object` | Dedup test |
+| T1.1.5 | FastCDC chunking + chunk manifests | `rws-store::chunk` | Append-to-large-file test |
+| T1.1.6 | Group commit coordinator | `rws-store::commit` | Throughput test vs spike S3 numbers |
+| T1.1.7 | Key manager (keychain + file fallback, derive keys) | `rws-store::keys` | Tests for both paths |
+| T1.1.8 | `rws fsck` and `--reindex` | `rws-cli` | Corruption and reindex tests |
+| T1.1.9 | Failpoints at every durability step + crash tests | `tests/fault/store_*` | Invariants 1, 2 under all failpoints |
+
+### M1.2 - Capture (≈ 3 weeks)
+
+| Id | Task | Output | Done when |
+|---|---|---|---|
+| T1.2.1 | Exclude engine (defaults with positive identification + gitignore-syntax user rules + secret policy) | `rws-capture::scope` | Rule tests |
+| T1.2.2 | Mount classifier (drvfs, network, FUSE) | `rws-capture::mounts` | Parser tests with fixture `/proc/mounts` |
+| T1.2.3 | inotify watcher with watch registry, `ENOSPC` handling, overflow handling | `rws-capture::inotify` | Fault tests with lowered limits |
+| T1.2.4 | Reconcile scanner (full and subtree) | `rws-capture::scan` | Changes-while-down test |
+| T1.2.5 | Path State Table with interning + memory accounting | `rws-capture::state` | Memory test: 100k paths ≤ 15 MiB |
+| T1.2.6 | Scheduler: settle, priority queue, back-pressure, rename pairing | `rws-capture::sched` | Unit tests |
+| T1.2.7 | Reader with torn-read detection | `rws-capture::read` | Concurrent writer test |
+| T1.2.8 | Initial ingest with Git classification and resumable cursor | `rws-capture::ingest` | Resume test |
+| T1.2.9 | Barrier implementation | `rws-capture::barrier` | Spec 2.2 tests |
+| T1.2.10 | Model-based property test of capture | `tests/model/` | 10k random sequences pass nightly |
+
+### M1.3 - Timeline (≈ 1.5 weeks)
+
+| Id | Task | Output | Done when |
+|---|---|---|---|
+| T1.3.1 | Event sources from extension: saves, shell integration, git API → `events.ingest` method | `extension/src/sources/*`, IPC method | Integration tests |
+| T1.3.2 | Grouper with precedence rules and windows | `rws-store::timeline` | Unit tests per rule |
+| T1.3.3 | Git op detector (`.git` changes + reflog label) | `rws-capture::git` | Scenario tests checkout/reset/rebase |
+| T1.3.4 | Risky action detector + notification | daemon + extension | Scenario S-01 |
+| T1.3.5 | Command-line secret masking | `rws-store::mask` | Unit tests with token fixtures |
+| T1.3.6 | Timeline queries with paging and filters | IPC `timeline.list` | 100k actions benchmark |
+
+### M1.4 - Restore (≈ 2 weeks)
+
+| Id | Task | Output | Done when |
+|---|---|---|---|
+| T1.4.1 | Plan builders: file, selection, action undo, checkpoint, to-copy | `rws-restore::plan` | Unit tests |
+| T1.4.2 | Apply engine with conflict check, temp+rename, `syncfs` | `rws-restore::apply` | Property invariant 3 |
+| T1.4.3 | Journal, resume, rollback, temp cleanup | `rws-restore::journal` | Fault tests at every restore failpoint; invariant 6 |
+| T1.4.4 | Pre-restore checkpoint and "undo restore" | daemon | Test |
+| T1.4.5 | Suppress self-capture of restore writes but record a `restore` action | capture integration | Test |
+
+### M1.5 - Resources (≈ 1 week)
+
+| Id | Task | Output | Done when |
+|---|---|---|---|
+| T1.5.1 | Retention marking, liveness, sweep | `rws-store::gc` | Invariant 5 property test |
+| T1.5.2 | Compaction with retire protocol | `rws-store::compact` | Fault tests |
+| T1.5.3 | Quota pressure policy | daemon | Test with small quota |
+| T1.5.4 | CPU/IO priority, read rate limiter, RSS ceiling | daemon | Benchmark checks |
+| T1.5.5 | Scrubber | `rws-store::scrub` | Injected corruption test |
+
+### M1.6 - Security (≈ 0.5 week, mostly done inside M1.1)
+
+| Id | Task | Output | Done when |
+|---|---|---|---|
+| T1.6.1 | Permission checks on store and socket | daemon | Tests |
+| T1.6.2 | Encrypted event payloads | store | Test |
+| T1.6.3 | Purge (CLI + extension) with confirmation tokens | daemon, CLI, ext | Tests |
+| T1.6.4 | No-network test in an empty network namespace | CI | Green |
+| T1.6.5 | Privacy page (`docs/user/privacy.md`) | doc | Reviewed |
+
+### M1.7 - Extension UX (≈ 2 weeks)
+
+| Id | Task | Output | Done when |
+|---|---|---|---|
+| T1.7.1 | Registration flow + secret prompt | extension | Integration tests |
+| T1.7.2 | Timeline view (virtualized), action details, filters | extension | Integration tests, P1-NFR-11 |
+| T1.7.3 | File History view, diff provider (`rewindspace:` scheme), binary and secret handling | extension | Tests |
+| T1.7.4 | Restore preview, conflict list, progress, undo restore | extension | Tests |
+| T1.7.5 | Status bar, Protection Report, Storage view | extension | Tests |
+| T1.7.6 | Notifications (risky, degraded) | extension | Scenario tests |
+| T1.7.7 | Walkthrough with safe demo | extension | Manual + test |
+
+### M1.8 - Hardening and beta (≈ 2 weeks)
+
+| Id | Task | Output | Done when |
+|---|---|---|---|
+| T1.8.1 | Full scenario suite (section 8.2) automated | `tests/e2e/` | All pass |
+| T1.8.2 | LazyFS power-loss suite | `tests/fault/powerloss` | No invariant violation |
+| T1.8.3 | Benchmarks on REF-WSL for all P1-NFR | `bench/results/` + report | Targets met or revised with evidence |
+| T1.8.4 | User guide, guarantees page, privacy page, limitations page | `docs/user/` | Reviewed |
+| T1.8.5 | Marketplace + Open VSX listing (description, screenshots, demo GIF), issue templates | repo + listings | Published as pre-release |
+| T1.8.6 | Dogfooding: owner uses it for 2 weeks on real projects with real agents; issues logged | issue list | No open data-loss bug |
+| T1.8.7 | 5-10 external beta users, feedback form | feedback notes | Collected and triaged |
+
+## 8. Test plan
+
+### 8.1 Automated layers
+
+See [engineering standards](../03-engineering-standards.md#2-testing-strategy). Phase 1 owns invariants 1-6.
+
+### 8.2 Scenario suite (end-to-end, automated)
+
+| Id | Scenario | Expected |
+|---|---|---|
+| S-01 | Untracked `data/` (300 files) deleted by `rm -rf dist/ data/` in a VS Code terminal | Risky notification within 3 s; undo restores all 300 byte-exact |
+| S-02 | Uncommitted edits to 12 tracked files, then `git reset --hard` | `git_op` action; undo restores the 12 edits |
+| S-03 | `git checkout .` with 5 modified files | Same as S-02 |
+| S-04 | `sed -i 's/foo/bar/g'` across 50 files from an external terminal (not VS Code) | `external_burst` action of 50 files; undo restores |
+| S-05 | Rename a directory of 1k files, then delete it | Rename recorded without new objects; undo of delete restores under the new name |
+| S-06 | Editor edits and terminal command touching different files at the same time | Correct action split |
+| S-07 | Atomic-save editor (vim with `backupcopy=no`) saving 20 times | 20 versions, no spurious deletes |
+| S-08 | 40 MiB file with default 32 MiB limit | Listed as over-size, L0 in report |
+| S-09 | `.env` with secrets not opted in, then deleted | Timeline shows "not protected (secret file)" honestly |
+| S-10 | Undo an action after the user changed one of its files again | That file is a conflict and skipped; others restored |
+| S-11 | `SIGKILL` daemon at each restore failpoint | Resume yields the full intended state; no temp files left |
+| S-12 | Store filesystem full (small tmpfs/loop device) during churn | Existing history intact; status Unprotected; recovery after space freed |
+| S-13 | `max_user_watches` lowered below directory count | Degraded status; changes in unwatched dirs captured within 30 s; barrier catches them immediately |
+| S-14 | Forced `IN_Q_OVERFLOW` (`max_queued_events` lowered) during a burst | Gap recorded; reconcile scan captures final states |
+| S-15 | Register a folder under `/mnt/c` | Refused with explanation |
+| S-16 | `rm -rf .git` | `.git` restored; `git log` and `git status` work |
+| S-17 | 500 MiB binary edited in the middle 10 times | Store grows by ≈ changed chunks only |
+| S-18 | `rm -rf` of a 10k-file tree, restore all | Meets P1-NFR-09 scaled |
+| S-19 | Daemon down for 10 min while files change | Gap shown; reconcile versions labelled "changed while Rewindspace was not running" |
+| S-20 | Clock moved back 1 h during churn | Ordering correct by sequence |
+
+## 9. Deliverables (outputs)
+
+- **Public beta** `rewindspace` extension (`linux-x64`, WSL2) on Marketplace (pre-release) and Open VSX.
+- `rws` CLI with recovery commands.
+- User docs: guide, guarantees, privacy, limitations.
+- Benchmark report on REF-WSL (C-SMALL, C-MEDIUM, C-LARGE, C-CHURN, C-BINARY).
+- Fault-injection and power-loss suite in CI/nightly.
+- Engineering write-up: "How Rewindspace never references a non-durable byte" (blog post or `docs/writeups/`).
+
+## 10. Exit criteria
+
+- [ ] Every MUST requirement passes its acceptance test.
+- [ ] Scenario suite S-01..S-20 automated and green.
+- [ ] Invariants 1-6 hold under the full failpoint and power-loss suites.
+- [ ] P1-NFR targets met on REF-WSL, or revised in this file with measured evidence and a reason.
+- [ ] Two weeks of dogfooding with zero open data-loss or wrong-restore bugs.
+- [ ] Docs published; listing live as pre-release.
+
+## 11. Risks
+
+| Risk | Mitigation |
+|---|---|
+| inotify limits on large repos make capture degraded by default | Doctor advice, unwatched-subtree scanning, prioritise by recent activity; later consider fanotify (needs privileges) |
+| Reading files that tools are writing produces torn versions | Stat-before/after check, settle delay, `IN_CLOSE_WRITE` hint |
+| SQLite write contention under churn | Single writer task, group commit, read-only connections for queries |
+| Restore of many small files slow on WSL ext4 | `syncfs` instead of per-file `fsync` (spike S4), parallel writes bounded to 4 |
+| Users expect it to protect `node_modules` | Clear default-exclude list in onboarding and report |
+| Secret Service missing on WSL | File fallback with warning; document `gnome-keyring` option |
+
+## 12. Open questions (resolve during the phase)
+
+- Exact default per-file size limit: 32 MiB vs 64 MiB (decide from C-BINARY results).
+- Whether to include `dist/` and `build/` by default (decide from dogfooding data on store size).
+- Whether editor-buffer (unsaved) content should be captured (probably not; VS Code hot exit covers it).
