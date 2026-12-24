@@ -193,7 +193,7 @@ Content of at least 1 MiB is cut into chunks by FastCDC (P1-FR-35, `internal/sto
 - **Manifest plaintext:** `(chunk_id(32 bytes) | chunk_len(u32 little-endian))*`, one entry per chunk in content order, at least two entries, none with length 0 and none longer than the 4 MiB maximum chunk. The content length is the sum of `chunk_len`. Manifests are self-describing like every record, so `--reindex` can rebuild the `objects` and `chunks` rows from the packs.
 - **One chunk is a blob:** content of 1 MiB or more that FastCDC cuts into one chunk (no cut point before its end or 4 MiB) is a blob record, since a one-chunk manifest would share its chunk's id.
 - **A chunk is never a manifest:** cutting starts afresh at every boundary, so content that FastCDC cuts into several chunks is cut at the same points inside any larger content, and no chunk equals it. `Get` treats a chunk whose row says manifest as corrupt.
-- **Memory:** `Put` and `Get` hold the whole content in memory; the per-file size limit (P1-FR-05, 32 MiB by default) bounds it only while it stays at its default. Streaming `Put`/`Get` or a hard cap is open in [issue #34](https://github.com/henryng15/rewindspace/issues/34).
+- **Memory:** `Put` and `Get` hold the whole content in memory, so they are for small content only; the per-file size limit (P1-FR-05) is configurable and does not bound memory. Capture and restore use the streaming `PutReader` and `GetWriter` (T1.2.7, [issue #34](https://github.com/henryng15/rewindspace/issues/34)), which hold at most one chunk (4 MiB) at a time, so the RSS ceiling (P1-FR-73) holds for files of any size.
 
 ### 4.2 Metadata schema (SQLite, version 1)
 
