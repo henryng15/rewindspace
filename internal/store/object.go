@@ -88,6 +88,10 @@ type ObjectStore struct {
 	nextSeq uint64      // sequence of the next pack to create
 	bloom   *bloomFilter
 	closed  bool
+
+	// syncPack syncs a pack before its rows commit; nil is
+	// (*PackWriter).Sync. Tests wrap it to check the durability order.
+	syncPack func(*PackWriter) error
 }
 
 // OpenObjectStore opens the object store over the packs in dir and the

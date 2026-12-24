@@ -408,8 +408,10 @@ func TestChunkedGetDetectsCorruptChunk(t *testing.T) {
 	if _, err := s.meta.db.ExecContext(t.Context(), `DELETE FROM objects WHERE id = ?`, cids[2][:]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Get(t.Context(), id); !errors.Is(err, ErrObjectCorrupt) || !errors.Is(err, ErrObjectNotFound) {
-		t.Fatalf("Get with a missing chunk: %v, want ErrObjectCorrupt and ErrObjectNotFound", err)
+	// A known id whose chunk is gone is damaged, not missing: it never
+	// matches ErrObjectNotFound, which means an unknown id.
+	if _, err := s.Get(t.Context(), id); !errors.Is(err, ErrObjectCorrupt) || errors.Is(err, ErrObjectNotFound) {
+		t.Fatalf("Get with a missing chunk: %v, want ErrObjectCorrupt and not ErrObjectNotFound", err)
 	}
 }
 
@@ -426,11 +428,17 @@ func TestManifestCodec(t *testing.T) {
 	}
 	empty := slices.Clone(m)
 	copy(empty[manifestEntrySize+32:], []byte{0, 0, 0, 0})
+	tooLong := encodeManifest([]manifestEntry{{id: idFor(1), len: chunkMin}, {id: idFor(2), len: chunkMax + 1}})
+	maxLen := encodeManifest([]manifestEntry{{id: idFor(1), len: chunkMin}, {id: idFor(2), len: chunkMax}})
+	if _, err := decodeManifest(maxLen); err != nil {
+		t.Fatalf("decodeManifest refused a chunk of the maximum length: %v", err)
+	}
 	for name, b := range map[string][]byte{
-		"one entry":   m[:manifestEntrySize],
-		"cut short":   m[:len(m)-1],
-		"empty chunk": empty,
-		"nothing":     nil,
+		"one entry":      m[:manifestEntrySize],
+		"cut short":      m[:len(m)-1],
+		"empty chunk":    empty,
+		"chunk over max": tooLong,
+		"nothing":        nil,
 	} {
 		if _, err := decodeManifest(b); err == nil {
 			t.Errorf("%s: decodeManifest accepted it", name)

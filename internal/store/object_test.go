@@ -908,3 +908,63 @@ func TestObjectOpenRefusesOpenPackNotNewest(t *testing.T) {
 		t.Fatalf("pack 1 changed from %d to %d bytes, want it left alone", len(before), len(after))
 	}
 }
+
+// A read-only open pack that is not the newest is a seal that stopped
+// before its rename (after the footer, the fsync and the chmod) while a
+// newer pack exists: the store opens, finishes the seal, and appends to
+// the newest pack.
+func TestObjectOpenFinishesReadOnlyOpenPackNotNewest(t *testing.T) {
+	dir := t.TempDir()
+	keys := testKeys(1)
+	c := mustCodec(t, keys.AEAD[:])
+	w, err := CreatePack(objPacksDir(dir), testStoreID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := w.Append(mustEncode(t, c, KindBlob, idFor(1), []byte("record"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	sealed := filepath.Join(objPacksDir(dir), PackFileName(1, true))
+	if err := os.Rename(sealed, filepath.Join(objPacksDir(dir), PackFileName(1, false))); err != nil {
+		t.Fatal(err)
+	}
+	w2, err := CreatePack(objPacksDir(dir), testStoreID, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := w2.Append(mustEncode(t, c, KindBlob, idFor(2), []byte("record"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := w2.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	w2.Close()
+
+	s := openObjStore(t, dir, keys)
+	want := []string{PackFileName(1, true), PackFileName(2, false)}
+	if got := packFiles(t, dir); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("pack files %v, want %v", got, want)
+	}
+	r, err := OpenPackReader(sealed, testStoreID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Verify(); err != nil {
+		t.Fatalf("pack 1 after the finished seal: %v", err)
+	}
+	r.Close()
+	for seq, sealed := range map[int64]int64{1: 1, 2: 0} {
+		if n := queryInt(t, s.meta, `SELECT sealed FROM packs WHERE id = ?`, seq); n != sealed {
+			t.Errorf("packs row %d: sealed %d, want %d", seq, n, sealed)
+		}
+	}
+	content := []byte("after the finished seal")
+	id := mustPut(t, s, content)
+	if r := readObjectRow(t, s.meta, id); r.packID != 2 {
+		t.Fatalf("new object in pack %d, want the newest pack 2", r.packID)
+	}
+	mustGet(t, s, id, content)
+}
