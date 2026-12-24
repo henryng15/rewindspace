@@ -1,32 +1,90 @@
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
 import type { ExtensionContext } from "vscode";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { activate, deactivate } from "./extension";
 
+interface FakeItem {
+  text: string;
+  show: ReturnType<typeof vi.fn>;
+  dispose: ReturnType<typeof vi.fn>;
+}
+const items: FakeItem[] = [];
+
 // The real `vscode` module exists only inside the extension host.
 vi.mock("vscode", () => ({
+  StatusBarAlignment: { Left: 1, Right: 2 },
   window: {
-    createStatusBarItem: vi.fn(),
+    createStatusBarItem: vi.fn(() => {
+      const item: FakeItem = { text: "", show: vi.fn(), dispose: vi.fn() };
+      items.push(item);
+      return item;
+    }),
     showInformationMessage: vi.fn(),
     showWarningMessage: vi.fn(),
     showErrorMessage: vi.fn(),
   },
 }));
 
+let root = "";
+let savedEnv: NodeJS.ProcessEnv;
+let context: ExtensionContext;
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  items.length = 0;
+  root = mkdtempSync(path.join(tmpdir(), "rws-act-"));
+  // Never reach the developer's real daemon.
+  savedEnv = { ...process.env };
+  process.env.XDG_RUNTIME_DIR = path.join(root, "run");
+  process.env.XDG_STATE_HOME = path.join(root, "state");
+  context = {
+    subscriptions: [],
+    extensionPath: path.join(root, "ext"),
+    extension: { packageJSON: { version: "0.0.0" } },
+  } as unknown as ExtensionContext;
+});
+
+afterEach(() => {
+  for (const d of context.subscriptions) d.dispose();
+  process.env = savedEnv;
+  rmSync(root, { recursive: true, force: true });
+});
+
 describe("activate", () => {
-  it("starts without registering anything or showing UI", async () => {
+  it("shows that the platform is not supported when no binary is bundled", async () => {
     const vscode = await import("vscode");
-    const context = { subscriptions: [] } as unknown as ExtensionContext;
+    activate(context);
 
-    expect(() => {
-      activate(context);
-    }).not.toThrow();
+    expect(vscode.window.showErrorMessage).toHaveBeenCalledWith("This platform is not supported yet");
+    expect(items).toHaveLength(1);
+    expect(items[0]?.text).toBe("Rewindspace: not running");
+  });
 
-    expect(context.subscriptions).toHaveLength(0);
-    expect(vscode.window.createStatusBarItem).not.toHaveBeenCalled();
-    expect(vscode.window.showInformationMessage).not.toHaveBeenCalled();
-    expect(vscode.window.showWarningMessage).not.toHaveBeenCalled();
-    expect(vscode.window.showErrorMessage).not.toHaveBeenCalled();
+  it("returns in under 200 ms and starts the daemon in the background (P0-NFR-01)", async () => {
+    const vscode = await import("vscode");
+    // A stand-in daemon that fails at once, so nothing outlives the test.
+    const bin = path.join(root, "ext", "bin", `${process.platform}-${process.arch}`, "rewindspaced");
+    mkdirSync(path.dirname(bin), { recursive: true });
+    writeFileSync(bin, "#!/bin/sh\nexit 1\n");
+    chmodSync(bin, 0o755);
+
+    const t0 = performance.now();
+    activate(context);
+    const ms = performance.now() - t0;
+    console.log(`activate() returned in ${ms.toFixed(1)} ms`);
+    expect(ms).toBeLessThan(200);
+
+    expect(context.subscriptions.length).toBeGreaterThan(0);
+    await vi.waitFor(() => {
+      expect(vscode.window.showErrorMessage).toHaveBeenCalledWith(
+        "Rewindspace could not start its background service (exit code 1).",
+      );
+    });
+    expect(items[0]?.text).toBe("Rewindspace: not running");
+    expect(vscode.window.showErrorMessage).not.toHaveBeenCalledWith("This platform is not supported yet");
   });
 });
 
