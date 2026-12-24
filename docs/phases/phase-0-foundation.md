@@ -31,6 +31,7 @@ Out of scope: capture, storage, restore, any UI beyond the status bar.
 | Sigstore signing of binaries | T1.8.5, before anything is published |
 | Log rotation, `rws service install` (systemd unit) | T1.8.8 |
 | `rws doctor` keychain and store directory checks | T1.1.7 |
+| `debug.SetMemoryLimit` in the daemon ([engineering standards](../03-engineering-standards.md) section 1), set below the RSS ceiling | T1.5.4, which adds the RSS ceiling (P1-FR-73) |
 | Extension integration tests in a real VS Code (`@vscode/test-electron`) | M1.7 |
 | Spike S5 (terminal shell integration) | start of M1.7 |
 | Spike S6 (LazyFS in CI) | T1.8.2 |
