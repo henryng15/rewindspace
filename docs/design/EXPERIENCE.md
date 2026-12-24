@@ -1,0 +1,183 @@
+---
+name: Rewindspace
+status: accepted
+updated: 2026-12-24
+sources:
+  - ../00-product-overview.md
+  - ../01-protection-guarantees.md
+  - ../phases/phase-1-workspace-protection.md
+  - ../phases/phase-2-agent-observability.md
+  - ../phases/phase-3-context-change-feed.md
+  - ../phases/phase-4-safe-execution.md
+---
+
+# Rewindspace - Experience Spine
+
+Behavior contract for the extension UI. Visual rules (colors, icons, status bar text, row anatomy) live in [DESIGN.md](DESIGN.md). The guarantee spec [01-protection-guarantees.md](../01-protection-guarantees.md) wins on any conflict.
+
+## Foundation
+
+- **Form factor:** VS Code extension on Linux and WSL2 (Phase 1 beta). Desktop only, no responsive breakpoints.
+- **UI system:** VS Code workbench. Native Tree Views, status bar item, notifications, QuickPick, modal dialogs, native diff editor, one report webview.
+- **Readers:** developers who use AI agents, students who rarely commit, power users running parallel agents ([product overview](../00-product-overview.md#3-who-it-is-for)). The UI must work for someone who does not know Git well.
+
+## Information Architecture
+
+| Surface | Reached from | Purpose | Phase |
+|---|---|---|---|
+| **Timeline** view | Activity bar `Rewindspace` | Actions newest first, gaps inline, filters, Diff and Undo | 1 |
+| **File History** view | Same container; follows the active editor | Versions of one file, tombstones, missed markers | 1 |
+| **Storage** view | Same container | Usage, retention, top paths, Free space now | 1 |
+| **Protection Report** (webview) | Status bar click, command | Coverage, exclusions, gaps, storage | 1 |
+| **Diff editor** | File row click, Diff action | Version vs current, vs previous, vs any version | 1 |
+| **Walkthrough** | First install, Help | Protect folder, restore demo, limits | 1 |
+| **Session detail** (same webview shell) | Session row | Metrics, failures, gaps | 2 |
+| **Drafts** view | Same container | Drafts, Run Agent, Preview, Accept, Discard | 4 |
+
+- **Commands:** the list in [Phase 1 section 5.10](../phases/phase-1-workspace-protection.md#510-extension-ux), category `Rewindspace`, Title Case. No UI copy may point to a command that is not on that list.
+- **Modal limit:** one modal at a time, only for destructive confirmations (restore, overwrite conflict, purge, stop protecting with history delete).
+- **No default keybindings.** Users bind commands themselves.
+
+## Voice and Copy
+
+Honest, short, numeric. The UI states facts the daemon can prove and nothing more.
+
+- **Banned words:** `safe`, `safely`, `fully protected`, `backed up`, `guaranteed`, `don't worry`, `oops`. No exclamation marks, no emoji.
+- **Always counts.** Say what can be restored **and** what cannot, with the reason: `198 can be restored, 16 were never captured`.
+- **Name the source factually:** `Terminal command`, `Git checkout`, `Claude Code (session refactor-auth, turn 14)`. No blame words (`the agent broke`, `bad command`).
+- **Levels in words:** user copy says `verified copy` for L3 and `best-effort` for L1. Codes `L1`, `L2`, `L3` appear only in badges and tooltips.
+- **Buttons:** sentence case, verb first, with the count when it applies to many items: `Restore 198 files`, `Show`, `How to fix`, `Undo restore`.
+- **Length:** notifications at most two sentences. Tooltip first line is one sentence.
+- **Secrets:** command lines show masked tokens (`ghp_…`, `sk-…`); secret file diffs need an explicit Reveal.
+- **English only, plain hyphen only.** VS Code notifications render plain text: no markdown bold in the actual strings.
+
+## Notification Patterns
+
+| Event | API and severity | Exact text | Buttons |
+|---|---|---|---|
+| **Risky action** | `showWarningMessage` | `Terminal command deleted 214 files (38.2 MiB). 198 can be restored, 16 were never captured.` | `Restore 198 files`, `Show` |
+| Risky, all captured | warning | `Terminal command deleted 214 files (38.2 MiB). All 214 can be restored.` | `Restore 214 files`, `Show` |
+| Risky, none captured | warning | `Terminal command deleted 214 files (38.2 MiB). None of them were captured.` | `Show`, `Why` |
+| **Restore preview** | modal `showWarningMessage` | `Restore 198 files to 15:41:58?` Detail: `38.2 MiB will be written. 2 files changed after this action and will be skipped. 16 files have no copy. The current state is saved first, so you can undo this restore.` | `Restore 198 files`, `Choose files...` |
+| Restore preview, not all covered | modal warning | Same title. Detail ends `The current state is saved first, except 3 files that cannot be saved (over 32 MiB). Changes to those 3 cannot be undone.` | same |
+| **Restore progress** | `withProgress`, Notification location | Title `Restoring 198 files`, message `120 of 198` | none (not cancellable while applying) |
+| Restore done | `showInformationMessage` | `Restored 198 files.` | `Undo restore` |
+| **Restore with conflicts** | information | `Restored 196 files. 2 were skipped because they changed since the plan or their last capture.` | `Show skipped`, `Undo restore` |
+| **Overwrite a conflict** | modal warning | `Overwrite src/auth.py with the 15:40:12 version?` Detail: `Your change from 15:44:03 will be replaced. It stays in the Timeline.` | `Overwrite` |
+| Restore failed | `showErrorMessage` | `Restore stopped at 120 of 198 files: the disk is full. Restored files stay restored; the rest are unchanged.` | `Resume`, `Show` |
+| Interrupted restore found at start | information | `A restore was interrupted. It was resumed: 198 of 198 files restored.` (or `It was rolled back to 15:44:10.`) | `Show` |
+| **Degraded** | warning, once per cause per session | Per cause, see [status reasons](#status-reasons) | Per cause |
+| **Unprotected** | error, once per cause per session | Per cause, see [status reasons](#status-reasons) | Per cause |
+| Register folder | information | `Protect this folder? About 20,000 files, 340 MiB.` | `Protect`, `Not now`, `Never` |
+| Secret files | information | `Protect secret files? They are stored encrypted on this machine only.` | `Yes`, `No` |
+| Unsupported filesystem | warning | `Rewindspace cannot protect /mnt/c/work/app: changes made from Windows are not reliably reported there. Move the project into the Linux filesystem, for example ~/projects.` | `Learn more` |
+| Pause Protection | information | `Protection paused for app. New changes are not captured until you resume.` | `Resume` |
+| Resume Protection | information | `Protection resumed for app. Checking for changes made while paused.` | none |
+| Purge | modal warning | `Delete all history for app?` Detail: `1.2 GiB of versions will be deleted. This cannot be undone.` | `Delete history` |
+| Risky tool call (P2) | warning | `Claude Code (session refactor-auth, turn 14) ran rm -rf tests/ patches/ plan/ ~/: 214 workspace files deleted, all restorable. Paths outside the workspace are not protected.` | `Undo step`, `Show` |
+| Accept draft (P4) | modal warning | `Apply 12 changes from draft fix-auth?` Detail: `1 sensitive change is unchecked. 1 conflict needs a choice first. The current state is saved first, so you can undo this.` | `Apply 12 changes` |
+
+- **Every restore goes through the preview**, including the `Restore` button on a risky notification.
+- **Conflict wording:** a conflict is a path whose current state differs from the plan's expected state (spec 4.2). For an action undo that means `changed after this action`; for a checkpoint or time restore it means `changed since the plan or its last capture`. A file that merely changed after the checkpoint is a normal restore item, not a conflict.
+- **Undo promise:** `so you can undo this restore`, `so you can undo this` and `It stays in the Timeline` appear only when the pre-restore checkpoint covers every target path (spec 4.3). Otherwise the detail gives the count and reason, as in the "not all covered" row.
+- **Resume** on Restore failed is the `Failed` to `Applying` transition of the restore state machine ([Phase 1 5.7.4](../phases/phase-1-workspace-protection.md#574-restore-state-machine)): it calls `restore.apply` again with the same `plan_id`. Rollback is not a user action: the daemon rolls back only when resume is impossible.
+- **Rate limit:** risky notifications at most once per action and at most 3 per 60 s per workspace; after that, further risky actions only raise the Timeline view badge (`2 risky actions not reviewed`). This is P1-FR-46.
+- **Show** reveals and selects the action row in the Timeline and expands it.
+- **Why** and **How to fix** open the Protection Report at the section that explains the cause: Coverage for excluded, over-size, unwatched or never-captured files; Storage for quota and retention; Status for every other cause.
+
+### Status reasons
+
+One row per cause. `{reason}` fills the status bar tooltip (`Rewindspace: {State}. {reason}.`) and the report Status section. Notifications follow the Degraded and Unprotected rows above.
+
+| Cause (source) | State | `{reason}` | Notification text | Buttons |
+|---|---|---|---|---|
+| Unwatched folders, inotify limit (spec 6.2) | Degraded | `1,204 folders have no live watch and are checked every 30 s` | `Rewindspace cannot watch 1,204 folders (inotify limit). They are checked every 30 s instead.` | `How to fix` |
+| Queue backpressure, scan mode (spec 5) | Degraded | `3 folders are checked by scan because changes arrive faster than they can be read` | `Rewindspace cannot keep up with changes in 3 folders. They are checked by scan instead.` | `Why` |
+| Quota near limit (spec 7) | Degraded | `History uses 4.6 GiB of 5 GiB` | `Rewindspace history is near its quota: 4.6 GiB of 5 GiB.` | `Open Storage` |
+| Scrub found corruption (spec 3) | Degraded | `3 stored copies failed verification and cannot be restored` | `Rewindspace found 3 stored copies that failed verification. They cannot be restored.` | `Show` |
+| Memory ceiling (P1-FR-73) | Degraded | `Memory limit reached (256 MiB), initial capture is paused` | `Rewindspace reached its memory limit (256 MiB). Initial capture is paused.` | `Why` |
+| Quota reached (spec 5) | Unprotected | `History quota reached (5 GiB), new changes to the 12 largest files are not captured` | `Rewindspace history reached its 5 GiB quota. New changes to the 12 largest files are not captured.` | `Open Storage` |
+| Retention shortened (Phase 1 5.8) | no change | none | warning: `Rewindspace shortened history to 3 days to stay under its 5 GiB quota.` | `Open Storage` |
+| Key-file fallback (P1-FR-80) | no change | Extra tooltip line: `Encryption key is in a 0600 file: no OS keychain found` | warning, once: `Rewindspace stores its encryption key in a 0600 file because no OS keychain was found.` | `Why` |
+| Store permissions too wide (P1-FR-81) | Unprotected | `The history store has wider permissions than 0700 and is not used` | `Rewindspace is not capturing changes: its history store has wider permissions than 0700 (folders) or 0600 (files).` | `Why` |
+| Service not reachable or stopped (spec 7) | Unprotected | `Background service not reachable` | `Rewindspace is not capturing changes: the background service stopped.` | `Restart`, `Show logs` |
+| Store disk full (spec 8) | Unprotected | `The disk holding the history is full` | `Rewindspace stopped capturing new changes: the disk holding its history is full. Existing history is kept.` | `Open Storage` |
+| Store deleted (spec 8) | Unprotected | `The history store was deleted. Earlier history is gone` | none (state row below) | |
+| Unsupported filesystem (spec 6.3) | Unprotected | `Changes made from Windows are not reliably reported on /mnt/c` | Unsupported filesystem row above | `Learn more` |
+| Folder not registered | Unprotected | `This folder is not protected` | Register folder row above | `Protect` |
+
+## State Patterns
+
+| Situation | Where | What the user sees |
+|---|---|---|
+| **No folder open** | Timeline welcome (`viewsWelcome`) | `Open a folder to protect it.` [Open Folder] |
+| **Folder not protected** | Timeline welcome | `This folder is not protected. Rewindspace keeps versions of files changed by any tool, including terminal commands.` [Protect This Folder] |
+| **Unsupported filesystem** | Timeline welcome | The specific reason (as in the notification) and [Learn more]. No Protect button |
+| **Service not reachable** | Timeline welcome, status bar Unprotected | `Rewindspace cannot reach its background service. Nothing is being captured.` [Restart service] [Show logs] |
+| **Catching up** | Top row of Timeline | `$(sync~spin) Catching up: 12,400 of 20,000 files captured. Files not yet captured cannot be restored.` |
+| **Protected, no changes yet** | Timeline welcome | `No changes yet. Actions appear here as files change.` |
+| **Paused** | Top row of Timeline | `$(debug-pause) Paused at 15:02. New changes are not captured.` [Resume] inline (runs Resume Protection) |
+| **Loading a page** | View progress bar (`withProgress` with `viewId`) | No spinner rows, no skeletons |
+| **Load error** | Single row | `$(error) Could not load the Timeline: {reason}`. Click retries; context menu has Show logs |
+| **Filter matches nothing** | View message (`TreeView.message`) | `No actions match "src/**" in the last 24 h.` [Clear filter] title action |
+| **File not protected** | File History view message | `{file} is not protected: {excluded by rule / over 32 MiB / secret file}.` |
+| **File has no versions yet** | File History view message | `No versions of {file} yet.` |
+| **Binary file** | Instead of a diff | Info message `{file} is binary (2.1 MiB, hash 9f3a…). No diff available.` [Restore to a copy...] |
+| **Secret file** | Instead of a diff | Row shows `lock`; inline action `$(eye) Reveal diff`. Diff opens only after that click |
+| **Corrupt object** | File row, report | `circle-slash` row, reason `copy failed verification`; excluded from restore offers |
+| **Store deleted** | Status bar Unprotected, report | `The history store was deleted. Earlier history is gone.` |
+
+## Interaction Primitives
+
+- **Click:** action row expands; file row opens the diff (version vs current); gap row does nothing; status bar opens the report.
+- **Every inline action has a twin** in the context menu and the Command Palette, so nothing depends on hover.
+- **Pickers use QuickPick:** Restore Workspace To... (checkpoints and recent actions, newest first, time and label), Restore File To... (versions), Choose files... (`canPickMany`, conflicts and not-restorable files shown disabled with reason).
+- **Diff editor:** read-only left side from the `rewindspace:` scheme. Title `auth.py (15:40:12) ↔ current`.
+- **Restore defaults:** conflicts skipped, files created after the point kept. `Exact` and `Overwrite` are explicit choices with their own confirmation.
+- **Undo restore** sits on the completion notification and on the restore row. It covers the paths the pre-restore checkpoint captured (spec 4.3).
+- **Settings** live under `rewindspace.*` in the native Settings editor. No custom settings UI.
+
+## Accessibility Floor
+
+No formal WCAG target is opted in; the floor below is required.
+
+- **Keyboard:** every action reachable without a mouse (tree navigation, context menu key, Command Palette). Webview controls in Tab order with a visible `focusBorder` ring.
+- **Screen readers:** `accessibilityInformation` on the status bar item and every tree item, written as a full sentence (see [DESIGN.md](DESIGN.md#components)). Progress uses `withProgress` so VS Code announces it. Report webview uses real headings, `<table>` with `<th>`, and `aria-live="polite"` on the status line.
+- **Never color alone:** state is always icon plus words. Spinning icons carry no meaning the text does not also carry.
+- **Themes:** checked before each release in Dark Modern, Light Modern, Dark High Contrast and Light High Contrast.
+
+## Key Flows
+
+### Flow 1 - Undo an agent's `rm -rf` (Linh, a student, Phase 1)
+
+1. Linh opens a project. Notification `Protect this folder? About 3,100 files, 45.3 MiB.` They choose `Protect`, then `No` for secret files. Status bar shows `Catching up 40%`, then `Protected · 0.2 s`.
+2. An agent runs `rm -rf src/ data/` in the terminal. The action closes.
+3. **Climax:** warning `Terminal command deleted 214 files (38.2 MiB). 198 can be restored, 16 were never captured.` They choose `Restore 198 files`.
+4. Preview modal shows 198 files, 0 conflicts, 16 without copy. They confirm.
+5. Progress `Restoring 198 files`, then `Restored 198 files.` with `Undo restore`.
+6. The Timeline shows the terminal row and a restore row above it; the 16 lost files are listed under the terminal row with reason `excluded` or `never captured`.
+- **Failure path:** disk full during restore shows the error row of the notification table; `Resume` continues after space is freed.
+
+### Flow 2 - Restore the workspace with a conflict (Sam, a solo developer, Phase 1)
+
+1. Sam runs **Restore Workspace To...** and picks `15:40 checkpoint: before refactor` in the QuickPick.
+2. Preview: `Restore 41 files to 15:40:00?` with `1 file changed since its last capture and will be skipped`. The 40 other files changed after 15:40 too; reverting them is the point of the restore, so they are normal items. Only `src/auth.py`, edited again before Rewindspace captured it, differs from the plan's expected state. Sam confirms.
+3. Result: `Restored 40 files. 1 was skipped because it changed since the plan or its last capture.` Sam chooses `Show skipped`.
+4. The restore row expands to `src/auth.py  changed since the plan or its last capture, skipped`. Sam opens its diff, decides, and runs `Overwrite` from the row, confirming the modal.
+- **Failure path:** VS Code crashes mid-restore; on restart the daemon resumes it and the extension shows the interrupted-restore notification.
+
+### Flow 3 - Degraded protection (Sam, Phase 1)
+
+1. A large monorepo exceeds the inotify limit. Status bar turns to `$(warning) Degraded` with the warning background.
+2. One notification: `Rewindspace cannot watch 1,204 folders (inotify limit). They are checked every 30 s instead.` Sam chooses `How to fix`, which opens the report at the Coverage section with the exact command to raise the limit.
+3. After the limit is raised and protection recovers, the status bar returns to Protected and the Timeline keeps a gap row for the degraded period.
+
+## Assumptions
+
+- **Status bar before first daemon answer:** hidden for up to 2 s, then Unprotected `Background service not reachable`. Confirmed by the owner on 2026-12-24.
+- **Unregistered folder** maps to the Unprotected state, so the status bar stays within the five spec states. Confirmed by the owner on 2026-12-24.
+- **Restore cannot be cancelled** once writing starts: a journaled restore finishes or rolls back; Cancel exists only at the preview. Confirmed by the owner on 2026-12-24.
+- **Risky notification rate limit:** 3 per 60 s per workspace, then only the Timeline badge counts (P1-FR-46). Confirmed by the owner on 2026-12-24.
+- **No formal WCAG level;** tested in Light Modern, Dark Modern and both High Contrast themes. Confirmed by the owner on 2026-12-24.
+- **Pause and Resume commands** in Phase 1 (P1-FR-93). Confirmed by the owner on 2026-12-24.
+- **Example names** (Linh, Sam) and numbers are illustrative.

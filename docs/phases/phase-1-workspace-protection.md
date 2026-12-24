@@ -90,7 +90,7 @@ Priority: **MUST** blocks the beta. **SHOULD** is planned for the beta but can s
 | P1-FR-43 | MUST | Filter by path (glob), kind, time range | Integration test |
 | P1-FR-44 | MUST | File history view: all versions of one path, including tombstones and missed markers | Integration test |
 | P1-FR-45 | MUST | Manual checkpoint with a label (`Rewindspace: Create Checkpoint`) | Integration test |
-| P1-FR-46 | MUST | Risky-action notification (thresholds in settings) with **Restore** and **Show** buttons, at most once per action | Scenario S-01 |
+| P1-FR-46 | MUST | Risky-action notification (thresholds in settings) with **Restore** and **Show** buttons, at most once per action and at most 3 per 60 s per workspace; after that, further risky actions only raise the Timeline view badge count | Scenario S-01; test: 5 risky actions within 60 s give 3 notifications and a badge of 2 |
 | P1-FR-47 | SHOULD | Timeline paging handles 100k actions without UI lag (virtualized tree, page size 200) | Benchmark |
 
 ### 3.5 Diff
@@ -113,7 +113,7 @@ Priority: **MUST** blocks the beta. **SHOULD** is planned for the beta but can s
 | P1-FR-64 | MUST | "Restore to a copy": write a version to a chosen path without touching the original | Test |
 | P1-FR-65 | MUST | Conflict rule as spec section 4.2, with a conflict list in the UI | Property test invariant 3 |
 | P1-FR-66 | MUST | Journaled multi-file restore with resume/rollback as spec section 4.3 | Fault tests at every restore failpoint |
-| P1-FR-67 | MUST | Every restore is itself undoable ("Undo restore") | Test |
+| P1-FR-67 | MUST | Every restore is itself undoable ("Undo restore") for the paths its pre-restore checkpoint covers; uncovered paths are listed in the preview with the reason (spec section 4.3) | Test, including an over-size target shown as not undoable |
 | P1-FR-68 | MUST | Preview before apply: number of files, conflicts, bytes; user confirms | Integration test |
 | P1-FR-69 | MUST | CLI recovery: `rws timeline`, `rws history`, `rws restore` work with VS Code closed | CLI tests |
 
@@ -144,6 +144,7 @@ Priority: **MUST** blocks the beta. **SHOULD** is planned for the beta but can s
 | P1-FR-90 | MUST | Status states and gap recording exactly as spec section 7 | Unit tests on state machine |
 | P1-FR-91 | MUST | Status bar shows state + lag; tooltip shows last durable time, store usage, unprotected counts by reason | Integration test |
 | P1-FR-92 | MUST | `Rewindspace: Show Protection Report`: in-scope count, protected count, excluded count by rule, over-size list, unwatched subtrees | Integration test |
+| P1-FR-93 | MUST | Pause and resume protection per workspace (`Rewindspace: Pause Protection`, `Rewindspace: Resume Protection`). While paused, capture stops for that workspace, status is Paused (never Protected) and the paused interval is recorded as a gap. On resume, a reconcile scan runs (status Catching up) before the status can return to Protected | Integration test: pause, change files, resume; check the gap record covers the pause and the reconcile scan captures the changes |
 
 ## 4. Non-functional requirements
 
@@ -319,7 +320,7 @@ stateDiagram-v2
   Applying --> Applying: item applied, progress++
   Applying --> Committed: all items done, syncfs ok
   Applying --> Failed: unrecoverable error (e.g. ENOSPC)
-  Failed --> Applying: resume
+  Failed --> Applying: resume (restore.apply again with the same plan_id)
   Applying --> RolledBack: resume impossible, rollback to pre-restore checkpoint
   Committed --> [*]
   RolledBack --> [*]
@@ -352,26 +353,23 @@ stateDiagram-v2
 
 ### 5.10 Extension UX
 
+The visual and interaction contract is [DESIGN.md](../design/DESIGN.md) with [EXPERIENCE.md](../design/EXPERIENCE.md); where this section and those files differ, they win for look, icons and exact copy.
+
 **View container "Rewindspace"** (activity bar icon) with three views:
 
-1. **Timeline** (main): actions, newest first. Each row:
-   `15:42  Terminal  rm -rf dist/ data/   −214   198 restorable   [Diff] [Undo]`
-   Expanding a row lists files with per-file restorability.
+1. **Timeline** (main): actions, newest first. Expanding a row lists files with per-file restorability.
 2. **File History** (follows the active editor): versions of the current file.
 3. **Storage**: usage, top paths, retention, "Free space now".
 
-**Status bar:** `$(shield) Protected · 0.3 s` / `$(sync~spin) Catching up 62%` / `$(warning) Degraded` / `$(circle-slash) Unprotected`. Click opens the Protection Report.
+**Status bar:** one item with the spec section 7 state; click opens the Protection Report. Exact texts: [DESIGN.md status bar item](../design/DESIGN.md#status-bar-item).
 
-**Commands** (`Rewindspace: …`): Protect This Folder, Stop Protecting, Create Checkpoint, Restore Workspace To…, Undo Last Risky Action, Show Protection Report, Show File History, Restore File To…, Open Storage, Purge History, Diagnostics.
+**Commands** (`Rewindspace: …`): Protect This Folder, Stop Protecting, Pause Protection, Resume Protection, Create Checkpoint, Restore Workspace To…, Undo Last Risky Action, Show Protection Report, Show File History, Restore File To…, Open Storage, Purge History, Diagnostics.
 
-**Notifications:**
-
-- Risky action: "**Terminal command deleted 214 files** (38 MiB). 198 can be restored, 16 were never captured." [Restore 198 files] [Show]
-- Degraded: "Rewindspace cannot watch 1,204 folders (inotify limit). They are checked every 30 s instead." [How to fix]
+**Notifications:** risky action, restore, degraded and unprotected. Exact texts: [EXPERIENCE.md notification patterns](../design/EXPERIENCE.md#notification-patterns).
 
 **Wording rules:** follow spec section 9. Never "safe", always counts.
 
-**Empty and first-run states:** first-run walkthrough (VS Code `walkthroughs` contribution) with three steps: protect folder, try a safe demo (creates and deletes a demo file in a temp folder, then restores it), learn about limits.
+**Empty and first-run states:** first-run walkthrough (VS Code `walkthroughs` contribution) with three steps: protect folder, try a restore demo (creates and deletes a demo file in a temp folder, then restores it), learn about limits.
 
 ### 5.11 CLI (recovery without VS Code)
 
@@ -396,6 +394,7 @@ stateDiagram-v2
 | `workspace.probe` | `{root}` | `{fs_type, supported, reason?, estimate}` |
 | `workspace.register` | `{root, protect_secrets}` | `{workspace_id}` |
 | `workspace.unregister` | `{workspace_id, keep_history}` | `{}` |
+| `workspace.pause` / `workspace.resume` | `{workspace_id}` | `{state}` (P1-FR-93) |
 | `workspace.list` | `{}` | `[{workspace_id, root, status}]` |
 | `workspace.status` | `{workspace_id}` | `{state, lag_ms_p99, queue_depth, ingest?, store_bytes, quota_bytes, unprotected: {excluded, oversize, unwatched_dirs}, gaps_recent}` |
 | `workspace.report` | `{workspace_id}` | Protection report |
@@ -407,7 +406,7 @@ stateDiagram-v2
 | `checkpoint.create` | `{workspace_id, label}` | `{checkpoint_id, seq}` |
 | `checkpoint.barrier` | `{workspace_id, timeout_ms}` | `{checkpoint_id, barrier_ok, duration_ms}` |
 | `restore.plan` | `{workspace_id, kind, …}` | `{plan_id, summary, items_preview[], not_restorable[]}` |
-| `restore.apply` | `{plan_id, conflict_policy}` | `{restore_id}` (progress via notifications) |
+| `restore.apply` | `{plan_id, conflict_policy}` | `{restore_id}` (progress via notifications). Called again on a plan whose restore is `Failed`, it resumes from the journal (invariant 6) |
 | `restore.undo` | `{restore_id}` | `{plan_id}` |
 | `storage.usage` | `{workspace_id}` | usage breakdown |
 | `storage.gc` | `{workspace_id, aggressive}` | `{freed_bytes}` |
@@ -444,6 +443,7 @@ stateDiagram-v2
 | T1.2.8 | Initial ingest with Git classification and resumable cursor | `internal/capture/ingest.go` | Resume test |
 | T1.2.9 | Barrier implementation | `internal/capture/barrier.go` | Spec 2.2 tests |
 | T1.2.10 | Model-based property test of capture | `tests/model/` | 10k random sequences pass nightly |
+| T1.2.11 | Pause and resume: stop capture, record the gap, reconcile scan on resume; IPC `workspace.pause` / `workspace.resume` | daemon, `rws-capture::scan` | P1-FR-93 integration test passes |
 
 ### M1.3 - Timeline (≈ 1.5 weeks)
 
@@ -497,7 +497,8 @@ stateDiagram-v2
 | T1.7.4 | Restore preview, conflict list, progress, undo restore | extension | Tests |
 | T1.7.5 | Status bar, Protection Report, Storage view | extension | Tests |
 | T1.7.6 | Notifications (risky, degraded) | extension | Scenario tests |
-| T1.7.7 | Walkthrough with safe demo | extension | Manual + test |
+| T1.7.7 | Walkthrough with restore demo | extension | Manual + test |
+| T1.7.8 | Pause Protection and Resume Protection commands, Paused status bar state | extension | P1-FR-93 extension integration test passes |
 
 ### M1.8 - Hardening and beta (≈ 2 weeks)
 
