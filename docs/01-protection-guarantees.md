@@ -1,0 +1,220 @@
+# 01 - Protection Guarantees (Specification)
+
+This document is the **contract** between Rewindspace and its users. Code, UI text, tests and marketing must match it. If behaviour has to change, change this file first (see `AGENTS.md`).
+
+Keywords **MUST**, **SHOULD**, **MAY** follow RFC 2119.
+
+## 1. Scope of protection
+
+### 1.1 What is protected
+
+A file is **in scope** when all of these hold:
+
+- It is inside a **registered workspace root** on a **supported local filesystem** (section 6).
+- It is not matched by an **exclude rule** (section 1.3).
+- Its size is at or below the **per-file limit** (default 32 MiB, configurable up to 1 GiB).
+- It is a regular file. Symlinks are recorded as links (target string), never followed.
+
+Directories are not versioned on their own. Their existence is derived from the files in them. Empty directories are recorded only as part of a checkpoint manifest (Phase 1 SHOULD).
+
+### 1.2 What is never protected
+
+- Anything outside registered workspace roots, including `~/`.
+- Network filesystems, FUSE mounts other than test harnesses, and WSL paths under `/mnt/<drive>` (section 6).
+- State that is not a file: databases (except their files, if in scope), processes, environment variables, Git remotes, cloud resources.
+- File metadata other than: size, mode bits (permissions, executable flag), modification time. Ownership, xattrs and ACLs are not restored.
+
+### 1.3 Default excludes
+
+Regenerable directories are excluded by default because they are large and can be rebuilt. The list is conservative: a directory is excluded only when it is **positively identified**.
+
+| Pattern | Excluded when |
+|---|---|
+| `node_modules/` | always |
+| `.venv/`, `venv/`, `env/` | contains `pyvenv.cfg` |
+| `__pycache__/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/` | always |
+| `target/` | a sibling `Cargo.toml` exists |
+| `.next/`, `.turbo/`, `.nuxt/`, `.parcel-cache/`, `.gradle/` | always |
+| `.git/objects/pack/*` | handled by Git protection (section 1.5), not by the general store |
+
+Not excluded by default: `dist/`, `build/`, `out/`, `data/`. They may contain hand-made content; the user can exclude them.
+
+### 1.4 Secret files
+
+Files matching secret patterns (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `*.p12`, `credentials*.json`, `.npmrc`, `.pypirc`) are **excluded until the user decides**.
+
+- On first registration, the extension MUST ask once: "Protect secret files? They are stored encrypted on this machine only."
+- If the user does not answer, they stay excluded and the status shows "secret files not protected".
+- If opted in, their diffs are **redacted by default** in the UI and they are never included in any export, trace or MCP response.
+
+### 1.5 Git directory protection (Phase 1 SHOULD)
+
+Losing `.git/` loses history ([evidence](https://github.com/anthropics/claude-code/issues/107274)). Rewindspace protects it cheaply:
+
+- Small mutable files (`HEAD`, `config`, `index`, `packed-refs`, `refs/**`, `logs/**`) are versioned like normal files.
+- Immutable object files (`objects/pack/*.pack`, `*.idx`, loose objects) are protected by **hard links** into the store, which costs no space while the original exists. Git never modifies these files in place (it writes new files and renames), so a hard link is a safe snapshot.
+- After `git gc` or `git prune` deletes old objects, the hard links keep them alive, so they start to cost disk space. They count against the quota and are released when retention expires.
+- Hard links work only when the store is on the same filesystem. If not, `.git/` objects are protected only if the user enables "copy Git objects" (disk cost shown).
+
+## 2. Protection levels
+
+Every restorable version and every time range carries a level. The UI MUST show the level, never a generic "safe".
+
+| Level | Name | Condition | Promise |
+|---|---|---|---|
+| **L3** | **Durable** | Version content and metadata committed to stable storage (section 3) | Restorable byte-for-byte, verified by hash |
+| **L2** | **Barrier** | Applies to the moment just before an integrated action (Phase 2), when its barrier completed | The workspace state at that moment is fully L3 for every in-scope file the daemon knew about |
+| **L1** | **Best-effort** | Changes from non-integrated sources (user terminal, other apps, unintegrated agents) | The latest version that the daemon captured before a deletion or overwrite is L3. Intermediate versions may be missed |
+| **L0** | **Unprotected** | Out of scope, excluded, over size, budget exhausted, daemon not running, unsupported filesystem | Nothing |
+
+### 2.1 The loss window (L1)
+
+For a non-integrated change, a version can be lost if the file changes again or is deleted before the daemon reads it. The **loss window** of a change is:
+
+`window = settle_delay + queue_wait + read_time`
+
+- `settle_delay` (default 150 ms): wait after the last event on a path before reading, to avoid reading half-written files.
+- `queue_wait`: time waiting behind other work. Bounded by backpressure (section 5).
+- `read_time`: time to read and hash the file.
+
+**Target (to be validated in Phase 1 benchmarks):** p99 time from last write to durable version ≤ 1 s at 100 file changes per second on the reference machine.
+
+When a version is known to be missed (an event arrived but the content was gone or changed before reading), the daemon MUST record a **missed version** marker, and the UI MUST say so ("a newer change at 15:41:55 was not captured").
+
+### 2.2 The barrier (L2)
+
+A barrier is a synchronous call `checkpoint.barrier(workspace, timeout)`:
+
+1. Drain every pending watcher notification already delivered by the OS.
+2. Stat-scan every path marked dirty and every subtree that has no active watch (section 6.2).
+3. Capture every changed in-scope file found in steps 1-2.
+4. Make all of it durable (section 3).
+5. Return a checkpoint id with `barrier_ok = true`.
+
+**What a barrier guarantees:** every in-scope change that happened before step 1 started, and that is visible to a stat scan of the dirty set and unwatched subtrees, is L3 when the call returns. It does **not** guarantee changes to a file that was written without any OS notification and without being in the dirty set or an unwatched subtree. On supported filesystems with healthy watches, this does not happen.
+
+**Timeout policy** (default 5 s, configurable):
+
+- `proceed` (default): the integrated action continues; the checkpoint is stored with `barrier_ok = false` and the Timeline shows a gap.
+- `block`: the hook asks the agent to stop the tool call, with a reason.
+
+**Target:** barrier p95 ≤ 150 ms, p99 ≤ 1 s on an idle-to-moderately-busy workspace of 100k files.
+
+## 3. Durability definition
+
+A version is **durable (L3)** only when all of these completed, in this order:
+
+1. The object bytes (compressed, encrypted) were appended to a pack file and the pack file was `fsync`ed.
+2. If a new pack file was created, its directory was `fsync`ed.
+3. The metadata transaction that references the object (version row, object index row) committed in SQLite with `journal_mode=WAL` and `synchronous=FULL`.
+
+A version that passed step 1 but not step 3 is invisible and is reclaimed by GC. A metadata row MUST never reference bytes that are not durable.
+
+**Verification:**
+
+- The object id is a **keyed BLAKE3 hash of the plaintext**, computed while reading the source file.
+- On write, the encrypted record carries an AEAD tag, so corruption is detected on read.
+- A background **scrubber** re-reads packs on a schedule (default: every pack within 7 days) and marks corrupt objects. Corrupt objects are reported in status and excluded from restore offers.
+
+## 4. Restore guarantees
+
+### 4.1 Single file
+
+Restoring file `F` to version `V`:
+
+- Write the content to a temporary file in the same directory, `fsync` it, then `rename` over `F` (atomic replace on POSIX).
+- If `V` is a tombstone, `F` is deleted.
+- Mode bits and mtime are restored.
+
+### 4.2 Conflict rule
+
+A restore **plan** records, for each target path, the **expected current state** (content hash or "absent") at plan time. When applying:
+
+- If the actual current state equals the expected state, apply.
+- If not, that path is a **conflict**. Default policy: skip the path and report it. Other policies: `ask`, `overwrite` (only with explicit user confirmation per restore).
+
+**Rewindspace MUST never overwrite a change that is newer than the plan expected without explicit confirmation.**
+
+### 4.3 Multi-file restores
+
+POSIX has no atomic multi-file replace, so multi-file restores are **journaled**:
+
+1. **Pre-restore checkpoint:** capture the current state of every target path (a restore is itself undoable).
+2. Write a restore journal record `planned` with the full plan.
+3. Mark `applying`, then apply files in a deterministic order, recording progress per file.
+4. `syncfs` (or per-file `fsync` on platforms without it), then mark `committed`.
+5. On daemon start, any restore in `applying` state MUST be either **resumed** (default, idempotent per file because of the conflict rule) or **rolled back** to the pre-restore checkpoint if resume fails.
+
+During a restore, the daemon ignores its own writes for capture purposes but records them as a `restore` action in the Timeline.
+
+## 5. Resource guarantees
+
+- **Disk quota** (default 5 GiB or 10% of free space at registration, whichever is smaller): when reached, GC runs first. If still over, new captures of the largest files stop first, the level of affected files drops to L0, and the status MUST say so.
+- **GC never deletes** the latest durable version of a path that still exists, or the last durable version before a deletion that is younger than the retention period (default 7 days).
+- **CPU and IO budgets:** initial ingest and compaction run at low priority (`nice 10`, `ioprio idle` on Linux) and are rate-limited (default 50 MiB/s read). Steady-state capture is not rate-limited, but is bounded by backpressure: when the queue exceeds its limit, the daemon switches the affected subtrees to scan mode and records a gap.
+- **Memory:** the daemon MUST respect a configurable RSS ceiling (default 256 MiB). Target idle RSS for a 100k-file workspace: ≤ 150 MiB.
+
+## 6. Platform support
+
+### 6.1 Supported at Phase 1 beta
+
+| Platform | Filesystem | Watcher | Notes |
+|---|---|---|---|
+| Linux x86_64, kernel ≥ 5.10 | ext4, btrfs, xfs | inotify | Primary target |
+| WSL2 (Linux side) | ext4 in the WSL virtual disk | inotify | Workspace must be on the Linux filesystem |
+
+### 6.2 Watch limits
+
+inotify needs one watch per directory. If `inotify_add_watch` fails with `ENOSPC` (limit `fs.inotify.max_user_watches` reached):
+
+- The subtree is marked **unwatched** and protected by periodic stat scans (default every 30 s), at L1 with a larger loss window.
+- The status shows "Degraded: N directories without live watch" with the command to raise the limit.
+- Barriers always scan unwatched subtrees (section 2.2).
+
+If the kernel reports `IN_Q_OVERFLOW`, events were lost: the daemon MUST run a full reconcile scan of the workspace and record a gap for the overflow period.
+
+### 6.3 Unsupported, detected and refused
+
+- WSL paths under `/mnt/c` and other drvfs mounts: changes made from Windows do not reliably produce inotify events there. Registration MUST refuse with an explanation. (To verify against current WSL behaviour during Phase 0.)
+- NFS, SMB, SSHFS and other network filesystems.
+
+### 6.4 Later
+
+- macOS (APFS, FSEvents) after the Linux beta. FSEvents can coalesce events; the reconcile scan design already handles that.
+- Windows native (NTFS and ReFS Dev Drive, ReadDirectoryChangesW). ReFS block cloning is an optimization for Phase 4 drafts, not a requirement.
+
+## 7. Honest status
+
+The extension MUST show one of these states, computed by the daemon:
+
+| State | Meaning |
+|---|---|
+| **Protected** | Daemon running, watches healthy, lag p99 under target, budget OK |
+| **Catching up** | Initial ingest or reconcile scan in progress; shows progress and what is already protected |
+| **Degraded** | Unwatched subtrees, queue backpressure, budget near limit, or scrub found corruption |
+| **Paused** | User paused protection |
+| **Unprotected** | Daemon down, unsupported filesystem, or budget exhausted |
+
+Every period that was not **Protected** is stored as a **gap** with start, end and reason, and gaps are shown on the Timeline.
+
+## 8. Failure model
+
+| Failure | Expected behaviour |
+|---|---|
+| Daemon killed (`SIGKILL`) | On restart: open SQLite (WAL recovery), discard unreferenced pack tails, reconcile-scan workspaces, resume or roll back in-flight restores, record a gap for the downtime |
+| VS Code crash or reload | Daemon keeps running; extension reconnects |
+| Power loss | Same as daemon kill. Only L3 versions survive. No metadata row references non-durable bytes (verified with LazyFS-style tests) |
+| Disk full (`ENOSPC`) on store | Stop new captures, keep existing data intact, status Unprotected for new changes, notify |
+| Disk full on workspace during restore | Restore stops at the failing file, journal stays `applying`, user is told; resume when space is available |
+| Watcher overflow / limit | Section 6.2 |
+| File changes while being read (torn read) | Detect via size/mtime/ctime/inode check before and after read; retry with backoff (3 tries); if still changing, mark `unstable` and capture again when it settles |
+| Clock jumps | Ordering uses a per-workspace monotonic sequence number; wall-clock time is display-only |
+| Corrupt object | AEAD failure on read: mark corrupt, exclude from restore, report |
+| Store directory deleted | Detected on next access; status Unprotected; history is gone and the UI says so |
+| Workspace renamed or moved | Workspace identity is by root path plus a stored id file under the store (not inside the workspace); a moved root is re-registered and can be linked to the old history by user action |
+
+## 9. What the UI is allowed to say
+
+- Allowed: "214 files deleted · 198 have verified copies · 16 were never captured (excluded or too large)".
+- Allowed: "Restorable to 15:40:12. A newer change at 15:41:55 was not captured."
+- Not allowed: "Your files are safe", "Fully protected", or any claim that ignores gaps, excluded files or missed versions.

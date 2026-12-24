@@ -1,0 +1,290 @@
+# 02 - Architecture
+
+![Architecture](diagrams/architecture.svg)
+
+Source: [diagrams/architecture.d2](diagrams/architecture.d2) (render with `d2 --sketch --pad 20 architecture.d2 architecture.svg`).
+
+## 1. Design principles
+
+- **Local-first.** No network access in core paths. Nothing leaves the machine unless the user configures it.
+- **The daemon owns the truth.** The extension is a client. Recovery MUST work with VS Code closed (`rws` CLI).
+- **One storage core, many uses.** Timeline, step undo, change feed and draft workspaces all read the same journal and object store.
+- **Honest over clever.** Every component reports what it could not do (gaps, missed versions, low-confidence attribution).
+- **Boring technology where possible.** SQLite, append-only files, JSON-RPC. Novelty is spent only where the problem needs it.
+
+## 2. Process model
+
+| Process | Language | Lifetime | Role |
+|---|---|---|---|
+| `rewindspaced` | Rust | One per OS user, outlives VS Code | Capture, store, restore, GC, trace, feed, drafts |
+| VS Code extension | TypeScript | Per VS Code window | UI, VS Code event sources (saves, terminal shell integration, git), daemon launcher |
+| `rws` | Rust | Short-lived per call (except `rws mcp`) | CLI for recovery, hook handlers for agents, MCP stdio server |
+
+### 2.1 Daemon lifecycle
+
+- The extension checks for a running daemon via the socket. If none, it spawns `rewindspaced` **detached** (new session via `setsid`, stdio to log file), then connects.
+- A lock file (`flock` on `$STATE_DIR/daemon.lock`) guarantees a single daemon per user.
+- The daemon exits only on explicit `daemon.shutdown`, OS logout, or after 24 h with zero registered workspaces.
+- Optional: a systemd user unit (`rws service install`) for users who want it to start at login. WSL distributions without systemd use the spawn path.
+
+### 2.2 Paths
+
+| Purpose | Linux default |
+|---|---|
+| Store (`$DATA_DIR`) | `$XDG_DATA_HOME/rewindspace` (`~/.local/share/rewindspace`) |
+| State, lock, socket (`$STATE_DIR`) | `$XDG_RUNTIME_DIR/rewindspace` (fallback `~/.local/state/rewindspace/run`) |
+| Config (`$CONFIG_DIR`) | `$XDG_CONFIG_HOME/rewindspace` |
+| Logs | `$XDG_STATE_HOME/rewindspace/logs` |
+
+The store is kept **outside** the workspace so that `rm -rf <workspace>` does not delete history.
+
+## 3. Components
+
+### 3.1 Data Infrastructure Engine
+
+```
+fs events ─┐
+VS Code ───┼─► Event Router ─► Path State Table ─► Ingest Queue ─► Reader ─► Hasher ─► Compressor ─► Encryptor ─► Pack Writer ─► fsync
+terminal ──┤                         ▲                                                                                    │
+git ───────┘                         │                                                                                    ▼
+                               Reconcile Scanner                                                         Metadata Journal (SQLite WAL)
+                                                                                                                          │
+                       Restore Engine ◄── Timeline / History queries ◄───────────────────────────────────────────────────┘
+                       GC + Compactor + Scrubber (background, low priority)
+```
+
+| Component | Responsibility | Key decisions |
+|---|---|---|
+| **Watcher** | OS notifications (inotify first) | One watch per directory; handles `ENOSPC` and `IN_Q_OVERFLOW` by degrading to scans |
+| **Reconcile Scanner** | Full or subtree stat scan comparing `(size, mtime_ns, ctime_ns, inode)` with the Path State Table | Used for initial ingest, overflow recovery, unwatched subtrees, barriers |
+| **Path State Table** | In-memory map path → last known stat, last durable version, dirty flag, settle deadline | Rebuilt from SQLite on start; bounded memory (compact path interning) |
+| **Ingest Queue** | Priority queue of paths to capture | Priority: deletions-pending first (none to read, just tombstone), then untracked/ignored-but-in-scope files, then modified tracked files, then clean tracked files during initial ingest |
+| **Reader + torn-read check** | Read file once, stat before and after | Retry 3 times with backoff; mark `unstable` |
+| **Hasher** | Keyed BLAKE3 over plaintext | Object id; dedup lookup before compress/encrypt |
+| **Chunker** | Content-defined chunking (FastCDC) for files ≥ 1 MiB | Small files stored whole; large files deduplicate across versions |
+| **Compressor** | zstd level 3 | Skip when compression does not save ≥ 5% |
+| **Encryptor** | XChaCha20-Poly1305 per record | Random 192-bit nonce per record; key from key manager |
+| **Pack Writer** | Append records to the open pack (target 64 MiB), fsync on commit | Packs are immutable once sealed |
+| **Metadata Journal** | SQLite WAL, `synchronous=FULL` for version commits | Group commit: batch many versions per transaction (target ≤ 20 ms batch window) |
+| **Restore Engine** | Plan, conflict check, journaled apply, resume/rollback | Section 4 of the guarantee spec |
+| **GC + Compactor** | Retention, mark-and-sweep of objects, rewrite packs with < 50% live bytes | Never touches the newest durable version of live paths |
+| **Scrubber** | Re-read and authenticate packs | Every pack within 7 days, low IO priority |
+| **Key Manager** | Store key in OS keychain; fallback to `0600` key file | WSL usually has no Secret Service: fallback with warning |
+| **Status Engine** | Computes Protected / Catching up / Degraded / Paused / Unprotected and gaps | Emits `status.changed` notifications |
+
+### 3.2 AI Agent Runtime Engine (Phases 2-4)
+
+| Component | Phase | Responsibility |
+|---|---|---|
+| **Agent Event Ingestion** | 2 | Receives hook events from `rws hook <agent>`; normalizes to a common event schema |
+| **Trace Builder** | 2 | Builds session → turn → tool call trees; pairs pre/post events |
+| **Attribution Engine** | 2 | Joins fs versions with tool calls and terminal commands; assigns actor and confidence |
+| **Change Feed** | 3 | Cursor-based queries over durable events; diff rendering with byte budgets |
+| **Read Receipt Store** | 3 | What content (hash + line range) each agent session received |
+| **Stale Detector** | 3 | Compares receipts with current durable versions before writes |
+| **Draft Manager** | 4 | Creates, lists, deletes draft workspaces from a checkpoint |
+| **Sandbox Launcher** | 4 | Runs an agent or command confined to a draft (bubblewrap on Linux) |
+| **Merge Engine** | 4 | 3-way merge base/live/draft; produces a restore plan |
+| **Fork Runner** | 4 | Runs N drafts with a concurrency cap from available memory |
+
+### 3.3 VS Code extension
+
+| Part | VS Code API |
+|---|---|
+| Timeline tree | `TreeDataProvider` in an own view container (not the proposed Timeline API) |
+| Diff | `vscode.diff` command with a `rewindspace:` virtual document `TextDocumentContentProvider` |
+| Notifications | `window.showWarningMessage` with actions |
+| Status bar | `StatusBarItem` |
+| Terminal commands | `window.onDidStartTerminalShellExecution` / `onDidEndTerminalShellExecution` (shell integration) |
+| Editor saves | `workspace.onDidSaveTextDocument`, `onWillSaveTextDocument` |
+| Git operations | Built-in Git extension API (`vscode.git`), `Repository.state.onDidChange` |
+| Settings | `contributes.configuration` |
+
+Note: commands that Claude Code's Bash tool runs do **not** go through a VS Code terminal, so shell integration does not see them. They appear as "external changes" in Phase 1 and become attributed actions in Phase 2 through hooks.
+
+## 4. Storage layout
+
+```
+$DATA_DIR/
+  store.toml                    # format version, store id, created_at
+  keys/                         # key-file fallback (0600), only if no keychain
+  workspaces/<workspace_id>/
+    meta.sqlite3                # metadata journal (WAL)
+    meta.sqlite3-wal
+    packs/
+      00/0000000001.pack        # sealed, immutable
+      00/0000000002.pack.open   # current pack, append-only
+    gitlinks/                   # hard links to .git immutable objects (section 1.5 of spec)
+    drafts/<draft_id>/          # Phase 4
+```
+
+### 4.1 Pack record format (version 1)
+
+```
+record := magic(u32 "RWSR") | version(u8) | kind(u8: blob|chunk|manifest)
+          | object_id(32 bytes) | plain_len(u64) | stored_len(u32)
+          | flags(u8: zstd|encrypted) | nonce(24 bytes) | payload(stored_len) | tag(16 bytes)
+```
+
+- Records are self-describing so a pack can be **re-indexed without SQLite** (disaster recovery tool `rws fsck --reindex`).
+- A pack header holds `store_id` and pack sequence; a pack footer (written on seal) holds a record count and a BLAKE3 of the file.
+
+### 4.2 Metadata schema (SQLite, version 1)
+
+```sql
+CREATE TABLE paths(
+  id INTEGER PRIMARY KEY,
+  rel_path TEXT NOT NULL UNIQUE,         -- workspace-relative, '/' separators, NFC
+  first_seen_seq INTEGER NOT NULL
+);
+
+CREATE TABLE objects(
+  id BLOB PRIMARY KEY,                   -- keyed BLAKE3, 32 bytes
+  kind INTEGER NOT NULL,                 -- 0 blob, 1 chunked manifest
+  plain_len INTEGER NOT NULL,
+  pack_id INTEGER, offset INTEGER, stored_len INTEGER,
+  corrupt INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE chunks(                      -- for chunked objects
+  object_id BLOB NOT NULL, idx INTEGER NOT NULL, chunk_id BLOB NOT NULL,
+  PRIMARY KEY(object_id, idx)
+);
+
+CREATE TABLE versions(
+  id INTEGER PRIMARY KEY,
+  path_id INTEGER NOT NULL REFERENCES paths(id),
+  seq INTEGER NOT NULL,                  -- workspace monotonic sequence
+  kind INTEGER NOT NULL,                 -- 0 content, 1 tombstone, 2 symlink, 3 missed-marker
+  object_id BLOB,                        -- NULL for tombstone and missed-marker
+  size INTEGER, mode INTEGER, mtime_ns INTEGER,
+  captured_at_ms INTEGER NOT NULL,       -- wall clock, display only
+  event_id INTEGER,                      -- source event
+  action_id INTEGER
+);
+CREATE INDEX versions_path_seq ON versions(path_id, seq);
+CREATE INDEX versions_action ON versions(action_id);
+
+CREATE TABLE events(
+  id INTEGER PRIMARY KEY,
+  seq INTEGER NOT NULL,
+  source INTEGER NOT NULL,               -- fs, editor, terminal, git, agent, restore, system
+  at_ms INTEGER NOT NULL,
+  action_id INTEGER,
+  payload BLOB                           -- encrypted CBOR
+);
+
+CREATE TABLE actions(
+  id INTEGER PRIMARY KEY,
+  kind INTEGER NOT NULL,                 -- terminal_command, git_op, editor_session, external_burst,
+                                         -- restore, manual_checkpoint, agent_session, agent_turn, tool_call
+  parent_id INTEGER REFERENCES actions(id),
+  started_seq INTEGER NOT NULL, ended_seq INTEGER,
+  started_at_ms INTEGER NOT NULL, ended_at_ms INTEGER,
+  label TEXT,                            -- encrypted at rest when it may contain commands
+  actor TEXT,                            -- user | agent:<kind>:<session> | unknown
+  confidence INTEGER                     -- Phase 2: 3 certain, 2 likely, 1 possible, 0 unknown
+);
+
+CREATE TABLE checkpoints(
+  id INTEGER PRIMARY KEY, seq INTEGER NOT NULL, at_ms INTEGER NOT NULL,
+  reason TEXT NOT NULL, barrier_ok INTEGER NOT NULL
+);
+
+CREATE TABLE gaps(
+  id INTEGER PRIMARY KEY, from_ms INTEGER NOT NULL, to_ms INTEGER,
+  scope TEXT,                            -- NULL whole workspace, else subtree
+  reason TEXT NOT NULL
+);
+
+CREATE TABLE restores(
+  id INTEGER PRIMARY KEY, state INTEGER NOT NULL,  -- planned, applying, committed, rolled_back, failed
+  plan BLOB NOT NULL, pre_checkpoint_id INTEGER, progress INTEGER NOT NULL DEFAULT 0,
+  created_at_ms INTEGER NOT NULL, finished_at_ms INTEGER
+);
+
+CREATE TABLE packs(
+  id INTEGER PRIMARY KEY, path TEXT NOT NULL, size INTEGER NOT NULL,
+  live_bytes INTEGER NOT NULL, sealed INTEGER NOT NULL, scrubbed_at_ms INTEGER
+);
+
+CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);
+```
+
+Phase 2-4 tables (`sessions`, `tool_calls`, `read_receipts`, `drafts`) are specified in their phase documents.
+
+## 5. IPC protocol
+
+- **Transport:** JSON-RPC 2.0, newline-delimited, over a Unix domain socket at `$STATE_DIR/daemon.sock` with mode `0600`. Windows later: named pipe with an ACL for the current user.
+- **Handshake:** `daemon.hello {client, client_version, protocol: 1}` → `{daemon_version, protocol, capabilities[]}`. Mismatched major protocol MUST fail clearly.
+- **Large payloads:** file contents for diffs are fetched through `object.read` in base64 chunks of ≤ 1 MiB, or written to a `0600` temp file and the path returned (faster for large files).
+- **Notifications** (daemon → client): `status.changed`, `action.risky`, `restore.progress`, `ingest.progress`.
+- **Schema source of truth:** Rust types in `crates/rws-proto` with `serde` + `schemars`; JSON Schema is generated and TypeScript types are generated from it (`json-schema-to-typescript`). CI fails if generated files are stale.
+
+Method list per phase lives in the phase documents.
+
+## 6. Repository layout (target)
+
+```
+rewindspace/
+  AGENTS.md
+  README.md
+  Cargo.toml                    # Rust workspace
+  rust-toolchain.toml
+  crates/
+    rws-proto/                  # IPC types, JSON Schema generation
+    rws-store/                  # packs, objects, metadata, GC, scrub
+    rws-capture/                # watcher, scanner, ingest pipeline
+    rws-restore/                # plan, conflict, journal
+    rws-trace/                  # Phase 2
+    rws-feed/                   # Phase 3
+    rws-sandbox/                # Phase 4
+    rws-daemon/                 # binary: rewindspaced
+    rws-cli/                    # binary: rws (incl. hooks, mcp)
+  extension/                    # VS Code extension (TypeScript, esbuild)
+  tests/
+    e2e/                        # VS Code integration tests
+    fault/                      # fault injection harness
+    scenarios/                  # labelled agent scenarios (Phase 2-3)
+  bench/
+    harness/                    # benchmark runner
+    results/                    # committed result JSON + reports
+  docs/
+```
+
+## 7. Technology choices
+
+| Need | Choice | Why | ADR |
+|---|---|---|---|
+| Daemon language | Rust | Memory safety, predictable latency, good fs/crypto crates | [0001](adr/0001-rust-daemon-typescript-extension.md) |
+| Core storage | Own content-addressed packs | Works on every filesystem incl. ext4 in WSL; reflink is an optimization | [0002](adr/0002-content-addressed-store-as-core.md) |
+| Metadata | SQLite WAL | Crash-safe, queryable, zero-ops | [0003](adr/0003-sqlite-wal-metadata-journal.md) |
+| First platform | Linux + WSL2 | Owner's machine, inotify semantics well documented | [0004](adr/0004-linux-wsl2-first.md) |
+| Sandbox | Reuse OS sandboxes (bubblewrap) | Isolation is not where the product adds value | [0005](adr/0005-reuse-os-sandboxes.md) |
+| Hash | BLAKE3 (keyed) | Fast, keyed mode hides content equality from store readers | - |
+| AEAD | XChaCha20-Poly1305 | Random nonces are safe at this scale | - |
+| Compression | zstd | Speed/ratio balance | - |
+| Chunking | FastCDC | Dedup across versions of large files | - |
+| Async runtime | tokio | Ecosystem; blocking fs work goes to a bounded pool | - |
+| Watcher | inotify directly (via `inotify` crate) behind a trait | Need exact control over overflow and `ENOSPC`; `notify` crate hides some of it | - |
+| Extension bundling | esbuild | Fast, standard for VS Code extensions | - |
+
+## 8. Configuration
+
+User settings (VS Code `rewindspace.*`, mirrored to the daemon per workspace):
+
+| Setting | Default | Phase |
+|---|---|---|
+| `rewindspace.enabled` | `true` | 1 |
+| `rewindspace.maxFileSizeMiB` | `32` | 1 |
+| `rewindspace.quotaGiB` | `5` (or 10% of free space) | 1 |
+| `rewindspace.retentionDays` | `7` | 1 |
+| `rewindspace.exclude` | `[]` (added to defaults) | 1 |
+| `rewindspace.protectSecrets` | `null` (ask) | 1 |
+| `rewindspace.protectGitDir` | `true` | 1 |
+| `rewindspace.riskyAction.minDeletedFiles` | `20` | 1 |
+| `rewindspace.riskyAction.minChangedMiB` | `50` | 1 |
+| `rewindspace.barrier.timeoutMs` | `5000` | 2 |
+| `rewindspace.barrier.onTimeout` | `proceed` | 2 |
+| `rewindspace.staleContext.mode` | `warn` | 3 |
+| `rewindspace.drafts.maxConcurrent` | computed from free RAM | 4 |
