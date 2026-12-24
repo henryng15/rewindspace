@@ -261,6 +261,8 @@ sequenceDiagram
   J-->>R: versions durable, Path State → Durable
 ```
 
+- Spike S3 (`modernc.org/sqlite`, WAL, `synchronous=FULL`, REF-WSL): a full group of 256 versions, pack `fsync` included, commits in 5.6 ms p50 and 16 ms p99, about 37k versions/s, so the 20 ms / 256 values stand and the pure Go driver is kept.
+- A barrier (spec section 2.2) or a shutdown commits the pending group at once instead of waiting for the window.
 - A **bloom filter** of known object ids avoids a SQLite lookup for most new content.
 - If the commit fails, the appended pack bytes are unreferenced and later truncated (open pack) or compacted (sealed pack).
 - Back-pressure: when the queue holds > 10k paths or > 256 MiB of pending bytes, low-priority work pauses; above 50k paths, subtrees with the most pending paths switch to scan mode and a gap is recorded.

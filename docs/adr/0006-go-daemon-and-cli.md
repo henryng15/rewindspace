@@ -24,7 +24,7 @@ The budgets that the language must meet:
 
 | Need | Candidate | Decided in |
 |---|---|---|
-| SQLite | `modernc.org/sqlite` (pure Go); fall back to `mattn/go-sqlite3` (cgo) only if spike S3 shows it is too slow | S3 |
+| SQLite | `modernc.org/sqlite` (pure Go); fall back to `mattn/go-sqlite3` (cgo) only if spike S3 shows it is too slow | S3: decided, `modernc.org/sqlite` ([S3](../spikes/S3.md)) |
 | Keyed BLAKE3 + derive key | `github.com/zeebo/blake3` | T1.1.4 |
 | zstd | `github.com/klauspost/compress/zstd` | T1.1.1 |
 | XChaCha20-Poly1305 | `golang.org/x/crypto/chacha20poly1305` | T1.1.1 |
