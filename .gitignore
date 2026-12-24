@@ -27,3 +27,6 @@ bench/tmp/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local agent rules, kept out of the repo
+AGENTS.md
