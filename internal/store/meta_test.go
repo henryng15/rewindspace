@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -636,5 +638,30 @@ func TestOpenMetaRelativeDir(t *testing.T) {
 				t.Errorf("unexpected entries under the working directory: %v", got)
 			}
 		})
+	}
+}
+
+// TestMetaDSN checks every connection parameter. The pragma test alone cannot
+// see a missing _synchronous: SQLite's compiled default is already FULL.
+func TestMetaDSN(t *testing.T) {
+	path := "/data dir/ws?#%/meta.sqlite3"
+	u, err := url.Parse(metaDSN(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Scheme != "file" || u.Host != "" || u.Path != path {
+		t.Errorf("URI %s: scheme %q host %q path %q, want file, empty, %q", u, u.Scheme, u.Host, u.Path, path)
+	}
+	want := url.Values{
+		"mode":          {"rw"},
+		"_busy_timeout": {"5000"},
+		"_journal_mode": {"WAL"},
+		"_synchronous":  {"FULL"},
+		"_foreign_keys": {"1"},
+		"_txlock":       {"immediate"},
+	}
+	got := u.Query()
+	if !maps.EqualFunc(got, want, slices.Equal) {
+		t.Errorf("DSN parameters = %v, want %v", got, want)
 	}
 }
