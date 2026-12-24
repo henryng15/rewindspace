@@ -447,6 +447,13 @@ func TestOpenMetaV1Fixture(t *testing.T) {
 	if tables != len(fixtureCounts) {
 		t.Errorf("fixture has %d tables, fixtureCounts lists %d", tables, len(fixtureCounts))
 	}
+	var redo sql.NullInt64
+	if err := db.QueryRow(`SELECT redo_batch FROM restores WHERE id = 2`).Scan(&redo); err != nil {
+		t.Fatal(err)
+	}
+	if !redo.Valid || redo.Int64 != 0 {
+		t.Errorf("fixture restore 2 redo_batch = %+v, want 0", redo)
+	}
 	for table, want := range fixtureCounts {
 		if table == "schema_migrations" {
 			want = SchemaVersion

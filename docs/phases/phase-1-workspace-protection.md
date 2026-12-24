@@ -85,7 +85,7 @@ Priority: **MUST** blocks the beta. **SHOULD** is planned for the beta but can s
 | Id | Pri | Requirement | Acceptance |
 |---|---|---|---|
 | P1-FR-40 | MUST | Group versions into actions using the rules of section 5.6 | Unit tests per rule; scenario tests |
-| P1-FR-41 | MUST | Each action shows: time, kind, label, counts (created / modified / deleted), bytes changed, protection summary (how many affected files have restorable versions) | Integration test on tree items |
+| P1-FR-41 | MUST | Each action shows: time, kind, label, counts (created / modified / deleted), bytes changed, protection summary (how many affected files have restorable versions; for an action taken while paused, how many have a copy from before the pause, never "restorable") | Integration test on tree items |
 | P1-FR-42 | MUST | Gaps shown inline on the Timeline | Integration test |
 | P1-FR-43 | MUST | Filter by path (glob), kind, time range | Integration test |
 | P1-FR-44 | MUST | File history view: all versions of one path, including tombstones and missed markers | Integration test |
@@ -306,9 +306,10 @@ For each path `p` touched by action `A`:
 
 - `before(p)` = newest durable version of `p` with `seq < A.started_seq` (or Absent if `p` did not exist).
 - `after(p)` = newest version of `p` inside `A`.
-- `expected_current` = `after(p)` content hash (or Absent if `after` is a tombstone).
+- `expected_current` = `after(p)` content hash (or Absent if `after` is a tombstone). For an action taken while paused, which has no versions, `expected_current` is the state the reconcile scan after resume recorded for `p`, so the plan can only be built after that scan.
 - `target` = `before(p)`.
 - If `before(p)` is a missed marker or not durable: the item is **not restorable**, listed with reason.
+- For an action taken while paused, `before(p)` is the newest version from before the pause, and the plan is marked `paused_action` so the preview and the Timeline use their paused wording (EXPERIENCE).
 
 At apply time, if `p` changed after `A` (current ≠ `expected_current`), it is a conflict.
 
