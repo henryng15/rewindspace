@@ -1,0 +1,170 @@
+# 03 - Engineering Standards
+
+These rules apply to every phase. Phase documents add phase-specific tests and targets on top.
+
+## 1. Code standards
+
+### Rust
+
+- Toolchain pinned in `rust-toolchain.toml` (stable). Edition 2021 or newer.
+- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` MUST pass.
+- Errors: `thiserror` in library crates, `anyhow` only in binaries. No `unwrap()` / `expect()` outside tests and proven-unreachable paths (comment why).
+- No `unsafe` outside `rws-capture` (OS bindings) and `rws-sandbox`; every `unsafe` block has a `// SAFETY:` comment.
+- Blocking filesystem work runs on a bounded blocking pool, never on the async reactor threads.
+- Logging with `tracing`; structured fields, no file contents and no secret values in logs.
+- Dependencies checked by `cargo deny` (licenses, advisories, duplicates).
+
+### TypeScript (extension)
+
+- `strict: true`. ESLint + Prettier. No `any` without a comment.
+- The extension never touches workspace files for protection purposes; it only calls the daemon.
+- Activation event: `onStartupFinished`. Activation MUST finish in < 200 ms (measured in tests).
+
+## 2. Testing strategy
+
+| Layer | Tool | What it covers | Gate |
+|---|---|---|---|
+| Unit | `cargo nextest`, `vitest` | Pure logic: record encoding, plan building, grouping, attribution rules | Every PR |
+| Property-based | `proptest` | Random fs-operation sequences against a model; invariants in section 2.1 | Every PR (short), nightly (long) |
+| Integration | `cargo nextest` with temp dirs | Daemon + real filesystem + SQLite | Every PR |
+| Fault injection | `fail` crate failpoints + `SIGKILL` harness | Crash at every failpoint in ingest, commit, compaction, restore | Every PR (subset), nightly (all) |
+| Power-loss | LazyFS (FUSE that drops unsynced data) | Durability claims of section 3 of the spec | Nightly |
+| Extension integration | `@vscode/test-electron` | UI flows against a real daemon | Every PR |
+| End-to-end scenarios | Scripted shell + agent-hook replays | "rm -rf then restore", "git reset --hard then restore", agent traces | Every PR (fast set) |
+| Benchmarks | Own harness + `hyperfine` + `criterion` | Section 3 | Nightly, release |
+
+### 2.1 Storage invariants (checked by property tests)
+
+1. **Round trip:** for every durable version `V` of path `P`, restoring `V` yields bytes whose hash equals `V.object_id`.
+2. **No dangling metadata:** every `object_id` referenced by a version exists in a pack with a valid record, after any crash point.
+3. **Conflict safety:** a restore never changes a path whose current hash differs from the plan's expected hash (unless policy `overwrite`).
+4. **Monotonic sequence:** sequence numbers per workspace are strictly increasing across restarts.
+5. **GC safety:** after GC, the newest durable version of every existing path and every in-retention tombstone predecessor is still restorable.
+6. **Idempotent resume:** resuming an interrupted restore any number of times yields the same final state as one uninterrupted run.
+
+### 2.2 Model-based test design
+
+The model is an in-memory map `path → content` plus a list of operations. The generator emits: create, overwrite, append, truncate, rename (file and directory), delete (file and recursive), chmod, symlink, and "crash daemon". After each operation and settle, the test checks that the daemon's latest durable version of each path equals the model (or that a missed-version marker exists, when the operation sequence was faster than the settle delay, which the model knows).
+
+### 2.3 Coverage
+
+- `cargo llvm-cov` for Rust. Targets: `rws-store`, `rws-restore` ≥ 85% lines; others ≥ 70%.
+- Coverage is reported, not used as the only quality gate. Invariant tests are the real gate.
+
+## 3. Benchmark methodology
+
+### 3.1 Reference machines
+
+| Id | Machine | Notes |
+|---|---|---|
+| **REF-WSL** | Owner's Windows PC, WSL2, ext4 VHD, ~10 GiB RAM for WSL | Primary target; record CPU model, disk type |
+| **REF-CI** | GitHub-hosted `ubuntu-latest` | Noisy; trend only, never a hard gate |
+| **REF-MAC** | Apple Silicon (later) | From Phase 1 macOS port |
+
+Memory rule for REF-WSL: the VM freezes when RAM runs out. Benchmarks MUST cap parallel jobs, set an RSS ceiling for the daemon and run a watchdog that stops the run when `MemAvailable` drops below 400 MiB.
+
+### 3.2 Corpora
+
+Pinned by commit hash in `bench/corpora.toml`, fetched by the harness, never committed.
+
+| Id | Source | Rough size | Purpose |
+|---|---|---|---|
+| **C-SMALL** | A small web app (e.g. a create-vite template + 200 generated files) | ~1k files | Typical student project |
+| **C-MEDIUM** | A mid-size OSS repo (e.g. `django/django` at a pinned tag) | ~5-10k files | Typical project |
+| **C-LARGE** | A large OSS repo (e.g. `torvalds/linux` at a pinned tag) | ~80k+ files | Stress |
+| **C-BINARY** | Generated: 200 files of 1-100 MiB, mixed compressible and random | ~5 GiB | Chunking, quota |
+| **C-CHURN** | Scripted workload: N writes/s across M files with given size distribution | synthetic | Capture latency |
+
+Exact file counts and sizes are measured and stored with every result.
+
+### 3.3 Metrics
+
+| Metric | Definition |
+|---|---|
+| `ingest_time_s` | Registration until status becomes Protected |
+| `ingest_mib_s` | In-scope bytes / ingest time |
+| `capture_latency_ms` p50/p95/p99 | Time from the workload's write completion to the version being durable (daemon exposes per-version timing in debug builds) |
+| `missed_versions` | Count of missed-version markers under a given churn |
+| `barrier_latency_ms` p50/p95/p99 | Barrier call to return |
+| `restore_time_s` | 1 file, 1k files, all files of C-MEDIUM, after `rm -rf` |
+| `idle_cpu_pct`, `idle_rss_mib` | 10 min idle after ingest |
+| `busy_cpu_pct`, `busy_rss_mib` | Under C-CHURN at 100 changes/s |
+| `store_ratio` | Store bytes / in-scope plaintext bytes after ingest |
+| `write_amplification` | Bytes written to store / bytes changed in workspace under churn |
+| `gc_time_s`, `compaction_time_s` | For a store with 50% dead bytes |
+
+### 3.4 Reporting
+
+- Each run writes `bench/results/<date>-<machine>-<git sha>.json` and a Markdown summary.
+- A release MUST include a benchmark summary in the changelog.
+- Report medians of at least 5 runs and the spread. Never report a single best run.
+
+## 4. CI/CD
+
+| Workflow | Trigger | Steps |
+|---|---|---|
+| `ci.yml` | push, PR | fmt, clippy, nextest, property tests (short), fault subset, extension lint + unit + integration, schema freshness check, `cargo deny`, `npm audit --omit=dev` |
+| `nightly.yml` | schedule | long property tests, all failpoints, LazyFS power-loss suite, benchmarks on REF-CI |
+| `release.yml` | tag `v*` | build daemon + CLI per target, sign, package per-target VSIX, attach to GitHub release, publish to Marketplace and Open VSX |
+
+### 4.1 Packaging
+
+- The daemon and CLI binaries are bundled inside **platform-specific VSIX** packages (`vsce package --target linux-x64`, later `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`). Both Marketplace and Open VSX support target-specific extensions.
+- Linux binaries are built against an old glibc baseline (or statically with musl) so they run on common distributions and WSL images.
+- Binaries are signed with Sigstore (`cosign sign-blob`), signature published with the release.
+
+### 4.2 Release process
+
+1. Update `CHANGELOG.md` (Keep a Changelog format) and version numbers (extension `package.json`, Rust crates share one version).
+2. Run the release checklist: full fault suite green, benchmarks run on REF-WSL, guarantee doc reviewed.
+3. Tag `vX.Y.Z`. Pre-releases use Marketplace pre-release channel (`vsce publish --pre-release`, odd minor versions).
+4. Secrets (`VSCE_PAT`, `OVSX_PAT`) live only in GitHub Actions secrets.
+
+### 4.3 Versioning and migrations
+
+- Semantic versioning. Store format and SQLite schema have their own version numbers.
+- Schema migrations are forward-only, tested from every released schema version, and run inside one transaction.
+- A daemon MUST refuse to open a store with a newer major format version.
+
+## 5. Security and privacy
+
+### 5.1 Threat model
+
+| Threat | In scope | Mitigation |
+|---|---|---|
+| Store copied off the machine (backup tool, cloud sync, stolen disk image) | Yes | Content and sensitive metadata encrypted at rest |
+| Another local user reads the store | Yes | Directories `0700`, files `0600`, socket `0600` |
+| Malicious process running as the same user | **No** | It can read the workspace itself; documented |
+| Agent prompt injection asking the agent to delete history | Partly | Store outside workspace; `rws` commands that purge history require interactive confirmation; hooks never expose purge |
+| Supply chain | Yes | `cargo deny`, lockfiles committed, minimal dependencies, signed releases |
+
+### 5.2 Data handling rules
+
+- **No network calls** in the daemon, CLI or extension, except the explicit, opt-in features that say so (none in Phase 1-3).
+- **No telemetry** by default. If added later: opt-in, documented fields, counts only, never paths or content.
+- File **paths are stored in plaintext** in SQLite for queryability. This is documented; a later option may encrypt the whole database (SQLCipher).
+- Event payloads that can contain commands, prompts or tool inputs are encrypted.
+- Secret-pattern files: opt-in only, redacted in UI, never exported (spec section 1.4).
+- `rws purge` deletes a workspace's history or the whole store, with confirmation, and overwrites nothing it does not own.
+
+## 6. Observability of Rewindspace itself
+
+- Logs: JSON lines, rotated (10 MiB x 5), level `info` by default.
+- Metrics: counters and histograms kept in memory, exposed through `daemon.metrics` (for the extension's "Diagnostics" command and for benchmarks).
+- `rws doctor`: checks filesystem support, inotify limits, keychain availability, store integrity summary, daemon version match.
+- `rws bugreport`: bundles logs, metrics, config and `doctor` output, with paths hashed, for the user to attach manually.
+
+## 7. Documentation standards
+
+- Each phase updates: user guide (`docs/user/`), guarantee spec if affected, ADRs for new decisions, changelog.
+- Diagrams: D2 with `--sketch` for maps, Mermaid inside Markdown for sequences and state machines. Commit sources next to rendered SVG.
+- Style: short sentences, bold key terms, `-` bullets, plain hyphen only.
+
+## 8. Definition of Done (any task)
+
+- [ ] Code merged with tests that would fail without the change.
+- [ ] Invariant and fault tests still green.
+- [ ] Docs updated (user guide, spec, phase doc status).
+- [ ] No new clippy/ESLint warnings; `cargo deny` clean.
+- [ ] Memory and CPU impact checked if the change touches capture, store or restore.
+- [ ] Commit messages follow `AGENTS.md`.
