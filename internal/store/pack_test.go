@@ -834,11 +834,19 @@ func TestPackCrashChild(t *testing.T) {
 // that holds every synced record and ends with a complete record.
 func TestPackCrashKill(t *testing.T) {
 	c := mustCodec(t, testKey)
-	dir := t.TempDir()
-	path := filepath.Join(dir, PackFileName(1, false))
 	rng := rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 1))
+	var dir, path string
 	synced, torn := 0, 0
-	for round := range 8 {
+	// At least 8 kills; while none has torn a record, keep going up to 24.
+	// Whether a kill lands inside a write is timing, so no torn tail at all
+	// is logged, not failed: the every-byte cut test covers the logic.
+	round := 0
+	for ; round < 8 || (torn == 0 && round < 24); round++ {
+		if round%8 == 0 { // a fresh pack, well below MaxPackSize
+			dir = t.TempDir()
+			path = filepath.Join(dir, PackFileName(1, false))
+			synced = 0
+		}
 		cmd := exec.Command(os.Args[0], "-test.run=^TestPackCrashChild$", "-test.count=1")
 		cmd.Env = append(os.Environ(), crashChildEnv+"="+dir)
 		var stderr bytes.Buffer
@@ -878,7 +886,7 @@ func TestPackCrashKill(t *testing.T) {
 		if err != nil {
 			t.Fatalf("round %d: OpenPackWriter after kill: %v", round, err)
 		}
-		count, size := int(w.Count()), w.Size()
+		count, size, cut := int(w.Count()), w.Size(), w.TornBytes()
 		if err := w.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -901,11 +909,14 @@ func TestPackCrashKill(t *testing.T) {
 		if i != count || end != size || fileSize(t, path) != size {
 			t.Fatalf("round %d: %d records ending at %d; writer says %d ending at %d; file %d bytes", round, i, end, count, size, fileSize(t, path))
 		}
-		if before != size {
+		if cut != before-size {
+			t.Fatalf("round %d: TornBytes %d, file went from %d to %d bytes", round, cut, before, size)
+		}
+		if cut > 0 {
 			torn++
 		}
-		t.Logf("round %d: %d synced, %d kept, file %d -> %d bytes", round, synced, count, before, size)
+		t.Logf("round %d: %d synced, %d kept, %d torn bytes cut", round, synced, count, cut)
 		synced = count
 	}
-	t.Logf("%d of 8 kills left a torn tail", torn)
+	t.Logf("%d of %d kills tore a record", torn, round)
 }

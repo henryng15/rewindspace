@@ -53,8 +53,10 @@ var (
 	// ErrPackSealed: the pack is sealed and takes no appends.
 	ErrPackSealed = errors.New("pack: sealed")
 	// ErrPackCorrupt: a sealed pack whose footer, hash or records do not
-	// verify. Such a pack is reported, never truncated.
-	ErrPackCorrupt = errors.New("pack: sealed pack failed verification")
+	// verify, or an open pack with a bad record that is not a torn tail
+	// (a record header follows it). Such a pack is reported, never
+	// truncated.
+	ErrPackCorrupt = errors.New("pack: corrupt")
 )
 
 // PackFileName is the file name of pack seq: seq as at least 10 decimal
@@ -214,15 +216,20 @@ type PackWriter struct {
 	hash   *blake3.Hasher // header and records written so far
 	sealed bool
 	err    error
+	torn   int64 // bytes recovery cut
 }
 
 // CreatePack creates the open pack dir/PackFileName(seq, false) with mode
 // 0600, creating dir with mode 0700 if needed. The header is fsynced and
 // so is the directory, so the new pack survives a crash before any record
-// is appended. An existing file is an error matching fs.ErrExist.
+// is appended. An existing open or sealed pack of the same sequence is an
+// error matching fs.ErrExist.
 func CreatePack(dir string, storeID [16]byte, seq uint64) (*PackWriter, error) {
 	if err := mkdirAllSync(dir); err != nil {
 		return nil, err
+	}
+	if err := refuseSealed(filepath.Join(dir, PackFileName(seq, true))); err != nil {
+		return nil, fmt.Errorf("create pack: %w", err)
 	}
 	path := filepath.Join(dir, PackFileName(seq, false))
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
@@ -248,16 +255,22 @@ func CreatePack(dir string, storeID [16]byte, seq uint64) (*PackWriter, error) {
 }
 
 // OpenPackWriter reopens the open pack at path after a restart and
-// recovers it: it scans the records from the start, stops at the first
-// truncated or malformed record, truncates the file to the valid prefix
-// and fsyncs it. A header cut short by a crash during CreatePack is
-// rewritten. A header of the wrong format or store is an error and the
-// file is left as it is.
+// recovers it: it scans the records from the start and stops at the first
+// truncated or malformed record. If no record header starts anywhere after
+// that point, the rest is a torn tail: the file is truncated to the valid
+// prefix and fsynced, and TornBytes says how much was cut. Otherwise the
+// bad record is corruption, not a torn write: OpenPackWriter returns
+// ErrPackCorrupt and changes nothing. A header cut short by a crash during
+// CreatePack is rewritten. A header of the wrong format or store is an
+// error and the file is left as it is. The directory is fsynced, since
+// the crash may have come before CreatePack synced it.
 //
 // A read-only open pack is one whose seal stopped before the rename; its
 // footer is verified and the seal is finished, so the returned writer is
 // sealed. If that footer does not verify, OpenPackWriter returns
-// ErrPackCorrupt and changes nothing. A sealed path returns ErrPackSealed.
+// ErrPackCorrupt and changes nothing; if another file holds the sealed
+// name, it returns an error matching fs.ErrExist. A sealed path returns
+// ErrPackSealed.
 //
 // Recovery checks record structure, not authenticity: it needs no key, so
 // a wrong key can never truncate a pack. A SIGKILL leaves at most a torn
@@ -328,6 +341,16 @@ func recoverPack(f *os.File, path string, storeID [16]byte, seq uint64) (*PackWr
 		return nil, scanErr // an I/O error, not a torn tail
 	}
 	if end < size {
+		// A torn write leaves only part of the last record. A record
+		// header after the bad one means records were damaged in the
+		// middle: report it and keep every byte.
+		at, err := findRecordHeader(f, end+1, size)
+		if err != nil {
+			return nil, err
+		}
+		if at >= 0 {
+			return nil, fmt.Errorf("%w: open pack %s: %v, but a record header follows at offset %d", ErrPackCorrupt, path, scanErr, at)
+		}
 		if err := f.Truncate(end); err != nil {
 			return nil, fmt.Errorf("truncate torn pack tail: %w", err)
 		}
@@ -335,7 +358,61 @@ func recoverPack(f *os.File, path string, storeID [16]byte, seq uint64) (*PackWr
 			return nil, fmt.Errorf("sync pack: %w", err)
 		}
 	}
-	return &PackWriter{f: f, path: path, seq: seq, size: end, count: count, hash: hash}, nil
+	if err := syncDir(filepath.Dir(path)); err != nil {
+		return nil, err
+	}
+	return &PackWriter{f: f, path: path, seq: seq, size: end, count: count, hash: hash, torn: size - end}, nil
+}
+
+// findRecordHeader returns the offset of the first structurally valid
+// record header that starts in [from, end) and fits before end, or -1. It
+// reads in 1 MiB windows.
+func findRecordHeader(f io.ReaderAt, from, end int64) (int64, error) {
+	const window = 1 << 20
+	buf := make([]byte, window+RecordHeaderSize)
+	for off := from; end-off >= RecordHeaderSize; off += window {
+		b := buf[:min(int64(len(buf)), end-off)]
+		if _, err := f.ReadAt(b, off); err != nil {
+			return 0, fmt.Errorf("read pack: %w", err)
+		}
+		// Start positions [0, window) belong to this window; the extra
+		// bytes only complete headers that start near its end.
+		for i := 0; i < window; i++ {
+			j := bytes.Index(b[i:], []byte(recordMagic))
+			if j < 0 || i+j >= window || len(b)-(i+j) < RecordHeaderSize {
+				break
+			}
+			i += j
+			if _, err := ParseRecordHeader(b[i:]); err == nil {
+				return off + int64(i), nil
+			}
+		}
+	}
+	return -1, nil
+}
+
+// refuseSealed returns an error matching fs.ErrExist if a file has the
+// sealed name, so a sealed pack is never replaced.
+func refuseSealed(sealedPath string) error {
+	_, err := os.Lstat(sealedPath)
+	switch {
+	case err == nil:
+		return fmt.Errorf("%w: sealed pack %s", fs.ErrExist, sealedPath)
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	default:
+		return err
+	}
+}
+
+// renameNoReplace moves old to new, failing with an error matching
+// fs.ErrExist if new exists: link, then unlink. A crash between the two
+// leaves both names on one file, which finishSeal resolves.
+func renameNoReplace(old, new string) error {
+	if err := os.Link(old, new); err != nil {
+		return err
+	}
+	return os.Remove(old)
 }
 
 func isRecordError(err error) bool {
@@ -359,13 +436,31 @@ func finishSeal(path string, storeID [16]byte, seq uint64) (*PackWriter, error) 
 		return nil, err
 	}
 	sealedPath := filepath.Join(filepath.Dir(path), PackFileName(seq, true))
-	if err := os.Rename(path, sealedPath); err != nil {
-		return nil, fmt.Errorf("rename sealed pack: %w", err)
+	if err := finishRename(path, sealedPath); err != nil {
+		return nil, err
 	}
 	if err := syncDir(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
 	return &PackWriter{path: sealedPath, seq: seq, size: r.size, count: r.count, sealed: true}, nil
+}
+
+// finishRename moves the open pack at path to sealedPath. If sealedPath
+// is already the same file, a seal died between link and unlink and only
+// the open name is removed; any other file there is never replaced.
+func finishRename(path, sealedPath string) error {
+	if sfi, err := os.Lstat(sealedPath); err == nil {
+		if ofi, err := os.Lstat(path); err == nil && os.SameFile(sfi, ofi) {
+			if err := os.Remove(path); err != nil {
+				return fmt.Errorf("finish pack seal: %w", err)
+			}
+			return nil
+		}
+	}
+	if err := renameNoReplace(path, sealedPath); err != nil {
+		return fmt.Errorf("finish pack seal: %w", err)
+	}
+	return nil
 }
 
 // Append writes one encoded record (RecordCodec.Encode) at the end of the
@@ -439,13 +534,20 @@ func (w *PackWriter) Sync() error {
 // Seal writes the footer (record count and BLAKE3 of every file byte
 // before the hash), fsyncs, makes the file read-only (0400) and fsyncs
 // again, renames it to its sealed name and fsyncs the directory. Sealing
-// a sealed pack does nothing.
+// a sealed pack does nothing. If a file already has the sealed name, Seal
+// returns an error matching fs.ErrExist and never replaces it; when that
+// is found before the footer is written, the pack is left unchanged.
 func (w *PackWriter) Seal() error {
 	if w.err != nil {
 		return w.err
 	}
 	if w.sealed {
 		return nil
+	}
+	dir := filepath.Dir(w.path)
+	sealedPath := filepath.Join(dir, PackFileName(w.seq, true))
+	if err := refuseSealed(sealedPath); err != nil {
+		return fmt.Errorf("seal pack %s: %w", w.path, err)
 	}
 	footer := make([]byte, footerHashed, PackFooterSize)
 	copy(footer, footerMagic)
@@ -456,8 +558,6 @@ func (w *PackWriter) Seal() error {
 		w.err = err // the running hash now includes the footer
 		return err
 	}
-	dir := filepath.Dir(w.path)
-	sealedPath := filepath.Join(dir, PackFileName(w.seq, true))
 	steps := []struct {
 		what string
 		do   func() error
@@ -465,7 +565,8 @@ func (w *PackWriter) Seal() error {
 		{"sync", w.f.Sync},
 		{"make read-only", func() error { return w.f.Chmod(sealedMode) }},
 		{"sync", w.f.Sync},
-		{"rename", func() error { return os.Rename(w.path, sealedPath) }},
+		{"link sealed name", func() error { return os.Link(w.path, sealedPath) }},
+		{"remove open name", func() error { return os.Remove(filepath.Join(dir, PackFileName(w.seq, false))) }},
 		{"sync directory", func() error { return syncDir(dir) }},
 	}
 	for _, s := range steps {
@@ -473,9 +574,13 @@ func (w *PackWriter) Seal() error {
 			w.err = fmt.Errorf("seal pack %s: %s: %w", w.path, s.what, err)
 			return w.err
 		}
+		if s.what == "link sealed name" {
+			// From here on the sealed name is the one that stays, even if a
+			// later step fails.
+			w.path = sealedPath
+		}
 	}
 	w.size += PackFooterSize
-	w.path = sealedPath
 	w.sealed = true
 	w.hash = nil
 	err := w.f.Close()
@@ -503,7 +608,7 @@ func (w *PackWriter) Count() uint64 { return w.count }
 
 // TornBytes is how many bytes recovery cut from a torn tail when
 // OpenPackWriter opened the pack, for the daemon log.
-func (w *PackWriter) TornBytes() int64 { return 0 }
+func (w *PackWriter) TornBytes() int64 { return w.torn }
 
 // Close closes the file without sealing or syncing it.
 func (w *PackWriter) Close() error {
@@ -538,8 +643,9 @@ type PackReader struct {
 }
 
 // OpenPackReader opens a pack for reading and checks its header against
-// the store and its file name. A sealed pack (SealedPackExt) must also end
-// in a footer; anything wrong with it is ErrPackCorrupt. Open packs are
+// the store and its file name (ErrPackHeader, ErrPackStoreID). A sealed
+// pack (SealedPackExt) must also end in a footer; a missing or bad footer
+// is ErrPackCorrupt. Open packs are
 // read up to their size at the time of each call.
 func OpenPackReader(path string, storeID [16]byte) (*PackReader, error) {
 	seq, sealed, err := parsePackName(path)
