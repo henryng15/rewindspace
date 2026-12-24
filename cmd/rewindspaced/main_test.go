@@ -361,10 +361,17 @@ func TestRefusesSymlinkedStateDir(t *testing.T) {
 	if err := os.Symlink(target, e.stateDir()); err != nil {
 		t.Fatal(err)
 	}
-	out, err := e.command().CombinedOutput()
+	cmd := e.command()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
 	var ee *exec.ExitError
 	if !errors.As(err, &ee) || ee.ExitCode() != 1 {
-		t.Fatalf("daemon on a symlinked state dir: %v, want exit code 1\n%s", err, out)
+		t.Fatalf("daemon on a symlinked state dir: %v, want exit code 1\n%s", err, stderr.String())
+	}
+	// The reason, not only the code: any startup error exits 1.
+	if want := "rewindspaced: " + e.stateDir() + " is not a directory\n"; stderr.String() != want {
+		t.Errorf("daemon printed %q, want %q", stderr.String(), want)
 	}
 	if _, err := os.Lstat(filepath.Join(target, "daemon.sock")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("daemon bound a socket through the symlink: %v", err)
