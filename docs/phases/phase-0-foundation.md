@@ -82,10 +82,14 @@ sequenceDiagram
   Ext->>Sock: connect
   alt socket missing or refused
     Ext->>D: spawn detached (new session, stdio to log file, unref)
+    D->>D: mkdir STATE_DIR 0700
     D->>D: flock(daemon.lock) or exit 3
-    D->>D: mkdir STATE_DIR 0700, bind socket 0600
-    loop until ready or 5 s
-      Ext->>Sock: connect (100 ms backoff)
+    D->>D: remove stale socket, bind socket 0600
+    loop every 100 ms until ready or 5 s
+      Ext->>Sock: connect
+    end
+    opt spawned daemon exited 3 and no socket yet
+      Ext->>D: spawn again after the reconnect backoff (250 ms to 8 s)
     end
   end
   Ext->>D: daemon.hello {client, client_version, protocol: 1}
@@ -93,6 +97,8 @@ sequenceDiagram
 ```
 
 - Stale socket file (no listener): the daemon removes it after acquiring the lock.
+- Shutdown window: a stopping daemon removes its socket first and releases the lock up to 5 s later (in-flight requests get that long), so a daemon spawned in that window exits 3 with no socket. The extension treats exit 3 as "another daemon still holds the lock" and keeps polling, then spawns again with the reconnect backoff. Any other exit stops the wait and shows an error.
+- The extension spawns only on activation and while its spawn keeps exiting 3. A connection that drops later only reconnects (P0-FR-06), with backoff from 250 ms doubling to 8 s, reset after a successful `daemon.hello`.
 - Version skew: if the extension bundles a newer daemon than the running one, it asks the old daemon to `daemon.shutdown {reason: "upgrade"}` only when no restore is in progress, then spawns the new one.
 
 ### 4.2 Protocol types

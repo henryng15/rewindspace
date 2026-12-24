@@ -204,7 +204,7 @@ describe("DaemonClient spawn and ready wait (P0-FR-05)", () => {
     expect(h.states).toEqual(["starting"]);
     expect(h.spawnTimes).toHaveLength(1);
 
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(1100);
     expect(h.states).toEqual(["starting", "connected"]);
     // First connect at activation, then 11 polls 100 ms apart after the spawn.
     expect(h.connectTimes).toHaveLength(12);
@@ -236,10 +236,22 @@ describe("DaemonClient spawn and ready wait (P0-FR-05)", () => {
     expect(h.spawnTimes).toHaveLength(1);
   });
 
+  it("reports nothing when disposed while waiting for a spawned daemon", async () => {
+    let exit: (code: number) => void = () => undefined;
+    const h = start(harness(() => undefined, () => child(new Promise((r) => (exit = r)))));
+    await vi.advanceTimersByTimeAsync(50);
+    h.client.dispose();
+    exit(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.errors).toEqual([]);
+    expect(h.states).toEqual(["starting"]);
+    expect(h.connectTimes).toHaveLength(1);
+  });
+
   it("reports a daemon that could not be run at all", async () => {
     const h = start(harness(() => undefined, () => child(Promise.resolve(null))));
     await vi.advanceTimersByTimeAsync(100);
-    expect(h.errors).toEqual(["Rewindspace could not start its background service (it did not run)."]);
+    expect(h.errors).toEqual(["Rewindspace could not start its background service (it did not start)."]);
   });
 
   it("treats exit 3 as another daemon still holding the lock: stays starting and respawns with backoff", async () => {

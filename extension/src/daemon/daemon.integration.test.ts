@@ -3,18 +3,39 @@
 // exit-3 window. They build cmd/rewindspaced with `go build`, so they need
 // Go on PATH; without it they are skipped with a message.
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildSync } from "esbuild";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import type { ExtensionContext } from "vscode";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+
+import { activate } from "../extension";
 
 import { Method, PROTOCOL_VERSION, type HelloResult, type StatusResult } from "../protocol";
 import { DaemonClient, type DaemonState } from "./client";
 import { daemonPaths } from "./paths";
 import { RpcClient } from "./rpc";
 import { connectSocket, spawnDaemon, type SpawnedDaemon } from "./spawn";
+
+const statusTexts: string[] = [];
+// The real `vscode` module exists only inside the extension host.
+vi.mock("vscode", () => ({
+  StatusBarAlignment: { Left: 1, Right: 2 },
+  window: {
+    createStatusBarItem: () => ({
+      set text(t: string) {
+        statusTexts.push(t);
+      },
+      show: () => undefined,
+      dispose: () => undefined,
+    }),
+    showErrorMessage: (m: string) => {
+      throw new Error(`unexpected error message: ${m}`);
+    },
+  },
+}));
 
 const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
 const hasGo = spawnSync("go", ["version"], { stdio: "ignore" }).status === 0;
@@ -173,6 +194,7 @@ describe.skipIf(!hasGo)("daemon spawn against the real binary (P0-FR-05)", () =>
     await waitUntil("the daemon socket", socketUp(socket), 5000);
     expect(alive(daemonPid)).toBe(true);
     expect(sessionOf(daemonPid)).toBe(daemonPid); // its own session (setsid)
+    expect(readlinkSync(`/proc/${String(daemonPid)}/cwd`)).toBe("/");
     const { hello, status } = await helloAndStatus(socket);
     expect(hello.protocol).toBe(PROTOCOL_VERSION);
     expect(status.pid).toBe(daemonPid);
@@ -288,4 +310,39 @@ describe.skipIf(!hasGo)("DaemonClient against the real binary (P0-FR-05, P0-FR-0
     await c.request(Method.Shutdown, {});
     expect(await spawned.at(-1)?.exited).toBe(0);
   }, 40_000);
+});
+
+describe.skipIf(!hasGo)("activate against the real binary", () => {
+  it("spawns the bundled daemon, shows connected and leaves it running on dispose", async () => {
+    const env = tempEnv();
+    const { socket } = daemonPaths(env);
+    const root = path.join(env.HOME ?? "", "ext");
+    const bin = path.join(root, "bin", `${process.platform}-${process.arch}`, "rewindspaced");
+    mkdirSync(path.dirname(bin), { recursive: true });
+    copyFileSync(daemonBin, bin);
+
+    const saved = process.env;
+    process.env = env;
+    const context = { subscriptions: [], extensionPath: root, extension: { packageJSON: { version: "0.0.0" } } };
+    try {
+      activate(context as unknown as ExtensionContext);
+    } finally {
+      process.env = saved;
+    }
+    try {
+      await waitUntil("Rewindspace: connected", () => statusTexts.at(-1) === "Rewindspace: connected", 10_000);
+      expect(statusTexts).toEqual(["Rewindspace: starting", "Rewindspace: connected"]);
+      const { status } = await helloAndStatus(socket);
+      pids.add(status.pid);
+    } finally {
+      for (const d of context.subscriptions as { dispose(): void }[]) d.dispose();
+    }
+
+    // Deactivation closes the connection only; the daemon keeps running.
+    await new Promise((r) => setTimeout(r, 200));
+    const { status } = await helloAndStatus(socket);
+    expect(alive(status.pid)).toBe(true);
+    await shutdown(socket);
+    await waitUntil("the daemon to exit", () => !alive(status.pid), 10_000);
+  }, 30_000);
 });
