@@ -44,7 +44,7 @@ CREATE TABLE paths(
 
 CREATE TABLE objects(
   id BLOB PRIMARY KEY,                   -- keyed BLAKE3, 32 bytes
-  kind INTEGER NOT NULL,                 -- 0 blob, 1 chunked manifest
+  kind INTEGER NOT NULL,                 -- 0 blob, 1 chunked manifest, 2 chunk
   plain_len INTEGER NOT NULL,
   pack_id INTEGER, offset INTEGER, stored_len INTEGER,
   corrupt INTEGER NOT NULL DEFAULT 0

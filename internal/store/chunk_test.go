@@ -412,3 +412,28 @@ func TestChunkedGetDetectsCorruptChunk(t *testing.T) {
 		t.Fatalf("Get with a missing chunk: %v, want ErrObjectCorrupt and ErrObjectNotFound", err)
 	}
 }
+
+// The manifest plaintext round trips, and a malformed one is refused.
+func TestManifestCodec(t *testing.T) {
+	entries := []manifestEntry{{id: idFor(1), len: chunkMin}, {id: idFor(2), len: 7}}
+	m := encodeManifest(entries)
+	if len(m) != 2*manifestEntrySize || !bytes.Equal(m[:32], entries[0].id[:]) || m[32] != 0 || m[34] != 4 {
+		t.Fatalf("manifest bytes %x", m)
+	}
+	got, err := decodeManifest(m)
+	if err != nil || !slices.Equal(got, entries) {
+		t.Fatalf("decodeManifest = %v, %v; want %v", got, err, entries)
+	}
+	empty := slices.Clone(m)
+	copy(empty[manifestEntrySize+32:], []byte{0, 0, 0, 0})
+	for name, b := range map[string][]byte{
+		"one entry":   m[:manifestEntrySize],
+		"cut short":   m[:len(m)-1],
+		"empty chunk": empty,
+		"nothing":     nil,
+	} {
+		if _, err := decodeManifest(b); err == nil {
+			t.Errorf("%s: decodeManifest accepted it", name)
+		}
+	}
+}

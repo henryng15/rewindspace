@@ -146,7 +146,7 @@ Byte layout (codec: `internal/store/pack_record.go`, golden records: `internal/s
 - **Compression:** zstd level 3, exactly one frame, used only when it saves at least 5% (P1-FR-33). Decode rejects a payload that is not exactly one frame (a second frame, a skippable frame or trailing bytes) as malformed. Without `zstd`, `plain_len` MUST equal `stored_len`.
 - **Decode order:** structural header checks, exact record length, AEAD open, then zstd. Decompression runs only on authenticated bytes and stops at `plain_len` bytes; output of another length is rejected.
 - **Errors:** truncated, bad magic, unsupported version, malformed (kind, flags, lengths, zstd) and authentication failed (tampering or wrong key).
-- Record `kind` values are not `objects.kind` values (section 4.2); the object store maps one to the other: record kind `0` blob is `objects.kind` `0`, record kind `2` manifest is `objects.kind` `1`. Chunk records get their mapping with chunking (T1.1.5).
+- Record `kind` values are not `objects.kind` values (section 4.2); the object store maps one to the other: record kind `0` blob is `objects.kind` `0`, record kind `2` manifest is `objects.kind` `1` and record kind `1` chunk is `objects.kind` `2`.
 - Records are self-describing so a pack can be **re-indexed without SQLite** (disaster recovery tool `rws fsck --reindex`).
 - A pack header holds `store_id` and pack sequence; a pack footer (written on seal) holds a record count and a BLAKE3 of the file.
 
@@ -175,6 +175,26 @@ Byte layout (writer, reader and recovery: `internal/store/pack.go`). All integer
 - **Open-pack recovery** (on reopen after a crash): scan records from the header and stop at the first truncated or malformed record (structure only, no key needed, so a wrong key cannot truncate anything). Only a **torn tail** is cut: if no structurally valid record header starts anywhere after the stop point, truncate the file to the valid prefix, `fsync` it and report the number of bytes cut. A bad record with a record header after it is corruption, not a torn write: recovery reports it as corrupt and changes nothing, so `fsck` or the owner decides. A header cut short by a crash during create is rewritten if it is a prefix of the expected header. Recovery also `fsync`s the directory, since the crash may have come before create did. A read-only `.pack.open` means a seal stopped before its rename: its footer is verified and the rename is finished. A bad header, another `store_id` or a sequence that differs from the file name is an error and the file is left alone.
 - **Sealed packs** are verified (records fill the space up to the footer, `record_count` matches, `hash` matches) by `Verify`, which `fsck` and the scrubber use. A sealed pack that fails is reported as corrupt and never truncated.
 
+### 4.1.2 Chunking and manifests (version 1)
+
+Content of at least 1 MiB is cut into chunks by FastCDC (P1-FR-35, `internal/store/chunk.go`, T1.1.5). The parameters and the gear table fix every boundary, so they never change: other values would cut the same content into other chunks and lose the dedup with everything stored before. A golden test pins the table and the boundaries of a seeded input.
+
+| Parameter | Value |
+|---|---|
+| Threshold | content of 1 MiB (2^20 bytes) or more is chunked; shorter content is one blob record |
+| Minimum chunk | 256 KiB: no cut point is tested before it (cut-point skipping) |
+| Normal chunk | 1 MiB: below it the hash must match `maskS`, from it on `maskL` (normalized chunking, level 2) |
+| Maximum chunk | 4 MiB: the chunk is cut there at the latest |
+| `maskS`, `maskL` | the top 22 and the top 18 bits of the 64-bit hash |
+| Hash | gear hash `fp = (fp << 1) + gear[byte]` (mod 2^64), reset to 0 at each chunk start, first byte at the minimum offset; a cut follows the byte where `fp & mask == 0` |
+| Gear table | 256 `uint64`: the first 2048 bytes of the unkeyed BLAKE3 extended output of the ASCII seed `rewindspace fastcdc gear v1`, entry `i` little-endian at bytes `8i` to `8i+7` |
+
+- **Records:** each chunk is a `chunk` record whose `object_id` is the keyed BLAKE3 of the chunk; a chunk already stored, as a chunk or as a blob with the same bytes, is not written again (chunk-level dedup, also inside one file). Then one `manifest` record whose `object_id` is the keyed BLAKE3 of the whole content.
+- **Manifest plaintext:** `(chunk_id(32 bytes) | chunk_len(u32 little-endian))*`, one entry per chunk in content order, at least two entries, none with length 0. The content length is the sum of `chunk_len`. Manifests are self-describing like every record, so `--reindex` can rebuild the `objects` and `chunks` rows from the packs.
+- **One chunk is a blob:** content of 1 MiB or more that FastCDC cuts into one chunk (no cut point before its end or 4 MiB) is a blob record, since a one-chunk manifest would share its chunk's id.
+- **A chunk is never a manifest:** cutting starts afresh at every boundary, so content that FastCDC cuts into several chunks is cut at the same points inside any larger content, and no chunk equals it. `Get` treats a chunk whose row says manifest as corrupt.
+- **Memory:** `Put` and `Get` hold the whole content in memory; the per-file size limit (P1-FR-05, 32 MiB by default) bounds it.
+
 ### 4.2 Metadata schema (SQLite, version 1)
 
 ```sql
@@ -191,7 +211,7 @@ CREATE TABLE paths(
 
 CREATE TABLE objects(
   id BLOB PRIMARY KEY,                   -- keyed BLAKE3, 32 bytes
-  kind INTEGER NOT NULL,                 -- 0 blob, 1 chunked manifest
+  kind INTEGER NOT NULL,                 -- 0 blob, 1 chunked manifest, 2 chunk
   plain_len INTEGER NOT NULL,
   pack_id INTEGER, offset INTEGER, stored_len INTEGER,
   corrupt INTEGER NOT NULL DEFAULT 0
@@ -272,16 +292,17 @@ Phase 2-4 tables (`sessions`, `tool_calls`, `read_receipts`, `drafts`) are speci
 - Migrations are forward-only (P1-FR-38): migration N moves the schema from version N-1 to N in one transaction and records N in `schema_migrations`. A database with a newer version than the binary knows is refused and left unchanged.
 - A test builds a database from the SQL block above and compares it with a new one, so code and this section cannot drift. A committed v1 fixture (`internal/store/testdata/meta_v1.sqlite3`) must keep opening and migrating.
 
-**Object store** (`internal/store/object.go`, T1.1.4):
+**Object store** (`internal/store/object.go`, T1.1.4; chunking in `internal/store/chunk.go`, T1.1.5):
 
 - **Object id** = keyed BLAKE3-256 of the plaintext with the `object-id` derived key (Phase 1 section 5.9), so the same content has another id in a store with another key (P1-FR-30).
-- **Dedup:** `Put` looks the id up first, in a bloom filter and then in `objects`, and writes nothing when it is there. A bloom filter false positive costs one SQLite lookup; there are no false negatives.
-- **Bloom filter:** built from `objects` when the store opens, sized for twice the object count (at least 1024 ids, 10 bits and 7 probes per id, about 0.8% false positives at capacity). When more ids were added than it is sized for, it is rebuilt from `objects` at twice the size.
-- **Put order** (spec section 3): encode a blob record, append it to the open pack, `fsync` the pack (a new pack's header and directory were synced when it was created), then one transaction inserts the `objects` row and updates the pack's `packs` row. A failed transaction leaves the record in the pack unreferenced: `Get` does not see it and a later `Put` of the same content appends it again. Until group commit (T1.1.6), every new object has its own `fsync` and transaction.
-- **Rows:** `objects.pack_id` is the pack sequence, `offset` the record offset in the pack file and `stored_len` the record's `stored_len` field. `packs.id` is the pack sequence, `packs.path` the file name inside the workspace's pack directory (which the caller picks), `size` the file size when the row was last written, `live_bytes` the bytes of the whole records that `objects` rows reference, and `sealed` 1 once the pack is sealed.
+- **Dedup:** `Put` looks the id up first, in a bloom filter and then in `objects`, and writes nothing when it is there. A bloom filter false positive costs one SQLite lookup; there are no false negatives. A chunked object's chunks are looked up the same way, each one (section 4.1.2).
+- **Bloom filter:** built from `objects` when the store opens, sized for twice the object count (at least 1024 ids, 10 bits and 7 probes per id, about 0.8% false positives at capacity). When more ids were added than it is sized for, it is rebuilt from `objects` at twice the size. New ids go into the filter before their transaction commits, because a commit that returns an error may still have committed; an id whose commit failed is only a false positive.
+- **Put order** (spec section 3): encode the new records (one blob, or the new chunks and a manifest), append them to the open pack, `fsync` the pack (a new pack's header and directory were synced when it was created, and a pack sealed by a rollover was synced by its seal), then one transaction inserts their `objects` rows, the manifest's `chunks` rows and updates the packs' `packs` rows. A failed transaction leaves the records in the pack unreferenced: `Get` does not see them and a later `Put` of the same content appends them again. An id that already has a row (one the bloom filter did not know) keeps its row, and its new record stays unreferenced and does not count in `live_bytes`. Until group commit (T1.1.6), every `Put` of new content has its own `fsync` and transaction.
+- **Fail-stop:** a failed pack `fsync`, or a failed seal step, breaks the pack writer for good (the page cache state is unknown), so every later `Put` fails until the store is closed and opened again; opening recovers the open pack.
+- **Rows:** `objects.pack_id` is the pack sequence, `offset` the record offset in the pack file and `stored_len` the record's `stored_len` field. `objects.plain_len` is the content length: for a manifest the whole content's, not the manifest record's. `chunks` has one row per manifest entry: `object_id` the manifest's id, `idx` the entry index from 0 and `chunk_id` the chunk's id; every chunk has its own `objects` row. `packs.id` is the pack sequence, `packs.path` the file name inside the workspace's pack directory (which the caller picks), `size` the file size when the row was last written, `live_bytes` the bytes of the whole records that `objects` rows reference, and `sealed` 1 once the pack is sealed.
 - **Rollover:** a record that does not fit seals the open pack; its row is updated to the sealed name before the next pack is created.
-- **Get** reads the record its `objects` row points to, authenticates and decodes it, and checks the record kind, id and lengths against the row and the keyed BLAKE3 of the plaintext against the id. Any failure to read or decode the record, and any mismatch, is `ErrObjectCorrupt` (an authentication failure also matches `ErrRecordAuth`); an unknown id is `ErrObjectNotFound`.
-- **Open** reconciles `packs` with the pack files: the newest open pack is recovered (section 4.1.1) and takes the next appends, a pack file without a row gets one (with `live_bytes` 0), and a row that still says open for a pack sealed on disk is updated. A row whose file is missing, and an open pack that is not the newest pack, are errors and are not repaired.
+- **Get** reads the record its `objects` row points to, authenticates and decodes it, and checks the record kind, id and lengths against the row and the keyed BLAKE3 of the plaintext against the id. A manifest is reassembled from its chunks, each read and checked the same way, and the whole content is checked against the id and the row's length. Any failure to open the pack or to read or decode a record, a missing chunk and any mismatch is `ErrObjectCorrupt`; the cause stays matchable (`fs.ErrNotExist`, `ErrPackHeader`, `ErrRecordAuth`, `ErrObjectNotFound` for a missing chunk). An unknown id is `ErrObjectNotFound`.
+- **Open** reconciles `packs` with the pack files: the newest open pack is recovered (section 4.1.1) and takes the next appends, a pack file without a row gets one (with `live_bytes` 0), and a row that still says open for a pack sealed on disk is updated. A row whose file is missing, and a writable open pack that is not the newest pack, are errors, found before any pack is changed (recovery does not run on them).
 - **Concurrency:** one process owns a workspace's store. `Put` calls run one at a time; `Get` takes no lock and runs alongside them.
 
 ## 5. IPC protocol
