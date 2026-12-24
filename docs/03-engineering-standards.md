@@ -4,15 +4,16 @@ These rules apply to every phase. Phase documents add phase-specific tests and t
 
 ## 1. Code standards
 
-### Rust
+### Go
 
-- Toolchain pinned in `rust-toolchain.toml` (stable). Edition 2021 or newer.
-- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` MUST pass.
-- Errors: `thiserror` in library crates, `anyhow` only in binaries. No `unwrap()` / `expect()` outside tests and proven-unreachable paths (comment why).
-- No `unsafe` outside `rws-capture` (OS bindings) and `rws-sandbox`; every `unsafe` block has a `// SAFETY:` comment.
-- Blocking filesystem work runs on a bounded blocking pool, never on the async reactor threads.
-- Logging with `tracing`; structured fields, no file contents and no secret values in logs.
-- Dependencies checked by `cargo deny` (licenses, advisories, duplicates).
+- Go version pinned in `go.mod` (`go` and `toolchain` lines).
+- `gofmt -l .` prints nothing; `go vet ./...` and `staticcheck ./...` MUST pass.
+- Errors are returned and wrapped with `fmt.Errorf("...: %w", err)`. No `panic` outside `main` startup, tests and the stubs of a red commit.
+- `unsafe` and raw syscalls only in `internal/capture` (OS bindings) and `internal/sandbox`; every use has a comment saying why it is safe.
+- Every goroutine has an owner and a stop path (context cancellation). No unbounded goroutine fan-out over filesystem work.
+- The daemon sets `debug.SetMemoryLimit` below the RSS ceiling.
+- Logging with `log/slog` (JSON handler); structured fields, no file contents and no secret values in logs.
+- Dependencies: `go mod tidy` leaves no diff, `govulncheck ./...` passes, and every new dependency is justified in its pull request.
 
 ### TypeScript (extension)
 
@@ -24,10 +25,10 @@ These rules apply to every phase. Phase documents add phase-specific tests and t
 
 | Layer | Tool | What it covers | Gate |
 |---|---|---|---|
-| Unit | `cargo nextest`, `vitest` | Pure logic: record encoding, plan building, grouping, attribution rules | Every PR |
-| Property-based | `proptest` | Random fs-operation sequences against a model; invariants in section 2.1 | Every PR (short), nightly (long) |
-| Integration | `cargo nextest` with temp dirs | Daemon + real filesystem + SQLite | Every PR |
-| Fault injection | `fail` crate failpoints + `SIGKILL` harness | Crash at every failpoint in ingest, commit, compaction, restore | Every PR (subset), nightly (all) |
+| Unit | `go test`, `vitest` | Pure logic: record encoding, plan building, grouping, attribution rules | Every PR |
+| Property-based | `pgregory.net/rapid` | Random fs-operation sequences against a model; invariants in section 2.1 | Every PR (short), nightly (long) |
+| Integration | `go test` with temp dirs | Daemon + real filesystem + SQLite | Every PR |
+| Fault injection | in-house failpoints (build tag `failpoint`) + `SIGKILL` harness | Crash at every failpoint in ingest, commit, compaction, restore | Every PR (subset), nightly (all) |
 | Power-loss | LazyFS (FUSE that drops unsynced data) | Durability claims of section 3 of the spec | Nightly |
 | Extension integration | `@vscode/test-electron` | UI flows against a real daemon | Every PR |
 | End-to-end scenarios | Scripted shell + agent-hook replays | "rm -rf then restore", "git reset --hard then restore", agent traces | Every PR (fast set) |
@@ -48,7 +49,7 @@ The model is an in-memory map `path → content` plus a list of operations. The 
 
 ### 2.3 Coverage
 
-- `cargo llvm-cov` for Rust. Targets: `rws-store`, `rws-restore` ≥ 85% lines; others ≥ 70%.
+- `go test -coverprofile` for Go. Targets: `internal/store`, `internal/restore` ≥ 85% of statements; others ≥ 70%.
 - Coverage is reported, not used as the only quality gate. Invariant tests are the real gate.
 
 ## 3. Benchmark methodology
@@ -103,19 +104,19 @@ Exact file counts and sizes are measured and stored with every result.
 
 | Workflow | Trigger | Steps |
 |---|---|---|
-| `ci.yml` | push, PR | fmt, clippy, nextest, property tests (short), fault subset, extension lint + unit + integration, schema freshness check, `cargo deny`, `npm audit --omit=dev` |
+| `ci.yml` | push, PR | `gofmt`, `go vet`, `staticcheck`, `go test -race`, property tests (short), fault subset, extension lint + unit + integration, protocol golden tests, `govulncheck`, `npm audit --omit=dev` |
 | `nightly.yml` | schedule | long property tests, all failpoints, LazyFS power-loss suite, benchmarks on REF-CI |
 | `release.yml` | tag `v*` | build daemon + CLI per target, sign, package per-target VSIX, attach to GitHub release, publish to Marketplace and Open VSX |
 
 ### 4.1 Packaging
 
 - The daemon and CLI binaries are bundled inside **platform-specific VSIX** packages (`vsce package --target linux-x64`, later `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`). Both Marketplace and Open VSX support target-specific extensions.
-- Linux binaries are built against an old glibc baseline (or statically with musl) so they run on common distributions and WSL images.
+- Linux binaries are static pure Go builds (`CGO_ENABLED=0`), so they run on common distributions and WSL images.
 - Binaries are signed with Sigstore (`cosign sign-blob`), signature published with the release.
 
 ### 4.2 Release process
 
-1. Update `CHANGELOG.md` (Keep a Changelog format) and version numbers (extension `package.json`, Rust crates share one version).
+1. Update `CHANGELOG.md` (Keep a Changelog format) and version numbers (extension `package.json`; Go binaries get the same version through `-ldflags -X`).
 2. Run the release checklist: full fault suite green, benchmarks run on REF-WSL, guarantee doc reviewed.
 3. Tag `vX.Y.Z`. Pre-releases use Marketplace pre-release channel (`vsce publish --pre-release`, odd minor versions).
 4. Secrets (`VSCE_PAT`, `OVSX_PAT`) live only in GitHub Actions secrets.
@@ -136,7 +137,7 @@ Exact file counts and sizes are measured and stored with every result.
 | Another local user reads the store | Yes | Directories `0700`, files `0600`, socket `0600` |
 | Malicious process running as the same user | **No** | It can read the workspace itself; documented |
 | Agent prompt injection asking the agent to delete history | Partly | Store outside workspace; `rws` commands that purge history require interactive confirmation; hooks never expose purge |
-| Supply chain | Yes | `cargo deny`, lockfiles committed, minimal dependencies, signed releases |
+| Supply chain | Yes | `govulncheck`, `go.sum` and `package-lock.json` committed, minimal dependencies, signed releases |
 
 ### 5.2 Data handling rules
 
@@ -167,6 +168,6 @@ Exact file counts and sizes are measured and stored with every result.
 - [ ] Landed through a pull request with an `## Independent review` comment on the final head commit and every finding answered (see `AGENTS.md`).
 - [ ] Invariant and fault tests still green.
 - [ ] Docs updated (user guide, spec, phase doc status).
-- [ ] No new clippy/ESLint warnings; `cargo deny` clean.
+- [ ] No new `go vet`, `staticcheck` or ESLint warnings; `govulncheck` clean.
 - [ ] Memory and CPU impact checked if the change touches capture, store or restore.
 - [ ] Commit messages follow `AGENTS.md`.

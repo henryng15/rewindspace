@@ -346,7 +346,7 @@ stateDiagram-v2
 
 ### 5.9 Keys
 
-- On first use generate a 32-byte **master key**; store it in Secret Service (`keyring` crate) under service `rewindspace`, account = store id. Fallback: `$DATA_DIR/keys/master.key` with `0600` and a warning in status.
+- On first use generate a 32-byte **master key**; store it in Secret Service (`go-keyring`) under service `rewindspace`, account = store id. Fallback: `$DATA_DIR/keys/master.key` with `0600` and a warning in status.
 - Derive per-purpose keys with BLAKE3 `derive_key`: context strings `"rewindspace 2026 object-id v1"`, `"rewindspace 2026 aead v1"`, `"rewindspace 2026 payload v1"`.
 - Losing the master key means losing history. `rws key export` writes a recovery file after confirmation; the user guide explains the trade-off.
 
@@ -420,29 +420,29 @@ stateDiagram-v2
 
 | Id | Task | Output | Done when |
 |---|---|---|---|
-| T1.1.1 | Pack record codec (encode, decode, AEAD, zstd flag) | `rws-store::pack::record` | Round-trip + tamper tests |
-| T1.1.2 | Pack writer/reader, seal, footer, open-pack recovery (truncate torn tail) | `rws-store::pack` | Crash test: kill mid-append, reopen, valid prefix kept |
-| T1.1.3 | SQLite schema v1, migrations, connection setup (WAL, `synchronous=FULL`, busy timeout) | `rws-store::meta` | Migration tests |
-| T1.1.4 | Object put/get with keyed BLAKE3, dedup, bloom filter | `rws-store::object` | Dedup test |
-| T1.1.5 | FastCDC chunking + chunk manifests | `rws-store::chunk` | Append-to-large-file test |
-| T1.1.6 | Group commit coordinator | `rws-store::commit` | Throughput test vs spike S3 numbers |
-| T1.1.7 | Key manager (keychain + file fallback, derive keys) | `rws-store::keys` | Tests for both paths |
-| T1.1.8 | `rws fsck` and `--reindex` | `rws-cli` | Corruption and reindex tests |
+| T1.1.1 | Pack record codec (encode, decode, AEAD, zstd flag) | `internal/store/pack_record.go` | Round-trip + tamper tests |
+| T1.1.2 | Pack writer/reader, seal, footer, open-pack recovery (truncate torn tail) | `internal/store/pack.go` | Crash test: kill mid-append, reopen, valid prefix kept |
+| T1.1.3 | SQLite schema v1, migrations, connection setup (WAL, `synchronous=FULL`, busy timeout) | `internal/store/meta.go` | Migration tests |
+| T1.1.4 | Object put/get with keyed BLAKE3, dedup, bloom filter | `internal/store/object.go` | Dedup test |
+| T1.1.5 | FastCDC chunking + chunk manifests | `internal/store/chunk.go` | Append-to-large-file test |
+| T1.1.6 | Group commit coordinator | `internal/store/commit.go` | Throughput test vs spike S3 numbers |
+| T1.1.7 | Key manager (keychain + file fallback, derive keys); `rws doctor` gains keychain and store directory checks | `internal/store/keys.go` | Tests for both paths |
+| T1.1.8 | `rws fsck` and `--reindex` | `cmd/rws` | Corruption and reindex tests |
 | T1.1.9 | Failpoints at every durability step + crash tests | `tests/fault/store_*` | Invariants 1, 2 under all failpoints |
 
 ### M1.2 - Capture (≈ 3 weeks)
 
 | Id | Task | Output | Done when |
 |---|---|---|---|
-| T1.2.1 | Exclude engine (defaults with positive identification + gitignore-syntax user rules + secret policy) | `rws-capture::scope` | Rule tests |
-| T1.2.2 | Mount classifier (drvfs, network, FUSE) | `rws-capture::mounts` | Parser tests with fixture `/proc/mounts` |
-| T1.2.3 | inotify watcher with watch registry, `ENOSPC` handling, overflow handling | `rws-capture::inotify` | Fault tests with lowered limits |
-| T1.2.4 | Reconcile scanner (full and subtree) | `rws-capture::scan` | Changes-while-down test |
-| T1.2.5 | Path State Table with interning + memory accounting | `rws-capture::state` | Memory test: 100k paths ≤ 15 MiB |
-| T1.2.6 | Scheduler: settle, priority queue, back-pressure, rename pairing | `rws-capture::sched` | Unit tests |
-| T1.2.7 | Reader with torn-read detection | `rws-capture::read` | Concurrent writer test |
-| T1.2.8 | Initial ingest with Git classification and resumable cursor | `rws-capture::ingest` | Resume test |
-| T1.2.9 | Barrier implementation | `rws-capture::barrier` | Spec 2.2 tests |
+| T1.2.1 | Exclude engine (defaults with positive identification + gitignore-syntax user rules + secret policy) | `internal/capture/scope.go` | Rule tests |
+| T1.2.2 | Mount classifier (drvfs, network, FUSE) | `internal/capture/mounts.go` | Parser tests with fixture `/proc/mounts` |
+| T1.2.3 | inotify watcher with watch registry, `ENOSPC` handling, overflow handling | `internal/capture/inotify.go` | Fault tests with lowered limits |
+| T1.2.4 | Reconcile scanner (full and subtree) | `internal/capture/scan.go` | Changes-while-down test |
+| T1.2.5 | Path State Table with interning + memory accounting | `internal/capture/state.go` | Memory test: 100k paths ≤ 15 MiB |
+| T1.2.6 | Scheduler: settle, priority queue, back-pressure, rename pairing | `internal/capture/sched.go` | Unit tests |
+| T1.2.7 | Reader with torn-read detection | `internal/capture/read.go` | Concurrent writer test |
+| T1.2.8 | Initial ingest with Git classification and resumable cursor | `internal/capture/ingest.go` | Resume test |
+| T1.2.9 | Barrier implementation | `internal/capture/barrier.go` | Spec 2.2 tests |
 | T1.2.10 | Model-based property test of capture | `tests/model/` | 10k random sequences pass nightly |
 
 ### M1.3 - Timeline (≈ 1.5 weeks)
@@ -450,19 +450,19 @@ stateDiagram-v2
 | Id | Task | Output | Done when |
 |---|---|---|---|
 | T1.3.1 | Event sources from extension: saves, shell integration, git API → `events.ingest` method | `extension/src/sources/*`, IPC method | Integration tests |
-| T1.3.2 | Grouper with precedence rules and windows | `rws-store::timeline` | Unit tests per rule |
-| T1.3.3 | Git op detector (`.git` changes + reflog label) | `rws-capture::git` | Scenario tests checkout/reset/rebase |
+| T1.3.2 | Grouper with precedence rules and windows | `internal/store/timeline.go` | Unit tests per rule |
+| T1.3.3 | Git op detector (`.git` changes + reflog label) | `internal/capture/git.go` | Scenario tests checkout/reset/rebase |
 | T1.3.4 | Risky action detector + notification | daemon + extension | Scenario S-01 |
-| T1.3.5 | Command-line secret masking | `rws-store::mask` | Unit tests with token fixtures |
+| T1.3.5 | Command-line secret masking | `internal/store/mask.go` | Unit tests with token fixtures |
 | T1.3.6 | Timeline queries with paging and filters | IPC `timeline.list` | 100k actions benchmark |
 
 ### M1.4 - Restore (≈ 2 weeks)
 
 | Id | Task | Output | Done when |
 |---|---|---|---|
-| T1.4.1 | Plan builders: file, selection, action undo, checkpoint, to-copy | `rws-restore::plan` | Unit tests |
-| T1.4.2 | Apply engine with conflict check, temp+rename, `syncfs` | `rws-restore::apply` | Property invariant 3 |
-| T1.4.3 | Journal, resume, rollback, temp cleanup | `rws-restore::journal` | Fault tests at every restore failpoint; invariant 6 |
+| T1.4.1 | Plan builders: file, selection, action undo, checkpoint, to-copy | `internal/restore/plan.go` | Unit tests |
+| T1.4.2 | Apply engine with conflict check, temp+rename, `syncfs` | `internal/restore/apply.go` | Property invariant 3 |
+| T1.4.3 | Journal, resume, rollback, temp cleanup | `internal/restore/journal.go` | Fault tests at every restore failpoint; invariant 6 |
 | T1.4.4 | Pre-restore checkpoint and "undo restore" | daemon | Test |
 | T1.4.5 | Suppress self-capture of restore writes but record a `restore` action | capture integration | Test |
 
@@ -470,11 +470,11 @@ stateDiagram-v2
 
 | Id | Task | Output | Done when |
 |---|---|---|---|
-| T1.5.1 | Retention marking, liveness, sweep | `rws-store::gc` | Invariant 5 property test |
-| T1.5.2 | Compaction with retire protocol | `rws-store::compact` | Fault tests |
+| T1.5.1 | Retention marking, liveness, sweep | `internal/store/gc.go` | Invariant 5 property test |
+| T1.5.2 | Compaction with retire protocol | `internal/store/compact.go` | Fault tests |
 | T1.5.3 | Quota pressure policy | daemon | Test with small quota |
 | T1.5.4 | CPU/IO priority, read rate limiter, RSS ceiling | daemon | Benchmark checks |
-| T1.5.5 | Scrubber | `rws-store::scrub` | Injected corruption test |
+| T1.5.5 | Scrubber | `internal/store/scrub.go` | Injected corruption test |
 
 ### M1.6 - Security (≈ 0.5 week, mostly done inside M1.1)
 
@@ -490,6 +490,7 @@ stateDiagram-v2
 
 | Id | Task | Output | Done when |
 |---|---|---|---|
+| T1.7.0 | Spike S5 (VS Code shell integration fidelity) and `@vscode/test-electron` harness (both deferred from Phase 0) | `docs/spikes/S5.md`, `extension/test/e2e/` | Report written; one e2e test runs in CI |
 | T1.7.1 | Registration flow + secret prompt | extension | Integration tests |
 | T1.7.2 | Timeline view (virtualized), action details, filters | extension | Integration tests, P1-NFR-11 |
 | T1.7.3 | File History view, diff provider (`rewindspace:` scheme), binary and secret handling | extension | Tests |
@@ -502,13 +503,15 @@ stateDiagram-v2
 
 | Id | Task | Output | Done when |
 |---|---|---|---|
+| T1.8.0 | Benchmark harness: `bench/corpora.toml`, fetch script, result JSON, memory watchdog (deferred from Phase 0) | `bench/harness/` | Harness fetches C-SMALL and writes a result |
 | T1.8.1 | Full scenario suite (section 8.2) automated | `tests/e2e/` | All pass |
-| T1.8.2 | LazyFS power-loss suite | `tests/fault/powerloss` | No invariant violation |
+| T1.8.2 | LazyFS power-loss suite; spike S6 first decides whether it runs in CI or only locally | `tests/fault/powerloss` | No invariant violation |
 | T1.8.3 | Benchmarks on REF-WSL for all P1-NFR | `bench/results/` + report | Targets met or revised with evidence |
 | T1.8.4 | User guide, guarantees page, privacy page, limitations page | `docs/user/` | Reviewed |
-| T1.8.5 | Marketplace + Open VSX listing (description, screenshots, demo GIF), issue templates | repo + listings | Published as pre-release |
+| T1.8.5 | Sigstore signing in `release.yml`; Marketplace + Open VSX listing (description, screenshots, demo GIF), issue templates | repo + listings | Published as pre-release |
 | T1.8.6 | Dogfooding: owner uses it for 2 weeks on real projects with real agents; issues logged | issue list | No open data-loss bug |
 | T1.8.7 | 5-10 external beta users, feedback form | feedback notes | Collected and triaged |
+| T1.8.8 | Daemon log rotation (10 MiB x 5) and `rws service install` (systemd user unit), if dogfooding shows the need | `internal/daemon`, `cmd/rws` | Rotation unit test; unit starts on a systemd distro |
 
 ## 8. Test plan
 

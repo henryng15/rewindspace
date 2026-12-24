@@ -209,7 +209,7 @@ Versions captured by the **barrier** of tool call `t` belong to **before** `t`, 
 
 ### 5.6 Blast-radius check (SHOULD)
 
-- Parse `tool_input.command` with a POSIX shell parser (candidate crates evaluated in T2.6.1). Recognize, without executing anything:
+- Parse `tool_input.command` with the POSIX/Bash parser `mvdan.cc/sh/v3/syntax` ([ADR 0006](../adr/0006-go-daemon-and-cli.md)). Recognize, without executing anything:
   - `rm` with `-r`/`-R`/`-f`, `find … -delete`, `git clean -f[dx]`, `git reset --hard`, `git checkout -- .` / `git checkout .`, `git restore .`, `git stash` (moves work), `mv` over existing paths, `truncate`, `> file` redirections.
 - Resolve literal paths against `cwd`. Commands with variables, globs over unknown sets, `eval`, subshells or scripts are classified **opaque**: no prediction, barrier only.
 - For predictable commands compute: files affected, how many are in protected scope, how many are **unprotected** (excluded, oversize, outside workspace).
@@ -256,21 +256,21 @@ Copilot agent mode and Cursor: terminal commands that run in VS Code terminals a
 | Id | Task | Output | Done when |
 |---|---|---|---|
 | T2.1.1 | Record a corpus of real hook payloads (owner's sessions, secrets removed) for every event type in section 2 | `tests/fixtures/claude/` | ≥ 30 sessions, all event types present |
-| T2.1.2 | Version-tolerant payload parser (unknown fields kept, missing optional fields tolerated) | `rws-trace::claude` | Contract tests over the corpus |
-| T2.2.1 | `rws hook claude` with budget, fail-open, spool, cwd fast-path | `rws-cli` | P2-FR-02..04, P2-NFR-01 |
+| T2.1.2 | Version-tolerant payload parser (unknown fields kept, missing optional fields tolerated) | `internal/trace/claude.go` | Contract tests over the corpus |
+| T2.2.1 | `rws hook claude` with budget, fail-open, spool, cwd fast-path | `cmd/rws` | P2-FR-02..04, P2-NFR-01 |
 | T2.2.2 | Installer with preview, merge, backup, uninstall | daemon + extension | P2-FR-01 |
-| T2.3.1 | Trace builder (sessions, turns, tool calls, subagents, pairing, batch close) | `rws-trace::builder` | Unit tests |
+| T2.3.1 | Trace builder (sessions, turns, tool calls, subagents, pairing, batch close) | `internal/trace/builder.go` | Unit tests |
 | T2.3.2 | Barrier wiring and timeout policy | daemon | P2-FR-05, 06 |
-| T2.4.1 | Attribution engine with evidence bits | `rws-trace::attr` | Unit tests per rule |
+| T2.4.1 | Attribution engine with evidence bits | `internal/trace/attr.go` | Unit tests per rule |
 | T2.4.2 | Labelled scenario suite (section 7.2) and accuracy report generator | `tests/scenarios/attribution/` | Report produced |
-| T2.5.1 | Step-level undo plans | `rws-restore` | Scenario tests |
-| T2.6.1 | Shell parser evaluation (2-3 crates) and decision | `docs/spikes/S7-shell-parser.md` | Written |
-| T2.6.2 | Blast-radius analyser and policies | `rws-trace::blast` | Fixture tests (≥ 100 commands) |
+| T2.5.1 | Step-level undo plans | `internal/restore` | Scenario tests |
+| T2.6.1 | Check that `mvdan.cc/sh` parses every command form we need; write up gaps | `docs/spikes/S7-shell-parser.md` | Written |
+| T2.6.2 | Blast-radius analyser and policies | `internal/trace/blast.go` | Fixture tests (≥ 100 commands) |
 | T2.7.1 | Timeline agent nodes, session detail, notifications | extension | Integration tests |
 | T2.7.2 | Metrics aggregation | daemon | Unit tests |
 | T2.8.1 | Codex capability check and integration per section 5.8 | `docs/spikes/S8-codex.md` + code | Integration test with recorded data |
-| T2.8.2 | Transcript backfill (SHOULD) | `rws-trace::backfill` | Fixture test |
-| T2.9.1 | OTLP export (MAY) | `rws-trace::otel` | Collector test |
+| T2.8.2 | Transcript backfill (SHOULD) | `internal/trace/backfill.go` | Fixture test |
+| T2.9.1 | OTLP export (MAY) | `internal/trace/otel.go` | Collector test |
 | T2.10.1 | Benchmarks: hook latency, ingestion throughput, store growth | `bench/results/` | P2-NFR measured |
 | T2.10.2 | Docs: user guide "Agents", privacy update, integration troubleshooting | `docs/user/` | Reviewed |
 

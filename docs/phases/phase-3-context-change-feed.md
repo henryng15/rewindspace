@@ -224,15 +224,15 @@ The goal is to show, with numbers, what the change feed and alerts do to agent b
 | Id | Task | Output | Done when |
 |---|---|---|---|
 | T3.1.1 | Record `PostToolBatch` payloads for Read in many shapes (full, offset/limit, long lines, binary, notebooks, images) | `tests/fixtures/claude/read/` | ≥ 50 cases |
-| T3.1.2 | Receipt normalizer and parser | `rws-feed::receipt` | Fixture tests |
+| T3.1.2 | Receipt normalizer and parser | `internal/feed/receipt.go` | Fixture tests |
 | T3.1.3 | Hook pipeline: add `PostToolBatch` handling to receipts | daemon | Integration test |
-| T3.2.1 | Version matcher with targeted barrier | `rws-feed::match` | Race tests |
-| T3.2.2 | Line-hash cache per version | `rws-feed::lines` | Memory test |
-| T3.3.1 | Stale detector, overlap computation, modes, alert text | `rws-feed::stale` | Unit + scenario tests |
-| T3.4.1 | Feed queries with snapshot reads and cursors | `rws-feed::query` | Property test P3-FR-09 |
-| T3.4.2 | Diff rendering with budgets and relevance ordering | `rws-feed::render` | Tests |
+| T3.2.1 | Version matcher with targeted barrier | `internal/feed/match.go` | Race tests |
+| T3.2.2 | Line-hash cache per version | `internal/feed/lines.go` | Memory test |
+| T3.3.1 | Stale detector, overlap computation, modes, alert text | `internal/feed/stale.go` | Unit + scenario tests |
+| T3.4.1 | Feed queries with snapshot reads and cursors | `internal/feed/query.go` | Property test P3-FR-09 |
+| T3.4.2 | Diff rendering with budgets and relevance ordering | `internal/feed/render.go` | Tests |
 | T3.5.1 | Spike S9: agent process tree and pid mapping | `docs/spikes/S9-mcp-identity.md` | Written |
-| T3.5.2 | `rws mcp` stdio server (official Rust MCP SDK or a small JSON-RPC implementation, decided in T3.5.1) | `rws-cli::mcp` | MCP inspector passes |
+| T3.5.2 | `rws mcp` stdio server (official Go MCP SDK `modelcontextprotocol/go-sdk`, confirmed in T3.5.1) | `cmd/rws/mcp.go` | MCP inspector passes |
 | T3.5.3 | Installers for Claude Code, then Codex, VS Code, Cursor | extension + CLI | Compatibility matrix |
 | T3.6.1 | Timeline annotations for alerts | extension | Integration test |
 | T3.7.1 | Scenario suite (section 8.2) | `tests/scenarios/context/` | Green |

@@ -2,32 +2,45 @@
 
 | | |
 |---|---|
-| **Goal** | Everything needed to build, test, package and release, with a daemon and extension that talk to each other, before any protection logic |
+| **Goal** | The smallest base that builds, tests and packages: a Go daemon and CLI, and an extension that talks to the daemon, before any protection logic |
 | **Why first** | Phase 1 is hard enough; it should not also fight build, IPC and packaging problems |
-| **Skills shown** | Systems setup, IPC design, CI/CD, cross-target packaging |
+| **Skills shown** | Systems setup, IPC design, CI |
 | **Release** | Internal alpha (not published) |
-| **Estimate** | 2-3 weeks part-time |
+| **Estimate** | 1-1.5 weeks part-time |
 
 ## 1. Scope
 
 In scope:
 
-- Rust workspace with empty crates from the target layout ([02-architecture.md](../02-architecture.md#6-repository-layout-target)).
-- `rws-proto` with the handshake and status types, JSON Schema and TypeScript generation.
-- `rewindspaced`: single-instance lock, socket, `daemon.hello`, `daemon.status`, `daemon.shutdown`, structured logs, detach.
+- One Go module with two binaries, `cmd/rewindspaced` and `cmd/rws` ([ADR 0006](../adr/0006-go-daemon-and-cli.md)). Packages are created by the task that needs them, never empty ahead of time.
+- Protocol types for `daemon.hello`, `daemon.status`, `daemon.shutdown` in Go and TypeScript, kept in sync by golden JSON tests.
+- `rewindspaced`: single-instance lock, socket, the three methods, JSON logs to a file.
 - Extension: activate, find or spawn the daemon, connect, show connection state, reconnect.
 - `rws`: `status`, `doctor`.
-- CI (`ci.yml`), release dry run (`release.yml`) producing a signed `linux-x64` VSIX artifact.
-- Test, fault and benchmark harness skeletons.
-- Time-boxed spikes that de-risk Phase 1 (section 7).
+- CI (`ci.yml`) and a manual packaging workflow (`release.yml`) that produces an unsigned `linux-x64` VSIX.
+- Four spikes that settle Phase 1 design numbers (section 7).
 
-Out of scope: capture, storage, restore, any UI beyond status.
+Out of scope: capture, storage, restore, any UI beyond the status bar.
+
+**Deferred on purpose** (no over-engineering; each item lands where it is first needed):
+
+| Item | Lands in |
+|---|---|
+| Fault-injection harness and failpoints | T1.1.9, when there is a store to crash |
+| Benchmark harness and corpora | T1.8.0, before the Phase 1 benchmarks |
+| Sigstore signing of binaries | T1.8.5, before anything is published |
+| Log rotation, `rws service install` (systemd unit) | T1.8.8 |
+| `rws doctor` keychain and store directory checks | T1.1.7 |
+| Extension integration tests in a real VS Code (`@vscode/test-electron`) | M1.7 |
+| Spike S5 (terminal shell integration) | start of M1.7 |
+| Spike S6 (LazyFS in CI) | T1.8.2 |
+| `rws` on the user's `PATH` | Phase 2 |
 
 ## 2. Inputs
 
 - This documentation set.
 - GitHub repo `henryng15/rewindspace` (private).
-- REF-WSL machine.
+- REF-WSL machine with Go (version pinned in `go.mod`) and Node.js LTS.
 
 ## 3. Requirements
 
@@ -35,19 +48,17 @@ Out of scope: capture, storage, restore, any UI beyond status.
 
 | Id | Pri | Requirement | Acceptance |
 |---|---|---|---|
-| P0-FR-01 | MUST | `cargo build --workspace` and `npm run build` (extension) succeed from a clean clone with documented prerequisites | CI job `build` green on a fresh runner |
+| P0-FR-01 | MUST | `go build ./...` and `npm run build` (extension) succeed from a clean clone with the prerequisites in `CONTRIBUTING.md` | CI job `build` green on a fresh runner |
 | P0-FR-02 | MUST | Only one daemon per OS user | Starting a second daemon exits with code 3 and message "already running (pid N)" |
 | P0-FR-03 | MUST | Daemon listens on `$STATE_DIR/daemon.sock` with mode `0600`, directory `0700` | Integration test checks modes |
 | P0-FR-04 | MUST | `daemon.hello` negotiates protocol major version; mismatch returns error `-32001 protocol_mismatch` with both versions | Unit + integration test |
-| P0-FR-05 | MUST | Extension spawns the bundled daemon if none is running, detached, so closing VS Code does not stop it | Test: start VS Code, close it, daemon pid still alive |
-| P0-FR-06 | MUST | Extension reconnects with exponential backoff (250 ms → 8 s) after daemon restart | Test kills daemon, extension reconnects, status bar returns to connected |
-| P0-FR-07 | MUST | Status bar shows `Rewindspace: connected` / `starting` / `not running` | Extension integration test |
+| P0-FR-05 | MUST | Extension spawns the bundled daemon if none is running, detached, so closing VS Code does not stop it | Node integration test: spawn through the extension's spawn function, exit the parent process, daemon pid still alive |
+| P0-FR-06 | MUST | Extension reconnects with exponential backoff (250 ms → 8 s) after daemon restart | Unit test with a fake clock and a fake socket |
+| P0-FR-07 | MUST | Status bar shows `Rewindspace: connected` / `starting` / `not running` | Unit test of the state-to-text mapping with a mocked `vscode` module |
 | P0-FR-08 | MUST | `rws status` prints daemon version, protocol, uptime, pid; exit 1 if not running | CLI test |
-| P0-FR-09 | MUST | `rws doctor` reports: OS, kernel, WSL yes/no, filesystem type of a given path, whether the path is a drvfs mount (`/mnt/<x>`), inotify `max_user_watches` and `max_queued_events`, keychain availability, store dir permissions | Manual check on REF-WSL + unit tests for parsers |
-| P0-FR-10 | MUST | Generated JSON Schema and TS types are checked into the repo and CI fails if stale | CI step `schema-fresh` |
-| P0-FR-11 | MUST | `release.yml` (manual trigger) builds `linux-x64` daemon + CLI, bundles them into a target-specific VSIX, signs binaries with Sigstore, uploads artifacts | Workflow run artifact downloadable; `cosign verify-blob` passes |
-| P0-FR-12 | SHOULD | Daemon log rotation (10 MiB x 5) | Unit test on rotation logic |
-| P0-FR-13 | SHOULD | `rws service install` writes a systemd user unit when systemd is available | Manual on a systemd distro |
+| P0-FR-09 | MUST | `rws doctor` reports: OS, kernel, WSL yes/no, filesystem type of a given path, whether the path is a drvfs mount (`/mnt/<x>`), inotify `max_user_watches` and `max_queued_events` | Unit tests for the parsers on fixture files + manual run on REF-WSL |
+| P0-FR-10 | MUST | Go and TypeScript protocol types agree | Golden tests on both sides pass in CI |
+| P0-FR-11 | MUST | `release.yml` (manual trigger) builds static `linux-x64` binaries and bundles them into a target-specific VSIX artifact | Workflow artifact installs on REF-WSL and connects |
 
 ### 3.2 Non-functional
 
@@ -56,7 +67,7 @@ Out of scope: capture, storage, restore, any UI beyond status.
 | P0-NFR-01 | Extension activation time | < 200 ms (excluding daemon spawn) |
 | P0-NFR-02 | Daemon idle RSS (no workspaces) | < 20 MiB |
 | P0-NFR-03 | Daemon cold start to socket ready | < 300 ms on REF-WSL |
-| P0-NFR-04 | CI wall time for `ci.yml` | < 15 min |
+| P0-NFR-04 | CI wall time for `ci.yml` | < 10 min |
 | P0-NFR-05 | VSIX size for `linux-x64` | < 15 MiB |
 
 ## 4. Design notes
@@ -70,7 +81,7 @@ sequenceDiagram
   participant D as rewindspaced
   Ext->>Sock: connect
   alt socket missing or refused
-    Ext->>D: spawn detached (setsid, stdio to log)
+    Ext->>D: spawn detached (new session, stdio to log file, unref)
     D->>D: flock(daemon.lock) or exit 3
     D->>D: mkdir STATE_DIR 0700, bind socket 0600
     loop until ready or 5 s
@@ -84,75 +95,89 @@ sequenceDiagram
 - Stale socket file (no listener): the daemon removes it after acquiring the lock.
 - Version skew: if the extension bundles a newer daemon than the running one, it asks the old daemon to `daemon.shutdown {reason: "upgrade"}` only when no restore is in progress, then spawns the new one.
 
-### 4.2 Protocol crate
+### 4.2 Protocol types
 
-- Every method has `Params` and `Result` structs deriving `Serialize`, `Deserialize`, `JsonSchema`.
-- `cargo run -p rws-proto --bin gen-schema` writes `schema/protocol.schema.json`; `npm run gen:types` writes `extension/src/gen/protocol.ts`.
-- Error codes are an enum with stable numbers in the `-32000..-32099` range.
+- Every method has a `Params` and a `Result` struct in Go (`internal/proto`) and a matching interface in TypeScript (`extension/src/protocol.ts`), both written by hand. Three methods do not justify a code generator.
+- `testdata/protocol/*.json` holds one golden request and response per method. A Go test and a TypeScript test each decode every file and encode it back; any field drift fails one of them.
+- Error codes are constants with stable numbers in the `-32000..-32099` range.
 
 ### 4.3 Bundled binaries in the VSIX
 
 - Path: `extension/bin/<target>/rewindspaced` and `rws`.
 - The extension resolves the binary by `process.platform` + `process.arch`; if missing, it shows "This platform is not supported yet".
-- `rws` is also exposed to the user: the extension offers "Add rws to PATH" (symlink into `~/.local/bin`), needed later for agent hooks.
+- Exposing `rws` on the user's `PATH` (needed for agent hooks) is a Phase 2 task, not Phase 0.
 
 ## 5. Work breakdown
 
+Each task is one pull request. Tasks with behaviour start with a red commit (see `AGENTS.md`); bootstrap tasks prove themselves with their `Done when` command.
+
 | Id | Task | Output | Done when |
 |---|---|---|---|
-| T0.1 | Create Rust workspace, crates, `rust-toolchain.toml`, `rustfmt.toml`, `clippy.toml`, `deny.toml` | `Cargo.toml`, `crates/*` | `cargo build`, `cargo clippy`, `cargo deny check` pass |
-| T0.2 | Create extension project (TypeScript, esbuild, ESLint, Prettier, vitest, `@vscode/test-electron`) | `extension/` | `npm run build`, `npm test` pass |
-| T0.3 | `rws-proto`: hello, status, shutdown types; error enum; schema + TS generation | `crates/rws-proto`, `schema/`, `extension/src/gen/` | Freshness check passes |
-| T0.4 | Daemon: lock, socket, JSON-RPC loop, hello/status/shutdown, logging, rotation | `crates/rws-daemon` | Integration tests P0-FR-02..04 |
-| T0.5 | Extension: daemon locator, spawn, connect, backoff, status bar, output channel | `extension/src/daemon/*` | Tests P0-FR-05..07 |
-| T0.6 | CLI: `status`, `doctor` | `crates/rws-cli` | Tests P0-FR-08, 09 |
-| T0.7 | `ci.yml` | `.github/workflows/ci.yml` | Green on main |
-| T0.8 | `release.yml` dry run with Sigstore signing | `.github/workflows/release.yml` | Artifact + signature verify |
-| T0.9 | Fault harness skeleton: `fail` crate wired, a test that crashes the daemon at a failpoint and restarts it | `tests/fault/` | One passing crash test |
-| T0.10 | Benchmark harness skeleton: `bench/corpora.toml`, fetch script, result JSON schema, memory watchdog | `bench/harness/` | Harness fetches C-SMALL and writes a dummy result |
-| T0.11 | Spikes S1-S6 (section 7), each written up | `docs/spikes/S*.md` | All six written with conclusions |
-| T0.12 | `CONTRIBUTING.md` with prerequisites and commands | `CONTRIBUTING.md` | A clean-clone walkthrough works |
+| T0.1 | Go module, `cmd/rewindspaced` and `cmd/rws` that print their version (`-ldflags -X`) | `go.mod`, `cmd/*` | `go build ./...`, `go vet ./...` pass and `gofmt -l .` prints nothing |
+| T0.2 | Extension project: TypeScript strict, esbuild, ESLint, vitest | `extension/` | `npm run build`, `npm run lint`, `npm test` pass |
+| T0.3 | Protocol types and error codes in Go and TypeScript, golden fixtures | `internal/proto`, `extension/src/protocol.ts`, `testdata/protocol/` | Golden tests pass on both sides (P0-FR-10) |
+| T0.4 | Daemon: lock, socket, JSON-RPC loop, hello/status/shutdown, `slog` JSON log file | `internal/daemon`, `cmd/rewindspaced` | Integration tests P0-FR-02..04 |
+| T0.5 | Extension: daemon locator, spawn, connect, backoff, status bar | `extension/src/daemon/*` | Tests P0-FR-05..07 |
+| T0.6 | CLI: `status`, `doctor` | `cmd/rws`, `internal/doctor` | Tests P0-FR-08, 09 |
+| T0.7 | `ci.yml`: Go checks, `go test -race`, extension build, lint and tests, `govulncheck` | `.github/workflows/ci.yml` | The workflow is green on the pull request that adds it; then `ci` becomes a required check on `main` |
+| T0.8 | `release.yml` (manual): static build, target VSIX artifact | `.github/workflows/release.yml` | Artifact installs on REF-WSL and shows `connected` (P0-FR-11) |
+| T0.9 | Spikes S1-S4 (section 7), each written up | `docs/spikes/S*.md`, small Go programs in `bench/spikes/` | All four written with numbers and a decision |
+| T0.10 | `CONTRIBUTING.md` with prerequisites and commands | `CONTRIBUTING.md` | A clean-clone walkthrough works |
+
+```mermaid
+flowchart LR
+  T01[T0.1 Go module] --> T03[T0.3 Protocol]
+  T02[T0.2 Extension project] --> T03
+  T03 --> T04[T0.4 Daemon]
+  T04 --> T05[T0.5 Extension client]
+  T04 --> T06[T0.6 CLI]
+  T01 --> T07[T0.7 CI]
+  T02 --> T07
+  T05 --> T08[T0.8 Packaging]
+  T06 --> T08
+  T01 --> T09[T0.9 Spikes]
+  T08 --> T010[T0.10 CONTRIBUTING]
+```
 
 ## 6. Test plan
 
-- Unit: protocol encoding, error mapping, doctor parsers (`/proc/mounts`, `/proc/sys/fs/inotify/*`, `/proc/version` for WSL).
-- Integration: daemon single instance, socket modes, hello mismatch, shutdown.
-- Extension integration: spawn, reconnect, status bar.
-- Fault skeleton: crash at failpoint, restart, socket recovers.
+- Unit: protocol golden files, error mapping, backoff schedule, status-bar mapping, doctor parsers (`/proc/mounts`, `/proc/sys/fs/inotify/*`, `/proc/version` for WSL) on fixture files.
+- Integration (Go): daemon single instance, socket modes, hello mismatch, shutdown, using a temp `$STATE_DIR`.
+- Integration (Node): spawn a real daemon binary through the extension's spawn code, check detach and reconnect.
 
-## 7. Spikes (time-boxed, 0.5-2 days each)
+## 7. Spikes (time-boxed, 0.5-1 day each)
 
 | Id | Question | Method | Output |
 |---|---|---|---|
 | **S1** | Do changes made from Windows under `/mnt/c` produce inotify events in WSL2 today? | Write from Windows (PowerShell) and from WSL; observe with `inotifywait` | Confirm or correct spec section 6.3 |
-| **S2** | What are `max_user_watches` and `max_queued_events` on REF-WSL, and how many directories do C-MEDIUM and C-LARGE have? | `cat /proc/sys/fs/inotify/*`, `find -type d | wc -l` | Decide default degraded-mode behaviour and doctor advice |
-| **S3** | SQLite throughput on WSL ext4 with WAL + `synchronous=FULL`: commits/s at batch sizes 1, 10, 100, 1000 | Small Rust bench | Choose group-commit window and batch size |
-| **S4** | fsync cost per file vs `syncfs` for restoring 10k small files on WSL ext4 | Rust bench | Choose restore durability strategy |
-| **S5** | Fidelity of VS Code shell integration events: command line, cwd, exit code, timing; behaviour in bash/zsh/fish | Test extension | Decide what terminal actions can show in Phase 1 |
-| **S6** | Can LazyFS (or equivalent) run in GitHub Actions? | Try in a workflow | Decide whether power-loss tests run in CI or only locally |
+| **S2** | What are `max_user_watches` and `max_queued_events` on REF-WSL, and how many directories do C-MEDIUM and C-LARGE have? | `cat /proc/sys/fs/inotify/*`, `find -type d \| wc -l` | Decide default degraded-mode behaviour and doctor advice |
+| **S3** | SQLite throughput on WSL ext4 with WAL + `synchronous=FULL` using `modernc.org/sqlite`: commits/s at batch sizes 1, 10, 100, 1000 | Small Go program | Choose group-commit window and batch size; confirm pure Go SQLite is fast enough |
+| **S4** | fsync cost per file vs `syncfs` for restoring 10k small files on WSL ext4 | Small Go program | Choose restore durability strategy |
+
+Spikes run with a memory cap (REF-WSL has little free RAM) and write their data to a temp directory, never to the repo.
 
 ## 8. Deliverables
 
 - Buildable repo with CI.
-- Internal alpha VSIX (`linux-x64`) with daemon that starts and connects.
+- Internal alpha VSIX (`linux-x64`) with a daemon that starts and connects.
 - `rws doctor`.
-- Six spike reports.
+- Four spike reports.
 - `CONTRIBUTING.md`.
 
 ## 9. Exit criteria
 
 - [ ] All P0 MUST requirements pass their acceptance tests.
 - [ ] P0-NFR targets measured and recorded (even if some miss, with a note).
-- [ ] Release dry run produces a signed VSIX that installs on REF-WSL.
-- [ ] Spikes S1-S6 written; spec and Phase 1 plan updated from their findings.
+- [ ] The packaged VSIX installs on REF-WSL and connects.
+- [ ] Spikes S1-S4 written; spec and Phase 1 plan updated from their findings.
 
 ## 10. Risks
 
 | Risk | Mitigation |
 |---|---|
-| Spawned daemon dies with the VS Code server process group in WSL Remote | Use `setsid` and double fork; test explicitly under VS Code Remote - WSL |
+| Spawned daemon dies with the VS Code server process group in WSL Remote | Spawn in a new session (`detached: true`) and `unref()`; test explicitly under VS Code Remote - WSL |
 | VS Code Remote: extension runs on the WSL side, so binaries must target Linux, not Windows | Mark the extension `extensionKind: ["workspace"]` so it runs where the files are |
-| glibc mismatch on older distros | Build with musl or an old glibc baseline (manylinux-style container) |
+| Pure Go SQLite too slow for group commit | Spike S3 measures it; fallback is the cgo driver with a static musl build |
 
 ## 11. Open questions
 

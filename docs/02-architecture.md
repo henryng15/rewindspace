@@ -16,9 +16,9 @@ Source: [diagrams/architecture.d2](diagrams/architecture.d2) (render with `d2 --
 
 | Process | Language | Lifetime | Role |
 |---|---|---|---|
-| `rewindspaced` | Rust | One per OS user, outlives VS Code | Capture, store, restore, GC, trace, feed, drafts |
+| `rewindspaced` | Go | One per OS user, outlives VS Code | Capture, store, restore, GC, trace, feed, drafts |
 | VS Code extension | TypeScript | Per VS Code window | UI, VS Code event sources (saves, terminal shell integration, git), daemon launcher |
-| `rws` | Rust | Short-lived per call (except `rws mcp`) | CLI for recovery, hook handlers for agents, MCP stdio server |
+| `rws` | Go | Short-lived per call (except `rws mcp`) | CLI for recovery, hook handlers for agents, MCP stdio server |
 
 ### 2.1 Daemon lifecycle
 
@@ -219,7 +219,7 @@ Phase 2-4 tables (`sessions`, `tool_calls`, `read_receipts`, `drafts`) are speci
 - **Handshake:** `daemon.hello {client, client_version, protocol: 1}` → `{daemon_version, protocol, capabilities[]}`. Mismatched major protocol MUST fail clearly.
 - **Large payloads:** file contents for diffs are fetched through `object.read` in base64 chunks of ≤ 1 MiB, or written to a `0600` temp file and the path returned (faster for large files).
 - **Notifications** (daemon → client): `status.changed`, `action.risky`, `restore.progress`, `ingest.progress`.
-- **Schema source of truth:** Rust types in `crates/rws-proto` with `serde` + `schemars`; JSON Schema is generated and TypeScript types are generated from it (`json-schema-to-typescript`). CI fails if generated files are stale.
+- **Protocol types:** written by hand in Go (`internal/proto`) and TypeScript (`extension/src/protocol.ts`). Golden JSON files in `testdata/protocol/` are decoded and re-encoded by tests on both sides, so any drift fails a test. Code generation is added only if the method count makes hand-written types a burden (revisit at the end of Phase 1).
 
 Method list per phase lives in the phase documents.
 
@@ -228,18 +228,21 @@ Method list per phase lives in the phase documents.
 ```
 rewindspace/
   README.md
-  Cargo.toml                    # Rust workspace
-  rust-toolchain.toml
-  crates/
-    rws-proto/                  # IPC types, JSON Schema generation
-    rws-store/                  # packs, objects, metadata, GC, scrub
-    rws-capture/                # watcher, scanner, ingest pipeline
-    rws-restore/                # plan, conflict, journal
-    rws-trace/                  # Phase 2
-    rws-feed/                   # Phase 3
-    rws-sandbox/                # Phase 4
-    rws-daemon/                 # binary: rewindspaced
-    rws-cli/                    # binary: rws (incl. hooks, mcp)
+  go.mod                        # one Go module
+  cmd/
+    rewindspaced/               # daemon binary
+    rws/                        # CLI binary (incl. hooks, mcp)
+  internal/                     # a package is created by the first task that needs it
+    proto/                      # IPC types (Phase 0)
+    daemon/                     # lock, socket, JSON-RPC server (Phase 0)
+    doctor/                     # environment checks (Phase 0)
+    store/                      # packs, objects, metadata, GC, scrub (Phase 1)
+    capture/                    # watcher, scanner, ingest pipeline (Phase 1)
+    restore/                    # plan, conflict, journal (Phase 1)
+    trace/                      # Phase 2
+    feed/                       # Phase 3
+    sandbox/                    # Phase 4
+  testdata/protocol/            # golden JSON shared by Go and TypeScript tests
   extension/                    # VS Code extension (TypeScript, esbuild)
   tests/
     e2e/                        # VS Code integration tests
@@ -255,7 +258,7 @@ rewindspace/
 
 | Need | Choice | Why | ADR |
 |---|---|---|---|
-| Daemon language | Rust | Memory safety, predictable latency, good fs/crypto crates | [0001](adr/0001-rust-daemon-typescript-extension.md) |
+| Daemon language | Go (pure Go, static binaries) | Fast iteration for a solo part-time build, meets the memory and latency budgets | [0006](adr/0006-go-daemon-and-cli.md), process split in [0001](adr/0001-rust-daemon-typescript-extension.md) |
 | Core storage | Own content-addressed packs | Works on every filesystem incl. ext4 in WSL; reflink is an optimization | [0002](adr/0002-content-addressed-store-as-core.md) |
 | Metadata | SQLite WAL | Crash-safe, queryable, zero-ops | [0003](adr/0003-sqlite-wal-metadata-journal.md) |
 | First platform | Linux + WSL2 | Owner's machine, inotify semantics well documented | [0004](adr/0004-linux-wsl2-first.md) |
@@ -264,8 +267,8 @@ rewindspace/
 | AEAD | XChaCha20-Poly1305 | Random nonces are safe at this scale | - |
 | Compression | zstd | Speed/ratio balance | - |
 | Chunking | FastCDC | Dedup across versions of large files | - |
-| Async runtime | tokio | Ecosystem; blocking fs work goes to a bounded pool | - |
-| Watcher | inotify directly (via `inotify` crate) behind a trait | Need exact control over overflow and `ENOSPC`; `notify` crate hides some of it | - |
+| Concurrency | goroutines, bounded worker pool for filesystem work | Blocking syscalls are cheap in Go; the pool bounds IO and memory | - |
+| Watcher | inotify directly (via `golang.org/x/sys/unix`) behind an interface | Need exact control over overflow and `ENOSPC`; `fsnotify` hides some of it | - |
 | Extension bundling | esbuild | Fast, standard for VS Code extensions | - |
 
 ## 8. Configuration

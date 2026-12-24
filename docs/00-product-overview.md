@@ -106,7 +106,7 @@ The product is **one extension, two engines, four feature groups**.
 |---|---|---|
 | **Data Infrastructure** (primary) | Content-addressed store, packs, crash-consistent metadata, journaled restore, GC, scrubbing | 1 |
 | **AI Infrastructure: agent infrastructure** (primary by the end) | Event ingestion, execution tracing, causal attribution, context versioning, sandboxed transactional execution, eval harness | 2-4 |
-| Systems / backend | Rust daemon, IPC protocol, OS watchers, process supervision | 0-4 |
+| Systems / backend | Go daemon, IPC protocol, OS watchers, process supervision | 0-4 |
 | Performance | Published benchmarks: ingest, capture latency, restore, draft creation | 1-4 |
 | Reliability | Fault injection, power-loss simulation, property-based tests | 1-4 |
 | Delivery | CI matrix, signed per-platform VSIX, Marketplace + Open VSX releases | 0-4 |

@@ -1,6 +1,6 @@
 # ADR 0001 - Rust daemon, TypeScript extension, separate processes
 
-- **Status:** accepted
+- **Status:** language choice superseded by [ADR 0006](0006-go-daemon-and-cli.md) (Go); the process split below still holds
 - **Date:** 2026-12-23
 
 ## Context
