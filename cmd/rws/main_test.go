@@ -181,11 +181,13 @@ func TestVersionFlag(t *testing.T) {
 	}
 }
 
+// Usage errors exit 2 and print the T0.6 commands.
 func TestUsage(t *testing.T) {
 	e := newEnv(t)
 	for _, args := range [][]string{{}, {"nope"}, {"status", "extra"}, {"doctor", "a", "b"}, {"--nope"}} {
 		r := rws(t, e, "", args...)
-		if r.code != 2 || !strings.Contains(r.stderr, "Usage:") || r.stdout != "" {
+		if r.code != 2 || r.stdout != "" || !strings.Contains(r.stderr, "Usage:\n  rws status ") ||
+			!strings.Contains(r.stderr, "\n  rws doctor [path] ") {
 			t.Errorf("rws %v: %+v, want exit 2 and the usage on stderr", args, r)
 		}
 	}
