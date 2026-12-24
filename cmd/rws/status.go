@@ -18,8 +18,9 @@ import (
 	"github.com/henryng15/rewindspace/internal/proto"
 )
 
-// rpcTimeout bounds the whole exchange with the daemon.
-const rpcTimeout = 5 * time.Second
+// rpcTimeout bounds the whole exchange with the daemon. A var so tests can
+// shorten it.
+var rpcTimeout = 5 * time.Second
 
 // runStatus prints the running daemon's version, protocol, uptime and pid
 // (P0-FR-08). It returns 1 when no daemon answers.
