@@ -137,6 +137,10 @@ CREATE TABLE workspace(                   -- one row: this database belongs to o
   paused_at_ms INTEGER                   -- NULL unless paused (P1-FR-93); survives a restart
 );
 
+CREATE TABLE paused_changes(            -- paths the watcher or the stat-only check saw change while paused; cleared on resume
+  path_id INTEGER PRIMARY KEY REFERENCES paths(id)
+);
+
 CREATE TABLE paths(
   id INTEGER PRIMARY KEY,
   rel_path TEXT NOT NULL UNIQUE,         -- workspace-relative, '/' separators, NFC
@@ -205,6 +209,7 @@ CREATE TABLE gaps(
 CREATE TABLE restores(
   id INTEGER PRIMARY KEY, state INTEGER NOT NULL,  -- planned, applying, committed, rolled_back, failed
   plan BLOB NOT NULL, pre_checkpoint_id INTEGER, progress INTEGER NOT NULL DEFAULT 0,
+  redo_batch INTEGER,                              -- batch to rewrite in full after a syncfs error; NULL once it is done
   created_at_ms INTEGER NOT NULL, finished_at_ms INTEGER
 );
 

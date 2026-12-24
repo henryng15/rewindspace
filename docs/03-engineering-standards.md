@@ -41,7 +41,7 @@ These rules apply to every phase. Phase documents add phase-specific tests and t
 3. **Conflict safety:** right before each replace or delete, a restore never changes a path whose current hash differs from the hash its pre-restore checkpoint captured, or from the plan's expected hash unless the policy is `overwrite`.
 4. **Monotonic sequence:** sequence numbers per workspace are strictly increasing across restarts.
 5. **GC safety:** after GC, the newest durable version of every existing path and every in-retention tombstone predecessor is still restorable.
-6. **Idempotent resume:** resuming an interrupted restore any number of times yields the same final state as one uninterrupted run. If a resume fails, the rollback yields the state before the restore (spec section 4.3 step 5).
+6. **Idempotent resume:** resuming an interrupted restore any number of times yields the same final state as one uninterrupted run. If a resume at daemon start fails, the rollback yields the state before the restore (spec section 4.3 step 5); a resume the user starts that fails leaves the restore `failed` (step 6).
 
 ### 2.2 Model-based test design
 
