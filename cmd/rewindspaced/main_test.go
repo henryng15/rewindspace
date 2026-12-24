@@ -554,6 +554,79 @@ func TestShutdownSignal(t *testing.T) {
 	}
 }
 
+// stall pipelines requests on c without reading the replies until a write
+// stalls: then every socket buffer is full and the daemon is blocked
+// writing a reply, so a shutdown has to wait for its grace period.
+func stall(t *testing.T, c *client) {
+	t.Helper()
+	batch := strings.Repeat(`{"jsonrpc":"2.0","id":1,"method":"daemon.status"}`+"\n", 100)
+	for written := 0; ; written += len(batch) {
+		if written > 64<<20 {
+			t.Fatal("64 MiB written and the daemon still keeps up; cannot make it block")
+		}
+		c.conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		if _, err := io.WriteString(c.conn, batch); err != nil {
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatal(err)
+			}
+			return
+		}
+	}
+}
+
+// While the first signal's shutdown waits for a busy connection, a second
+// signal ends the daemon at once with the default action.
+func TestSecondSignalForcesExit(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
+		t.Run(sig.String(), func(t *testing.T) {
+			e := newEnv(t)
+			p := start(t, e)
+			stall(t, dial(t, e))
+			first := time.Now()
+			if err := p.cmd.Process.Signal(sig); err != nil {
+				t.Fatal(err)
+			}
+			// The shutdown has begun once the socket is gone.
+			for {
+				if _, err := os.Lstat(e.sock()); errors.Is(err, os.ErrNotExist) {
+					break
+				}
+				if time.Since(first) > 5*time.Second {
+					t.Fatal("socket still there 5 s after the first signal")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			// Repeat the second signal: one sent before the daemon resets
+			// its handler is taken by the first shutdown and dropped.
+			tick := time.NewTicker(50 * time.Millisecond)
+			defer tick.Stop()
+		wait:
+			for {
+				p.cmd.Process.Signal(sig)
+				select {
+				case <-p.done:
+					break wait
+				case <-tick.C:
+				}
+				if time.Since(first) > 10*time.Second {
+					t.Fatal("daemon still running 10 s after the first signal")
+				}
+			}
+			if elapsed := time.Since(first); elapsed > 3*time.Second {
+				t.Errorf("daemon exited %v after the first signal; a second signal must not wait for the 5 s grace", elapsed)
+			}
+			var ee *exec.ExitError
+			if !errors.As(p.err, &ee) {
+				t.Fatalf("daemon exited with %v, want death by %v", p.err, sig)
+			}
+			if ws, ok := ee.Sys().(syscall.WaitStatus); !ok || !ws.Signaled() || ws.Signal() != sig {
+				t.Errorf("daemon exit %v, want death by %v", ee, sig)
+			}
+			lockFree(t, e)
+		})
+	}
+}
+
 // Clients that vanish mid-request must not hurt the daemon.
 func TestClientDisconnects(t *testing.T) {
 	e := newEnv(t)
