@@ -1,0 +1,13 @@
+sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0
+proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
+udev /dev devtmpfs rw,nosuid,relatime,size=8000000k,nr_inodes=2000000,mode=755,inode64 0 0
+/dev/nvme0n1p2 / ext4 rw,relatime,errors=remount-ro 0 0
+tmpfs /tmp tmpfs rw,nosuid,nodev,size=8000000k,inode64 0 0
+/dev/nvme0n1p1 /boot/efi vfat rw,relatime,fmask=0077,dmask=0077,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro 0 0
+/dev/nvme0n1p3 /home xfs rw,relatime,attr2,inode64,logbufs=8,logbsize=32k,noquota 0 0
+overlay /var/lib/docker/overlay2/3f2a9c/merged overlay rw,relatime,lowerdir=/var/lib/docker/overlay2/l/ABC:/var/lib/docker/overlay2/l/DEF,upperdir=/var/lib/docker/overlay2/3f2a9c/diff,workdir=/var/lib/docker/overlay2/3f2a9c/work 0 0
+/dev/sdb1 /media/ana/My\040Disk ext4 rw,nosuid,nodev,relatime 0 0
+/dev/sdc1 /srv/tab\011and\134back\040slash btrfs rw,relatime,ssd,space_cache=v2,subvolid=5,subvol=/ 0 0
+host0 /mnt/shared 9p rw,relatime,access=client,trans=virtio 0 0
+tmpfs /home/ana/cache tmpfs rw,relatime 0 0
+/dev/sdd1 /home/ana/cache xfs rw,relatime 0 0

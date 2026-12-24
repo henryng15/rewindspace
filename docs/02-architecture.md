@@ -126,6 +126,27 @@ record := magic(u32 "RWSR") | version(u8) | kind(u8: blob|chunk|manifest)
           | flags(u8: zstd|encrypted) | nonce(24 bytes) | payload(stored_len) | tag(16 bytes)
 ```
 
+Byte layout (codec: `internal/store/pack_record.go`, golden records: `internal/store/testdata/pack_record_v1_*.hex`):
+
+| Offset | Size | Field | Encoding |
+|---|---|---|---|
+| 0 | 4 | `magic` | ASCII `RWSR` |
+| 4 | 1 | `version` | `1` |
+| 5 | 1 | `kind` | `0` blob, `1` chunk, `2` manifest |
+| 6 | 32 | `object_id` | keyed BLAKE3 of the plaintext, as given by the caller |
+| 38 | 8 | `plain_len` | little-endian; at most 2^32 - 1 |
+| 46 | 4 | `stored_len` | little-endian; payload length without the tag |
+| 50 | 1 | `flags` | bit 0 `zstd`, bit 1 `encrypted`; other bits MUST be 0 |
+| 51 | 24 | `nonce` | random per record (XChaCha20-Poly1305) |
+| 75 | `stored_len` | `payload` | ciphertext of the (compressed) plaintext |
+| 75 + `stored_len` | 16 | `tag` | Poly1305 tag |
+
+- **Associated data** is bytes 0-50 (every header field before the nonce), so a change to any header byte, including both lengths and the flags, fails authentication.
+- **Every record is encrypted** (P1-FR-34): a record with the `encrypted` bit clear is rejected, never read as plaintext.
+- **Compression:** zstd level 3, one frame, used only when it saves at least 5% (P1-FR-33). Without `zstd`, `plain_len` MUST equal `stored_len`.
+- **Decode order:** structural header checks, exact record length, AEAD open, then zstd. Decompression runs only on authenticated bytes and stops at `plain_len` bytes; output of another length is rejected.
+- **Errors:** truncated, bad magic, unsupported version, malformed (kind, flags, lengths, zstd) and authentication failed (tampering or wrong key).
+- Record `kind` values are not `objects.kind` values (section 4.2); the object store maps one to the other.
 - Records are self-describing so a pack can be **re-indexed without SQLite** (disaster recovery tool `rws fsck --reindex`).
 - A pack header holds `store_id` and pack sequence; a pack footer (written on seal) holds a record count and a BLAKE3 of the file.
 

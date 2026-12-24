@@ -17,13 +17,15 @@ import (
 )
 
 const (
-	// maxLineBytes bounds one request line. Phase 0 requests are tiny; a
-	// longer line gets CodeInvalidRequest and the connection is closed.
+	// maxLineBytes bounds one request line, newline not counted. Phase 0
+	// requests are tiny; a longer line gets CodeInvalidRequest and the
+	// connection is closed.
 	maxLineBytes = 1 << 20
-	// shutdownGrace is how long in-flight requests may run after a
-	// shutdown before their connections are closed.
-	shutdownGrace = 5 * time.Second
 )
+
+// shutdownGrace is how long in-flight requests may run after a shutdown
+// before their connections are closed. A var so tests can shorten it.
+var shutdownGrace = 5 * time.Second
 
 // server answers JSON-RPC 2.0 requests, one goroutine per connection, each
 // connection's requests in order.
@@ -130,7 +132,8 @@ func (s *server) serveConn(c net.Conn) {
 	}()
 
 	sc := bufio.NewScanner(c)
-	sc.Buffer(make([]byte, 0, 4096), maxLineBytes)
+	// The buffer holds the line and its newline.
+	sc.Buffer(make([]byte, 0, 4096), maxLineBytes+1)
 	for sc.Scan() {
 		line := sc.Bytes()
 		if len(bytes.TrimSpace(line)) == 0 {

@@ -1,11 +1,19 @@
 package daemon
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/henryng15/rewindspace/internal/proto"
 )
@@ -209,5 +217,149 @@ func TestDefaultPaths(t *testing.T) {
 	}
 	if _, err := DefaultPaths(env(nil)); err == nil {
 		t.Error("DefaultPaths with no HOME and no XDG variables must fail")
+	}
+}
+
+// pipeConn serves one end of an in-memory connection and returns the other.
+func pipeConn(t *testing.T, s *server) net.Conn {
+	t.Helper()
+	client, srv := net.Pipe()
+	s.wg.Add(1)
+	go s.serveConn(srv)
+	t.Cleanup(func() {
+		client.Close()
+		s.wg.Wait()
+	})
+	client.SetDeadline(time.Now().Add(5 * time.Second))
+	return client
+}
+
+// statusLine returns a daemon.status request exactly n bytes long, without
+// the newline.
+func statusLine(n int) string {
+	prefix := `{"jsonrpc":"2.0","id":1,"method":"daemon.status","params":{"pad":"`
+	suffix := `"}}`
+	return prefix + strings.Repeat("a", n-len(prefix)-len(suffix)) + suffix
+}
+
+// A request line of exactly maxLineBytes (newline not counted) is served;
+// one byte more gets CodeInvalidRequest and the connection is closed.
+func TestLineLimitBoundary(t *testing.T) {
+	cases := []struct {
+		name string
+		n    int
+		ok   bool
+	}{
+		{"exactly the limit", maxLineBytes, true},
+		{"one byte over", maxLineBytes + 1, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := pipeConn(t, testServer())
+			// The daemon stops reading an oversize line, so this write may
+			// fail when it closes the connection.
+			go io.WriteString(c, statusLine(tc.n)+"\n")
+			r := bufio.NewReader(c)
+			raw, err := r.ReadString('\n')
+			if err != nil {
+				t.Fatalf("no reply to a %d byte line: %v", tc.n, err)
+			}
+			var reply rpcReply
+			if err := json.Unmarshal([]byte(raw), &reply); err != nil {
+				t.Fatalf("reply %q: %v", raw, err)
+			}
+			if tc.ok {
+				if reply.Error != nil {
+					t.Fatalf("%d byte line rejected: %+v", tc.n, reply.Error)
+				}
+				return
+			}
+			wantError(t, reply, proto.CodeInvalidRequest, "null")
+			if _, err := r.ReadString('\n'); !errors.Is(err, io.EOF) {
+				t.Errorf("after an oversize line the connection must close, got %v", err)
+			}
+		})
+	}
+}
+
+// A connection whose client never reads its replies keeps the daemon busy
+// writing. Shutdown waits shutdownGrace for it, then closes it, and serve
+// returns.
+func TestShutdownForceClosesBusyConnection(t *testing.T) {
+	old := shutdownGrace
+	shutdownGrace = 200 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	var serveDone chan struct{} // closed when serve returns; nil until it runs
+	t.Cleanup(func() {
+		// serve reads shutdownGrace: stop it before restoring the value,
+		// also when the test fails early.
+		cancel()
+		if serveDone != nil {
+			select {
+			case <-serveDone:
+			case <-time.After(10 * time.Second):
+				t.Error("serve still running at cleanup; shutdownGrace left short")
+				return
+			}
+		}
+		shutdownGrace = old
+	})
+
+	dir, err := os.MkdirTemp("", "rwsd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sock := filepath.Join(dir, SocketName)
+	ln, err := listen(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan string, 1)
+	serveDone = make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		served <- testServer().serve(ctx, ln)
+	}()
+
+	c, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	// Pipeline requests without reading until a write stalls: then every
+	// socket buffer is full and the daemon is blocked writing a reply.
+	batch := []byte(strings.Repeat(`{"jsonrpc":"2.0","id":1,"method":"daemon.status"}`+"\n", 100))
+	for written := 0; ; written += len(batch) {
+		if written > 64<<20 {
+			t.Fatal("64 MiB written and the daemon still keeps up; cannot make it block")
+		}
+		c.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		if _, err := c.Write(batch); err != nil {
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatal(err)
+			}
+			break
+		}
+	}
+
+	start := time.Now()
+	cancel()
+	select {
+	case reason := <-served:
+		if elapsed := time.Since(start); elapsed < shutdownGrace {
+			t.Errorf("serve returned after %v, before the %v grace period", elapsed, shutdownGrace)
+		}
+		if reason != "signal" {
+			t.Errorf("reason %q, want signal", reason)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not return: the busy connection was not force-closed")
+	}
+	// The daemon closed its end: draining the replies ends in EOF or a
+	// reset, never in a timeout.
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.Copy(io.Discard, c); err != nil && !errors.Is(err, syscall.ECONNRESET) {
+		t.Errorf("draining the closed connection: %v", err)
 	}
 }

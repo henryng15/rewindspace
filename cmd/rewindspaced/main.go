@@ -39,6 +39,10 @@ func main() {
 		os.Exit(1)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	// After the first signal, restore the default action, so a second one
+	// ends the daemon at once instead of waiting for the shutdown grace.
+	// The next daemon removes the socket file left behind.
+	context.AfterFunc(ctx, stop)
 	err = daemon.Run(ctx, paths, version)
 	stop()
 
