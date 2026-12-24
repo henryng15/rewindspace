@@ -291,9 +291,10 @@ var errStoreClosed = errors.New("object store: closed")
 // Put is a group of one: it shares stage and commit with the group commit
 // coordinator (commit.go), and commits at once.
 //
-// Put holds the whole content in memory, as Get returns it; the per-file
-// size limit (P1-FR-05, 32 MiB by default) bounds it only while it stays
-// at its default (streaming or a hard cap: issue #34).
+// Put holds the whole content in memory, as Get returns it, so it is for
+// small content only; the per-file size limit (P1-FR-05) is configurable
+// and does not bound memory. Large files go through the streaming
+// PutReader and GetWriter (T1.2.7, issue #34).
 func (s *ObjectStore) Put(ctx context.Context, content []byte) ([32]byte, error) {
 	id := s.objectID(content)
 	s.mu.Lock()
