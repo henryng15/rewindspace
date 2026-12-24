@@ -231,7 +231,7 @@ Rows are **actions**, newest first, paged by 200. Click on an action row **expan
 |---|---|
 | **Icon** | Kind icon. Colored `{colors.risky-action}` when the action is risky, default otherwise |
 | **Label** | `{time}  {Kind}  {summary}`. Summary is the masked command line, the git log label (`checkout: moving from main to fix`), the file name, or `{n} files` |
-| **Description** | Changed counts `+{created} ~{modified} -{deleted}` (zeros omitted), bytes changed, the protection summary (`all 229 restorable` or `198 of 214 restorable`), then the level in words (`· not copied` for L0, `· best-effort` for L1, `· checkpoint` for L2, `· verified copy` for L3). Never omit the summary or the level |
+| **Description** | Changed counts `+{created} ~{modified} -{deleted}` (zeros omitted), bytes changed, the protection summary (`all 229 restorable` or `198 of 214 restorable`; for an action taken while paused `150 of 214 have a pre-pause copy`, never `restorable`), then the level in words (`· not copied` for L0, `· best-effort` for L1, `· checkpoint` for L2, `· verified copy` for L3). Never omit the summary or the level |
 | **Inline actions** | `$(diff)` Diff and `$(discard)` Undo. Both also in the context menu and the Command Palette |
 | **Tooltip** | Full date and time, full command, cwd, bytes changed, the level (L0 to L3), and every not-restorable reason with its count |
 | **Accessible label** | Full sentence: `15:42, terminal command rm -rf dist/ data/, deleted 214 files, 38.2 MiB, 198 of 214 can be restored, best-effort, risky` |

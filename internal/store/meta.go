@@ -36,10 +36,6 @@ CREATE TABLE workspace(                   -- one row: this database belongs to o
   paused_at_ms INTEGER                   -- NULL unless paused (P1-FR-93); survives a restart
 );
 
-CREATE TABLE paused_changes(            -- paths the watcher or the stat-only check saw change while paused; cleared on resume
-  path_id INTEGER PRIMARY KEY REFERENCES paths(id)
-);
-
 CREATE TABLE paths(
   id INTEGER PRIMARY KEY,
   rel_path TEXT NOT NULL UNIQUE,         -- workspace-relative, '/' separators, NFC

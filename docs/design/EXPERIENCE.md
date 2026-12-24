@@ -58,9 +58,10 @@ Honest, short, numeric. The UI states facts the daemon can prove and nothing mor
 | **Risky action** | `showWarningMessage` | `Terminal command deleted 214 files (38.2 MiB). 198 can be restored, 16 were never captured.` | `Restore 198 files`, `Show` |
 | Risky, all captured | warning | `Terminal command deleted 214 files (38.2 MiB). All 214 can be restored.` | `Restore 214 files`, `Show` |
 | Risky, none captured | warning | `Terminal command deleted 214 files (38.2 MiB). None of them were captured.` | `Show`, `Why` |
-| Risky, while paused | warning | `Terminal command deleted 214 files (38.2 MiB) while protection was paused. No copy was made since the pause; 150 can be restored from earlier copies.` | `Resume and restore 150 files` (resumes protection, then opens the preview, because restores are refused while paused), `Show` |
-| Risky, while paused, none restorable | warning | `Terminal command deleted 214 files (38.2 MiB) while protection was paused. No copy was made since the pause.` | `Resume`, `Show` |
+| Risky, while paused | warning | `Terminal command deleted 214 files (38.2 MiB) while protection was paused. 150 have a copy from before the pause; changes made after the pause were not saved.` | `Resume and review 150 files` (resumes protection, then opens the restore preview after the reconcile scan, because restores are refused while paused), `Show` |
+| Risky, while paused, no earlier copy | warning | `Terminal command deleted 214 files (38.2 MiB) while protection was paused. None of them have a copy from before the pause.` | `Resume`, `Show` |
 | **Restore preview** | modal `showWarningMessage` | `Restore 198 files to 15:41:58?` Detail: `38.2 MiB will be written. 2 files changed after this action and will be skipped. 16 files have no copy. The current state is saved first, so you can undo this restore.` | `Restore 198 files`, `Choose files...` |
+| **Restore preview, paused action** | modal `showWarningMessage` | `Bring back 150 files as they were before the pause (15:41:58)?` Detail: `Changes made while protection was paused were not saved and will not come back. 64 files have no copy from before the pause. The current state is saved first, so you can undo this restore.` | `Restore 150 files`, `Choose files...` |
 | Restore preview, not all covered | modal warning | Same title. Detail ends `The current state is saved first, except 3 files that cannot be saved (over 32 MiB). Changes to those 3 cannot be undone.` | same |
 | **Restore progress** | `withProgress`, Notification location | Title `Restoring 198 files`, message `120 of 198` | none (not cancellable while applying) |
 | Restore done | `showInformationMessage` | `Restored 198 files.` | `Undo restore` |
@@ -185,7 +186,7 @@ No formal WCAG target is opted in; the floor below is required.
 - **Unregistered folder** maps to the Unprotected state, so the status bar stays within the five spec states. Confirmed by the owner on 2026-12-24.
 - **Restore cannot be cancelled** once writing starts: a journaled restore finishes or rolls back; Cancel exists only at the preview. Confirmed by the owner on 2026-12-24.
 - **Risky notification rate limit:** 3 per 60 s per workspace, then only the Timeline badge counts (P1-FR-46). Confirmed by the owner on 2026-12-24. Sliding window, badge cleared when the Timeline view opens: decided in issue #4.
-- **Pause details** (survives restart, risky actions still notified with `No copy was made`, checkpoints refused, target folder rule) and **skip when the current state cannot be saved:** provisional decisions of 2026-12-24 (spec sections 4.3 and 7); the owner can override them.
+- **Pause details** (survives restart, risky actions still notified with `changes made after the pause were not saved`, checkpoints refused, target folder rule) and **skip when the current state cannot be saved:** provisional decisions of 2026-12-24 (spec sections 4.3 and 7); the owner can override them.
 - **No formal WCAG level;** tested in Light Modern, Dark Modern and both High Contrast themes. Confirmed by the owner on 2026-12-24.
 - **Pause and Resume commands** in Phase 1 (P1-FR-93). Confirmed by the owner on 2026-12-24.
 - **Example names** (Linh, Sam) and numbers are illustrative.
