@@ -2,12 +2,16 @@ package daemon
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -275,5 +279,70 @@ func TestLineLimitBoundary(t *testing.T) {
 				t.Errorf("after an oversize line the connection must close, got %v", err)
 			}
 		})
+	}
+}
+
+// A connection whose client never reads its replies keeps the daemon busy
+// writing. Shutdown waits shutdownGrace for it, then closes it, and serve
+// returns.
+func TestShutdownForceClosesBusyConnection(t *testing.T) {
+	old := shutdownGrace
+	shutdownGrace = 200 * time.Millisecond
+	t.Cleanup(func() { shutdownGrace = old })
+
+	dir, err := os.MkdirTemp("", "rwsd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sock := filepath.Join(dir, SocketName)
+	ln, err := listen(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	served := make(chan string, 1)
+	go func() { served <- testServer().serve(ctx, ln) }()
+
+	c, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	// Pipeline requests without reading until a write stalls: then every
+	// socket buffer is full and the daemon is blocked writing a reply.
+	batch := []byte(strings.Repeat(`{"jsonrpc":"2.0","id":1,"method":"daemon.status"}`+"\n", 100))
+	for written := 0; ; written += len(batch) {
+		if written > 64<<20 {
+			t.Fatal("64 MiB written and the daemon still keeps up; cannot make it block")
+		}
+		c.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		if _, err := c.Write(batch); err != nil {
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatal(err)
+			}
+			break
+		}
+	}
+
+	start := time.Now()
+	cancel()
+	select {
+	case reason := <-served:
+		if elapsed := time.Since(start); elapsed < shutdownGrace {
+			t.Errorf("serve returned after %v, before the %v grace period", elapsed, shutdownGrace)
+		}
+		if reason != "signal" {
+			t.Errorf("reason %q, want signal", reason)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not return: the busy connection was not force-closed")
+	}
+	// The daemon closed its end: draining the replies ends in EOF or a
+	// reset, never in a timeout.
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.Copy(io.Discard, c); err != nil && !errors.Is(err, syscall.ECONNRESET) {
+		t.Errorf("draining the closed connection: %v", err)
 	}
 }

@@ -21,10 +21,11 @@ const (
 	// requests are tiny; a longer line gets CodeInvalidRequest and the
 	// connection is closed.
 	maxLineBytes = 1 << 20
-	// shutdownGrace is how long in-flight requests may run after a
-	// shutdown before their connections are closed.
-	shutdownGrace = 5 * time.Second
 )
+
+// shutdownGrace is how long in-flight requests may run after a shutdown
+// before their connections are closed. A var so tests can shorten it.
+var shutdownGrace = 5 * time.Second
 
 // server answers JSON-RPC 2.0 requests, one goroutine per connection, each
 // connection's requests in order.
