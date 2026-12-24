@@ -116,8 +116,10 @@ INSERT INTO checkpoints(id, seq, at_ms, reason, barrier_ok) VALUES
   (1, 4, 1766534401000, 'manual', 1);
 INSERT INTO gaps(id, from_ms, to_ms, scope, reason) VALUES
   (1, 1766534300000, 1766534400000, NULL, 'daemon_down');
-INSERT INTO restores(id, state, plan, pre_checkpoint_id, progress, created_at_ms, finished_at_ms) VALUES
-  (1, 2, x'a0', 1, 1, 1766534402000, 1766534403000);
+INSERT INTO restores(id, state, plan, pre_checkpoint_id, progress, redo_batch, created_at_ms, finished_at_ms) VALUES
+  (1, 2, x'a0', 1, 1, NULL, 1766534402000, 1766534403000),
+  (2, 4, x'a1', 1, 0, 0, 1766534404000, NULL);
+INSERT INTO paused_changes(path_id) VALUES (1);
 INSERT INTO packs(id, path, size, live_bytes, sealed, scrubbed_at_ms) VALUES
   (1, 'packs/00/0000000001.pack', 1049020, 1049020, 1, NULL);
 INSERT INTO schema_migrations(version, applied_at_ms) VALUES (1, 1766534400000);
