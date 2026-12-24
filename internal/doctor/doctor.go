@@ -1,6 +1,7 @@
 // Package doctor checks the machine Rewindspace runs on: OS, kernel, WSL,
 // the filesystem of a workspace path and the inotify limits (P0-FR-09),
-// the OS keychain and the store directory (T1.1.7).
+// the OS keychain and the store directory (T1.1.7), the store integrity
+// summary and the daemon version match (T1.1.8).
 //
 // The parsers are pure functions over readers, so tests run them on fixture
 // files in testdata/. Collect reads the real files through an fs.FS rooted
@@ -16,10 +17,14 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
+
+	"github.com/henryng15/rewindspace/internal/store"
 )
 
 // Kernel is what /proc/version says about the running kernel.
@@ -350,14 +355,90 @@ func StoreDir(dir string, uid int) Item {
 // daemon socket.
 var ErrDaemonNotRunning = errors.New("the daemon is not running")
 
-// Integrity summarises the integrity of the workspace stores under
-// dataDir (T1.1.8).
+// Integrity summarises the integrity of every workspace store under
+// dataDir ($DATA_DIR) from objects.corrupt and packs.scrubbed_at_ms, which
+// rws fsck and the scrubber (T1.5.5) write (T1.1.8, issue #23): how many
+// stored copies failed verification, when a pack was last checked and how
+// many packs were never checked. A corrupt object is a problem; a store
+// that was never checked is not. The databases are opened read-only and
+// nothing is created. The corrupt copy follows the scrub_corrupt row of
+// docs/design/EXPERIENCE.md.
 func Integrity(ctx context.Context, dataDir string) Item {
-	return Item{Name: "integrity", Value: "not implemented", Problem: true}
+	item := func(value string, problem bool) Item {
+		return Item{Name: "integrity", Value: value, Problem: problem}
+	}
+	wsDir := filepath.Join(dataDir, store.WorkspacesDirName)
+	ents, err := os.ReadDir(wsDir)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return item("no store yet", false)
+	case err != nil:
+		return item(unknown(err), true)
+	}
+	var sum store.Integrity
+	found := false
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		in, err := store.ReadIntegrity(ctx, filepath.Join(wsDir, e.Name()))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // a workspace directory without its database yet
+		}
+		if err != nil {
+			return item(unknown(fmt.Errorf("workspace %s: %w", e.Name(), err)), true)
+		}
+		found = true
+		sum.Packs += in.Packs
+		sum.Unverified += in.Unverified
+		sum.Corrupt += in.Corrupt
+		if in.LastCheck.After(sum.LastCheck) {
+			sum.LastCheck = in.LastCheck
+		}
+	}
+	switch {
+	case !found:
+		return item("no store yet", false)
+	case sum.Packs == 0 && sum.Corrupt == 0:
+		return item("no stored copies yet", false)
+	}
+	var parts []string
+	switch sum.Corrupt {
+	case 0:
+		parts = append(parts, "no stored copy failed verification")
+	case 1:
+		parts = append(parts, "1 stored copy failed verification and cannot be restored")
+	default:
+		parts = append(parts, fmt.Sprintf("%d stored copies failed verification and cannot be restored", sum.Corrupt))
+	}
+	if sum.LastCheck.IsZero() {
+		parts = append(parts, "never checked")
+	} else {
+		parts = append(parts, "last check "+sum.LastCheck.UTC().Format(time.RFC3339))
+		if sum.Unverified > 0 {
+			parts = append(parts, fmt.Sprintf("%d of %d packs not checked yet", sum.Unverified, sum.Packs))
+		}
+	}
+	return item(strings.Join(parts, "; "), sum.Corrupt > 0)
 }
 
-// Daemon compares the daemon version from daemon.hello with the CLI
-// version (T1.1.8).
+// Daemon compares the version the running daemon gave in daemon.hello
+// with the CLI version (T1.1.8, engineering standards section 6). err is
+// the error of the exchange: one matching ErrDaemonNotRunning is not a
+// problem, since rws works without a daemon; any other is. Another
+// version is a problem: the two must come from the same release.
 func Daemon(cliVersion, daemonVersion string, err error) Item {
-	return Item{Name: "daemon", Value: "not implemented", Problem: true}
+	item := func(value string, problem bool) Item {
+		return Item{Name: "daemon", Value: value, Problem: problem}
+	}
+	switch {
+	case errors.Is(err, ErrDaemonNotRunning):
+		return item("not running", false)
+	case err != nil:
+		return item(unknown(err), true)
+	case daemonVersion == cliVersion:
+		return item(daemonVersion+" (same as rws)", false)
+	}
+	return item(fmt.Sprintf("%s, but rws is %s. Use rws and rewindspaced from the same release: restart the daemon after an upgrade.",
+		daemonVersion, cliVersion), true)
 }
