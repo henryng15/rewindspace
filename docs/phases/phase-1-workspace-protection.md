@@ -85,7 +85,7 @@ Priority: **MUST** blocks the beta. **SHOULD** is planned for the beta but can s
 | Id | Pri | Requirement | Acceptance |
 |---|---|---|---|
 | P1-FR-40 | MUST | Group versions into actions using the rules of section 5.6 | Unit tests per rule; scenario tests |
-| P1-FR-41 | MUST | Each action shows: time, kind, label, counts (created / modified / deleted), bytes changed, protection summary (how many affected files have restorable versions) | Integration test on tree items |
+| P1-FR-41 | MUST | Each action shows: time, kind, label, counts (created / modified / deleted), bytes changed, protection summary (how many affected files have restorable versions; for an action taken while paused, how many have a copy from before the pause, never "restorable") | Integration test on tree items |
 | P1-FR-42 | MUST | Gaps shown inline on the Timeline | Integration test |
 | P1-FR-43 | MUST | Filter by path (glob), kind, time range | Integration test |
 | P1-FR-44 | MUST | File history view: all versions of one path, including tombstones and missed markers | Integration test |
@@ -144,7 +144,7 @@ Priority: **MUST** blocks the beta. **SHOULD** is planned for the beta but can s
 | P1-FR-90 | MUST | Status states and gap recording exactly as spec section 7 | Unit tests on state machine |
 | P1-FR-91 | MUST | Status bar shows state + lag; tooltip shows last durable time, store usage, unprotected counts by reason | Integration test |
 | P1-FR-92 | MUST | `Rewindspace: Show Protection Report`: in-scope count, protected count, excluded count by rule, over-size list, unwatched subtrees | Integration test |
-| P1-FR-93 | MUST | Pause and resume protection per workspace (`Rewindspace: Pause Protection`, `Rewindspace: Resume Protection`) as spec section 7 (Pause, provisional). While paused, capture stops for that workspace, status is Paused (never Protected) with `paused_at`, and the paused interval is recorded as a gap. The pause survives a daemon restart. Risky actions are still detected and notified with the note that no copy was made since the pause; a file counts as restorable only if it has a version from before the pause and the watcher saw no change to it between the pause and the risky action; the "changed while paused" mark is durable, and where changes may have been missed (overflow, unwatched subtree, downtime) a stat-only check (`lstat` size, mode, `mtime_ns` against the latest pre-pause version) marks the files that differ; it misses a change that keeps all three (known limit, spec section 7). `checkpoint.create`, `checkpoint.barrier`, `restore.plan`, `restore.apply` and `restore.undo` fail with `workspace_paused`. `workspace.pause` fails with `restore_applying` while a restore of the workspace is Applying; it is allowed while one is Failed. On resume, a reconcile scan runs (status Catching up) before the status can return to Protected. The commands act on the workspace folder of the active editor; in a multi-root workspace with no active editor in a registered folder, they ask with a QuickPick | Daemon integration test: pause, change files, restart the daemon (still Paused), `checkpoint.barrier` and `restore.plan` return `workspace_paused`, delete 20 files of which 5 were captured before the pause and not changed since, and 3 more were captured before the pause and edited during it before the daemon restart, and 2 more were edited while the daemon was stopped (`action.risky` with no new versions and 5 restorable, the 3 and 2 edited ones not counted), resume; pausing during an Applying restore returns `restore_applying`; check the gap record covers the pause and the reconcile scan captures the changes. Extension test `extension/test/e2e/pause.test.ts` (T1.7.8) |
+| P1-FR-93 | MUST | Pause and resume protection per workspace (`Rewindspace: Pause Protection`, `Rewindspace: Resume Protection`) as spec section 7 (Pause, provisional). While paused, capture stops for that workspace, status is Paused (never Protected) with `paused_at`, and the paused interval is recorded as a gap. The pause survives a daemon restart. Risky actions are still detected and notified with the note that changes after the pause were not saved, and the count of affected files that have a copy from before the pause (no claim that it is the latest content). `checkpoint.create`, `checkpoint.barrier`, `restore.plan`, `restore.apply` and `restore.undo` fail with `workspace_paused`. `workspace.pause` fails with `restore_applying` while a restore of the workspace is Applying; it is allowed while one is Failed. On resume, a reconcile scan runs (status Catching up) before the status can return to Protected. The commands act on the workspace folder of the active editor; in a multi-root workspace with no active editor in a registered folder, they ask with a QuickPick | Daemon integration test: pause, change files, restart the daemon (still Paused), `checkpoint.barrier` and `restore.plan` return `workspace_paused`, delete 20 files of which 8 were captured before the pause (`action.risky` with no new versions and 8 with a pre-pause copy), resume; pausing during an Applying restore returns `restore_applying`; check the gap record covers the pause and the reconcile scan captures the changes. Extension test `extension/test/e2e/pause.test.ts` (T1.7.8) |
 
 ## 4. Non-functional requirements
 
@@ -296,7 +296,8 @@ RestorePlan {
   items: [ { path, target: VersionRef | Absent, expected_current: Hash | Absent | Any, mode, mtime } ],
   uncovered: [ { path, reason } ],   // pre-restore checkpoint cannot capture these (spec 4.3 step 1)
   options: { conflict_policy: skip | ask | overwrite, exact: bool },
-  summary: { files, bytes, deletes, conflicts_at_plan_time }
+  summary: { files, bytes, deletes, conflicts_at_plan_time },
+  paused_action: bool               // action_undo of an action taken while paused (5.7.2)
 }
 ```
 
@@ -306,11 +307,12 @@ For each path `p` touched by action `A`:
 
 - `before(p)` = newest durable version of `p` with `seq < A.started_seq` (or Absent if `p` did not exist).
 - `after(p)` = newest version of `p` inside `A`.
-- `expected_current` = `after(p)` content hash (or Absent if `after` is a tombstone).
+- `expected_current` = `after(p)` content hash (or Absent if `after` is a tombstone). For an action taken while paused, which has no versions, `expected_current` is the state the reconcile scan after resume recorded for `p`, so the plan can only be built after that scan.
 - `target` = `before(p)`.
 - If `before(p)` is a missed marker or not durable: the item is **not restorable**, listed with reason.
+- For an action taken while paused, `before(p)` is the newest copy from before the pause, and the plan is marked `paused_action` so the preview and the Timeline use their paused wording (EXPERIENCE). A file edited while paused after `A` matches `expected_current` and is replaced; the pre-restore checkpoint captures it first (spec 4.3 step 1), so Undo restore brings it back, unless it is listed in `uncovered`. `paused` on an action is derived from the pause gap that contains `A.started_seq`; it is not stored.
 
-At apply time, if `p` changed after `A` (current ≠ `expected_current`), it is a conflict.
+At apply time, if `p` changed after `A` (current ≠ `expected_current`), it is a conflict. For an action taken while paused, that means changed after the reconcile scan at resume.
 
 #### 5.7.3 Restore to a checkpoint
 
@@ -362,8 +364,20 @@ stateDiagram-v2
 
 ### 5.9 Keys
 
-- On first use generate a 32-byte **master key**; store it in Secret Service (`go-keyring`) under service `rewindspace`, account = store id. Fallback: `$DATA_DIR/keys/master.key` with `0600` and a warning in status.
-- Derive per-purpose keys with BLAKE3 `derive_key`: context strings `"rewindspace 2026 object-id v1"`, `"rewindspace 2026 aead v1"`, `"rewindspace 2026 payload v1"`.
+- On first use generate a 32-byte **master key** (`crypto/rand`); store it in Secret Service (`go-keyring`) under service `rewindspace`, account = store id. Fallback: `$DATA_DIR/keys/master.key` with `0600` and a warning in status.
+- Derive per-purpose keys with BLAKE3 `derive_key`: context strings `"rewindspace 2026 object-id v1"`, `"rewindspace 2026 aead v1"`, `"rewindspace 2026 payload v1"`, 32 bytes each. A golden test pins the three keys of a fixed master key.
+- **Where the key lives is decided once, when the store's key is created** (`internal/store/keys.go`, T1.1.7). Creating and opening are separate calls:
+  - `CreateMasterKey` runs only while a store is first initialised, before its `store.toml` is written, and is safe to retry. A key already in the keychain is used and the marker written (a crash between storing the key and writing the marker). Else a new key goes to the keychain and the marker is written. Only when the keychain fails (no session bus, no Secret Service, locked, a timeout) does the new key go to `keys/master.key`.
+  - `OpenMasterKey` opens an initialised store and never creates a key:
+    - `keys/master.key` exists: the key is read from it. A keychain that works later is not used; moving the key is a `rws key` command, not automatic.
+    - `keys/keychain` exists: a marker file that says the key is in the keychain. A failing keychain or a missing item is an error (`ErrKeyUnavailable`); it never falls back to a new key file, because a new key cannot read the history written with the old one.
+    - Neither exists (the key file or the whole `keys/` directory was lost): `ErrKeyUnavailable`, and nothing is written.
+  - Both exist: refused (`ErrKeyCorrupt`).
+  - Every failure matches `ErrKeyUnavailable`, `ErrKeyPermissions` or `ErrKeyCorrupt`, so the daemon can map it to a status reason.
+- **Wiring left to later tasks:** the daemon calls these when it opens a store. T1.6.1 adds the recursive P1-FR-81 check of `$DATA_DIR` (every directory `0700`, every file `0600`) and refuses a wider store at start; T1.2.12 adds the `key_file` status reason (P1-FR-80 visible warning) when the key source is the file.
+- **Encoding**, the same in the file (plus a newline) and in the keychain: `rewindspace-key-v1 <64 hex digits> <16 hex digits>`; the second number is the first 8 bytes of the BLAKE3-256 hash of the key. A truncated or damaged key is refused (`ErrKeyCorrupt`) and never replaced.
+- **Permissions:** `keys/` must be a directory and `master.key` a regular file, owned by the user, with no group or other bits (`0700` and `0600`); a symlink, a wider mode or another owner is refused (`ErrKeyPermissions`, P1-FR-81) and never tightened silently. New files are written to a `0600` temporary file, synced, hard-linked into place and the directory synced, so a crash leaves no partial key.
+- **Keychain calls** need a D-Bus session bus address (`DBUS_SESSION_BUS_ADDRESS` or `/run/user/<uid>/bus`); without one the keychain counts as missing, so D-Bus never autolaunches a bus. Each call gives up after 30 s, since an unlock prompt may never be answered. `rws doctor` probes by opening a Secret Service session, which reads no item and shows no prompt.
 - Losing the master key means losing history. `rws key export` writes a recovery file after confirmation; the user guide explains the trade-off.
 
 ### 5.10 Extension UX
@@ -414,13 +428,13 @@ The visual and interaction contract is [DESIGN.md](../design/DESIGN.md) with [EX
 | `workspace.status` | `{workspace_id}` | `{state, reasons: [{cause, count?}], paused_at?, lag_ms_p99, queue_depth, ingest?, store_bytes, quota_bytes, unprotected: {excluded, oversize, unwatched_dirs}, gaps_recent}`. `cause` is a cause id from [EXPERIENCE.md status reasons](../design/EXPERIENCE.md#status-reasons); `paused_at` is set while Paused |
 | `workspace.report` | `{workspace_id}` | Protection report |
 | `settings.set` | `{workspace_id?, key, value}` | `{}` |
-| `timeline.list` | `{workspace_id, before_seq?, limit ≤ 500, filter?}` | `{actions[], next_before_seq?}` |
-| `action.get` | `{action_id}` | `{action, files: [{path, change, before?, after?, restorable, reason?}]}` |
+| `timeline.list` | `{workspace_id, before_seq?, limit ≤ 500, filter?}` | `{actions[], next_before_seq?}`; each action carries `paused` |
+| `action.get` | `{action_id}` | `{action, files: [{path, change, before?, after?, restorable, reason?}]}`; `action.paused` is true for an action taken while paused, and then `restorable` means "has a copy from before the pause" |
 | `file.history` | `{workspace_id, path, limit}` | `{versions[]}` |
 | `object.read` | `{version_id, offset, length}` | `{data_b64, eof}` or `{temp_path}` |
 | `checkpoint.create` | `{workspace_id, label}` | `{checkpoint_id, seq}`; error `workspace_paused` while paused |
 | `checkpoint.barrier` | `{workspace_id, timeout_ms}` | `{checkpoint_id, barrier_ok, duration_ms}`; error `workspace_paused` while paused |
-| `restore.plan` | `{workspace_id, kind, …}` | `{plan_id, summary, items_preview[], not_restorable[], uncovered: [{path, reason}]}` |
+| `restore.plan` | `{workspace_id, kind, …}` | `{plan_id, summary, paused_action, items_preview[], not_restorable[], uncovered: [{path, reason}]}` |
 | `restore.apply` | `{plan_id, conflict_policy}` | `{restore_id}` (progress via notifications). Called again on a plan whose restore is `Failed`, it resumes from the journal (invariant 6) with the original `conflict_policy` and returns the same `restore_id`; a different `conflict_policy` is rejected with `-32602` |
 | `restore.undo` | `{restore_id}` | `{plan_id}`. On a Failed restore the plan reverts every target that holds its restore target content (section 5.7.4) |
 | `storage.usage` | `{workspace_id}` | usage breakdown |
@@ -468,7 +482,7 @@ Open pack cut (T1.1.9, issue #26): since T1.1.2, pack recovery refuses to cut a 
 | T1.2.8 | Initial ingest with Git classification and resumable cursor | `internal/capture/ingest.go` | Resume test |
 | T1.2.9 | Barrier implementation | `internal/capture/barrier.go` | Spec 2.2 tests |
 | T1.2.10 | Model-based property test of capture | `tests/model/` | 10k random sequences pass nightly |
-| T1.2.11 | Pause and resume (P1-FR-93): stop capture but keep the watcher for risky-action detection, store `paused_at_ms` in the `workspace` table and the "changed while paused" marks in `paused_changes` (architecture section 4.2) so both survive a restart, run the stat-only check after a restart or overflow while paused, keep the stat scans of unwatched subtrees running while paused and let them set the marks, mark files with uncaptured events at pause time, write `paused_at_ms = NULL` and clear `paused_changes` in one transaction on resume, record the gap, `workspace_paused` on checkpoint and restore calls, `restore_applying` on pause during an Applying restore, reconcile scan on resume; IPC `workspace.pause` / `workspace.resume` | daemon, `internal/capture/scan.go` | P1-FR-93 daemon integration test passes; unit tests: an `IN_Q_OVERFLOW` while paused runs the stat-only check and marks only the files that differ, an unwatched subtree's scan sets marks while paused, a file with an uncaptured event at pause time is marked; golden files `testdata/protocol/error.workspace_paused.data.json` and `error.restore_applying.data.json` |
+| T1.2.11 | Pause and resume (P1-FR-93): stop capture but keep the watcher for risky-action detection, store `paused_at_ms` in the `workspace` table (architecture section 4.2) so the pause survives a restart, record the gap, `workspace_paused` on checkpoint and restore calls, `restore_applying` on pause during an Applying restore, reconcile scan on resume; IPC `workspace.pause` / `workspace.resume` | daemon, `internal/capture/scan.go` | P1-FR-93 daemon integration test passes; golden files `testdata/protocol/error.workspace_paused.data.json` and `error.restore_applying.data.json` |
 | T1.2.12 | Status engine: spec section 7 states and gap records; `workspace.status` and `status.changed` with `reasons` and `paused_at` | `internal/daemon/status.go` | Unit tests on the state machine (P1-FR-90), one per cause id, including `quota_near` at 90% of the quota; golden files for both messages |
 | T1.2.13 | Daemon side of registration (P1-FR-01, P1-FR-02): `workspace.register` resolves `root` to an absolute real path, refuses a path that is not an existing directory (`-32602`) and a filesystem the T1.2.2 classifier refuses (`unsupported_filesystem`, with the EXPERIENCE copy as reason), creates the workspace store directory and its `meta.sqlite3` (T1.1.3), and returns the same `workspace_id` when the same root is registered again | `internal/daemon/register.go` | Daemon integration tests: register an ext4 directory, register it again (same id), a missing path, a file, a symlink to a directory (resolved); registration and `rws doctor` classify every T1.2.2 fixture the same way; golden `error.unsupported_filesystem.data.json` |
 
@@ -479,7 +493,7 @@ Open pack cut (T1.1.9, issue #26): since T1.1.2, pack recovery refuses to cut a 
 | T1.3.1 | Event sources from extension: saves, shell integration, git API → `events.ingest` method | `extension/src/sources/*`, IPC method | Integration tests |
 | T1.3.2 | Grouper with precedence rules and windows | `internal/store/timeline.go` | Unit tests per rule |
 | T1.3.3 | Git op detector (`.git` changes + reflog label) | `internal/capture/git.go` | Scenario tests checkout/reset/rebase |
-| T1.3.4 | Risky action detector + notification, rate limit and badge (P1-FR-46), paused variant (P1-FR-93) | daemon + extension | Scenario S-01; `extension/src/notify/risky.test.ts` passes; while paused, `action.risky` has no new versions, counts as restorable only files with a pre-pause version and no change seen between the pause and the risky action (a test covers both kinds, with a daemon restart between the edits and the risky action, and a file edited while the daemon was stopped), and the notification says no copy was made |
+| T1.3.4 | Risky action detector + notification, rate limit and badge (P1-FR-46), paused variant (P1-FR-93) | daemon + extension | Scenario S-01; `extension/src/notify/risky.test.ts` passes; while paused, `action.risky` has no new versions, counts the files with a pre-pause copy, and the notification text matches EXPERIENCE ("have a copy from before the pause; changes made after the pause were not saved") |
 | T1.3.5 | Command-line secret masking | `internal/store/mask.go` | Unit tests with token fixtures |
 | T1.3.6 | Timeline queries with paging and filters | IPC `timeline.list` | 100k actions benchmark |
 
@@ -487,10 +501,10 @@ Open pack cut (T1.1.9, issue #26): since T1.1.2, pack recovery refuses to cut a 
 
 | Id | Task | Output | Done when |
 |---|---|---|---|
-| T1.4.1 | Plan builders: file, selection, action undo, checkpoint, to-copy; uncovered-path list | `internal/restore/plan.go` | Unit tests, including an over-size target listed in `uncovered` |
+| T1.4.1 | Plan builders: file, selection, action undo, checkpoint, to-copy; uncovered-path list | `internal/restore/plan.go` | Unit tests, including an over-size target listed in `uncovered`; undo of an action taken while paused gives a `paused_action` plan with pre-pause targets and `expected_current` from the reconcile scan |
 | T1.4.2 | Apply engine with conflict check right before each `rename` / `unlink`, two-phase batches (temp files, `syncfs`, renames, `syncfs`), skip of covered items that cannot be captured at apply time, one-item path (spec section 4.1) | `internal/restore/apply.go` | Property invariant 3; tests: target changed after the first `syncfs` is skipped as a conflict, quota reached at apply time skips a covered target, an `overwrite` conflict that cannot be captured is skipped, an `overwrite` conflict changed again after the pre-restore capture and before its batch renames is skipped and reported, a one-item restore calls no `syncfs` |
 | T1.4.3 | Journal, resume, rollback, temp cleanup; batch redo after a `syncfs` error; second `restore.apply` on a Failed plan | `internal/restore/journal.go` | A Failed restore (journal `failed`) is not resumed on daemon start; fault tests at every restore failpoint, including a `syncfs` error failpoint (the batch is redone from the store); invariant 6; resume after a crash between the renames of a batch treats the already-renamed and already-unlinked items as done, not as conflicts, and runs the batch's second `syncfs` before recording it; at the `syncfs` error failpoint the redo rewrites the already-renamed items from the store, and a daemon kill during that redo leads to a second full redo at the next resume; when the rollback after a failed resume also fails, the restore is marked `failed`; an interrupted restore whose resume fails at daemon start is rolled back, not marked `failed`; a second apply with the same policy returns the same `restore_id`, with another policy `-32602` |
-| T1.4.4 | Pre-restore checkpoint and "undo restore", including undo of a Failed restore (plan built from content) | daemon | Tests; a batch fails after half its renames, Undo restore reverts those items too and closes the restore as RolledBack |
+| T1.4.4 | Pre-restore checkpoint and "undo restore", including undo of a Failed restore (plan built from content) | daemon | Tests; a batch fails after half its renames, Undo restore reverts those items too and closes the restore as RolledBack; undo of an action taken while paused replaces a file edited while paused after the action, and Undo restore brings that edit back |
 | T1.4.5 | Suppress self-capture of restore writes but record a `restore` action | capture integration | Test |
 
 ### M1.5 - Resources (≈ 1 week)

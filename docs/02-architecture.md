@@ -107,7 +107,7 @@ Note: commands that Claude Code's Bash tool runs do **not** go through a VS Code
 ```
 $DATA_DIR/
   store.toml                    # format version, store id, created_at
-  keys/                         # key-file fallback (0600), only if no keychain
+  keys/                         # 0700; master.key (0600) if no keychain, else a `keychain` marker (Phase 1 section 5.9)
   workspaces/<workspace_id>/
     meta.sqlite3                # metadata journal (WAL)
     meta.sqlite3-wal
@@ -143,12 +143,37 @@ Byte layout (codec: `internal/store/pack_record.go`, golden records: `internal/s
 
 - **Associated data** is bytes 0-50 (every header field before the nonce), so a change to any header byte, including both lengths and the flags, fails authentication.
 - **Every record is encrypted** (P1-FR-34): a record with the `encrypted` bit clear is rejected, never read as plaintext.
-- **Compression:** zstd level 3, one frame, used only when it saves at least 5% (P1-FR-33). Without `zstd`, `plain_len` MUST equal `stored_len`.
+- **Compression:** zstd level 3, exactly one frame, used only when it saves at least 5% (P1-FR-33). Decode rejects a payload that is not exactly one frame (a second frame, a skippable frame or trailing bytes) as malformed. Without `zstd`, `plain_len` MUST equal `stored_len`.
 - **Decode order:** structural header checks, exact record length, AEAD open, then zstd. Decompression runs only on authenticated bytes and stops at `plain_len` bytes; output of another length is rejected.
 - **Errors:** truncated, bad magic, unsupported version, malformed (kind, flags, lengths, zstd) and authentication failed (tampering or wrong key).
-- Record `kind` values are not `objects.kind` values (section 4.2); the object store maps one to the other.
+- Record `kind` values are not `objects.kind` values (section 4.2); the object store maps one to the other: record kind `0` blob is `objects.kind` `0`, record kind `2` manifest is `objects.kind` `1`. Chunk records get their mapping with chunking (T1.1.5).
 - Records are self-describing so a pack can be **re-indexed without SQLite** (disaster recovery tool `rws fsck --reindex`).
 - A pack header holds `store_id` and pack sequence; a pack footer (written on seal) holds a record count and a BLAKE3 of the file.
+
+### 4.1.1 Pack file format (version 1)
+
+```
+pack := header | record* | footer?        # footer only in a sealed pack
+```
+
+Byte layout (writer, reader and recovery: `internal/store/pack.go`). All integers are little-endian.
+
+| Part | Offset | Size | Field | Encoding |
+|---|---|---|---|---|
+| header | 0 | 4 | `magic` | ASCII `RWSP` |
+| header | 4 | 1 | `version` | `1` |
+| header | 5 | 16 | `store_id` | the store id of `store.toml` |
+| header | 21 | 8 | `seq` | pack sequence; MUST equal the sequence in the file name |
+| records | 29 | | `record*` | records of section 4.1, back to back |
+| footer | size - 44 | 4 | `magic` | ASCII `RWSF` |
+| footer | size - 40 | 8 | `record_count` | number of records |
+| footer | size - 32 | 32 | `hash` | unkeyed BLAKE3-256 of every file byte before this field |
+
+- **File names:** `<seq>.pack.open` while the pack takes appends, `<seq>.pack` once sealed, `seq` in at least 10 decimal digits, zero-padded to 10 and no further. Any other spelling of the same sequence (`1.pack.open`, `01.pack.open`) is refused, so each sequence has exactly one open and one sealed name. The caller picks the directory (`packs/00/` in the layout above). New directories are `0700`, new pack files `0600`, sealed packs `0400`.
+- **Append** writes one complete record at the end and returns its offset and length; it does not `fsync`. The caller calls `Sync` (spec section 3, step 1) before it commits metadata that references the record. Creating a pack `fsync`s its header and its directory (step 2).
+- **Seal** at `MaxPackSize` = 64 MiB, footer included (P1-FR-31): a record that would not fit seals the pack and is refused, so the caller appends it to the next pack. An empty pack takes one record of any size. Seal order: write the footer, `fsync`, `chmod 0400`, `fsync`, link `.pack` to the file, remove `.pack.open`, `fsync` the directory. Link then unlink is a rename that never replaces an existing `.pack`; a crash between the two leaves both names on one file, and recovery removes the open name. A sealed pack is never written or replaced: creating or sealing a pack whose `.pack` name exists fails.
+- **Open-pack recovery** (on reopen after a crash): scan records from the header and stop at the first truncated or malformed record (structure only, no key needed, so a wrong key cannot truncate anything). Only a **torn tail** is cut: if no structurally valid record header starts anywhere after the stop point, truncate the file to the valid prefix, `fsync` it and report the number of bytes cut. A bad record with a record header after it is corruption, not a torn write: recovery reports it as corrupt and changes nothing, so `fsck` or the owner decides. A header cut short by a crash during create is rewritten if it is a prefix of the expected header. Recovery also `fsync`s the directory, since the crash may have come before create did. A read-only `.pack.open` means a seal stopped before its rename: its footer is verified and the rename is finished. A bad header, another `store_id` or a sequence that differs from the file name is an error and the file is left alone.
+- **Sealed packs** are verified (records fill the space up to the footer, `record_count` matches, `hash` matches) by `Verify`, which `fsck` and the scrubber use. A sealed pack that fails is reported as corrupt and never truncated.
 
 ### 4.2 Metadata schema (SQLite, version 1)
 
@@ -156,10 +181,6 @@ Byte layout (codec: `internal/store/pack_record.go`, golden records: `internal/s
 CREATE TABLE workspace(                   -- one row: this database belongs to one workspace
   id INTEGER PRIMARY KEY CHECK (id = 1),
   paused_at_ms INTEGER                   -- NULL unless paused (P1-FR-93); survives a restart
-);
-
-CREATE TABLE paused_changes(            -- paths the watcher or the stat-only check saw change while paused; cleared on resume
-  path_id INTEGER PRIMARY KEY REFERENCES paths(id)
 );
 
 CREATE TABLE paths(
@@ -250,6 +271,18 @@ Phase 2-4 tables (`sessions`, `tool_calls`, `read_receipts`, `drafts`) are speci
 - A new `meta.sqlite3` gets mode `0600` (SQLite gives `-wal` and `-shm` the same mode), and a directory that `OpenMeta` creates gets `0700`. Existing modes are checked by P1-FR-81.
 - Migrations are forward-only (P1-FR-38): migration N moves the schema from version N-1 to N in one transaction and records N in `schema_migrations`. A database with a newer version than the binary knows is refused and left unchanged.
 - A test builds a database from the SQL block above and compares it with a new one, so code and this section cannot drift. A committed v1 fixture (`internal/store/testdata/meta_v1.sqlite3`) must keep opening and migrating.
+
+**Object store** (`internal/store/object.go`, T1.1.4):
+
+- **Object id** = keyed BLAKE3-256 of the plaintext with the `object-id` derived key (Phase 1 section 5.9), so the same content has another id in a store with another key (P1-FR-30).
+- **Dedup:** `Put` looks the id up first, in a bloom filter and then in `objects`, and writes nothing when it is there. A bloom filter false positive costs one SQLite lookup; there are no false negatives.
+- **Bloom filter:** built from `objects` when the store opens, sized for twice the object count (at least 1024 ids, 10 bits and 7 probes per id, about 0.8% false positives at capacity). When more ids were added than it is sized for, it is rebuilt from `objects` at twice the size.
+- **Put order** (spec section 3): encode a blob record, append it to the open pack, `fsync` the pack (a new pack's header and directory were synced when it was created), then one transaction inserts the `objects` row and updates the pack's `packs` row. A failed transaction leaves the record in the pack unreferenced: `Get` does not see it and a later `Put` of the same content appends it again. Until group commit (T1.1.6), every new object has its own `fsync` and transaction.
+- **Rows:** `objects.pack_id` is the pack sequence, `offset` the record offset in the pack file and `stored_len` the record's `stored_len` field. `packs.id` is the pack sequence, `packs.path` the file name inside the workspace's pack directory (which the caller picks), `size` the file size when the row was last written, `live_bytes` the bytes of the whole records that `objects` rows reference, and `sealed` 1 once the pack is sealed.
+- **Rollover:** a record that does not fit seals the open pack; its row is updated to the sealed name before the next pack is created.
+- **Get** reads the record its `objects` row points to, authenticates and decodes it, and checks the record kind, id and lengths against the row and the keyed BLAKE3 of the plaintext against the id. Any failure to read or decode the record, and any mismatch, is `ErrObjectCorrupt` (an authentication failure also matches `ErrRecordAuth`); an unknown id is `ErrObjectNotFound`.
+- **Open** reconciles `packs` with the pack files: the newest open pack is recovered (section 4.1.1) and takes the next appends, a pack file without a row gets one (with `live_bytes` 0), and a row that still says open for a pack sealed on disk is updated. A row whose file is missing, and an open pack that is not the newest pack, are errors and are not repaired.
+- **Concurrency:** one process owns a workspace's store. `Put` calls run one at a time; `Get` takes no lock and runs alongside them.
 
 ## 5. IPC protocol
 

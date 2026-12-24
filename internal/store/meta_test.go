@@ -428,7 +428,6 @@ func copyFixture(t *testing.T) string {
 var fixtureCounts = map[string]int{
 	"workspace": 1, "paths": 3, "objects": 3, "chunks": 1, "versions": 3, "events": 1,
 	"actions": 1, "checkpoints": 1, "gaps": 1, "restores": 2, "packs": 1, "schema_migrations": 1,
-	"paused_changes": 1,
 }
 
 func TestOpenMetaV1Fixture(t *testing.T) {
@@ -447,6 +446,13 @@ func TestOpenMetaV1Fixture(t *testing.T) {
 	}
 	if tables != len(fixtureCounts) {
 		t.Errorf("fixture has %d tables, fixtureCounts lists %d", tables, len(fixtureCounts))
+	}
+	var redo sql.NullInt64
+	if err := db.QueryRow(`SELECT redo_batch FROM restores WHERE id = 2`).Scan(&redo); err != nil {
+		t.Fatal(err)
+	}
+	if !redo.Valid || redo.Int64 != 0 {
+		t.Errorf("fixture restore 2 redo_batch = %+v, want 0", redo)
 	}
 	for table, want := range fixtureCounts {
 		if table == "schema_migrations" {

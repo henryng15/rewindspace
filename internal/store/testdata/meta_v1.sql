@@ -10,10 +10,6 @@ CREATE TABLE workspace(                   -- one row: this database belongs to o
   paused_at_ms INTEGER                   -- NULL unless paused (P1-FR-93); survives a restart
 );
 
-CREATE TABLE paused_changes(            -- paths the watcher or the stat-only check saw change while paused; cleared on resume
-  path_id INTEGER PRIMARY KEY REFERENCES paths(id)
-);
-
 CREATE TABLE paths(
   id INTEGER PRIMARY KEY,
   rel_path TEXT NOT NULL UNIQUE,         -- workspace-relative, '/' separators, NFC
@@ -119,7 +115,6 @@ INSERT INTO gaps(id, from_ms, to_ms, scope, reason) VALUES
 INSERT INTO restores(id, state, plan, pre_checkpoint_id, progress, redo_batch, created_at_ms, finished_at_ms) VALUES
   (1, 2, x'a0', 1, 1, NULL, 1766534402000, 1766534403000),
   (2, 4, x'a1', 1, 0, 0, 1766534404000, NULL);
-INSERT INTO paused_changes(path_id) VALUES (1);
 INSERT INTO packs(id, path, size, live_bytes, sealed, scrubbed_at_ms) VALUES
   (1, 'packs/00/0000000001.pack', 1049020, 1049020, 1, NULL);
 INSERT INTO schema_migrations(version, applied_at_ms) VALUES (1, 1766534400000);

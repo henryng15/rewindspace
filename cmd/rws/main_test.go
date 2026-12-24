@@ -52,7 +52,11 @@ func TestMain(m *testing.M) {
 }
 
 // env is one isolated set of XDG directories.
-type env struct{ root string }
+type env struct {
+	root string
+	// noData drops HOME and XDG_DATA_HOME, so no data directory resolves.
+	noData bool
+}
 
 func newEnv(t *testing.T) env {
 	t.Helper()
@@ -71,12 +75,30 @@ func newEnv(t *testing.T) env {
 
 func (e env) stateDir() string { return filepath.Join(e.root, "run", "rewindspace") }
 func (e env) sock() string     { return filepath.Join(e.stateDir(), "daemon.sock") }
+func (e env) dataDir() string  { return filepath.Join(e.root, "data", "rewindspace") }
 
 func (e env) environ() []string {
+	if e.noData {
+		var out []string
+		for _, kv := range e.withData() {
+			if !strings.HasPrefix(kv, "HOME=") && !strings.HasPrefix(kv, "XDG_DATA_HOME=") {
+				out = append(out, kv)
+			}
+		}
+		return out
+	}
+	return e.withData()
+}
+
+func (e env) withData() []string {
 	return append(os.Environ(),
 		"HOME="+filepath.Join(e.root, "home"),
 		"XDG_RUNTIME_DIR="+filepath.Join(e.root, "run"),
 		"XDG_STATE_HOME="+filepath.Join(e.root, "state"),
+		"XDG_DATA_HOME="+filepath.Join(e.root, "data"),
+		// A bus address with nothing behind it: rws doctor probes the
+		// keychain, and tests never reach the real one.
+		"DBUS_SESSION_BUS_ADDRESS=unix:path="+filepath.Join(e.root, "no-bus"),
 		// A -race build sleeps 1 s at exit by default; a race exits 66.
 		"GORACE=atexit_sleep_ms=0 halt_on_error=1",
 	)
@@ -217,6 +239,27 @@ func TestStatus(t *testing.T) {
 }
 
 // P0-FR-08: exit 1 and a clear message when no daemon answers.
+// rws status needs no data directory: it worked without HOME and
+// XDG_DATA_HOME before T1.1.7 and still does. rws doctor reports the store
+// as unknown there.
+func TestWithoutDataDir(t *testing.T) {
+	e := newEnv(t)
+	e.noData = true
+	startDaemon(t, e)
+	if r := rws(t, e, "", "status"); r.code != 0 || r.stderr != "" {
+		t.Errorf("rws status without HOME and XDG_DATA_HOME: %+v", r)
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := rws(t, e, "", "doctor", dir)
+	if got := fields(t, r.stdout, doctorNames...)["store"]; r.code != 1 ||
+		!strings.HasPrefix(got, "unknown (") || !strings.Contains(got, "XDG_DATA_HOME") {
+		t.Errorf("rws doctor without a data dir: %+v, want exit 1 and store unknown", r)
+	}
+}
+
 func TestStatusNotRunning(t *testing.T) {
 	check := func(t *testing.T, e env) {
 		t.Helper()
@@ -287,7 +330,7 @@ func TestStatusProtocolMismatch(t *testing.T) {
 	}
 }
 
-var doctorNames = []string{"os", "kernel", "wsl", "path", "filesystem", "drvfs", "max_user_watches", "max_queued_events"}
+var doctorNames = []string{"os", "kernel", "wsl", "path", "filesystem", "drvfs", "max_user_watches", "max_queued_events", "keychain", "store"}
 
 func readProc(t *testing.T, name string) string {
 	t.Helper()
@@ -305,11 +348,20 @@ func TestDoctor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := rws(t, newEnv(t), "", "doctor", dir)
+	e := newEnv(t)
+	r := rws(t, e, "", "doctor", dir)
 	if r.code != 0 || r.stderr != "" {
 		t.Fatalf("rws doctor %s: %+v", dir, r)
 	}
 	f := fields(t, r.stdout, doctorNames...)
+	// The test bus address has nothing behind it; a missing keychain is
+	// not a problem (P1-FR-80 file fallback).
+	if !strings.HasPrefix(f["keychain"], "not available (") || !strings.Contains(f["keychain"], "0600 file") {
+		t.Errorf("keychain %q", f["keychain"])
+	}
+	if want := e.dataDir() + " (not created yet)"; f["store"] != want {
+		t.Errorf("store %q, want %q", f["store"], want)
+	}
 	if f["path"] != dir {
 		t.Errorf("path %q, want %q", f["path"], dir)
 	}
@@ -333,6 +385,30 @@ func TestDoctor(t *testing.T) {
 	}
 	if !strings.Contains(f["filesystem"], ", mounted at /") {
 		t.Errorf("filesystem %q", f["filesystem"])
+	}
+}
+
+// P1-FR-81: a store directory open to other users fails doctor.
+func TestDoctorStoreDir(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newEnv(t)
+	if err := os.MkdirAll(e.dataDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := rws(t, e, "", "doctor", dir)
+	if want := e.dataDir() + ", mode 0700"; r.code != 0 || fields(t, r.stdout, doctorNames...)["store"] != want {
+		t.Errorf("store 0700: %+v, want exit 0 and store %q", r, want)
+	}
+	if err := os.Chmod(e.dataDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r = rws(t, e, "", "doctor", dir)
+	if got := fields(t, r.stdout, doctorNames...)["store"]; r.code != 1 ||
+		!strings.Contains(got, "wider permissions than 0700") {
+		t.Errorf("store 0755: %+v, want exit 1 and a store problem", r)
 	}
 }
 
