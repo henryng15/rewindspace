@@ -352,6 +352,8 @@ stateDiagram-v2
 
 ### 5.10 Extension UX
 
+The visual and interaction contract is [DESIGN.md](../design/DESIGN.md) with [EXPERIENCE.md](../design/EXPERIENCE.md); where this section and those files differ, they win for look, icons and exact copy.
+
 **View container "Rewindspace"** (activity bar icon) with three views:
 
 1. **Timeline** (main): actions, newest first. Each row:
@@ -360,9 +362,9 @@ stateDiagram-v2
 2. **File History** (follows the active editor): versions of the current file.
 3. **Storage**: usage, top paths, retention, "Free space now".
 
-**Status bar:** `$(shield) Protected · 0.3 s` / `$(sync~spin) Catching up 62%` / `$(warning) Degraded` / `$(circle-slash) Unprotected`. Click opens the Protection Report.
+**Status bar:** `$(shield) Protected · 0.3 s` / `$(sync~spin) Catching up 62%` / `$(warning) Degraded` / `$(debug-pause) Paused` / `$(circle-slash) Unprotected`. Click opens the Protection Report.
 
-**Commands** (`Rewindspace: …`): Protect This Folder, Stop Protecting, Create Checkpoint, Restore Workspace To…, Undo Last Risky Action, Show Protection Report, Show File History, Restore File To…, Open Storage, Purge History, Diagnostics.
+**Commands** (`Rewindspace: …`): Protect This Folder, Stop Protecting, Pause Protection, Resume Protection, Create Checkpoint, Restore Workspace To…, Undo Last Risky Action, Show Protection Report, Show File History, Restore File To…, Open Storage, Purge History, Diagnostics.
 
 **Notifications:**
 
@@ -371,7 +373,7 @@ stateDiagram-v2
 
 **Wording rules:** follow spec section 9. Never "safe", always counts.
 
-**Empty and first-run states:** first-run walkthrough (VS Code `walkthroughs` contribution) with three steps: protect folder, try a safe demo (creates and deletes a demo file in a temp folder, then restores it), learn about limits.
+**Empty and first-run states:** first-run walkthrough (VS Code `walkthroughs` contribution) with three steps: protect folder, try a restore demo (creates and deletes a demo file in a temp folder, then restores it), learn about limits.
 
 ### 5.11 CLI (recovery without VS Code)
 
@@ -396,6 +398,7 @@ stateDiagram-v2
 | `workspace.probe` | `{root}` | `{fs_type, supported, reason?, estimate}` |
 | `workspace.register` | `{root, protect_secrets}` | `{workspace_id}` |
 | `workspace.unregister` | `{workspace_id, keep_history}` | `{}` |
+| `workspace.pause` / `workspace.resume` | `{workspace_id}` | `{state}` (Paused shows as Paused, never as Protected; a gap record covers the paused interval) |
 | `workspace.list` | `{}` | `[{workspace_id, root, status}]` |
 | `workspace.status` | `{workspace_id}` | `{state, lag_ms_p99, queue_depth, ingest?, store_bytes, quota_bytes, unprotected: {excluded, oversize, unwatched_dirs}, gaps_recent}` |
 | `workspace.report` | `{workspace_id}` | Protection report |
@@ -497,7 +500,7 @@ stateDiagram-v2
 | T1.7.4 | Restore preview, conflict list, progress, undo restore | extension | Tests |
 | T1.7.5 | Status bar, Protection Report, Storage view | extension | Tests |
 | T1.7.6 | Notifications (risky, degraded) | extension | Scenario tests |
-| T1.7.7 | Walkthrough with safe demo | extension | Manual + test |
+| T1.7.7 | Walkthrough with restore demo | extension | Manual + test |
 
 ### M1.8 - Hardening and beta (≈ 2 weeks)
 
