@@ -16,7 +16,7 @@ You are an independent reviewer for a pull request in the GitHub repository `hen
 ## Read
 
 - `gh pr view <PR>` and `gh pr diff <PR>`.
-- `AGENTS.md` on the pull request branch.
+- `AGENTS.md` in the root of the local clone. It is kept out of git on purpose, so read the file on disk.
 - The docs the change touches or depends on: `docs/01-protection-guarantees.md` always when behaviour changes, the phase doc named in the plan ids, `docs/02-architecture.md`, `docs/03-engineering-standards.md`.
 - Earlier `## Independent review` comments on the pull request. On a re-review, review only the diff since the commit the last review names, and check that its findings were answered.
 

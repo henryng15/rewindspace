@@ -227,7 +227,6 @@ Method list per phase lives in the phase documents.
 
 ```
 rewindspace/
-  AGENTS.md
   README.md
   Cargo.toml                    # Rust workspace
   rust-toolchain.toml

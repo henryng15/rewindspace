@@ -25,4 +25,4 @@ Local-first. No cloud. No AI API required.
 | 3 | Context change feed (AI Infra) | update |
 | 4 | Safe execution (AI Infra + Data) | advanced |
 
-Contributor and agent rules: [AGENTS.md](AGENTS.md).
+Contributor and agent rules live in a local `AGENTS.md` that is kept out of git.
