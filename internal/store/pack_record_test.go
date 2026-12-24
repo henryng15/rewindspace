@@ -655,3 +655,36 @@ func TestRecordConcurrentUse(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// TestRecordDecodeRejectsSecondZstdFrame: a compressed payload is exactly
+// one zstd frame (docs/02-architecture.md section 4.1), even when the
+// extra frames add up to plain_len (PR #18 review).
+func TestRecordDecodeRejectsSecondZstdFrame(t *testing.T) {
+	c := mustCodec(t, testKey)
+	a := compressible(4096)
+	skippable := []byte{0x50, 0x2a, 0x4d, 0x18, 4, 0, 0, 0, 1, 2, 3, 4}
+	cases := map[string]struct {
+		payload  []byte
+		plainLen uint64
+	}{
+		"two frames":                 {append(refZstd(t, a), refZstd(t, a)...), 2 * uint64(len(a))},
+		"empty second frame":         {append(refZstd(t, a), refZstd(t, nil)...), uint64(len(a))},
+		"trailing skippable frame":   {append(refZstd(t, a), skippable...), uint64(len(a))},
+		"leading skippable frame":    {append(bytes.Clone(skippable), refZstd(t, a)...), uint64(len(a))},
+		"trailing byte":              {append(refZstd(t, a), 0), uint64(len(a))},
+		"streamed frame, then frame": {append(streamZstd(t, a), refZstd(t, nil)...), uint64(len(a))},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			rec := sealRecord(t, testKey, KindBlob, FlagZstd|FlagEncrypted, testID, tc.plainLen, uint32(len(tc.payload)), testNonce, tc.payload)
+			_, out, err := c.Decode(rec)
+			checkRejected(t, err, out, ErrRecordMalformed)
+		})
+	}
+	for name, p := range map[string][]byte{"sized frame": refZstd(t, a), "streamed frame": streamZstd(t, a)} {
+		rec := sealRecord(t, testKey, KindBlob, FlagZstd|FlagEncrypted, testID, uint64(len(a)), uint32(len(p)), testNonce, p)
+		if _, out, err := c.Decode(rec); err != nil || !bytes.Equal(out, a) {
+			t.Fatalf("%s: one frame rejected: %v", name, err)
+		}
+	}
+}

@@ -199,6 +199,9 @@ func (c *RecordCodec) Decode(rec []byte) (RecordHeader, []byte, error) {
 	if h.Flags&FlagZstd == 0 {
 		return h, payload, nil
 	}
+	if err := oneZstdFrame(payload); err != nil {
+		return RecordHeader{}, nil, fmt.Errorf("%w: zstd: %v", ErrRecordMalformed, err)
+	}
 	dec, err := zstdDecoder()
 	if err != nil {
 		return RecordHeader{}, nil, err
@@ -212,6 +215,49 @@ func (c *RecordCodec) Decode(rec []byte) (RecordHeader, []byte, error) {
 		return RecordHeader{}, nil, fmt.Errorf("%w: decoded %d bytes, plain_len %d", ErrRecordMalformed, len(plain), h.PlainLen)
 	}
 	return h, plain, nil
+}
+
+// oneZstdFrame checks that b is exactly one zstd frame and not a
+// skippable one, by walking the block headers (RFC 8878 section 3.1.1)
+// without decoding. DecodeAll alone would accept concatenated frames.
+func oneZstdFrame(b []byte) error {
+	var h zstd.Header
+	rest, err := h.DecodeAndStrip(b)
+	if err != nil {
+		return err
+	}
+	if h.Skippable {
+		return errors.New("skippable frame")
+	}
+	for last := false; !last; {
+		if len(rest) < 3 {
+			return errors.New("truncated block header")
+		}
+		bh := uint32(rest[0]) | uint32(rest[1])<<8 | uint32(rest[2])<<16
+		rest = rest[3:]
+		last = bh&1 == 1
+		size := int(bh >> 3)
+		switch (bh >> 1) & 3 {
+		case 1: // RLE block: one byte, repeated size times
+			size = 1
+		case 3:
+			return errors.New("reserved block type")
+		}
+		if len(rest) < size {
+			return errors.New("truncated block")
+		}
+		rest = rest[size:]
+	}
+	if h.HasCheckSum {
+		if len(rest) < 4 {
+			return errors.New("truncated checksum")
+		}
+		rest = rest[4:]
+	}
+	if len(rest) != 0 {
+		return fmt.Errorf("%d bytes after the frame", len(rest))
+	}
+	return nil
 }
 
 // worthCompressing reports whether a compressed size saves at least 5%

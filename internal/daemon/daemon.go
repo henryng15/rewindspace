@@ -32,6 +32,9 @@ const (
 type Paths struct {
 	StateDir string // lock and socket
 	LogDir   string // daemon.log
+	// DataDir is the store ($DATA_DIR). It is empty when neither HOME nor
+	// XDG_DATA_HOME is set; only commands that use the store need it.
+	DataDir string
 }
 
 // DefaultPaths resolves Paths from the environment. Relative XDG values are
@@ -54,6 +57,11 @@ func DefaultPaths(getenv func(string) string) (Paths, error) {
 		p.LogDir = filepath.Join(d, "rewindspace", "logs")
 	} else if home != "" {
 		p.LogDir = filepath.Join(home, ".local", "state", "rewindspace", "logs")
+	}
+	if d := xdg("XDG_DATA_HOME"); d != "" {
+		p.DataDir = filepath.Join(d, "rewindspace")
+	} else if home != "" {
+		p.DataDir = filepath.Join(home, ".local", "share", "rewindspace")
 	}
 	if p.StateDir == "" || p.LogDir == "" {
 		return Paths{}, errors.New("cannot find the state directory: set HOME or XDG_RUNTIME_DIR and XDG_STATE_HOME")

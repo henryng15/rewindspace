@@ -362,8 +362,20 @@ stateDiagram-v2
 
 ### 5.9 Keys
 
-- On first use generate a 32-byte **master key**; store it in Secret Service (`go-keyring`) under service `rewindspace`, account = store id. Fallback: `$DATA_DIR/keys/master.key` with `0600` and a warning in status.
-- Derive per-purpose keys with BLAKE3 `derive_key`: context strings `"rewindspace 2026 object-id v1"`, `"rewindspace 2026 aead v1"`, `"rewindspace 2026 payload v1"`.
+- On first use generate a 32-byte **master key** (`crypto/rand`); store it in Secret Service (`go-keyring`) under service `rewindspace`, account = store id. Fallback: `$DATA_DIR/keys/master.key` with `0600` and a warning in status.
+- Derive per-purpose keys with BLAKE3 `derive_key`: context strings `"rewindspace 2026 object-id v1"`, `"rewindspace 2026 aead v1"`, `"rewindspace 2026 payload v1"`, 32 bytes each. A golden test pins the three keys of a fixed master key.
+- **Where the key lives is decided once, when the store's key is created** (`internal/store/keys.go`, T1.1.7). Creating and opening are separate calls:
+  - `CreateMasterKey` runs only while a store is first initialised, before its `store.toml` is written, and is safe to retry. A key already in the keychain is used and the marker written (a crash between storing the key and writing the marker). Else a new key goes to the keychain and the marker is written. Only when the keychain fails (no session bus, no Secret Service, locked, a timeout) does the new key go to `keys/master.key`.
+  - `OpenMasterKey` opens an initialised store and never creates a key:
+    - `keys/master.key` exists: the key is read from it. A keychain that works later is not used; moving the key is a `rws key` command, not automatic.
+    - `keys/keychain` exists: a marker file that says the key is in the keychain. A failing keychain or a missing item is an error (`ErrKeyUnavailable`); it never falls back to a new key file, because a new key cannot read the history written with the old one.
+    - Neither exists (the key file or the whole `keys/` directory was lost): `ErrKeyUnavailable`, and nothing is written.
+  - Both exist: refused (`ErrKeyCorrupt`).
+  - Every failure matches `ErrKeyUnavailable`, `ErrKeyPermissions` or `ErrKeyCorrupt`, so the daemon can map it to a status reason.
+- **Wiring left to later tasks:** the daemon calls these when it opens a store. T1.6.1 adds the recursive P1-FR-81 check of `$DATA_DIR` (every directory `0700`, every file `0600`) and refuses a wider store at start; T1.2.12 adds the `key_file` status reason (P1-FR-80 visible warning) when the key source is the file.
+- **Encoding**, the same in the file (plus a newline) and in the keychain: `rewindspace-key-v1 <64 hex digits> <16 hex digits>`; the second number is the first 8 bytes of the BLAKE3-256 hash of the key. A truncated or damaged key is refused (`ErrKeyCorrupt`) and never replaced.
+- **Permissions:** `keys/` must be a directory and `master.key` a regular file, owned by the user, with no group or other bits (`0700` and `0600`); a symlink, a wider mode or another owner is refused (`ErrKeyPermissions`, P1-FR-81) and never tightened silently. New files are written to a `0600` temporary file, synced, hard-linked into place and the directory synced, so a crash leaves no partial key.
+- **Keychain calls** need a D-Bus session bus address (`DBUS_SESSION_BUS_ADDRESS` or `/run/user/<uid>/bus`); without one the keychain counts as missing, so D-Bus never autolaunches a bus. Each call gives up after 30 s, since an unlock prompt may never be answered. `rws doctor` probes by opening a Secret Service session, which reads no item and shows no prompt.
 - Losing the master key means losing history. `rws key export` writes a recovery file after confirmation; the user guide explains the trade-off.
 
 ### 5.10 Extension UX
