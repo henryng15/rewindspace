@@ -781,3 +781,24 @@ func TestCommitStaleTimerDoesNotCommitNextGroup(t *testing.T) {
 	fire[1]()
 	mustWait(t, p)
 }
+
+// PR #38 review nit 7: a retried tombstone (object_id NULL) is found by
+// the lookup in insertVersion too.
+func TestCommitRetryTombstone(t *testing.T) {
+	setGroupLimits(t, time.Hour, 256)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	pid := newPath(t, s.meta, "a.txt")
+	c := newCommitter(t, s)
+	w := Write{Version: &Version{PathID: pid, Seq: 1, Kind: VersionTombstone, CapturedAtMS: 1_000}}
+	var rs []Committed
+	for range 2 {
+		p := mustSubmit(t, c, w)
+		if err := c.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		rs = append(rs, mustWait(t, p))
+	}
+	if n := versionRows(t, s.meta); n != 1 || rs[0] != rs[1] || rs[0].VersionID == 0 {
+		t.Fatalf("tombstone retried: %d rows, results %+v; want one row and the same id", n, rs)
+	}
+}

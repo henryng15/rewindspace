@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/binary"
 	"errors"
 	"io/fs"
 	"maps"
@@ -522,5 +523,122 @@ func TestReadIntegrity(t *testing.T) {
 	got, err = ReadIntegrity(t.Context(), s.dir)
 	if err != nil || got.Packs != 1 || got.Unverified != 0 || got.Corrupt != 0 || !got.LastCheck.Equal(fsckNow.Truncate(time.Millisecond)) {
 		t.Fatalf("ReadIntegrity after Fsck = %+v, %v", got, err)
+	}
+}
+
+// PR #38 review should-fix 2: a pack Fsck cannot read for a reason that
+// is not damage (here a permission error) fails Fsck; no intact object is
+// marked corrupt and no pack is recorded as checked.
+func TestFsckIOErrorMarksNothing(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a mode 000 file")
+	}
+	dir := t.TempDir()
+	s := openObjStore(t, dir, testKeys(1))
+	id := mustPut(t, s, detBytes(1, 2000))
+	path := packPath(t, dir, readObjectRow(t, s.meta, id))
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(path, 0o600) })
+
+	_, err := Fsck(t.Context(), s.meta, objPacksDir(dir), testStoreID, s.keys, fsckNow)
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("Fsck of an unreadable pack: %v, want an error matching fs.ErrPermission", err)
+	}
+	if n := len(markedCorrupt(t, s.meta)); n != 0 {
+		t.Errorf("%d objects marked corrupt after a permission error, want 0", n)
+	}
+	if n := queryInt(t, s.meta, `SELECT count(*) FROM packs WHERE scrubbed_at_ms IS NOT NULL`); n != 0 {
+		t.Errorf("%d packs recorded as checked after a failed Fsck", n)
+	}
+}
+
+// PR #38 review should-fix 3: a damaged stored_len that still parses
+// makes one record span the next. Reindex rescans after the record that
+// fails to decode, so the intact record inside the span is indexed.
+func TestReindexRescansInsideBadRecord(t *testing.T) {
+	dir := t.TempDir()
+	s := openObjStore(t, dir, testKeys(1))
+	var ids [][32]byte
+	for i := range 4 {
+		ids = append(ids, mustPut(t, s, append(compressible(5000), byte(i))))
+	}
+	r0, r1 := readObjectRow(t, s.meta, ids[0]), readObjectRow(t, s.meta, ids[1])
+	if r0.storedLen == r0.plainLen {
+		t.Fatal("record 0 is not compressed, so its stored_len is bound by plain_len")
+	}
+	want := rowsText(t, s.meta.db, "", `SELECT hex(id), kind, plain_len, pack_id, offset, stored_len, corrupt FROM objects
+		WHERE id IN (?, ?, ?) ORDER BY id`, ids[1][:], ids[2][:], ids[3][:])
+	if err := s.ObjectStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Widen record 0 over record 1.
+	path := packPath(t, dir, r0)
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := binary.LittleEndian.AppendUint32(nil, uint32(r0.storedLen+int64(RecordHeaderSize)+r1.storedLen+RecordTagSize))
+	if _, err := f.WriteAt(b, r0.offset+46); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if _, err := s.meta.db.ExecContext(t.Context(), `DELETE FROM objects`); err != nil {
+		t.Fatal(err)
+	}
+
+	rep := runReindex(t, s)
+	if rep.Added != 3 || len(rep.Skipped) != 1 || !errors.Is(rep.Skipped[0].Err, ErrRecordAuth) {
+		t.Fatalf("Reindex: %+v, want records 1 to 3 added and record 0 skipped", rep)
+	}
+	if got := tableText(t, s.meta, objectsDump); !slices.Equal(got, want) {
+		t.Errorf("objects after reindex:\n%q\nwant\n%q", got, want)
+	}
+}
+
+// PR #38 review nit 4: a pack file without a packs row is listed, with
+// no corruption claimed (the next open or a reindex adds the row).
+func TestFsckListsUnindexedPack(t *testing.T) {
+	s, _ := multiPackStore(t)
+	if _, err := s.meta.db.ExecContext(t.Context(), `DELETE FROM packs WHERE id = 2`); err != nil {
+		t.Fatal(err)
+	}
+	rep := runFsck(t, s)
+	if !slices.Equal(rep.Unindexed, []uint64{2}) {
+		t.Fatalf("Unindexed = %v, want [2]", rep.Unindexed)
+	}
+}
+
+// PR #38 review nit 5: a row that points at a damaged record is repointed
+// to an intact copy of the same id found in the packs.
+func TestReindexRepointsToIntactCopy(t *testing.T) {
+	dir := t.TempDir()
+	s := openObjStore(t, dir, testKeys(1))
+	content := detBytes(5, 3000)
+	id := mustPut(t, s, content)
+	first := readObjectRow(t, s.meta, id)
+	if _, err := s.meta.db.ExecContext(t.Context(), `DELETE FROM objects WHERE id = ?`, id[:]); err != nil {
+		t.Fatal(err)
+	}
+	mustPut(t, s, content) // a second record of the same id; the row points at it
+	second := readObjectRow(t, s.meta, id)
+	if second.offset == first.offset {
+		t.Fatal("the second Put did not append a second record")
+	}
+	if err := s.ObjectStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	flipByte(t, packPath(t, dir, second), second.offset+RecordHeaderSize+5)
+
+	rep := runReindex(t, s)
+	if rep.Repaired != 1 || rep.Added != 0 {
+		t.Fatalf("Reindex: %+v, want the row repointed", rep)
+	}
+	if got := readObjectRow(t, s.meta, id); got.offset != first.offset || got.corrupt != 0 {
+		t.Fatalf("row after reindex at offset %d corrupt %d, want the intact copy at %d", got.offset, got.corrupt, first.offset)
+	}
+	if rep := runFsck(t, s); len(rep.Corrupt) != 0 || rep.Orphans != 1 {
+		t.Fatalf("Fsck after reindex: %+v, want no corrupt object and the damaged copy as an orphan", rep)
 	}
 }

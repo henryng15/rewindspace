@@ -50,6 +50,8 @@ type FsckReport struct {
 	// of a failed commit. They are harmless and reclaimed by compaction.
 	Orphans     int
 	OrphanBytes int64
+	// Unindexed lists pack files that have no packs row.
+	Unindexed []uint64
 }
 
 // OK reports whether Fsck found no corruption. Orphans and torn tails
@@ -278,6 +280,9 @@ type ReindexReport struct {
 	Packs   int // pack files read
 	Records int // records that authenticated and were indexed or already were
 	Added   int // objects rows added
+	// Repaired counts objects rows repointed from a damaged record to an
+	// intact copy of the same id.
+	Repaired int
 	// Skipped lists the bytes that hold no valid record and the records
 	// that failed authentication or their id check.
 	Skipped []PackProblem
