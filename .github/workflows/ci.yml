@@ -13,8 +13,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  # Cancel stale runs on a pull request; let every push to main finish.
+  # One group per pull request, so a new push cancels the stale run there.
+  # Pushes to main get one group per commit and never cancel or queue
+  # behind each other.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
