@@ -6,11 +6,14 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/henryng15/rewindspace/internal/daemon"
 	"github.com/henryng15/rewindspace/internal/doctor"
+	"github.com/henryng15/rewindspace/internal/store"
 )
 
-// runDoctor prints the environment report for path (P0-FR-09). It returns
-// 1 when a check fails or finds a problem, such as a drvfs path.
+// runDoctor prints the environment report for path (P0-FR-09), then the
+// keychain and store directory checks (T1.1.7). It returns 1 when a check
+// fails or finds a problem, such as a drvfs path.
 func runDoctor(path string, stdout, stderr io.Writer) int {
 	// Resolve symlinks first: a link in ~ may point into /mnt/c.
 	abs, err := filepath.Abs(path)
@@ -22,6 +25,12 @@ func runDoctor(path string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	items := doctor.Collect(os.DirFS("/"), abs)
+	items = append(items, doctor.Keychain(store.OSKeychain{}.Probe()))
+	if paths, err := daemon.DefaultPaths(os.Getenv); err != nil {
+		items = append(items, doctor.Item{Name: "store", Value: "unknown (" + err.Error() + ")", Problem: true})
+	} else {
+		items = append(items, doctor.StoreDir(paths.DataDir, os.Getuid()))
+	}
 	if err := doctor.Write(stdout, items); err != nil {
 		fmt.Fprintln(stderr, "rws:", err)
 		return 1

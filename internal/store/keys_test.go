@@ -441,10 +441,10 @@ func TestOSKeychainWithMock(t *testing.T) {
 	if _, err := kc.Get(KeychainService, testStoreID); !errors.Is(err, ErrNotInKeychain) {
 		t.Errorf("Get of a missing item: %v, want ErrNotInKeychain", err)
 	}
-	if err := kc.Set(KeychainService, testStoreID, "secret"); err != nil {
+	if err := kc.Set(KeychainService, "other-store", "secret"); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := kc.Get(KeychainService, testStoreID); err != nil || got != "secret" {
+	if got, err := kc.Get(KeychainService, "other-store"); err != nil || got != "secret" {
 		t.Errorf("Get = %q, %v", got, err)
 	}
 

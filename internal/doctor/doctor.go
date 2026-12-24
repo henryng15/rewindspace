@@ -1,5 +1,6 @@
 // Package doctor checks the machine Rewindspace runs on: OS, kernel, WSL,
-// the filesystem of a workspace path and the inotify limits (P0-FR-09).
+// the filesystem of a workspace path and the inotify limits (P0-FR-09),
+// the OS keychain and the store directory (T1.1.7).
 //
 // The parsers are pure functions over readers, so tests run them on fixture
 // files in testdata/. Collect reads the real files through an fs.FS rooted
@@ -12,10 +13,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"path"
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // Kernel is what /proc/version says about the running kernel.
@@ -304,13 +307,40 @@ func Write(w io.Writer, items []Item) error {
 	return nil
 }
 
-// Keychain reports the OS keychain probe result (P1-FR-80).
+// Keychain reports the result of probing the OS keychain (P1-FR-80). No
+// keychain is not a problem: the key manager keeps the key in a 0600 file.
 func Keychain(probe error) Item {
-	return Item{}
+	if probe == nil {
+		return Item{Name: "keychain", Value: "available (Secret Service)"}
+	}
+	return Item{Name: "keychain", Value: "not available (" + probe.Error() + "). " +
+		"Rewindspace keeps the encryption key of a new store in a 0600 file instead."}
 }
 
-// StoreDir reports whether dir, the store directory ($DATA_DIR), exists,
-// is a directory owned by uid and is closed to other users (P1-FR-81).
+// StoreDir checks dir, the store directory ($DATA_DIR): a store that does
+// not exist yet is fine; one that exists must be a directory owned by uid
+// with no group or other permission bits (P1-FR-81). The problem copy
+// follows the store_permissions row of docs/design/EXPERIENCE.md.
 func StoreDir(dir string, uid int) Item {
-	return Item{}
+	item := func(value string, problem bool) Item {
+		return Item{Name: "store", Value: value, Problem: problem}
+	}
+	fi, err := os.Stat(dir)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return item(dir+" (not created yet)", false)
+	case err != nil:
+		return item(unknown(err), true)
+	case !fi.IsDir():
+		return item(dir+": not a directory", true)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != uid {
+		return item(fmt.Sprintf("%s: owned by uid %d, not by this user. The history store is not used.", dir, st.Uid), true)
+	}
+	perm := fi.Mode().Perm()
+	if perm&0o077 != 0 {
+		return item(fmt.Sprintf("%s, mode %04o. The history store has wider permissions than 0700 and is not used. "+
+			"Fix it with: chmod 700 %s", dir, perm, dir), true)
+	}
+	return item(fmt.Sprintf("%s, mode %04o", dir, perm), false)
 }

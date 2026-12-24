@@ -107,7 +107,7 @@ Note: commands that Claude Code's Bash tool runs do **not** go through a VS Code
 ```
 $DATA_DIR/
   store.toml                    # format version, store id, created_at
-  keys/                         # key-file fallback (0600), only if no keychain
+  keys/                         # 0700; master.key (0600) if no keychain, else a `keychain` marker (Phase 1 section 5.9)
   workspaces/<workspace_id>/
     meta.sqlite3                # metadata journal (WAL)
     meta.sqlite3-wal

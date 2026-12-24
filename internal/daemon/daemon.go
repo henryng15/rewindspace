@@ -56,8 +56,13 @@ func DefaultPaths(getenv func(string) string) (Paths, error) {
 	} else if home != "" {
 		p.LogDir = filepath.Join(home, ".local", "state", "rewindspace", "logs")
 	}
-	if p.StateDir == "" || p.LogDir == "" {
-		return Paths{}, errors.New("cannot find the state directory: set HOME or XDG_RUNTIME_DIR and XDG_STATE_HOME")
+	if d := xdg("XDG_DATA_HOME"); d != "" {
+		p.DataDir = filepath.Join(d, "rewindspace")
+	} else if home != "" {
+		p.DataDir = filepath.Join(home, ".local", "share", "rewindspace")
+	}
+	if p.StateDir == "" || p.LogDir == "" || p.DataDir == "" {
+		return Paths{}, errors.New("cannot find the Rewindspace directories: set HOME, or XDG_RUNTIME_DIR, XDG_STATE_HOME and XDG_DATA_HOME")
 	}
 	return p, nil
 }
