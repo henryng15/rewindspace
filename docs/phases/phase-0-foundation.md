@@ -31,6 +31,9 @@ Out of scope: capture, storage, restore, any UI beyond the status bar.
 | Sigstore signing of binaries | T1.8.5, before anything is published |
 | Log rotation, `rws service install` (systemd unit) | T1.8.8 |
 | `rws doctor` keychain and store directory checks | T1.1.7 |
+| `rws doctor` daemon version match ([engineering standards](../03-engineering-standards.md) section 6); `rws status` already prints the daemon version | Phase 1, no task owns it yet (gap named in PR #15, for the owner to assign) |
+| `rws doctor` store integrity summary (engineering standards section 6) | Phase 1, no task owns it yet; the data comes from `rws fsck` (T1.1.8) and the scrubber (T1.5.5), neither of which adds it to doctor (gap named in PR #15) |
+| `debug.SetMemoryLimit` in the daemon ([engineering standards](../03-engineering-standards.md) section 1), set below the RSS ceiling | T1.5.4, which adds the RSS ceiling (P1-FR-73) |
 | Extension integration tests in a real VS Code (`@vscode/test-electron`) | M1.7 |
 | Spike S5 (terminal shell integration) | start of M1.7 |
 | Spike S6 (LazyFS in CI) | T1.8.2 |
@@ -82,10 +85,14 @@ sequenceDiagram
   Ext->>Sock: connect
   alt socket missing or refused
     Ext->>D: spawn detached (new session, stdio to log file, unref)
+    D->>D: mkdir STATE_DIR 0700
     D->>D: flock(daemon.lock) or exit 3
-    D->>D: mkdir STATE_DIR 0700, bind socket 0600
-    loop until ready or 5 s
-      Ext->>Sock: connect (100 ms backoff)
+    D->>D: remove stale socket, bind socket 0600
+    loop every 100 ms until ready or 5 s
+      Ext->>Sock: connect
+    end
+    opt spawned daemon exited 3 and no socket yet
+      Ext->>D: spawn again after the reconnect backoff (250 ms to 8 s)
     end
   end
   Ext->>D: daemon.hello {client, client_version, protocol: 1}
@@ -93,6 +100,8 @@ sequenceDiagram
 ```
 
 - Stale socket file (no listener): the daemon removes it after acquiring the lock.
+- Shutdown window: a stopping daemon removes its socket first and releases the lock up to 5 s later (in-flight requests get that long), so a daemon spawned in that window exits 3 with no socket. The extension treats exit 3 as "another daemon still holds the lock" and keeps polling, then spawns again with the reconnect backoff. Any other exit stops the wait and shows an error.
+- The extension spawns only on activation and while its spawn keeps exiting 3. A connection that drops later only reconnects (P0-FR-06), with backoff from 250 ms doubling to 8 s, reset after a successful `daemon.hello`.
 - Version skew: if the extension bundles a newer daemon than the running one, it asks the old daemon to `daemon.shutdown {reason: "upgrade"}` only when no restore is in progress, then spawns the new one.
 
 ### 4.2 Protocol types

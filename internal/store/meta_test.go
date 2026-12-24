@@ -1,0 +1,667 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// docSchema returns the SQL block of docs/02-architecture.md section 4.2,
+// the schema of record.
+func docSchema(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "..", "docs", "02-architecture.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, ok := strings.Cut(string(b), "\n### 4.2 ")
+	if !ok {
+		t.Fatal("docs/02-architecture.md has no section 4.2")
+	}
+	_, rest, ok = strings.Cut(rest, "```sql\n")
+	if !ok {
+		t.Fatal("section 4.2 has no sql block")
+	}
+	block, _, ok := strings.Cut(rest, "\n```")
+	if !ok {
+		t.Fatal("section 4.2 sql block is not closed")
+	}
+	return block
+}
+
+// rawOpen opens a database file with no pragmas and no migrations, for
+// inspecting what OpenMeta left on disk.
+func rawOpen(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+// docDB builds a database straight from the documented schema.
+func docDB(t *testing.T) *sql.DB {
+	t.Helper()
+	db := rawOpen(t, filepath.Join(t.TempDir(), "doc.sqlite3"))
+	if _, err := db.Exec(docSchema(t)); err != nil {
+		t.Fatalf("documented schema does not run: %v", err)
+	}
+	return db
+}
+
+var (
+	sqlComment = regexp.MustCompile(`--[^\n]*`)
+	sqlSpace   = regexp.MustCompile(`\s+`)
+	sqlPunct   = regexp.MustCompile(`\s*([(),])\s*`)
+)
+
+// normSQL drops comments and layout from a CREATE statement.
+func normSQL(s string) string {
+	s = sqlComment.ReplaceAllString(s, "")
+	s = sqlSpace.ReplaceAllString(s, " ")
+	s = sqlPunct.ReplaceAllString(s, "$1")
+	return strings.TrimSpace(s)
+}
+
+// rowsText runs a query and formats each row as one line.
+func rowsText(t *testing.T, q interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, prefix, query string, args ...any) []string {
+	t.Helper()
+	rows, err := q.Query(query, args...)
+	if err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			t.Fatal(err)
+		}
+		parts := make([]string, len(cols))
+		for i, v := range vals {
+			if b, ok := v.([]byte); ok {
+				v = string(b)
+			}
+			parts[i] = fmt.Sprintf("%s=%v", cols[i], v)
+		}
+		out = append(out, prefix+" "+strings.Join(parts, " "))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// describeSchema lists every table, index and constraint of a database: the
+// CREATE text without comments, then table_xinfo, foreign_key_list,
+// index_list and index_xinfo of every table.
+func describeSchema(t *testing.T, db *sql.DB) []string {
+	t.Helper()
+	var out []string
+	type object struct{ typ, name, sql string }
+	var objs []object
+	rows, err := db.Query(`SELECT type, name, coalesce(sql, '') FROM sqlite_master
+		WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var o object
+		if err := rows.Scan(&o.typ, &o.name, &o.sql); err != nil {
+			t.Fatal(err)
+		}
+		objs = append(objs, o)
+	}
+	rows.Close()
+	for _, o := range objs {
+		out = append(out, fmt.Sprintf("%s %s: %s", o.typ, o.name, normSQL(o.sql)))
+		if o.typ != "table" {
+			continue
+		}
+		out = append(out, rowsText(t, db, o.name+" column", `SELECT * FROM pragma_table_xinfo(?)`, o.name)...)
+		out = append(out, rowsText(t, db, o.name+" fk", `SELECT * FROM pragma_foreign_key_list(?)`, o.name)...)
+		idx := rowsText(t, db, o.name+" index", `SELECT * FROM pragma_index_list(?) ORDER BY name`, o.name)
+		out = append(out, idx...)
+		var names []string
+		r, err := db.Query(`SELECT name FROM pragma_index_list(?) ORDER BY name`, o.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for r.Next() {
+			var n string
+			if err := r.Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			names = append(names, n)
+		}
+		r.Close()
+		for _, n := range names {
+			out = append(out, rowsText(t, db, n+" key", `SELECT * FROM pragma_index_xinfo(?)`, n)...)
+		}
+	}
+	return out
+}
+
+func assertSchemaMatchesDoc(t *testing.T, db *sql.DB) {
+	t.Helper()
+	got, want := describeSchema(t, db), describeSchema(t, docDB(t))
+	if slices.Equal(got, want) {
+		return
+	}
+	for _, l := range want {
+		if !slices.Contains(got, l) {
+			t.Errorf("missing: %s", l)
+		}
+	}
+	for _, l := range got {
+		if !slices.Contains(want, l) {
+			t.Errorf("not in docs/02-architecture.md section 4.2: %s", l)
+		}
+	}
+	if !t.Failed() {
+		t.Errorf("schema order differs from the doc:\ngot  %q\nwant %q", got, want)
+	}
+}
+
+type migrationRow struct {
+	version   int
+	appliedAt int64
+}
+
+func migrationRows(t *testing.T, db *sql.DB) []migrationRow {
+	t.Helper()
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n == 0 {
+		return nil
+	}
+	rows, err := db.Query(`SELECT version, applied_at_ms FROM schema_migrations ORDER BY version`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []migrationRow
+	for rows.Next() {
+		var r migrationRow
+		if err := rows.Scan(&r.version, &r.appliedAt); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func tableNames(t *testing.T, db *sql.DB) []string {
+	t.Helper()
+	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+func mustOpen(t *testing.T, dir string) *Meta {
+	t.Helper()
+	m, err := OpenMeta(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("OpenMeta: %v", err)
+	}
+	return m
+}
+
+func mustClose(t *testing.T, m *Meta) {
+	t.Helper()
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestSchemaVersionIsOne(t *testing.T) {
+	if SchemaVersion != 1 {
+		t.Fatalf("SchemaVersion = %d, want 1", SchemaVersion)
+	}
+}
+
+func TestOpenMetaFreshMatchesDocSchema(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "workspaces", "ws1")
+	before := time.Now().UnixMilli()
+	m := mustOpen(t, dir)
+	after := time.Now().UnixMilli()
+	mustClose(t, m)
+
+	db := rawOpen(t, filepath.Join(dir, MetaFileName))
+	assertSchemaMatchesDoc(t, db)
+	rows := migrationRows(t, db)
+	if len(rows) != 1 || rows[0].version != 1 {
+		t.Fatalf("schema_migrations = %+v, want one row for version 1", rows)
+	}
+	if rows[0].appliedAt < before || rows[0].appliedAt > after {
+		t.Errorf("applied_at_ms = %d, want within [%d, %d]", rows[0].appliedAt, before, after)
+	}
+}
+
+func TestOpenMetaReopenIsIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	m := mustOpen(t, dir)
+	mustClose(t, m)
+	path := filepath.Join(dir, MetaFileName)
+	first := migrationRows(t, rawOpen(t, path))
+
+	db := rawOpen(t, path)
+	if _, err := db.Exec(`INSERT INTO paths(id, rel_path, first_seen_seq) VALUES (1, 'a.txt', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	for range 2 {
+		m = mustOpen(t, dir)
+		mustClose(t, m)
+	}
+	db = rawOpen(t, path)
+	if got := migrationRows(t, db); !slices.Equal(got, first) {
+		t.Errorf("schema_migrations after reopen = %+v, want %+v", got, first)
+	}
+	var rel string
+	if err := db.QueryRow(`SELECT rel_path FROM paths WHERE id = 1`).Scan(&rel); err != nil || rel != "a.txt" {
+		t.Errorf("row written before reopen: %q, %v", rel, err)
+	}
+	assertSchemaMatchesDoc(t, db)
+}
+
+func TestOpenMetaPragmasOnEveryConnection(t *testing.T) {
+	m := mustOpen(t, t.TempDir())
+	defer mustClose(t, m)
+	ctx := context.Background()
+
+	// Hold several connections at once so the pool has to open new ones.
+	const n = 4
+	conns := make([]*sql.Conn, n)
+	for i := range conns {
+		c, err := m.db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		conns[i] = c
+	}
+	for i, c := range conns {
+		var journal string
+		var syncMode, busy, fk int
+		if err := c.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&journal); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.QueryRowContext(ctx, `PRAGMA synchronous`).Scan(&syncMode); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&busy); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&fk); err != nil {
+			t.Fatal(err)
+		}
+		if journal != "wal" || syncMode != 2 || busy != busyTimeoutMS || fk != 1 {
+			t.Errorf("connection %d: journal_mode=%s synchronous=%d busy_timeout=%d foreign_keys=%d, want wal 2 %d 1",
+				i, journal, syncMode, busy, fk, busyTimeoutMS)
+		}
+		_, err := c.ExecContext(ctx, `INSERT INTO versions(path_id, seq, kind, captured_at_ms) VALUES (99, 1, 1, 0)`)
+		if err == nil || !strings.Contains(err.Error(), "FOREIGN KEY") {
+			t.Errorf("connection %d: version with unknown path_id: err = %v, want a foreign key error", i, err)
+		}
+	}
+}
+
+func TestOpenMetaRefusesNewerSchema(t *testing.T) {
+	dir := t.TempDir()
+	mustClose(t, mustOpen(t, dir))
+	path := filepath.Join(dir, MetaFileName)
+	db := rawOpen(t, path)
+	if _, err := db.Exec(`INSERT INTO schema_migrations(version, applied_at_ms) VALUES (?, 0)`, SchemaVersion+1); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	m, err := OpenMeta(context.Background(), dir)
+	if err == nil {
+		m.Close()
+		t.Fatal("OpenMeta opened a database with a newer schema")
+	}
+	var tooNew *SchemaTooNewError
+	if !errors.As(err, &tooNew) {
+		t.Fatalf("err = %v (%T), want *SchemaTooNewError", err, err)
+	}
+	if tooNew.Version != SchemaVersion+1 || tooNew.Known != SchemaVersion || tooNew.Path != path {
+		t.Errorf("SchemaTooNewError = %+v, want Version %d Known %d Path %s", tooNew, SchemaVersion+1, SchemaVersion, path)
+	}
+	if rows := migrationRows(t, rawOpen(t, path)); len(rows) != 2 {
+		t.Errorf("schema_migrations changed: %+v", rows)
+	}
+}
+
+func TestOpenMetaFailingMigrationRollsBack(t *testing.T) {
+	ctx := context.Background()
+	bad := `CREATE TABLE extra(a INTEGER); INSERT INTO no_such_table VALUES (1);`
+
+	t.Run("v2 fails after v1", func(t *testing.T) {
+		dir := t.TempDir()
+		m, err := openMeta(ctx, dir, []string{migrations[0], bad})
+		if err == nil {
+			m.Close()
+			t.Fatal("openMeta succeeded with a failing migration")
+		}
+		db := rawOpen(t, filepath.Join(dir, MetaFileName))
+		rows := migrationRows(t, db)
+		if len(rows) != 1 || rows[0].version != 1 {
+			t.Errorf("schema_migrations = %+v, want only version 1", rows)
+		}
+		if slices.Contains(tableNames(t, db), "extra") {
+			t.Error("table of the failed migration was kept")
+		}
+		db.Close()
+		mustClose(t, mustOpen(t, dir))
+	})
+
+	t.Run("v1 fails on a new database", func(t *testing.T) {
+		dir := t.TempDir()
+		m, err := openMeta(ctx, dir, []string{migrations[0] + bad})
+		if err == nil {
+			m.Close()
+			t.Fatal("openMeta succeeded with a failing migration")
+		}
+		db := rawOpen(t, filepath.Join(dir, MetaFileName))
+		if names := tableNames(t, db); len(names) != 0 {
+			t.Errorf("tables after a failed first migration: %v", names)
+		}
+	})
+}
+
+// copyFixture puts testdata/meta_v1.sqlite3 into a fresh workspace dir.
+func copyFixture(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", "meta_v1.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, MetaFileName), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// fixtureCounts are the row counts of testdata/meta_v1.sql.
+var fixtureCounts = map[string]int{
+	"workspace": 1, "paths": 3, "objects": 3, "chunks": 1, "versions": 3, "events": 1,
+	"actions": 1, "checkpoints": 1, "gaps": 1, "restores": 1, "packs": 1, "schema_migrations": 1,
+}
+
+func TestOpenMetaV1Fixture(t *testing.T) {
+	dir := copyFixture(t)
+	mustClose(t, mustOpen(t, dir))
+
+	db := rawOpen(t, filepath.Join(dir, MetaFileName))
+	rows := migrationRows(t, db)
+	if len(rows) == 0 || rows[len(rows)-1].version != SchemaVersion || rows[0] != (migrationRow{1, 1766534400000}) {
+		t.Errorf("schema_migrations = %+v, want version 1 from the fixture up to %d", rows, SchemaVersion)
+	}
+	assertSchemaMatchesDoc(t, db)
+	for table, want := range fixtureCounts {
+		if table == "schema_migrations" {
+			want = SchemaVersion
+		}
+		var got int
+		if err := db.QueryRow(`SELECT count(*) FROM ` + table).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("%s has %d rows, want %d", table, got, want)
+		}
+	}
+	var rel string
+	var size int64
+	err := db.QueryRow(`SELECT p.rel_path, v.size FROM versions v JOIN paths p ON p.id = v.path_id
+		JOIN objects o ON o.id = v.object_id WHERE v.seq = 3`).Scan(&rel, &size)
+	if err != nil || rel != "assets/big.bin" || size != 3145728 {
+		t.Errorf("fixture version 3: %q %d %v", rel, size, err)
+	}
+}
+
+func TestOpenMetaMigratesV1FixtureForward(t *testing.T) {
+	dir := copyFixture(t)
+	v2 := `ALTER TABLE packs ADD COLUMN note TEXT; CREATE TABLE extra(a INTEGER);`
+	m, err := openMeta(context.Background(), dir, []string{migrations[0], v2})
+	if err != nil {
+		t.Fatalf("openMeta with a v2 migration: %v", err)
+	}
+	mustClose(t, m)
+	db := rawOpen(t, filepath.Join(dir, MetaFileName))
+	rows := migrationRows(t, db)
+	if len(rows) != 2 || rows[0].version != 1 || rows[1].version != 2 {
+		t.Fatalf("schema_migrations = %+v, want versions 1 and 2", rows)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM packs WHERE note IS NULL`).Scan(&n); err != nil || n != 1 {
+		t.Errorf("packs after v2: %d rows, %v", n, err)
+	}
+	if !slices.Contains(tableNames(t, db), "extra") {
+		t.Error("v2 table missing")
+	}
+
+	// The binary that only knows v1 now refuses the database.
+	_, err = OpenMeta(context.Background(), dir)
+	var tooNew *SchemaTooNewError
+	if !errors.As(err, &tooNew) {
+		t.Errorf("OpenMeta on a v2 database: err = %v, want *SchemaTooNewError", err)
+	}
+}
+
+func mode(t *testing.T, path string) fs.FileMode {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Mode().Perm()
+}
+
+func TestOpenMetaFileModes(t *testing.T) {
+	old := syscall.Umask(0) // so the modes come from the code, not the umask
+	defer syscall.Umask(old)
+
+	root := t.TempDir()
+	// Odd characters must reach the file system unchanged, not be read as
+	// URI syntax.
+	dir := filepath.Join(root, "data dir?x=1#y%41", "ws")
+	m := mustOpen(t, dir)
+	if _, err := m.db.Exec(`INSERT INTO workspace(id) VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, MetaFileName)
+	for _, p := range []string{dir, filepath.Dir(dir)} {
+		if got := mode(t, p); got != 0o700 {
+			t.Errorf("%s: mode %o, want 700", p, got)
+		}
+	}
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		if got := mode(t, p); got != 0o600 {
+			t.Errorf("%s: mode %o, want 600", p, got)
+		}
+	}
+	mustClose(t, m)
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "data dir?x=1#y%41" {
+		t.Errorf("entries under root: %v", entries)
+	}
+}
+
+// TestOpenMetaConcurrentMigration opens one v1 database from several
+// goroutines that all know a v2 migration: each must succeed and v2 must run
+// once. The database exists before, as it does after workspace registration;
+// a first open of a new file is done by one opener (the daemon is single
+// instance), because two connections switching a new file to WAL at once can
+// deadlock and SQLite then fails one with SQLITE_BUSY without waiting.
+func TestOpenMetaConcurrentMigration(t *testing.T) {
+	dir := t.TempDir()
+	mustClose(t, mustOpen(t, dir))
+	migs := []string{migrations[0], `CREATE TABLE extra(a INTEGER);`}
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	for i := range errs {
+		wg.Go(func() {
+			m, err := openMeta(context.Background(), dir, migs)
+			if err == nil {
+				err = m.Close()
+			}
+			errs[i] = err
+		})
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("open %d: %v", i, err)
+		}
+	}
+	rows := migrationRows(t, rawOpen(t, filepath.Join(dir, MetaFileName)))
+	if len(rows) != 2 || rows[1].version != 2 {
+		t.Errorf("schema_migrations = %+v, want versions 1 and 2", rows)
+	}
+}
+
+func TestOpenMetaErrors(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+
+	file := filepath.Join(root, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenMeta(ctx, filepath.Join(file, "ws")); err == nil {
+		t.Error("OpenMeta under a regular file succeeded")
+	}
+
+	garbage := filepath.Join(root, "garbage")
+	if err := os.MkdirAll(garbage, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	junk := []byte(strings.Repeat("not a database ", 512))
+	if err := os.WriteFile(filepath.Join(garbage, MetaFileName), junk, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenMeta(ctx, garbage); err == nil {
+		t.Error("OpenMeta on a file that is not SQLite succeeded")
+	}
+	if b, _ := os.ReadFile(filepath.Join(garbage, MetaFileName)); string(b) != string(junk) {
+		t.Error("OpenMeta changed a file that is not SQLite")
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := OpenMeta(cancelled, t.TempDir()); !errors.Is(err, context.Canceled) {
+		t.Errorf("OpenMeta with a cancelled context: err = %v, want context.Canceled", err)
+	}
+}
+
+// TestOpenMetaRelativeDir is a regression test: a relative dir used to give a
+// file URI whose first path segment SQLite read as the authority, after the
+// directory and an empty file were already created.
+func TestOpenMetaRelativeDir(t *testing.T) {
+	for _, dir := range []string{filepath.Join("rel", "ws"), "ws2"} {
+		t.Run(dir, func(t *testing.T) {
+			cwd := t.TempDir()
+			t.Chdir(cwd)
+			m, err := OpenMeta(context.Background(), dir)
+			if err != nil {
+				t.Fatalf("OpenMeta(%q): %v", dir, err)
+			}
+			mustClose(t, m)
+			db := rawOpen(t, filepath.Join(cwd, dir, MetaFileName))
+			if rows := migrationRows(t, db); len(rows) != 1 || rows[0].version != 1 {
+				t.Errorf("schema_migrations = %+v, want version 1", rows)
+			}
+			// Nothing was created anywhere else under the working directory.
+			var got []string
+			err = filepath.WalkDir(cwd, func(p string, d fs.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				rel, _ := filepath.Rel(cwd, p)
+				if d.IsDir() && rel != "." && !strings.HasPrefix(dir+string(filepath.Separator), rel+string(filepath.Separator)) {
+					got = append(got, rel)
+				}
+				if !d.IsDir() && filepath.Dir(rel) != dir {
+					got = append(got, rel)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 0 {
+				t.Errorf("unexpected entries under the working directory: %v", got)
+			}
+		})
+	}
+}
+
+// TestMetaDSN checks every connection parameter. The pragma test alone cannot
+// see a missing _synchronous: SQLite's compiled default is already FULL.
+func TestMetaDSN(t *testing.T) {
+	path := "/data dir/ws?#%/meta.sqlite3"
+	u, err := url.Parse(metaDSN(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Scheme != "file" || u.Host != "" || u.Path != path {
+		t.Errorf("URI %s: scheme %q host %q path %q, want file, empty, %q", u, u.Scheme, u.Host, u.Path, path)
+	}
+	want := url.Values{
+		"mode":          {"rw"},
+		"_busy_timeout": {"5000"},
+		"_journal_mode": {"WAL"},
+		"_synchronous":  {"FULL"},
+		"_foreign_keys": {"1"},
+		"_txlock":       {"immediate"},
+	}
+	got := u.Query()
+	if !maps.EqualFunc(got, want, slices.Equal) {
+		t.Errorf("DSN parameters = %v, want %v", got, want)
+	}
+}

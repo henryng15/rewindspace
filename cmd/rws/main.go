@@ -2,21 +2,54 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 )
 
 // version is set at build time with -ldflags "-X main.version=<version>".
 var version = "dev"
 
+const usage = `Usage:
+  rws status          show the running daemon
+  rws doctor [path]   check this machine and the filesystem of path
+                      (default: the current directory)
+  rws --version       print the version
+`
+
 func main() {
-	showVersion := flag.Bool("version", false, "print the version and exit")
-	flag.Parse()
-	if *showVersion {
-		fmt.Println("rws", version)
-		return
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// run executes one command and returns the exit code: 0 on success, 1 when
+// the command fails or finds a problem, 2 on a usage error.
+func run(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("rws", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.Usage = func() { fmt.Fprint(stderr, usage) }
+	showVersion := flags.Bool("version", false, "print the version and exit")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
 	}
-	flag.Usage()
-	os.Exit(2)
+	if *showVersion {
+		fmt.Fprintln(stdout, "rws", version)
+		return 0
+	}
+	switch cmd, rest := flags.Arg(0), flags.Args(); {
+	case cmd == "status" && len(rest) == 1:
+		return runStatus(stdout, stderr)
+	case cmd == "doctor" && len(rest) <= 2:
+		path := "."
+		if len(rest) == 2 {
+			path = rest[1]
+		}
+		return runDoctor(path, stdout, stderr)
+	}
+	flags.Usage()
+	return 2
 }

@@ -456,7 +456,7 @@ Error codes added in Phase 1 (Rewindspace range `-32000..-32099`, [Phase 0 secti
 | Id | Task | Output | Done when |
 |---|---|---|---|
 | T1.2.1 | Exclude engine (defaults with positive identification + gitignore-syntax user rules + secret policy) | `internal/capture/scope.go` | Rule tests |
-| T1.2.2 | Mount classifier (drvfs, network, FUSE) | `internal/capture/mounts.go` | Parser tests with fixture `/proc/mounts` |
+| T1.2.2 | Mount classifier (drvfs, network, FUSE), built on the `/proc/self/mounts` parser, `MountFor` and `Mount.Drvfs` that T0.6 added to `internal/doctor`: move them and their fixtures into one shared package (for example `internal/mounts`) that registration and `rws doctor` both call, so the two never disagree about a path. No second parser | The shared package; `internal/doctor` calls it | Parser tests with the fixture mounts files (the T0.6 fixtures move with the code); a test runs registration and doctor on the same fixture and both classify drvfs the same way |
 | T1.2.3 | inotify watcher with watch registry, one instance per workspace, `ENOSPC` handling, overflow handling; doctor watch count (section 5.4) | `internal/capture/inotify.go`, `internal/doctor` | Fault tests with lowered limits; an overflow in one of two workspaces gaps only that one; doctor test with a fixture `/proc` counts each watch once |
 | T1.2.4 | Reconcile scanner (full and subtree) | `internal/capture/scan.go` | Changes-while-down test |
 | T1.2.5 | Path State Table with interning + memory accounting | `internal/capture/state.go` | Memory test: 100k paths ≤ 15 MiB |
