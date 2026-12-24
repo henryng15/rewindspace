@@ -777,16 +777,72 @@ type BadRegion struct {
 	Err        error
 }
 
-func (e *BadRegion) Error() string { return "not implemented" }
+func (e *BadRegion) Error() string {
+	tail := ""
+	if e.Tail {
+		tail = ", to the end"
+	}
+	return fmt.Sprintf("bytes [%d, %d) hold no valid record%s: %v", e.Start, e.End, tail, e.Err)
+}
 
 func (e *BadRegion) Unwrap() error { return e.Err }
 
 // Scan yields every record in file order, like Records, but it does not
-// stop at a bad record.
+// stop at a bad record: it yields a *BadRegion for the bytes up to the
+// next structurally valid record header and goes on from there, so the
+// records after a hole are found too (issue #35, rws fsck --reindex). A
+// region with a record header after it is corruption, not a torn write,
+// and also matches ErrPackCorrupt, as does every region of a sealed pack;
+// a torn tail of an open pack (Tail) does not. An I/O error is yielded as
+// it is and ends the scan.
 func (r *PackReader) Scan() iter.Seq2[PackEntry, error] {
 	return func(yield func(PackEntry, error) bool) {
-		yield(PackEntry{}, errors.New("not implemented"))
+		end, err := r.recordsEnd()
+		if err != nil {
+			yield(PackEntry{}, err)
+			return
+		}
+		for off := int64(PackHeaderSize); off < end; {
+			h, rec, err := readRecordAt(r.f, off, end)
+			if err == nil {
+				if !yield(PackEntry{Offset: off, Header: h, Raw: rec}, nil) {
+					return
+				}
+				off += int64(len(rec))
+				continue
+			}
+			if !isRecordError(err) {
+				yield(PackEntry{}, err)
+				return
+			}
+			next, ferr := findRecordHeader(r.f, off+1, end)
+			if ferr != nil {
+				yield(PackEntry{}, ferr)
+				return
+			}
+			region := &BadRegion{Start: off, End: next, Err: err}
+			if next < 0 {
+				region.End, region.Tail = end, true
+			}
+			var yerr error = region
+			if r.sealed || !region.Tail {
+				yerr = fmt.Errorf("%w: pack %s: %w", ErrPackCorrupt, r.path, region)
+			}
+			if !yield(PackEntry{}, yerr) || region.Tail {
+				return
+			}
+			off = next
+		}
 	}
+}
+
+// sync fsyncs the pack file through the read descriptor, so records found
+// by a scan are durable before rows reference them (spec section 3).
+func (r *PackReader) sync() error {
+	if err := r.f.Sync(); err != nil {
+		return fmt.Errorf("sync pack %s: %w", r.path, err)
+	}
+	return nil
 }
 
 // Verify checks a sealed pack: its records fill the space up to the

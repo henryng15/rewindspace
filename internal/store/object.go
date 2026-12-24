@@ -108,15 +108,10 @@ type ObjectStore struct {
 // are refused before any pack is changed. Then the bloom filter is built
 // from the objects table.
 func OpenObjectStore(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys DerivedKeys) (*ObjectStore, error) {
-	codec, err := NewRecordCodec(keys.AEAD[:])
+	s, err := readStore(meta, dir, storeID, keys)
 	if err != nil {
 		return nil, err
 	}
-	idHash, err := blake3.NewKeyed(keys.ObjectID[:])
-	if err != nil {
-		return nil, fmt.Errorf("object id key: %w", err)
-	}
-	s := &ObjectStore{meta: meta, dir: dir, storeID: storeID, idHash: idHash, codec: codec}
 	if err := s.openPacks(ctx); err != nil {
 		s.Close()
 		return nil, err
@@ -297,7 +292,8 @@ var errStoreClosed = errors.New("object store: closed")
 // coordinator (commit.go), and commits at once.
 //
 // Put holds the whole content in memory, as Get returns it; the per-file
-// size limit (P1-FR-05, 32 MiB by default) bounds it.
+// size limit (P1-FR-05, 32 MiB by default) bounds it only while it stays
+// at its default (streaming or a hard cap: issue #34).
 func (s *ObjectStore) Put(ctx context.Context, content []byte) ([32]byte, error) {
 	id := s.objectID(content)
 	s.mu.Lock()
@@ -580,15 +576,8 @@ func (s *ObjectStore) insert(ctx context.Context, b *batch) error {
 		if bv.hasObj {
 			obj = bv.obj[:]
 		}
-		v := bv.v
-		res, err := tx.ExecContext(ctx, `INSERT INTO versions(path_id, seq, kind, object_id, size, mode, mtime_ns,
-			captured_at_ms, event_id, action_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			v.PathID, v.Seq, v.Kind, obj, v.Size, v.Mode, v.MtimeNS, v.CapturedAtMS, v.EventID, v.ActionID)
-		if err != nil {
-			return fmt.Errorf("object store: insert version: %w", err)
-		}
-		if bv.rowID, err = res.LastInsertId(); err != nil {
-			return fmt.Errorf("object store: insert version: %w", err)
+		if err := insertVersion(ctx, tx, bv, obj); err != nil {
+			return err
 		}
 	}
 	// The ids go into the filter before the commit: a commit that returns
@@ -601,6 +590,42 @@ func (s *ObjectStore) insert(ctx context.Context, b *batch) error {
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("object store: commit: %w", err)
+	}
+	return nil
+}
+
+// insertVersion inserts bv's versions row with object_id obj and sets its
+// row id. versions is keyed by UNIQUE(path_id, seq), so the same row
+// submitted again, as after a COMMIT that returned an error but did
+// commit, adds nothing and gets the id of the row that is there. A row
+// with the same path and seq but other fields is a caller error.
+func insertVersion(ctx context.Context, tx *sql.Tx, bv *batchVersion, obj any) error {
+	v := bv.v
+	args := []any{v.PathID, v.Seq, v.Kind, obj, v.Size, v.Mode, v.MtimeNS, v.CapturedAtMS, v.EventID, v.ActionID}
+	res, err := tx.ExecContext(ctx, `INSERT INTO versions(path_id, seq, kind, object_id, size, mode, mtime_ns,
+		captured_at_ms, event_id, action_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(path_id, seq) DO NOTHING`, args...)
+	if err != nil {
+		return fmt.Errorf("object store: insert version: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("object store: insert version: %w", err)
+	}
+	if n == 1 {
+		if bv.rowID, err = res.LastInsertId(); err != nil {
+			return fmt.Errorf("object store: insert version: %w", err)
+		}
+		return nil
+	}
+	err = tx.QueryRowContext(ctx, `SELECT id FROM versions WHERE path_id = ? AND seq = ? AND kind = ? AND object_id IS ?
+		AND size IS ? AND mode IS ? AND mtime_ns IS ? AND captured_at_ms = ? AND event_id IS ? AND action_id IS ?`,
+		args...).Scan(&bv.rowID)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("object store: path %d already has a version with seq %d and other fields", v.PathID, v.Seq)
+	case err != nil:
+		return fmt.Errorf("object store: look up version: %w", err)
 	}
 	return nil
 }

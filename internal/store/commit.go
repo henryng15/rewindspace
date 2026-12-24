@@ -93,10 +93,14 @@ type Committed struct {
 // every write of the group gets the error and none of its rows is
 // committed, so no row references bytes that were not synced; the
 // appended records stay unreferenced, like those of a failed Put, and
-// later groups are not affected. (A COMMIT that returns an error may still
-// have committed; its writes are reported failed, which a retry of the
-// same content resolves.) A failed sync also breaks the pack writer for
-// good, as for Put.
+// later groups are not affected. A failed sync also breaks the pack writer
+// for good, as for Put.
+//
+// A COMMIT that returns an error may still have committed; its writes are
+// reported failed. Submitting such a write again is safe: its content is a
+// dedup hit, and its versions row, keyed by UNIQUE(path_id, seq), is not
+// inserted twice; the retry reports the id of the row already there. A
+// row with the same path and seq but other fields fails its group.
 //
 // It shares the pack writer and the stage and commit steps with
 // ObjectStore.Put, and Put calls may run alongside it. It is safe for
