@@ -334,10 +334,10 @@ stateDiagram-v2
   RolledBack --> [*]
 ```
 
-- Applying an item: write temp file `.<name>.rws-tmp-<id>` in the target directory, `fsync`, `rename`. For Absent targets: `unlink`. Missing parent directories are created.
-- Progress is persisted every 100 items or 50 ms. On resume, items before `progress` are re-checked with the conflict rule (cheap, and makes resume idempotent).
+- Items are applied in batches of up to 1000 items or 256 MiB (spec section 4.3, spike S4): write the temp file `.<name>.rws-tmp-<id>` of every item in the target directory without `fsync`, `syncfs`, then `rename` each over its target (for Absent targets: `unlink`), then `syncfs` again. Missing parent directories are created.
+- Progress is persisted after each batch, after its second `syncfs`. On resume, the items of the unfinished batch and those before `progress` are re-checked with the conflict rule (cheap, and makes resume idempotent: each target is either in its expected state or already restored).
 - Temp files left by a crash are removed on resume (they match a known pattern and restore id).
-- **Durability of a restore** uses `syncfs` on the workspace filesystem at the end (choice confirmed by spike S4).
+- **Durability of a restore** uses two `syncfs` calls per batch on the workspace filesystem (spike S4: 10k small files in 0.34 s, against 10.3 s with `fsync` per file). A `syncfs` error fails the batch (state Failed; resume retries it).
 
 ### 5.8 GC and compaction
 
@@ -469,7 +469,7 @@ The visual and interaction contract is [DESIGN.md](../design/DESIGN.md) with [EX
 | Id | Task | Output | Done when |
 |---|---|---|---|
 | T1.4.1 | Plan builders: file, selection, action undo, checkpoint, to-copy | `internal/restore/plan.go` | Unit tests |
-| T1.4.2 | Apply engine with conflict check, temp+rename, `syncfs` | `internal/restore/apply.go` | Property invariant 3 |
+| T1.4.2 | Apply engine with conflict check, two-phase batches (temp files, `syncfs`, renames, `syncfs`) | `internal/restore/apply.go` | Property invariant 3 |
 | T1.4.3 | Journal, resume, rollback, temp cleanup | `internal/restore/journal.go` | Fault tests at every restore failpoint; invariant 6 |
 | T1.4.4 | Pre-restore checkpoint and "undo restore" | daemon | Test |
 | T1.4.5 | Suppress self-capture of restore writes but record a `restore` action | capture integration | Test |
@@ -578,7 +578,7 @@ See [engineering standards](../03-engineering-standards.md#2-testing-strategy). 
 | inotify limits on large repos make capture degraded by default | Doctor advice, unwatched-subtree scanning, prioritise by recent activity; later consider fanotify (needs privileges) |
 | Reading files that tools are writing produces torn versions | Stat-before/after check, settle delay, `IN_CLOSE_WRITE` hint |
 | SQLite write contention under churn | Single writer task, group commit, read-only connections for queries |
-| Restore of many small files slow on WSL ext4 | `syncfs` instead of per-file `fsync` (spike S4), parallel writes bounded to 4 |
+| Restore of many small files slow on WSL ext4 | Two-phase batches with `syncfs` instead of per-file `fsync` (spike S4: 30 times faster); no parallel writers needed |
 | Users expect it to protect `node_modules` | Clear default-exclude list in onboarding and report |
 | Secret Service missing on WSL | File fallback with warning; document `gnome-keyring` option |
 

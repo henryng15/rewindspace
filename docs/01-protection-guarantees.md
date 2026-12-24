@@ -122,7 +122,7 @@ A version that passed step 1 but not step 3 is invisible and is reclaimed by GC.
 
 Restoring file `F` to version `V`:
 
-- Write the content to a temporary file in the same directory, `fsync` it, then `rename` over `F` (atomic replace on POSIX).
+- Write the content to a temporary file in the same directory, `fsync` it, `rename` it over `F` (atomic replace on POSIX), then `fsync` the directory so the rename is durable.
 - If `V` is a tombstone, `F` is deleted.
 - Mode bits and mtime are restored.
 
@@ -141,8 +141,8 @@ POSIX has no atomic multi-file replace, so multi-file restores are **journaled**
 
 1. **Pre-restore checkpoint:** capture the current state of every target path (a restore is itself undoable). A target path whose current content cannot be captured (over the per-file limit, a secret file not opted in, quota reached, store disk full) is **not covered**: the restore cannot undo the change to that path. The plan MUST list every uncovered path with its reason, and the preview MUST show them before the user confirms.
 2. Write a restore journal record `planned` with the full plan.
-3. Mark `applying`, then apply files in a deterministic order, recording progress per file.
-4. `syncfs` (or per-file `fsync` on platforms without it), then mark `committed`.
+3. Mark `applying`, then apply files in a deterministic order, in batches (spike S4): write the temporary file of every item in the batch, `syncfs`, rename each over its target (or delete it for an absent target), `syncfs` again, then record the batch as done. Content is durable before any rename, so a crash leaves each target either in its state before the restore or fully restored, never partly written. On platforms without `syncfs`, each temporary file and each touched directory is `fsync`ed instead.
+4. After the last batch, mark `committed`.
 5. On daemon start, any restore in `applying` state MUST be either **resumed** (default, idempotent per file because of the conflict rule) or **rolled back** to the pre-restore checkpoint if resume fails.
 
 During a restore, the daemon ignores its own writes for capture purposes but records them as a `restore` action in the Timeline.
