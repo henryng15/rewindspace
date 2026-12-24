@@ -204,7 +204,7 @@ Every period that was not **Protected** is stored as a **gap** with start, end a
 **Pause** (provisional decision of 2026-12-24; the owner can override it):
 
 - A pause applies to one workspace and survives a daemon restart.
-- While paused, no content is read or stored, so every change is L0. The watcher keeps running, so risky actions are still detected and notified, with the explicit note that no copy was made of changes since the pause. A file counts as restorable only if the watcher saw no change to it since the pause and it has a version from before the pause. A file changed during the pause does not count, because restoring it would lose the changes made while paused (section 9).
+- While paused, no content is read or stored, so every change is L0. The watcher keeps running, so risky actions are still detected and notified, with the explicit note that no copy was made of changes since the pause. A file counts as restorable only if the watcher saw no change to it since the pause and it has a version from before the pause. A file changed during the pause does not count, because restoring it would lose the changes made while paused (sections 4.2 and 9).
 - `checkpoint.create` and `checkpoint.barrier` fail with error `workspace_paused` instead of returning a checkpoint that protects nothing. `restore.plan`, `restore.apply` and `restore.undo` fail the same way, because applying a restore reads and writes workspace content, which a pause stops. This holds for `to_copy` plans too, so the rule has no exception.
 - A pause is refused (error `restore_applying`) while a restore of the workspace is `applying`, and allowed while one is `failed`.
 - On resume, a reconcile scan runs (Catching up) before the state can return to Protected.
