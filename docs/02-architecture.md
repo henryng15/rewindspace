@@ -143,12 +143,37 @@ Byte layout (codec: `internal/store/pack_record.go`, golden records: `internal/s
 
 - **Associated data** is bytes 0-50 (every header field before the nonce), so a change to any header byte, including both lengths and the flags, fails authentication.
 - **Every record is encrypted** (P1-FR-34): a record with the `encrypted` bit clear is rejected, never read as plaintext.
-- **Compression:** zstd level 3, one frame, used only when it saves at least 5% (P1-FR-33). Without `zstd`, `plain_len` MUST equal `stored_len`.
+- **Compression:** zstd level 3, exactly one frame, used only when it saves at least 5% (P1-FR-33). Decode rejects a payload that is not exactly one frame (a second frame, a skippable frame or trailing bytes) as malformed. Without `zstd`, `plain_len` MUST equal `stored_len`.
 - **Decode order:** structural header checks, exact record length, AEAD open, then zstd. Decompression runs only on authenticated bytes and stops at `plain_len` bytes; output of another length is rejected.
 - **Errors:** truncated, bad magic, unsupported version, malformed (kind, flags, lengths, zstd) and authentication failed (tampering or wrong key).
 - Record `kind` values are not `objects.kind` values (section 4.2); the object store maps one to the other.
 - Records are self-describing so a pack can be **re-indexed without SQLite** (disaster recovery tool `rws fsck --reindex`).
 - A pack header holds `store_id` and pack sequence; a pack footer (written on seal) holds a record count and a BLAKE3 of the file.
+
+### 4.1.1 Pack file format (version 1)
+
+```
+pack := header | record* | footer?        # footer only in a sealed pack
+```
+
+Byte layout (writer, reader and recovery: `internal/store/pack.go`). All integers are little-endian.
+
+| Part | Offset | Size | Field | Encoding |
+|---|---|---|---|---|
+| header | 0 | 4 | `magic` | ASCII `RWSP` |
+| header | 4 | 1 | `version` | `1` |
+| header | 5 | 16 | `store_id` | the store id of `store.toml` |
+| header | 21 | 8 | `seq` | pack sequence; MUST equal the sequence in the file name |
+| records | 29 | | `record*` | records of section 4.1, back to back |
+| footer | size - 44 | 4 | `magic` | ASCII `RWSF` |
+| footer | size - 40 | 8 | `record_count` | number of records |
+| footer | size - 32 | 32 | `hash` | unkeyed BLAKE3-256 of every file byte before this field |
+
+- **File names:** `<seq>.pack.open` while the pack takes appends, `<seq>.pack` once sealed, `seq` in at least 10 decimal digits. The caller picks the directory (`packs/00/` in the layout above). New directories are `0700`, new pack files `0600`, sealed packs `0400`.
+- **Append** writes one complete record at the end and returns its offset and length; it does not `fsync`. The caller calls `Sync` (spec section 3, step 1) before it commits metadata that references the record. Creating a pack `fsync`s its header and its directory (step 2).
+- **Seal** at `MaxPackSize` = 64 MiB, footer included (P1-FR-31): a record that would not fit seals the pack and is refused, so the caller appends it to the next pack. An empty pack takes one record of any size. Seal order: write the footer, `fsync`, `chmod 0400`, `fsync`, rename `.pack.open` to `.pack`, `fsync` the directory. A sealed pack is never written again.
+- **Open-pack recovery** (on reopen after a crash): scan records from the header; at the first truncated or malformed record (structure only, no key needed, so a wrong key cannot truncate anything) truncate the file to the valid prefix and `fsync`. A header cut short by a crash during create is rewritten if it is a prefix of the expected header. A read-only `.pack.open` means a seal stopped before its rename: its footer is verified and the rename is finished. A bad header, another `store_id` or a sequence that differs from the file name is an error and the file is left alone.
+- **Sealed packs** are verified (records fill the space up to the footer, `record_count` matches, `hash` matches) by `Verify`, which `fsck` and the scrubber use. A sealed pack that fails is reported as corrupt and never truncated.
 
 ### 4.2 Metadata schema (SQLite, version 1)
 

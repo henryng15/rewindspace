@@ -318,7 +318,7 @@ func TestPackSealsAtSizeLimit(t *testing.T) {
 
 func TestSealedPackIsImmutable(t *testing.T) {
 	c := mustCodec(t, testKey)
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "packs")
 	w := mustCreate(t, dir, 1)
 	defer w.Close()
 	appendRecords(t, w, c, 0, 10)
@@ -451,8 +451,9 @@ func TestOpenPackRecoveryTruncatesTornTail(t *testing.T) {
 	name := PackFileName(1, false)
 
 	// recoverTo opens b as an open pack and checks recovery keeps exactly
-	// n records ending at end.
-	recoverTo := func(t *testing.T, b []byte, n int, end int64) {
+	// n records ending at end. With extend it also appends and seals, which
+	// costs several fsyncs, so the every-byte loops do it for a sample.
+	recoverTo := func(t *testing.T, b []byte, n int, end int64, extend bool) {
 		t.Helper()
 		path := writePack(t, name, b, 0o600)
 		w, err := OpenPackWriter(path, testStoreID)
@@ -469,6 +470,9 @@ func TestOpenPackRecoveryTruncatesTornTail(t *testing.T) {
 		if got, gotEnd := checkRecords(t, c, path); got != n || gotEnd != end {
 			t.Fatalf("after recovery: %d records ending at %d", got, gotEnd)
 		}
+		if !extend {
+			return
+		}
 		// The recovered pack takes appends and seals with a valid footer.
 		appendRecords(t, w, c, n, 1)
 		if err := w.Seal(); err != nil {
@@ -481,15 +485,15 @@ func TestOpenPackRecoveryTruncatesTornTail(t *testing.T) {
 
 	t.Run("every cut inside the last record", func(t *testing.T) {
 		for cut := last; cut < int64(len(full)); cut++ {
-			recoverTo(t, full[:cut], 7, last)
+			recoverTo(t, full[:cut], 7, last, cut%97 == 0 || cut == last)
 		}
 	})
 	t.Run("complete pack kept", func(t *testing.T) {
-		recoverTo(t, full, 8, int64(len(full)))
+		recoverTo(t, full, 8, int64(len(full)), true)
 	})
 	t.Run("every cut inside the header", func(t *testing.T) {
 		for cut := range PackHeaderSize {
-			recoverTo(t, full[:cut], 0, PackHeaderSize)
+			recoverTo(t, full[:cut], 0, PackHeaderSize, cut%7 == 0)
 		}
 	})
 	garbage := map[string][]byte{
@@ -500,13 +504,13 @@ func TestOpenPackRecoveryTruncatesTornTail(t *testing.T) {
 	}
 	for gname, g := range garbage {
 		t.Run("tail of "+gname, func(t *testing.T) {
-			recoverTo(t, append(bytes.Clone(full), g...), 8, int64(len(full)))
+			recoverTo(t, append(bytes.Clone(full), g...), 8, int64(len(full)), true)
 		})
 	}
 	t.Run("first malformed record ends the prefix", func(t *testing.T) {
 		b := bytes.Clone(full)
 		b[recs[3].off] ^= 0xff // magic of record 3
-		recoverTo(t, b, 3, recs[3].off)
+		recoverTo(t, b, 3, recs[3].off, true)
 	})
 }
 
@@ -634,9 +638,14 @@ func TestPackAppendRejectsBadRecord(t *testing.T) {
 
 const crashChildEnv = "RWS_PACK_CRASH_DIR"
 
-// crashPlain is the plaintext of record i in the crash test, up to 64 KiB
-// so a kill often lands inside a write.
-func crashPlain(i int) []byte { return detBytes(uint64(i)+1<<32, 1+(i*7919)%(64<<10)) }
+// crashPlain is the plaintext of record i in the crash test: up to 256
+// KiB, incompressible, so a write takes long enough for a kill to land in
+// it.
+func crashPlain(i int) []byte { return detBytes(uint64(i)+1<<32, 1+(i*7919)%(256<<10)) }
+
+// crashBatch is how many records the child encodes before it starts
+// appending, so its loop spends its time in write and fsync.
+const crashBatch = 160
 
 // TestPackCrashChild is the helper process of TestPackCrashKill: it opens
 // or creates pack 1 and appends records until it is killed, printing the
@@ -662,11 +671,16 @@ func TestPackCrashChild(t *testing.T) {
 	if err != nil {
 		fail(err)
 	}
-	for i := int(w.Count()); ; i++ {
-		rec, err := c.Encode(KindBlob, idFor(i), crashPlain(i))
-		if err != nil {
+	first := int(w.Count())
+	recs := make([][]byte, crashBatch)
+	for j := range recs {
+		if recs[j], err = c.Encode(KindBlob, idFor(first+j), crashPlain(first+j)); err != nil {
 			fail(err)
 		}
+	}
+	fmt.Println("ready")
+	for j, rec := range recs {
+		i := first + j
 		if _, _, err := w.Append(rec); err != nil {
 			fail(err)
 		}
@@ -677,6 +691,7 @@ func TestPackCrashChild(t *testing.T) {
 			fmt.Printf("synced %d\n", i+1)
 		}
 	}
+	fail(errors.New("out of records"))
 }
 
 // TestPackCrashKill is the T1.1.2 crash test: a child process appends in a
@@ -687,8 +702,8 @@ func TestPackCrashKill(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, PackFileName(1, false))
 	rng := rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 1))
-	synced := 0
-	for round := range 5 {
+	synced, torn := 0, 0
+	for round := range 8 {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestPackCrashChild$", "-test.count=1")
 		cmd.Env = append(os.Environ(), crashChildEnv+"="+dir)
 		var stderr bytes.Buffer
@@ -751,7 +766,11 @@ func TestPackCrashKill(t *testing.T) {
 		if i != count || end != size || fileSize(t, path) != size {
 			t.Fatalf("round %d: %d records ending at %d; writer says %d ending at %d; file %d bytes", round, i, end, count, size, fileSize(t, path))
 		}
+		if before != size {
+			torn++
+		}
 		t.Logf("round %d: %d synced, %d kept, file %d -> %d bytes", round, synced, count, before, size)
 		synced = count
 	}
+	t.Logf("%d of 8 kills left a torn tail", torn)
 }
