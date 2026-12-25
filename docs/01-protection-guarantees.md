@@ -87,16 +87,21 @@ When a version is known to be missed (an event arrived but the content was gone 
 A barrier is a synchronous call `checkpoint.barrier(workspace, timeout)`:
 
 1. Drain every pending watcher notification already delivered by the OS.
-2. Stat-scan every path marked dirty and every subtree that has no active watch (section 6.2).
+2. Stat-scan every path marked dirty, every subtree that has no active watch (section 6.2) and every folder in scan mode (section 5, section 6.2).
 3. Capture every changed in-scope file found in steps 1-2.
 4. Make all of it durable (section 3).
-5. Return a checkpoint id with `barrier_ok = true`.
+5. Return a checkpoint id with `barrier_ok = true` only if steps 1-4 completed for every path they cover. Otherwise return it with `barrier_ok = false` and `gaps`, one entry `{path, reason}` per folder or file that is not covered:
+   - `timeout`: the timeout ended before steps 1-4 completed (`path` is the workspace root).
+   - `permission_denied`: an in-scope folder or file cannot be read (`EACCES` or `EPERM`), found by this barrier or by the last scan of that folder. This holds for as long as the folder stays in scope and unreadable: it is never silently skipped.
+   - `scan_failed`: the step 2 scan of a folder in scan mode or of an unwatched subtree failed or did not complete, for any other reason.
 
-**What a barrier guarantees:** every in-scope change that happened before step 1 started, and that is visible to a stat scan of the dirty set and unwatched subtrees, is L3 when the call returns. It does **not** guarantee changes to a file that was written without any OS notification and without being in the dirty set or an unwatched subtree. On supported filesystems with healthy watches, this does not happen.
+A folder that the user excludes by a rule (section 1.3) is out of scope: the barrier judges the rest of the workspace, and the status lists the folder as excluded and not protected (section 7). Excluding an unreadable folder is how the user accepts that it is not protected.
 
-**Timeout policy** (default 5 s, configurable):
+**What a barrier guarantees:** every in-scope change that happened before step 1 started, and that is visible to a stat scan of the dirty set, unwatched subtrees and folders in scan mode, is L3 when the call returns with `barrier_ok = true`. It does **not** guarantee changes to a file that was written without any OS notification and without being in the dirty set, an unwatched subtree or a folder in scan mode. On supported filesystems with healthy watches, this does not happen.
 
-- `proceed` (default): the integrated action continues; the checkpoint is stored with `barrier_ok = false` and the Timeline shows a gap.
+**Failure policy** (timeout default 5 s, configurable). It applies to every `barrier_ok = false`, whatever its reason; the setting keeps its name `rewindspace.barrier.onTimeout`:
+
+- `proceed` (default): the integrated action continues; the checkpoint is stored with `barrier_ok = false` and its `gaps`, and the Timeline shows a gap row that names each path and reason.
 - `block`: the hook asks the agent to stop the tool call, with a reason.
 
 **Target:** barrier p95 ≤ 150 ms, p99 ≤ 1 s on an idle-to-moderately-busy workspace of 100k files.
@@ -210,6 +215,8 @@ The extension MUST show one of these states, computed by the daemon:
 | **Degraded** | Unwatched subtrees, queue backpressure, budget near limit (store at or above 90% of the disk quota), or stored copies failed verification (found by the scrubber, `rws fsck` or when the store opens) |
 | **Paused** | User paused protection (see below) |
 | **Unprotected** | Daemon down, unsupported filesystem, or budget exhausted |
+
+Folders that the user excluded by a rule are listed in the status as excluded and not protected, without changing the state (section 2.2).
 
 Every period that was not **Protected** is stored as a **gap** with start, end and reason, and gaps are shown on the Timeline.
 

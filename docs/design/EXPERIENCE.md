@@ -100,6 +100,7 @@ One row per cause. The daemon sends the cause ids in `workspace.status.reasons` 
 |---|---|---|---|---|
 | Unwatched folders, inotify limit (spec 6.2), `unwatched_dirs` | Degraded | `1,204 folders have no live watch and are checked every 30 s` | `Rewindspace cannot watch 1,204 folders (inotify limit). They are checked every 30 s instead.` | `How to fix` |
 | Queue backpressure or a failed scan, scan mode (spec 5, spec 6.2), `backpressure` | Degraded | `3 folders are checked by scan until a full scan of each succeeds` | `Rewindspace may have missed changes in 3 folders. They are checked by scan until a full scan of each succeeds.` | `Why` |
+| Folders excluded by a user rule (spec 2.2, spec 7), `user_excluded` | no change | Extra tooltip line: `2 folders are excluded by your rules and are not protected` | none | `Why` |
 | Quota near limit, at or above 90% (spec 7), `quota_near` | Degraded | `History uses 4.6 GiB of 5 GiB` | `Rewindspace history is near its quota: 4.6 GiB of 5 GiB.` | `Open Storage` |
 | Stored copies failed verification (spec 3), `scrub_corrupt` | Degraded | `3 stored copies failed verification and cannot be restored` | `Rewindspace found 3 stored copies that failed verification. They cannot be restored.` | `Show` |
 | Memory ceiling (P1-FR-73), `memory_ceiling` | Degraded | `Memory limit reached (256 MiB), initial capture is paused` | `Rewindspace reached its memory limit (256 MiB). Initial capture is paused.` | `Why` |
@@ -143,6 +144,7 @@ One row per class that registration refuses (spec 6.3, P1-FR-02): every type tha
 | **Load error** | Single row | `$(error) Could not load the Timeline: {reason}`. Click retries; context menu has Show logs |
 | **Filter matches nothing** | View message (`TreeView.message`) | `No actions match "src/**" in the last 24 h.` [Clear filter] title action |
 | **File not protected** | File History view message | `{file} is not protected: {excluded by rule / over 32 MiB / secret file}.` |
+| **Barrier gap** | Timeline gap row under the checkpoint | `Checkpoint incomplete: {path} {could not be read (permission denied) / could not be scanned / was not checked in time}.` One line per entry of `gaps`, at most 5, then `and {n} more`. Click opens the Protection Report at Coverage |
 | **File has no versions yet** | File History view message | `No versions of {file} yet.` |
 | **Binary file** | Instead of a diff | Info message `{file} is binary (2.1 MiB, hash 9f3a…). No diff available.` [Restore to a copy...] |
 | **Secret file** | Instead of a diff | Row shows `lock`; inline action `$(eye) Reveal diff`. Diff opens only after that click |
