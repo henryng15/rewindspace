@@ -93,6 +93,9 @@ type ObjectStore struct {
 	nextSeq uint64      // sequence of the next pack to create
 	bloom   *bloomFilter
 	closed  bool
+	// dirSynced: dir and its entry in its parent were synced since the
+	// store opened (mkdirAllSync), so new packs skip that step.
+	dirSynced bool
 
 	// syncPack syncs a pack before its rows commit; nil is
 	// (*PackWriter).Sync. Tests wrap it to check the durability order.
@@ -668,7 +671,16 @@ func (s *ObjectStore) openPack(ctx context.Context) (*PackWriter, error) {
 		}
 		s.w = nil
 	}
-	w, err := CreatePack(s.dir, s.storeID, s.nextSeq)
+	// The pack directory may exist from an earlier open, or an earlier
+	// call, whose parent sync failed: its entry is synced once per open
+	// before the first pack goes in (issue #42).
+	if !s.dirSynced {
+		if err := mkdirAllSync(s.dir); err != nil {
+			return nil, fmt.Errorf("object store: %w", err)
+		}
+		s.dirSynced = true
+	}
+	w, err := createPack(s.dir, s.storeID, s.nextSeq)
 	if err != nil {
 		return nil, fmt.Errorf("object store: %w", err)
 	}
