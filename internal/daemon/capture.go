@@ -594,7 +594,7 @@ func (c *wsCapture) read(j job) capture.Result {
 		// T1.2.9 adds the outcome that keeps such a file pending and
 		// lists it in the barrier's gaps; until then it is retried.
 		c.log.Debug("read refused", "path", w.Path, "err", res.Err)
-		return changed
+		return capture.Result{Outcome: capture.OutcomeChanged, Denied: true}
 	default: // ReadChanged, ReadRacy
 		return changed
 	}

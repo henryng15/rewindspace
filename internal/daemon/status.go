@@ -157,6 +157,7 @@ func evaluate(in statusInput) (string, []proto.StatusReason, proto.UnprotectedCo
 	for _, on := range []bool{
 		add(len(unwatched) > 0, causeUnwatchedDirs, int64(len(unwatched))),
 		add(len(in.scanMode) > 0, causeBackpressure, int64(len(in.scanMode))),
+		add(in.captureSlow, causeCaptureSlow, 0),
 		add(in.quotaBytes > 0 && in.storeBytes*10 >= in.quotaBytes*9, causeQuotaNear, 0),
 		add(in.memoryCeiling, causeMemoryCeiling, 0),
 	} {
@@ -384,6 +385,7 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		rootGone:     c.rootGone.Load(),
 		notCapturing: c.watcherFailed.Load(), writeFailed: c.writeFailed.Load() || stats.StoreFailed > 0,
 		unwatched: c.watcher.UnwatchedDirs(), unsupportedFS: st.unsupportedFS,
+		captureSlow: stats.Slow,
 	}
 	for _, p := range open {
 		if protectGitDir || p.Dir != ".git" && !strings.HasPrefix(p.Dir, ".git/") {
@@ -432,7 +434,7 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 				want[gapKey{gapScope(d), r.Cause}] = ms
 			}
 		case causeStorePermissions, causeStoreDiskFull, causeStoreDeleted, causeStoreDamaged, causeUnsupportedFS,
-			causeQuotaReached, causeScrubCorrupt, causeQuotaNear, causeMemoryCeiling:
+			causeQuotaReached, causeScrubCorrupt, causeQuotaNear, causeMemoryCeiling, causeCaptureSlow:
 			want[gapKey{reason: r.Cause}] = ms
 		}
 	}

@@ -237,8 +237,14 @@ type item struct {
 	// tried says the reads of the change ran out of tries (tornReads):
 	// it is still retried, and no longer counts as reconciling.
 	tried bool
-	ready bool // in the ready queue of its prio, else in the timer heap
-	index int
+	// since is the time of the first event that no durable version
+	// covers, zero when no event waits: the age of the path's waiting
+	// lag sample (Stats.Slow). denied says the last read was refused: an
+	// unreadable file adds no sample.
+	since  time.Time
+	denied bool
+	ready  bool // in the ready queue of its prio, else in the timer heap
+	index  int
 }
 
 // itemHeap orders items by due time, then by path.
@@ -275,6 +281,11 @@ type flight struct {
 	tries     int
 	reconcile bool
 	tried     bool // as item.tried
+	// event is the last event the read covers, since and denied are as
+	// item.since and item.denied when it started, and next is the first
+	// event after it started.
+	event, since, next time.Time
+	denied             bool
 	// dirtied says a change came during the read, gone that the path
 	// was deleted or moved away after its last change. moved says it was
 	// renamed to an in-scope path, which is read: its content is not
@@ -311,6 +322,8 @@ type half struct {
 	// held are the known paths at or below a moved-from path; flown
 	// the paths being read there, which the reader finishes; unstored
 	// the paths there whose write failed (Scheduler.unstored).
+	// clocks are the item.since of the paths there with a waiting sample.
+	clocks   map[string]time.Time
 	held     []held
 	flown    []string
 	unstored map[string]bool
@@ -773,7 +786,7 @@ func (s *Scheduler) Complete(w Work, r Result) {
 		if f := s.flights[w.Path]; f != nil {
 			delete(s.flights, w.Path)
 			if r.Outcome == OutcomeDurable && !f.reconcile && !f.recheck {
-				s.addLag(now, now.Sub(f.last))
+				s.addLag(now, now.Sub(f.event))
 			}
 			s.finish(w.Path, f, r, now)
 		}
@@ -868,27 +881,43 @@ func (s *Scheduler) setVersion(p string, old, v int64) {
 }
 
 // redirty queues p again after a change that came during its read f; a
-// change a scan found keeps its reconcile source.
-func (s *Scheduler) redirty(p string, f *flight) {
+// change a scan found keeps its reconcile source. since is the first
+// event that no durable version covers (item.since).
+func (s *Scheduler) redirty(p string, f *flight, since time.Time) {
 	s.dirty(p, f.last, settleDelay)
-	if it := s.pending[p]; it != nil && f.byScan {
+	it := s.pending[p]
+	if it == nil {
+		return
+	}
+	it.since = since
+	if f.byScan {
 		s.unqueue(it)
 		it.reconcile = true
 		s.queue(it)
 	}
 }
 
+// earliest returns the earlier of a and b, a zero time meaning none.
+func earliest(a, b time.Time) time.Time {
+	if a.IsZero() || !b.IsZero() && b.Before(a) {
+		return b
+	}
+	return a
+}
+
 // finish ends the read of p.
 func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
+	// What a read that stored nothing was for is still not covered.
+	uncovered := earliest(f.since, f.next)
 	if r.Outcome == OutcomeStoreFailed && !f.gone {
 		s.unstored[p] = r.DiskFull
 		if f.dirtied {
-			s.redirty(p, f)
+			s.redirty(p, f, uncovered)
 			return
 		}
 		s.enqueue(p, prioLive, PathDirty, s.clock(now)+storeRetry, f.last, -1, f.reconcile, f.tries)
 		if it := s.pending[p]; it != nil {
-			it.tried = f.tried
+			it.tried, it.since = f.tried, uncovered
 		}
 		return
 	}
@@ -908,7 +937,7 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 		_ = s.table.Upsert(p, func(e *Entry) { *e = Entry{Stat: r.Stat, Version: r.Version, State: PathClean} })
 		switch {
 		case f.dirtied:
-			s.redirty(p, f)
+			s.redirty(p, f, f.next)
 		case r.Recheck:
 			s.rechecks = append(s.rechecks, recheckReq{path: p, version: r.Version, due: s.clock(now) + RecheckDelay})
 		}
@@ -917,7 +946,7 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 			s.note(Work{Kind: WorkMissed, Path: p, LastEvent: f.lost})
 		}
 		if f.dirtied && !f.gone {
-			s.redirty(p, f)
+			s.redirty(p, f, f.next)
 			return
 		}
 		s.table.Delete(p)
@@ -930,7 +959,7 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 		}
 		if f.dirtied && !f.gone {
 			// Created again since: read the new file.
-			s.redirty(p, f)
+			s.redirty(p, f, f.next)
 			return
 		}
 		s.table.Delete(p)
@@ -956,7 +985,7 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 			s.enqueue(p, prioLive, PathUnstable, s.clock(now)+quietDelay, f.last, -1, f.reconcile, 0)
 		}
 		if it := s.pending[p]; it != nil {
-			it.tried = tried
+			it.tried, it.since, it.denied = tried, uncovered, r.Denied
 		}
 	}
 }
@@ -1055,6 +1084,11 @@ func (s *Scheduler) SetScope(scope *Scope) {
 		s.drop(it)
 		s.release(p)
 	}
+	for p, fl := range s.flights {
+		if !s.inScope(p, false) {
+			fl.since, fl.next = time.Time{}, time.Time{}
+		}
+	}
 	for p := range s.unstored {
 		if !s.inScope(p, false) {
 			delete(s.unstored, p)
@@ -1135,6 +1169,9 @@ func (s *Scheduler) dirty(p string, at time.Time, delay time.Duration) {
 	// folder's scan does not find a change that the read's stat missed.
 	if f := s.flights[p]; f != nil {
 		f.dirtied, f.gone, f.last, f.byScan = true, false, at, false
+		if f.next.IsZero() {
+			f.next = at
+		}
 		return
 	}
 	if s.dropping(p) {
@@ -1144,8 +1181,12 @@ func (s *Scheduler) dirty(p string, at time.Time, delay time.Duration) {
 	it := s.pending[p]
 	if it == nil {
 		s.enqueue(p, prioLive, PathDirty, due, at, -1, false, 0)
+		if it := s.pending[p]; it != nil {
+			it.since = at
+		}
 		return
 	}
+	it.since = earliest(it.since, at)
 	if it.state == PathUnstable {
 		due = s.clock(at) + quietDelay
 	}
@@ -1252,6 +1293,7 @@ func (s *Scheduler) deleted(p string, reconcile bool) {
 	delete(s.unstored, p)
 	if f := s.flights[p]; f != nil {
 		f.gone, f.byScan = true, reconcile
+		f.since, f.next = time.Time{}, time.Time{}
 		f.keepLost()
 		return
 	}
@@ -1317,6 +1359,12 @@ func (s *Scheduler) detachMoved(h *half) {
 		return
 	}
 	h.unstored = map[string]bool{}
+	h.clocks = map[string]time.Time{}
+	keep := func(p string, at time.Time, denied bool) {
+		if !denied && !at.IsZero() {
+			h.clocks[p] = at
+		}
+	}
 	for p, full := range s.unstored {
 		if p == h.path || h.dir && inSubtree(p, h.path) {
 			h.unstored[p] = full
@@ -1327,8 +1375,13 @@ func (s *Scheduler) detachMoved(h *half) {
 		if f := s.flights[h.path]; f != nil {
 			f.gone = true
 			h.flown = []string{h.path}
+			keep(h.path, earliest(f.since, f.next), f.denied)
+			f.since, f.next = time.Time{}, time.Time{}
 		} else if x, ok := s.detach(h.path); ok {
 			h.held = []held{x}
+			if x.item != nil {
+				keep(h.path, x.item.since, x.item.denied)
+			}
 		}
 		return
 	}
@@ -1336,6 +1389,8 @@ func (s *Scheduler) detachMoved(h *half) {
 		if inSubtree(p, h.path) {
 			f.gone = true
 			h.flown = append(h.flown, p)
+			keep(p, earliest(f.since, f.next), f.denied)
+			f.since, f.next = time.Time{}, time.Time{}
 		}
 	}
 	s.table.DeleteSubtree(h.path, func(p string, e Entry) {
@@ -1346,6 +1401,7 @@ func (s *Scheduler) detachMoved(h *half) {
 	for i := range h.held {
 		if it := s.pending[h.held[i].path]; it != nil {
 			h.held[i].item = it
+			keep(it.path, it.since, it.denied)
 			s.drop(it)
 		}
 	}
@@ -1361,6 +1417,13 @@ func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
 		}
 		return
 	}
+	// The waiting samples move with their files, once the reads of the new
+	// names are queued.
+	defer func() {
+		for p, at := range from.clocks {
+			s.carry(to+p[len(from.path):], at)
+		}
+	}()
 	// What was not stored under the old name is not under the new one.
 	defer func() {
 		for p, full := range from.unstored {
@@ -1453,6 +1516,7 @@ func (s *Scheduler) landFile(h held, q string, now time.Time, checkStat bool) {
 // marker it gets if it finds no file in scope (finish).
 func (s *Scheduler) replaced(p string) {
 	if f := s.flights[p]; f != nil {
+		f.since, f.next, f.denied = time.Time{}, time.Time{}, false
 		f.keepLost()
 		return
 	}
@@ -1460,6 +1524,16 @@ func (s *Scheduler) replaced(p string) {
 	if it := s.pending[p]; it != nil {
 		s.note(Work{Kind: WorkMissed, Path: p, LastEvent: it.last})
 		s.drop(it)
+	}
+}
+
+// carry gives the waiting sample that started at at to p, the new name of
+// its file, if a read of p is queued or out.
+func (s *Scheduler) carry(p string, at time.Time) {
+	if f := s.flights[p]; f != nil {
+		f.next = earliest(f.next, at)
+	} else if it := s.pending[p]; it != nil {
+		it.since = earliest(it.since, at)
 	}
 }
 
@@ -1725,7 +1799,10 @@ func (s *Scheduler) pump(now time.Time) {
 					return
 				}
 				s.drop(it)
-				f := &flight{last: it.last, tries: it.tries, reconcile: it.reconcile, tried: it.tried}
+				f := &flight{
+					last: it.last, tries: it.tries, reconcile: it.reconcile, tried: it.tried,
+					event: it.last, since: it.since, denied: it.denied,
+				}
 				_ = s.table.Upsert(it.path, func(e *Entry) {
 					f.version = e.Version
 					e.State, e.Deadline = PathReading, 0
@@ -1788,8 +1865,8 @@ type Stats struct {
 	// that are not stored, deleted, moved or out of scope since.
 	// StoreFailedDiskFull counts those of them that found the disk full.
 	StoreFailed, StoreFailedDiskFull int
-	// LagP99 is the p99 of the time from the last event on a path to the
-	// end of its durable read, over the reads of events (not those of a
+	// LagP99 is the p99 of the time from the last event a read covers to
+	// its durable end, over the reads of events (not those of a
 	// scan, nor second reads) that ended in the last minute; 0 when there
 	// are none.
 	LagP99 time.Duration
@@ -1821,20 +1898,65 @@ func (s *Scheduler) Stats() Stats {
 			st.Reconciling++
 		}
 	}
-	s.expireLags(s.clock(s.now()))
-	if n := len(s.lags); n > 0 {
-		lags := make([]time.Duration, n)
-		for i, l := range s.lags {
-			lags[i] = l.lag
-		}
-		slices.Sort(lags)
-		st.LagP99 = lags[(99*n+99)/100-1]
+	now := s.now()
+	s.expireLags(s.clock(now))
+	lags := make([]time.Duration, len(s.lags))
+	for i, l := range s.lags {
+		lags[i] = l.lag
 	}
+	st.LagP99 = p99(lags)
+	st.Slow = s.slow(now, lags)
 	return st
 }
 
-// lagWindow is how long a read counts toward Stats.LagP99.
-const lagWindow = time.Minute
+// slow says capture is running behind (spec 7, `capture_slow`): the p99 of
+// the finished samples lags and the waiting samples is over lagTarget and
+// at least lagSamples of them are, or a file has waited over lagStuck.
+func (s *Scheduler) slow(now time.Time, lags []time.Duration) bool {
+	var waiting []time.Duration
+	for _, it := range s.pending {
+		if !it.denied && !it.since.IsZero() {
+			waiting = append(waiting, now.Sub(it.since))
+		}
+	}
+	for _, f := range s.flights {
+		if at := earliest(f.since, f.next); !f.denied && !at.IsZero() {
+			waiting = append(waiting, now.Sub(at))
+		}
+	}
+	if len(waiting) > 0 && slices.Max(waiting) > lagStuck {
+		return true
+	}
+	all := append(waiting, lags...)
+	over := 0
+	for _, d := range all {
+		if d > lagTarget {
+			over++
+		}
+	}
+	return over >= lagSamples && p99(all) > lagTarget
+}
+
+// p99 sorts d and returns its p99 by nearest rank, 0 when d is empty.
+func p99(d []time.Duration) time.Duration {
+	n := len(d)
+	if n == 0 {
+		return 0
+	}
+	slices.Sort(d)
+	return d[(99*n+99)/100-1]
+}
+
+const (
+	// lagWindow is how long a finished read counts toward Stats.LagP99
+	// and Stats.Slow.
+	lagWindow = time.Minute
+	// lagTarget is the lag target of spec 2.1. lagSamples and lagStuck
+	// are provisional (issue #106).
+	lagTarget  = time.Second
+	lagSamples = 3
+	lagStuck   = 10 * time.Second
+)
 
 func (s *Scheduler) addLag(now time.Time, lag time.Duration) {
 	t := s.clock(now)

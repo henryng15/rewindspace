@@ -195,7 +195,13 @@ func TestSchedSlowRetries(t *testing.T) {
 func TestSchedSlowExit(t *testing.T) {
 	h := newSched(t)
 	for _, p := range []string{"a", "b", "c"} {
-		h.finished(p, 2*time.Second)
+		h.ev(OpModify, p)
+	}
+	h.after(settleDelay)
+	h.want(read("a"), read("b"), read("c"))
+	h.clock.add(2 * time.Second)
+	for i, p := range []string{"a", "b", "c"} {
+		h.s.Complete(read(p), durableResult(Stat{Size: 1}, int64(i+1)))
 	}
 	h.clock.add(59 * time.Second)
 	h.wantSlow(true, "59 s after the last slow finish")
