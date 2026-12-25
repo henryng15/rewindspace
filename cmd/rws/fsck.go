@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -117,39 +116,31 @@ func checkWorkspace(ctx context.Context, w io.Writer, dir, id string, sid [16]by
 	}
 	defer m.Close()
 	packs := store.PackDir(dir)
-	// skipped are the records Reindex could not index: objects that cannot
-	// be restored. Bytes that hold no valid record (a *BadRegion) are left
-	// to Fsck, which reports a hole as a damaged pack and a torn tail as
-	// harmless, so neither is counted twice (issue #86).
-	var skipped []store.PackProblem
 	if reindex {
 		rep, err := store.Reindex(ctx, m, packs, sid, keys)
 		if err != nil {
 			fmt.Fprintf(w, "%s: reindex failed: %v\n", name, err)
 			return false
 		}
+		// A torn tail of an open pack is harmless, so it is not counted.
+		// The damage Reindex skipped is reported by the Fsck below, which
+		// checks every record of every pack (issue #86, PR #87 review).
+		skipped := 0
 		for _, p := range rep.Skipped {
 			var region *store.BadRegion
-			if !errors.As(p.Err, &region) {
-				skipped = append(skipped, p)
+			if !errors.As(p.Err, &region) || !region.Tail {
+				skipped++
 			}
 		}
 		fmt.Fprintf(w, "%s: reindexed (%s, %s, %s added, %d repaired, %s cleared, %d skipped)\n",
 			name, count(rep.Packs, "pack"), count(rep.Records, "record"), count(rep.Added, "row"),
-			rep.Repaired, count(rep.Cleared, "corrupt mark"), len(rep.Skipped))
+			rep.Repaired, count(rep.Cleared, "corrupt mark"), skipped)
 	}
 	rep, err := store.Fsck(ctx, m, packs, sid, keys, time.Now())
 	if err != nil {
 		fmt.Fprintf(w, "%s: check failed: %v\n", name, err)
 		return false
 	}
-	// Fsck checks the records of a pack without a footer as Reindex does,
-	// so a record both skipped is reported once, as Fsck's (issue #86).
-	skipped = slices.DeleteFunc(skipped, func(s store.PackProblem) bool {
-		return slices.ContainsFunc(rep.PackProblems, func(p store.PackProblem) bool {
-			return p.Seq == s.Seq && p.Err.Error() == s.Err.Error()
-		})
-	})
 	counts := count(rep.Packs, "pack") + ", " + count(rep.Records, "record") + ", " + count(rep.Objects, "object")
 	if rep.Orphans > 0 {
 		counts += fmt.Sprintf(", %s (%d bytes)", count(rep.Orphans, "orphan record"), rep.OrphanBytes)
@@ -160,7 +151,7 @@ func checkWorkspace(ctx context.Context, w io.Writer, dir, id string, sid [16]by
 	if len(rep.Unindexed) > 0 {
 		counts += ", " + count(len(rep.Unindexed), "pack") + " without an index row"
 	}
-	if rep.OK() && len(skipped) == 0 {
+	if rep.OK() {
 		fmt.Fprintf(w, "%s: clean (%s)\n", name, counts)
 		return true
 	}
@@ -174,9 +165,6 @@ func checkWorkspace(ctx context.Context, w io.Writer, dir, id string, sid [16]by
 	if n := len(rep.PackProblems); n > 0 {
 		parts = append(parts, count(n, "damaged pack"))
 	}
-	if n := len(skipped); n > 0 {
-		parts = append(parts, count(n, "damaged record")+" that reindex could not restore")
-	}
 	fmt.Fprintf(w, "%s: %s (%s)\n", name, strings.Join(parts, ", "), counts)
 	for _, o := range rep.Corrupt {
 		// The error names the object already, as "object <id>: ..." or
@@ -187,7 +175,7 @@ func checkWorkspace(ctx context.Context, w io.Writer, dir, id string, sid [16]by
 		}
 		fmt.Fprintf(w, "  %s\n", msg)
 	}
-	for _, p := range append(rep.PackProblems, skipped...) {
+	for _, p := range rep.PackProblems {
 		msg, seq := p.Err.Error(), fmt.Sprintf("pack %d", p.Seq)
 		if !strings.HasPrefix(msg, seq+":") && !strings.HasPrefix(msg, seq+" ") {
 			msg = seq + ": " + msg

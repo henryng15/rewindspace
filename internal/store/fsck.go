@@ -27,7 +27,7 @@ const WorkspacesDirName = "workspaces"
 // without its file, a pack that cannot be opened, a sealed pack that
 // fails Verify, bytes that hold no valid record (a *BadRegion), or a
 // record that fails authentication or its id check (for Fsck, one that no
-// objects row references, in a pack without a footer: issue #86).
+// objects row references: issue #86).
 type PackProblem struct {
 	Seq uint64
 	Err error
@@ -141,13 +141,14 @@ type packLoc struct {
 //     authenticated and decoded, checked against the row and against the
 //     keyed BLAKE3 of its plaintext, and a manifest is reassembled from
 //     its chunks. A row that fails is corrupt.
-//   - Every whole record of a pack without a footer (open or damaged) is
-//     authenticated and checked as Reindex checks it. One that fails and
-//     that no objects row points to is a PackProblem (issue #86); one a
-//     row points to is that row's corruption. Sealed packs are covered by
-//     Verify instead.
-//   - Other records that no objects row points to are orphans: harmless
-//     records of failed commits, reported but not corruption. Pack files
+//   - Every record that no objects row points to is read back and checked
+//     as Reindex checks it, in every pack: Verify proves only that a
+//     sealed pack did not change after its seal (PR #87 review). One that
+//     fails is a PackProblem (issue #86); a pack that failed Verify is
+//     reported once instead. A record a row points to is checked once,
+//     through the row.
+//   - Unreferenced records that pass are orphans: harmless records of
+//     failed commits, reported but not corruption. Pack files
 //     without a packs row are listed in Unindexed, also not corruption.
 //   - A permission or other I/O error is not damage: Fsck returns it,
 //     wrapped, and writes nothing, so no intact object is marked corrupt.
@@ -188,9 +189,7 @@ func Fsck(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys De
 	ioErr := func(seq uint64, err error) error { return fmt.Errorf("fsck: pack %d: %w", seq, err) }
 
 	records := map[packLoc]int64{} // every record found, by location, with its size
-	// bad holds the records of packs without a footer that fail
-	// verifyRecord; those no row references are damage (issue #86).
-	bad := map[packLoc]error{}
+	failedVerify := map[uint64]bool{}
 	var checked []uint64
 	for _, seq := range slices.Sorted(maps.Keys(files)) {
 		r, err := OpenPackReader(filepath.Join(dir, files[seq]), storeID)
@@ -212,6 +211,7 @@ func Fsck(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys De
 			if err != nil {
 				problem(seq, err)
 				verifyFailed = true
+				failedVerify[seq] = true
 			}
 		}
 		for e, err := range r.Scan() {
@@ -220,11 +220,6 @@ func Fsck(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys De
 			case err == nil:
 				rep.Records++
 				records[packLoc{seq, e.Offset}] = int64(len(e.Raw))
-				if !r.Sealed() {
-					if _, _, _, _, err := s.verifyRecord(seq, e); err != nil {
-						bad[packLoc{seq, e.Offset}] = err
-					}
-				}
 			case !errors.As(err, &region):
 				r.Close()
 				return rep, ioErr(seq, err)
@@ -278,15 +273,35 @@ func Fsck(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys De
 			return rep, fmt.Errorf("fsck: object %x: %w", o.id, err)
 		}
 	}
-	for _, loc := range slices.SortedFunc(maps.Keys(records), func(a, b packLoc) int {
+	// The records left are the unreferenced ones. Each is read back and
+	// checked as Reindex checks it, in sealed packs too: Verify proves
+	// only that a pack did not change after its seal (issue #86, PR #87
+	// review). A pack that failed Verify is reported once already.
+	orphans := slices.SortedFunc(maps.Keys(records), func(a, b packLoc) int {
 		return cmp.Or(cmp.Compare(a.seq, b.seq), cmp.Compare(a.off, b.off))
-	}) {
-		if err := bad[loc]; err != nil {
-			problem(loc.seq, err)
-			continue
+	})
+	for i := 0; i < len(orphans); {
+		seq, j := orphans[i].seq, i
+		for j < len(orphans) && orphans[j].seq == seq {
+			j++
 		}
+		if !failedVerify[seq] {
+			bad, err := s.verifyOrphans(filepath.Join(dir, files[seq]), seq, orphans[i:j])
+			if err != nil {
+				return rep, ioErr(seq, err)
+			}
+			for _, loc := range orphans[i:j] {
+				if err := bad[loc.off]; err != nil {
+					problem(seq, err)
+					delete(records, loc)
+				}
+			}
+		}
+		i = j
+	}
+	for _, size := range records {
 		rep.Orphans++
-		rep.OrphanBytes += records[loc]
+		rep.OrphanBytes += size
 	}
 
 	tx, err := meta.db.BeginTx(ctx, nil)
@@ -458,6 +473,35 @@ func clearStaleMarks(ctx context.Context, meta *Meta, here []authRecord, rep *Re
 		return fmt.Errorf("reindex: commit: %w", err)
 	}
 	return nil
+}
+
+// verifyOrphans reads the records at locs back from the pack at path and
+// checks each with verifyRecord. It returns the failures by offset, and an
+// error only for an I/O failure, which is not damage.
+func (s *ObjectStore) verifyOrphans(path string, seq uint64, locs []packLoc) (map[int64]error, error) {
+	r, err := OpenPackReader(path, s.storeID)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	end, err := r.recordsEnd()
+	if err != nil {
+		return nil, err
+	}
+	bad := map[int64]error{}
+	for _, loc := range locs {
+		h, rec, err := readRecordAt(r.f, loc.off, end)
+		if ioFailure(err) {
+			return nil, err
+		}
+		if err == nil {
+			_, _, _, _, err = s.verifyRecord(seq, PackEntry{Offset: loc.off, Header: h, Raw: rec})
+		}
+		if err != nil {
+			bad[loc.off] = err
+		}
+	}
+	return bad, nil
 }
 
 // verifyRecord authenticates and decodes the record e of pack seq and
