@@ -99,7 +99,7 @@ One row per cause. The daemon sends the cause ids in `workspace.status.reasons` 
 | Cause (source), id | State | `{reason}` | Notification text | Buttons |
 |---|---|---|---|---|
 | Unwatched folders, inotify limit (spec 6.2), `unwatched_dirs` | Degraded | `1,204 folders have no live watch and are checked every 30 s` | `Rewindspace cannot watch 1,204 folders (inotify limit). They are checked every 30 s instead.` | `How to fix` |
-| Queue backpressure, scan mode (spec 5), `backpressure` | Degraded | `3 folders are checked by scan because changes arrive faster than they can be read` | `Rewindspace cannot keep up with changes in 3 folders. They are checked by scan instead.` | `Why` |
+| Queue backpressure or a failed scan, scan mode (spec 5, spec 6.2), `backpressure` | Degraded | `3 folders are checked by scan until a full scan of each succeeds` | `Rewindspace may have missed changes in 3 folders. They are checked by scan until a full scan of each succeeds.` | `Why` |
 | Quota near limit, at or above 90% (spec 7), `quota_near` | Degraded | `History uses 4.6 GiB of 5 GiB` | `Rewindspace history is near its quota: 4.6 GiB of 5 GiB.` | `Open Storage` |
 | Stored copies failed verification (spec 3), `scrub_corrupt` | Degraded | `3 stored copies failed verification and cannot be restored` | `Rewindspace found 3 stored copies that failed verification. They cannot be restored.` | `Show` |
 | Memory ceiling (P1-FR-73), `memory_ceiling` | Degraded | `Memory limit reached (256 MiB), initial capture is paused` | `Rewindspace reached its memory limit (256 MiB). Initial capture is paused.` | `Why` |
