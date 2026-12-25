@@ -150,15 +150,23 @@ const (
 	lowPaths        = 10_000
 	maxPendingBytes = 256 << 20
 	// highPaths is the high bound: above it, the folders with the most
-	// pending paths switch to scan mode.
+	// pending paths switch to scan mode. Scan candidates do not count.
 	highPaths = 50_000
 	// retryDelay is how soon NextDeadline asks to offer refused work
 	// again, so it comes back without a new event and without a busy
 	// loop while the worker is full.
 	retryDelay = 10 * time.Millisecond
 	// scanTimeout is how long a scan of a folder in scan mode may go
-	// without a result before it is offered again.
+	// without a result before it is offered again: twice the longest
+	// retry wait. A scan that is only slow then runs twice, which costs
+	// a second walk and loses nothing.
 	scanTimeout = 60 * time.Second
+	// scanRetryMin and scanRetryMax bound the wait before a failed scan
+	// of a folder in scan mode is offered again: 1 s after the first
+	// failure, doubling, at most 30 s, the period of the reconcile scan
+	// (spec 6.2).
+	scanRetryMin = time.Second
+	scanRetryMax = 30 * time.Second
 )
 
 // prio is a read queue, in the order the queues are served.
@@ -262,9 +270,27 @@ type half struct {
 type scanReq struct {
 	dir string
 	due time.Duration
-	// backpressure marks the scan of a folder in scan mode: it waits
-	// until the live queue is at its low bound.
-	backpressure bool
+	// mode marks the scan of a folder in scan mode: it waits until the
+	// live queue is at its low bound, carries a scan id and stays queued
+	// once offered, due again at the scan timeout. Each folder in scan
+	// mode has exactly one.
+	mode bool
+}
+
+// modeDir is a folder in scan mode (spec 5). Changes in its subtree may
+// have been dropped, so its gap stays open until a scan of the folder
+// that was offered after the folder last lost its reads reports the
+// whole subtree without an error.
+type modeDir struct {
+	// valid is the lowest scan id that can end scan mode: the scans
+	// offered before the folder last lost its reads have lower ids.
+	valid int64
+	// scanning says a scan with a valid id was offered. Events in the
+	// folder queue reads again from then on: any valid scan, run after
+	// the offer, finds the changes dropped before it.
+	scanning bool
+	// fails counts the failed valid scans, for the retry wait.
+	fails int
 }
 
 // Scheduler schedules the capture of one workspace (phase 1 sections 5.2,
@@ -316,7 +342,11 @@ type Scheduler struct {
 	notes     []note
 	scans     []scanReq
 	halves    map[uint32]*half
-	scanMode  map[string]bool
+	// reconciling counts the items of prioLive that are scan candidates.
+	reconciling int
+	modes       map[string]*modeDir
+	// scanID is the last id given to the scan of a folder in scan mode.
+	scanID int64
 	// committing maps each rename offered and not completed to the
 	// placeholder version it gave its target, and busy counts those
 	// renames per path, source and target.
@@ -326,6 +356,7 @@ type Scheduler struct {
 	placeholder int64
 	// refused says the worker refused work in the last pump.
 	refused bool
+	closed  bool
 }
 
 // note is a work item that reads nothing: a tombstone, a rename or a
@@ -355,10 +386,10 @@ func newScheduler(root string, scope *Scope, table *Table, worker Worker, now fu
 		root: root, scope: scope, table: table, worker: worker, now: now,
 		epoch:    now().Add(-time.Second),
 		lowPaths: lowPaths, highPaths: highPaths, maxBytes: maxPendingBytes,
-		pending:  map[string]*item{},
-		flights:  map[string]*flight{},
-		halves:   map[uint32]*half{},
-		scanMode: map[string]bool{},
+		pending: map[string]*item{},
+		flights: map[string]*flight{},
+		halves:  map[uint32]*half{},
+		modes:   map[string]*modeDir{},
 
 		committing: map[Work]int64{},
 		busy:       map[string]int{},
@@ -378,11 +409,14 @@ func (s *Scheduler) inScope(p string, dir bool) bool {
 func (s *Scheduler) Event(e Event) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
 	now := s.now()
 	switch {
 	case e.Op == OpOverflow:
 		// The gap is the status engine's (T1.2.12).
-		s.scan(".", s.clock(now), false)
+		s.scan(".", s.clock(now))
 	case e.Op == OpRootGone:
 		// The daemon stops the workspace.
 	case e.Op == OpMovedFrom || e.Op == OpMovedTo:
@@ -393,9 +427,9 @@ func (s *Scheduler) Event(e Event) {
 		}
 		switch e.Op {
 		case OpCreate:
-			s.scan(e.Path, s.clock(now), false)
+			s.scan(e.Path, s.clock(now))
 		case OpDelete:
-			s.scan(e.Path, s.clock(now)+deleteGrace, false)
+			s.scan(e.Path, s.clock(now)+deleteGrace)
 		}
 	case s.inScope(e.Path, false):
 		switch e.Op {
@@ -432,11 +466,16 @@ func (s *Scheduler) Event(e Event) {
 //
 // w is the scan work item the result is for, as offered, or a WorkScan
 // of the scanned directory for a scan the caller ran; err is the error
-// Scan returned.
+// Scan returned. Only the result of a scan-mode scan can end scan mode
+// (see modeScanned).
 func (s *Scheduler) Scanned(w Work, res ScanResult, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
 	now := s.now()
+	s.modeScanned(w, res, err, now)
 	for _, c := range res.Changes {
 		if c.Kind == ChangeDeleted {
 			if _, err := s.lstat(c.Path); gone(err) {
@@ -464,12 +503,69 @@ func (s *Scheduler) Scanned(w Work, res ScanResult, err error) {
 	s.pump(now)
 }
 
+// modeScanned ends scan mode for the folder of w when w is a valid scan
+// of it (one offered since the folder last lost its reads) and reports
+// the whole subtree: no error and no unreadable directory at or above
+// the folder. An unreadable directory below it switches to scan mode in
+// its place, with a retry wait already started. A scan that failed
+// leaves the folder in scan mode and is offered again after a wait of
+// 1 s, doubling up to 30 s. Anything else (an old scan id, a scan the
+// scheduler did not offer for scan mode) changes nothing.
+func (s *Scheduler) modeScanned(w Work, res ScanResult, err error, now time.Time) {
+	md := s.modes[w.Path]
+	if w.Kind != WorkScan || md == nil || w.Version < md.valid {
+		return
+	}
+	t := s.clock(now)
+	var below []string
+	failed := err != nil
+	for _, u := range res.Unreadable {
+		if u != w.Path && inSubtree(u, w.Path) {
+			below = append(below, u)
+		} else {
+			failed = true
+		}
+	}
+	if failed {
+		md.fails++
+		s.modeScan(w.Path, t+retryWait(md.fails))
+		return
+	}
+	delete(s.modes, w.Path)
+	s.scans = slices.DeleteFunc(s.scans, func(r scanReq) bool { return r.mode && r.dir == w.Path })
+	for _, u := range below {
+		if s.modes[u] == nil {
+			s.modes[u] = &modeDir{valid: s.scanID + 1, scanning: true, fails: 1}
+			s.modeScan(u, t+retryWait(1))
+		}
+	}
+}
+
+// retryWait is the wait before a scan that failed n times in a row is
+// offered again.
+func retryWait(n int) time.Duration {
+	if n > 6 {
+		return scanRetryMax
+	}
+	return min(scanRetryMin<<(n-1), scanRetryMax)
+}
+
+// modeScan replaces the scan request of dir, a folder in scan mode, with
+// one due at the given time.
+func (s *Scheduler) modeScan(dir string, due time.Duration) {
+	s.scans = slices.DeleteFunc(s.scans, func(r scanReq) bool { return r.mode && r.dir == dir })
+	s.scans = append(s.scans, scanReq{dir: dir, due: due, mode: true})
+}
+
 // Ingest queues path, an in-scope file of the initial ingest (phase 1
 // section 5.3), in its class. st is its stat from the walk. A path that
 // already waits or is being read is left alone.
 func (s *Scheduler) Ingest(path string, class IngestClass, st Stat) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
 	now := s.now()
 	if s.pending[path] == nil && s.flights[path] == nil {
 		p := prioClean
@@ -568,7 +664,9 @@ func (s *Scheduler) setVersion(p string, old, v int64) {
 func (s *Scheduler) redirty(p string, f *flight) {
 	s.dirty(p, f.last, settleDelay)
 	if it := s.pending[p]; it != nil && f.byScan {
+		s.unqueue(it)
 		it.reconcile = true
+		s.queue(it)
 	}
 }
 
@@ -626,6 +724,9 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 func (s *Scheduler) Advance() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
 	now := s.now()
 	var expired []*half
 	for c, h := range s.halves {
@@ -648,12 +749,17 @@ func (s *Scheduler) Advance() {
 
 // NextDeadline returns the next time Advance has something to do: a
 // settle deadline, the end of a pairing window, quiet period or delete
-// grace. ok is false when nothing waits for a time. While work that is
-// due waits because the worker refused it, the deadline is at most 10 ms
-// away, so the work is offered again without a new event.
+// grace, the retry of a failed scan or the timeout of a scan of a folder
+// in scan mode. ok is false when nothing waits for a time, and after
+// Close. While work that is due waits because the worker refused it, the
+// deadline is at most 10 ms away, so the work is offered again without a
+// new event.
 func (s *Scheduler) NextDeadline() (t time.Time, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return time.Time{}, false
+	}
 	now := s.clock(s.now())
 	var next time.Duration
 	consider := func(d time.Duration) {
@@ -680,19 +786,28 @@ func (s *Scheduler) NextDeadline() (t time.Time, ok bool) {
 }
 
 // BackpressureDirs returns, sorted, the folders in scan mode (spec 5):
-// their changes are found by a scan instead of their events, which the
-// status shows as `backpressure` (EXPERIENCE). A folder leaves scan mode
-// when its scan is offered.
+// changes in them may have been dropped and are left to a scan, which
+// the status shows as `backpressure` (EXPERIENCE), the gap still open. A
+// folder leaves scan mode only when a valid scan of it succeeds (see
+// modeScanned), never because the queue drained.
 func (s *Scheduler) BackpressureDirs() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return slices.Sorted(maps.Keys(s.scanMode))
+	return slices.Sorted(maps.Keys(s.modes))
 }
 
-// Close stops the scheduler and returns, sorted, the folders still in
-// scan mode.
+// Close stops the scheduler: nothing is offered after it, and the
+// events, scan results, ingest paths and Advance calls that follow are
+// ignored, so a scan that ends after Close ends no scan mode. Complete
+// still records the reads and renames that commit after it. Close
+// returns, sorted, the folders still in scan mode: their gaps stay open
+// and the reconcile scan of the next start (T1.2.4, T1.2.8) finds their
+// changes.
 func (s *Scheduler) Close() []string {
-	return nil // not implemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	return slices.Sorted(maps.Keys(s.modes))
 }
 
 // dirty marks p dirty after an event seen at the wall time at: its
@@ -705,7 +820,7 @@ func (s *Scheduler) dirty(p string, at time.Time, delay time.Duration) {
 		f.dirtied, f.gone, f.last, f.byScan = true, false, at, false
 		return
 	}
-	if s.inScanMode(p) {
+	if s.dropping(p) {
 		return
 	}
 	due := s.clock(at) + delay
@@ -726,7 +841,7 @@ func (s *Scheduler) dirty(p string, at time.Time, delay time.Duration) {
 
 // candidate queues the read of p, a change a scan found, at once.
 func (s *Scheduler) candidate(p string, size int64, now time.Time) {
-	if s.inScanMode(p) {
+	if s.dropping(p) {
 		return
 	}
 	if it := s.pending[p]; it != nil {
@@ -765,6 +880,9 @@ func (s *Scheduler) queue(it *item) {
 	if it.prio == prioLive {
 		s.live++
 		s.liveBytes += it.size
+		if it.reconcile {
+			s.reconciling++
+		}
 	}
 }
 
@@ -778,6 +896,9 @@ func (s *Scheduler) unqueue(it *item) {
 	if it.prio == prioLive {
 		s.live--
 		s.liveBytes -= it.size
+		if it.reconcile {
+			s.reconciling--
+		}
 	}
 }
 
@@ -790,14 +911,15 @@ func (s *Scheduler) drop(it *item) {
 func (s *Scheduler) note(w Work) { s.notes = append(s.notes, note{w: w}) }
 
 // scan queues a scan of dir, due at the given time, unless a queued scan
-// of dir or of a directory above it runs no earlier.
-func (s *Scheduler) scan(dir string, due time.Duration, backpressure bool) {
+// of dir or of a directory above it runs no earlier. A scan-mode scan
+// does not count: it waits for the low bound.
+func (s *Scheduler) scan(dir string, due time.Duration) {
 	for _, r := range s.scans {
-		if !r.backpressure && r.due >= due && inSubtree(dir, r.dir) {
+		if !r.mode && r.due >= due && inSubtree(dir, r.dir) {
 			return
 		}
 	}
-	s.scans = append(s.scans, scanReq{dir: dir, due: due, backpressure: backpressure})
+	s.scans = append(s.scans, scanReq{dir: dir, due: due})
 }
 
 // deleted handles the deletion of the file p (IN_DELETE, or a scan that
@@ -939,7 +1061,7 @@ func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
 		}
 		s.dirty(q, now, settleDelay)
 	}
-	s.scan(to, s.clock(now), false)
+	s.scan(to, s.clock(now))
 }
 
 // landFile moves the known path h to q. The rename gives q a version
@@ -1001,7 +1123,7 @@ func (s *Scheduler) unpaired(h *half) {
 		return
 	}
 	if h.dir {
-		s.scan(h.path, s.clock(h.at), false)
+		s.scan(h.path, s.clock(h.at))
 		return
 	}
 	s.dirty(h.path, h.at, settleDelay)
@@ -1014,16 +1136,21 @@ func (s *Scheduler) unpaired(h *half) {
 // in scan mode loses its pending reads: its paths are clean again with
 // the stat of their last durable version (or forgotten if they have
 // none), its events no longer queue reads (deletes and renames still
-// count) and one scan of its subtree, offered once the live queue is at
-// the low bound, finds its changes. The gap is the status engine's
-// (T1.2.12), from BackpressureDirs.
+// count) until its scan is offered once the live queue is at the low
+// bound, and that scan finds its changes. The gap is the status
+// engine's (T1.2.12), from BackpressureDirs; modeScanned ends it.
+//
+// Scan candidates do not count toward the high bound and are never
+// dropped: a scan that finds more changes than the bound would otherwise
+// put its folder back in scan mode, and its next scan would find the
+// same changes, forever.
 func (s *Scheduler) backpressure() {
-	if s.live <= s.highPaths {
+	if s.live-s.reconciling <= s.highPaths {
 		return
 	}
 	groups := map[string][]*item{}
 	for _, it := range s.pending {
-		if it.prio == prioLive {
+		if it.prio == prioLive && !it.reconcile {
 			d := path.Dir(it.path)
 			groups[d] = append(groups[d], it)
 		}
@@ -1032,7 +1159,7 @@ func (s *Scheduler) backpressure() {
 	byCount := slices.Clone(dirs)
 	slices.SortStableFunc(byCount, func(a, b string) int { return len(groups[b]) - len(groups[a]) })
 	counted := map[string]bool{}
-	remaining := s.live
+	remaining := s.live - s.reconciling
 	var chosen []string
 	for _, d := range byCount {
 		if remaining <= s.lowPaths {
@@ -1071,19 +1198,28 @@ func (s *Scheduler) backpressure() {
 		}
 	}
 	for _, d := range chosen {
-		s.scanMode[d] = true
-		s.scan(d, 0, true)
+		md := s.modes[d]
+		if md == nil {
+			md = &modeDir{}
+			s.modes[d] = md
+		}
+		// The scans offered so far may have run before the reads were
+		// dropped: only a later one counts.
+		md.valid, md.scanning = s.scanID+1, false
+		s.modeScan(d, 0)
 	}
 }
 
-// inScanMode reports whether p is at or below a folder in scan mode.
-func (s *Scheduler) inScanMode(p string) bool {
-	if len(s.scanMode) == 0 {
+// dropping reports whether p is at or below a folder in scan mode whose
+// scan was not offered since it lost its reads: a change there is left
+// to that scan.
+func (s *Scheduler) dropping(p string) bool {
+	if len(s.modes) == 0 {
 		return false
 	}
 	for d := p; d != "."; {
 		d = path.Dir(d)
-		if s.scanMode[d] {
+		if md := s.modes[d]; md != nil && !md.scanning {
 			return true
 		}
 	}
@@ -1099,6 +1235,9 @@ func (s *Scheduler) paused() bool {
 // pump offers due work in priority order until the worker refuses or
 // nothing is left.
 func (s *Scheduler) pump(now time.Time) {
+	if s.closed {
+		return
+	}
 	t := s.clock(now)
 	s.refused = true // until the loop below ends without a refusal
 	for len(s.timers) > 0 && s.timers[0].due <= t {
@@ -1140,25 +1279,35 @@ func (s *Scheduler) pump(now time.Time) {
 		s.notes = waiting
 		for i := 0; i < len(s.scans); {
 			r := s.scans[i]
-			switch {
-			case r.due > t, r.backpressure && s.paused():
+			if r.due > t || r.mode && s.paused() {
 				i++
 				continue
-			case r.backpressure && !s.scanMode[r.dir]:
-				// A scan above it ran first.
-			case !s.worker.Offer(Work{Kind: WorkScan, Path: r.dir}):
-				return
-			default:
-				// Events after this point are queued again, so the
-				// scan misses nothing.
-				for d := range s.scanMode {
-					if inSubtree(d, r.dir) {
-						delete(s.scanMode, d)
-					}
-				}
-				progress = true
 			}
-			s.scans = slices.Delete(s.scans, i, i+1)
+			if !r.mode {
+				if !s.worker.Offer(Work{Kind: WorkScan, Path: r.dir}) {
+					return
+				}
+				s.scans = slices.Delete(s.scans, i, i+1)
+				progress = true
+				continue
+			}
+			md := s.modes[r.dir]
+			if md == nil { // cannot happen: a request goes with its folder
+				s.scans = slices.Delete(s.scans, i, i+1)
+				continue
+			}
+			id := s.scanID + 1
+			if !s.worker.Offer(Work{Kind: WorkScan, Path: r.dir, Version: id}) {
+				return
+			}
+			// Events from now on queue reads again, since this scan
+			// runs after them. The folder stays in scan mode until a
+			// valid scan succeeds; with no result by the timeout, the
+			// scan is offered again.
+			s.scanID, md.scanning = id, true
+			s.scans[i].due = t + scanTimeout
+			i++
+			progress = true
 		}
 		for p := range numPrio {
 			if p != prioLive && s.paused() {
