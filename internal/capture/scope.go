@@ -23,9 +23,10 @@ const (
 	// ExcludedSecret paths match a secret pattern of spec 1.4 and the user
 	// has not opted in to protecting secret files.
 	ExcludedSecret
-	// GitObjects paths are Git pack files, handled by Git protection
-	// (spec 1.5) and not by the general store. They are not excluded
-	// files, so they do not count as unprotected.
+	// GitObjects paths are the pack files of the workspace's .git/,
+	// routed to Git protection (spec 1.5) instead of the general store.
+	// Whether they are protected depends on the state of Git protection
+	// (P1-FR-07), not on this engine.
 	GitObjects
 )
 
@@ -90,9 +91,10 @@ var defaultDirs = map[string]defaultRule{
 	".gradle":       {rule: ".gradle/"},
 }
 
-// gitObjectsRule is the spec 1.3 row for Git pack files. It matches the
-// entries of objects/pack in any directory named .git, so a nested
-// repository's packs go to Git protection too.
+// gitObjectsRule is the spec 1.3 row for Git pack files. It has a middle
+// slash, so like any such gitignore pattern it is anchored at the
+// workspace root: only the entries of the root .git/objects/pack match.
+// Packs of nested repositories and submodules stay in the general store.
 const gitObjectsRule = ".git/objects/pack/*"
 
 // secretPatterns are the spec 1.4 patterns, in spec order. They match the
@@ -165,7 +167,7 @@ func (s *Scope) Decide(rel string, isDir bool) Decision {
 // Defaults come first, then the secret policy, then user rules.
 func (s *Scope) decideOne(segs []string, isDir bool) Decision {
 	n := len(segs)
-	if n >= 4 && segs[n-4] == ".git" && segs[n-3] == "objects" && segs[n-2] == "pack" {
+	if n == 4 && segs[0] == ".git" && segs[1] == "objects" && segs[2] == "pack" {
 		return Decision{Class: GitObjects, Rule: gitObjectsRule}
 	}
 	if isDir {
@@ -238,29 +240,40 @@ func (s *Scope) lastMatch(segs []string, isDir bool) *userRule {
 // matchSegs matches path segments against pattern segments. A "**"
 // segment matches zero or more segments, except at the end of the
 // pattern, where it matches one or more ("abc/**" matches what is inside
-// abc, not abc itself).
+// abc, not abc itself). It runs in O(len(pat) * len(segs)): a table row
+// per pattern segment, built from the end, says which suffixes of segs
+// the rest of the pattern matches.
 func matchSegs(pat, segs []string) bool {
-	for len(pat) > 0 {
-		if pat[0] == "**" {
-			if len(pat) == 1 {
-				return len(segs) > 0
+	n := len(segs)
+	// next[j] reports whether pat[i+1:] matches segs[j:]; cur is the row
+	// for pat[i:]. The row for the empty pattern matches only segs[n:].
+	next := make([]bool, n+1)
+	cur := make([]bool, n+1)
+	next[n] = true
+	for i := len(pat) - 1; i >= 0; i-- {
+		switch {
+		case pat[i] == "**" && i == len(pat)-1:
+			for j := range cur {
+				cur[j] = j < n
 			}
-			for i := 0; i <= len(segs); i++ {
-				if matchSegs(pat[1:], segs[i:]) {
-					return true
+		case pat[i] == "**":
+			cur[n] = next[n]
+			for j := n - 1; j >= 0; j-- {
+				cur[j] = next[j] || cur[j+1]
+			}
+		default:
+			cur[n] = false
+			for j := n - 1; j >= 0; j-- {
+				ok := next[j+1]
+				if ok {
+					ok, _ = path.Match(pat[i], segs[j])
 				}
+				cur[j] = ok
 			}
-			return false
 		}
-		if len(segs) == 0 {
-			return false
-		}
-		if ok, _ := path.Match(pat[0], segs[0]); !ok {
-			return false
-		}
-		pat, segs = pat[1:], segs[1:]
+		cur, next = next, cur
 	}
-	return len(segs) == 0
+	return next[0]
 }
 
 // compileRule parses one gitignore line. ok is false for a blank line or
@@ -284,7 +297,13 @@ func compileRule(line string) (r userRule, ok bool, err error) {
 	}
 	if strings.Contains(p, "/") {
 		p = strings.TrimPrefix(p, "/")
-		r.segs = strings.Split(p, "/")
+		for _, seg := range strings.Split(p, "/") {
+			// Consecutive globstars mean the same as one.
+			if seg == "**" && len(r.segs) > 0 && r.segs[len(r.segs)-1] == "**" {
+				continue
+			}
+			r.segs = append(r.segs, seg)
+		}
 	} else {
 		r.base = true
 		r.segs = []string{p}
