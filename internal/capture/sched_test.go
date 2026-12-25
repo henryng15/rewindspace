@@ -1787,7 +1787,7 @@ func modelSequence(rt *rapid.T, base string, paths []string, scans bool) *modelS
 		if err != nil {
 			rt.Fatal(err)
 		}
-		scope, err := NewScope(os.DirFS(root), nil, false)
+		scope, err := NewScope(os.DirFS(root), nil, false, true)
 		if err != nil {
 			rt.Fatal(err)
 		}

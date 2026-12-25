@@ -50,7 +50,7 @@ func rename(t *testing.T, from, to string) {
 // the add-watch function, nil for the real one.
 func startWatcher(t *testing.T, root string, exclude []string, add addWatchFunc) *Watcher {
 	t.Helper()
-	scope, err := NewScope(os.DirFS(root), exclude, false)
+	scope, err := NewScope(os.DirFS(root), exclude, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -571,7 +571,7 @@ func TestWatcherClose(t *testing.T) {
 // T1.2.3: a missing root is an error, not an empty watcher.
 func TestWatcherMissingRoot(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "missing")
-	scope, err := NewScope(os.DirFS(root), nil, false)
+	scope, err := NewScope(os.DirFS(root), nil, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -588,7 +588,7 @@ func TestWalkDirs(t *testing.T) {
 	mkdirs(t, root, "a/b", "a/node_modules/x", "c")
 	writeFile(t, filepath.Join(root, "a/file"))
 	fsys := os.DirFS(root)
-	scope, err := NewScope(fsys, nil, false)
+	scope, err := NewScope(fsys, nil, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -716,4 +716,42 @@ func TestWatcherMoveExpiresOnlyAfterDrainedRead(t *testing.T) {
 	if got := kernelWatches(t, w); got != 1 {
 		t.Errorf("kernel holds %d watches, want 1", got)
 	}
+}
+
+// T1.2.14: with protectGitDir false the content of .git/ is excluded, but
+// the watcher still watches .git/ and reports its changes, so Git
+// operations are still detected (git_op, section 5.6; the detector is
+// T1.3.3).
+func TestWatcherKeepsGitDirWithoutProtectGitDir(t *testing.T) {
+	root := t.TempDir()
+	mkdirs(t, root, ".git/refs/heads", ".git/objects/pack", "src")
+	writeFile(t, filepath.Join(root, ".git/HEAD"))
+	fsys := os.DirFS(root)
+	scope, err := NewScope(fsys, nil, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := scope.Decide(".git/HEAD", false); d.Class != ExcludedUser || d.Rule != "rewindspace.protectGitDir" {
+		t.Errorf(".git/HEAD = %+v, want excluded by rewindspace.protectGitDir", d)
+	}
+	var dirs []string
+	if err := WalkDirs(fsys, scope, ".", func(rel string, _ fs.DirEntry) error {
+		dirs = append(dirs, rel)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{".", ".git", ".git/objects", ".git/objects/pack", ".git/refs", ".git/refs/heads", "src"}
+	if !slices.Equal(dirs, want) {
+		t.Errorf("watched directories = %q, want %q", dirs, want)
+	}
+	w, err := newWatcher(root, scope, unix.InotifyAddWatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { w.Close() })
+	writeFile(t, filepath.Join(root, ".git/refs/heads/main"))
+	next(t, w, is(OpCloseWrite, ".git/refs/heads/main"))
+	writeFile(t, filepath.Join(root, ".git/HEAD"))
+	next(t, w, is(OpCloseWrite, ".git/HEAD"))
 }

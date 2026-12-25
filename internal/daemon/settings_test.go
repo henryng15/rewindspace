@@ -357,3 +357,38 @@ func TestSettingsSetMigratesV2Database(t *testing.T) {
 		t.Errorf("settings after the first settings.set on a v2 database = %+v, want %+v", s, want)
 	}
 }
+
+// T1.2.14: protectGitDir reaches the workspace's scope, live and after a
+// restart: false excludes the content of .git/ by the rule
+// rewindspace.protectGitDir (spec 1.5).
+func TestSettingsProtectGitDirRebuildsScope(t *testing.T) {
+	r, id, _ := registeredWorkspace(t)
+	decide := func(r *registry, rel string) capture.Decision { return state(t, r, id).scope.Decide(rel, false) }
+	if d := decide(r, ".git/HEAD"); d.Class != capture.InScope {
+		t.Fatalf(".git/HEAD by default: %+v, want in scope", d)
+	}
+	if d := decide(r, ".git/objects/ab/cdef"); d.Class != capture.GitObjects {
+		t.Fatalf(".git/objects/ab/cdef by default: %+v, want Git objects", d)
+	}
+	if rerr := setSetting(r, id, "protectGitDir", "false"); rerr != nil {
+		t.Fatal(rerr)
+	}
+	want := capture.Decision{Class: capture.ExcludedUser, Rule: "rewindspace.protectGitDir"}
+	for _, rel := range []string{".git/HEAD", ".git/objects/ab/cdef"} {
+		if d := decide(r, rel); d != want {
+			t.Errorf("%s after protectGitDir false: %+v, want %+v", rel, d, want)
+		}
+	}
+	restarted := newRegistry(r.dataDir, r.kc, r.log)
+	restarted.readMounts, restarted.procFS = r.readMounts, r.procFS
+	restarted.start(context.Background())
+	if d := decide(restarted, ".git/HEAD"); d != want {
+		t.Errorf(".git/HEAD after a restart: %+v, want %+v", d, want)
+	}
+	if rerr := setSetting(restarted, id, "protectGitDir", "true"); rerr != nil {
+		t.Fatal(rerr)
+	}
+	if d := decide(restarted, ".git/HEAD"); d.Class != capture.InScope {
+		t.Errorf(".git/HEAD after protectGitDir true: %+v, want in scope", d)
+	}
+}

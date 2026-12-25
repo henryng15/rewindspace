@@ -26,7 +26,9 @@ func byUser(r string) Decision    { return Decision{Class: ExcludedUser, Rule: r
 func bySecret(r string) Decision {
 	return Decision{Class: ExcludedSecret, Rule: r, Secret: true}
 }
-func gitObjects() Decision { return Decision{Class: GitObjects, Rule: ".git/objects/pack/*"} }
+func gitObjects() Decision { return Decision{Class: GitObjects, Rule: ".git/objects/**"} }
+func subObjects() Decision { return Decision{Class: GitObjects, Rule: ".git/modules/**/objects/**"} }
+func byGitDir() Decision   { return Decision{Class: ExcludedUser, Rule: "rewindspace.protectGitDir"} }
 
 func file(rel string, want Decision) check { return check{rel: rel, want: want} }
 func dir(rel string, want Decision) check  { return check{rel: rel, isDir: true, want: want} }
@@ -45,7 +47,7 @@ func newScope(t *testing.T, fsys fs.FS, exclude []string, protectSecrets bool) *
 	if fsys == nil {
 		fsys = fstest.MapFS{}
 	}
-	s, err := NewScope(fsys, exclude, protectSecrets)
+	s, err := NewScope(fsys, exclude, protectSecrets, true)
 	if err != nil {
 		t.Fatalf("NewScope(%q): %v", exclude, err)
 	}
@@ -143,24 +145,6 @@ func TestDefaultExcludes(t *testing.T) {
 			file("java/target/classes/A.class", in()),
 			dir("inner/target", in()),
 			dir("tomldir/target", in()),
-		}},
-		{"git pack files go to Git protection", []check{
-			file(".git/objects/pack/pack-1a2b.pack", gitObjects()),
-			file(".git/objects/pack/pack-1a2b.idx", gitObjects()),
-			file(".git/objects/pack/tmp_pack_x", gitObjects()),
-			dir(".git/objects/pack", in()),
-			file(".git/HEAD", in()),
-			file(".git/index", in()),
-			file(".git/refs/heads/main", in()),
-			file(".git/objects/ab/cdef0123", in()), // only objects/pack/* is in the spec 1.3 table
-			// Spec 1.3 anchors the row at the workspace's own .git/: the
-			// packs of nested repositories and submodules stay in the
-			// general store.
-			file("vendor/lib/.git/objects/pack/pack-9.pack", in()),
-			dir("vendor/lib/.git/objects/pack", in()),
-			file(".git/modules/sub/objects/pack/p.pack", in()),
-			file("sub/.git/modules/m/objects/pack/p.idx", in()),
-			file("git/objects/pack/p.pack", in()),
 		}},
 		{"names only, not files or other cases", []check{
 			file("node_modules", in()),
@@ -351,7 +335,7 @@ func TestUserRules(t *testing.T) {
 // a negation re-includes only what an earlier user rule excluded.
 func TestUserRulesDoNotOverrideDefaults(t *testing.T) {
 	s := newScope(t, defaultsFS, []string{
-		"!node_modules/", "!target/", "!.venv/", "!.git/objects/pack/*", "!**", "dist/", "*.cfg",
+		"!node_modules/", "!target/", "!.venv/", "!.git/objects/**", "!**", "dist/", "*.cfg",
 	}, false)
 	runChecks(t, s, []check{
 		dir("node_modules", byDefault("node_modules/")),
@@ -452,7 +436,7 @@ func TestSecretsAndOtherRules(t *testing.T) {
 
 func TestInvalidUserRules(t *testing.T) {
 	for _, rule := range []string{"[abc", `foo\`, "a/[b/c", "[]"} {
-		_, err := NewScope(fstest.MapFS{}, []string{"ok", rule}, false)
+		_, err := NewScope(fstest.MapFS{}, []string{"ok", rule}, false, true)
 		if err == nil {
 			t.Errorf("NewScope(%q) = nil error, want an error", rule)
 			continue
@@ -538,13 +522,13 @@ func TestWalkRealTree(t *testing.T) {
 		t.Errorf("in scope = %q, want %q", inScope, wantIn)
 	}
 	wantEx := map[string]int{
-		"excluded_default target/":        1,
-		"excluded_default .venv/":         1,
-		"excluded_default node_modules/":  1,
-		"excluded_secret .env":            1,
-		"excluded_secret .env.*":          1,
-		"excluded_user *.log":             1,
-		"git_objects .git/objects/pack/*": 1,
+		"excluded_default target/":       1,
+		"excluded_default .venv/":        1,
+		"excluded_default node_modules/": 1,
+		"excluded_secret .env":           1,
+		"excluded_secret .env.*":         1,
+		"excluded_user *.log":            1,
+		"git_objects .git/objects/**":    1,
 	}
 	if !maps.Equal(excluded, wantEx) {
 		t.Errorf("excluded by rule = %v, want %v", excluded, wantEx)
@@ -623,4 +607,160 @@ func TestUnreadableMarker(t *testing.T) {
 		t.Fatalf("stat of the marker = %v, want a permission error", err)
 	}
 	runChecks(t, newScope(t, fsys, nil, false), []check{dir(".venv", in())})
+}
+
+// gitFS is a workspace with a root .git/, submodule Git directories in
+// the layouts of issue #50, branches whose ref directories look like Git
+// directories, and nested repositories outside .git/.
+var gitFS = func() fstest.MapFS {
+	m := fstest.MapFS{}
+	for _, f := range []string{
+		".git/HEAD", ".git/config", ".git/index", ".git/packed-refs",
+		".git/refs/heads/main", ".git/objects/pack/pack-1.pack",
+		// Branches x/HEAD, x/objects/y and x/refs/z: refs/heads/x holds
+		// HEAD, objects/ and refs/, as a Git directory does.
+		".git/refs/heads/x/HEAD", ".git/refs/heads/x/objects/y", ".git/refs/heads/x/refs/z",
+		".git/logs/HEAD", ".git/logs/refs/heads/x/HEAD", ".git/logs/refs/heads/x/objects/y", ".git/logs/refs/heads/x/refs/z",
+		// A submodule with a multi-segment name.
+		".git/modules/libs/foo/HEAD", ".git/modules/libs/foo/config",
+		".git/modules/libs/foo/objects/ab/cdef", ".git/modules/libs/foo/refs/heads/main",
+		// A submodule a with a nested submodule b, and the same branches.
+		".git/modules/a/HEAD", ".git/modules/a/objects/pack/p.pack", ".git/modules/a/refs/heads/main",
+		".git/modules/a/refs/heads/x/HEAD", ".git/modules/a/refs/heads/x/objects/y", ".git/modules/a/refs/heads/x/refs/z",
+		".git/modules/a/logs/refs/heads/x/HEAD", ".git/modules/a/logs/refs/heads/x/objects/y", ".git/modules/a/logs/refs/heads/x/refs/z",
+		".git/modules/a/modules/b/HEAD", ".git/modules/a/modules/b/objects/12/3456", ".git/modules/a/modules/b/refs/tags/v1",
+		// Not a Git directory: no refs/.
+		".git/modules/half/HEAD", ".git/modules/half/objects/ab/cdef",
+		// A Git directory layout outside .git/modules/.
+		".git/other/r/HEAD", ".git/other/r/objects/ab/cdef", ".git/other/r/refs/heads/main",
+		// Nested repositories outside .git/.
+		"vendor/lib/.git/HEAD", "vendor/lib/.git/objects/ab/cdef", "vendor/lib/.git/objects/pack/p.pack",
+		"vendor/lib/.git/refs/heads/main",
+		"sub/.git/modules/m/HEAD", "sub/.git/modules/m/objects/pack/p.idx", "sub/.git/modules/m/refs/heads/main",
+		"git/objects/pack/p.pack", ".gitignore",
+	} {
+		m[f] = &fstest.MapFile{}
+	}
+	return m
+}()
+
+// T1.2.14: the objects/** of the root .git/ and of each submodule Git
+// directory go to Git protection (spec 1.3 and 1.5), except
+// objects/info/alternates and objects/info/packs; the commit-graph files
+// are hard-linked with the other objects (issue #50).
+func TestGitObjects(t *testing.T) {
+	s := newScope(t, gitFS, nil, false)
+	for _, tt := range []struct {
+		name   string
+		checks []check
+	}{
+		{"pack and loose objects of the root .git/", []check{
+			file(".git/objects/pack/pack-1.pack", gitObjects()),
+			file(".git/objects/pack/pack-1.idx", gitObjects()),
+			file(".git/objects/pack/pack-1.rev", gitObjects()),
+			file(".git/objects/pack/tmp_pack_x", gitObjects()),
+			file(".git/objects/ab/cdef0123", gitObjects()),
+			file(".git/objects/tmp_obj_x", gitObjects()),
+			file(".git/objects/incoming-x/pack/p.pack", gitObjects()),
+			// Directories stay in scope: the watcher watches them, so new
+			// objects are seen.
+			dir(".git/objects", in()),
+			dir(".git/objects/pack", in()),
+			dir(".git/objects/ab", in()),
+			dir(".git/objects/info", in()),
+		}},
+		{"alternates and packs are versioned, commit-graph files hard-linked", []check{
+			file(".git/objects/info/alternates", in()),
+			file(".git/objects/info/packs", in()),
+			file(".git/objects/info/commit-graph", gitObjects()),
+			file(".git/objects/info/commit-graphs/commit-graph-chain", gitObjects()),
+			file(".git/objects/info/commit-graphs/graph-1a2b.graph", gitObjects()),
+			dir(".git/objects/info/commit-graphs", in()),
+			file(".git/modules/a/objects/info/alternates", in()),
+			file(".git/modules/a/objects/info/packs", in()),
+			file(".git/modules/a/objects/info/commit-graph", subObjects()),
+			file(".git/modules/a/objects/info/commit-graphs/graph-1.graph", subObjects()),
+		}},
+		{"mutable files of .git/ are versioned", []check{
+			file(".git/HEAD", in()),
+			file(".git/config", in()),
+			file(".git/index", in()),
+			file(".git/packed-refs", in()),
+			file(".git/refs/heads/main", in()),
+			file(".git/logs/HEAD", in()),
+			dir(".git", in()),
+		}},
+		{"submodule with a multi-segment name", []check{
+			file(".git/modules/libs/foo/objects/ab/cdef", subObjects()),
+			file(".git/modules/libs/foo/objects/pack/p.pack", subObjects()),
+			file(".git/modules/libs/foo/HEAD", in()),
+			file(".git/modules/libs/foo/config", in()),
+			file(".git/modules/libs/foo/refs/heads/main", in()),
+			dir(".git/modules/libs/foo", in()),
+			dir(".git/modules/libs/foo/objects", in()),
+		}},
+		{"nested submodule", []check{
+			file(".git/modules/a/objects/pack/p.pack", subObjects()),
+			file(".git/modules/a/modules/b/objects/12/3456", subObjects()),
+			file(".git/modules/a/modules/b/objects/info/packs", in()),
+			file(".git/modules/a/modules/b/HEAD", in()),
+			file(".git/modules/a/modules/b/refs/tags/v1", in()),
+		}},
+		{"branches x/HEAD and x/objects/y are versioned", []check{
+			file(".git/refs/heads/x/HEAD", in()),
+			file(".git/refs/heads/x/objects/y", in()),
+			file(".git/refs/heads/x/refs/z", in()),
+			file(".git/logs/refs/heads/x/HEAD", in()),
+			file(".git/logs/refs/heads/x/objects/y", in()),
+			// No Git directory is found inside the refs/ or logs/ of the
+			// submodule a, although refs/heads/x holds HEAD, objects/ and
+			// refs/.
+			file(".git/modules/a/refs/heads/x/HEAD", in()),
+			file(".git/modules/a/refs/heads/x/objects/y", in()),
+			file(".git/modules/a/logs/refs/heads/x/objects/y", in()),
+		}},
+		{"only Git directories under .git/modules/ count", []check{
+			file(".git/modules/half/objects/ab/cdef", in()), // no refs/
+			file(".git/modules/missing/objects/ab/cdef", in()),
+			file(".git/other/r/objects/ab/cdef", in()),
+		}},
+		{"nested repositories outside .git/ stay in scope", []check{
+			file("vendor/lib/.git/objects/ab/cdef", in()),
+			file("vendor/lib/.git/objects/pack/p.pack", in()),
+			dir("vendor/lib/.git/objects/pack", in()),
+			file("sub/.git/modules/m/objects/pack/p.idx", in()),
+			file("git/objects/pack/p.pack", in()),
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) { runChecks(t, s, tt.checks) })
+	}
+}
+
+// T1.2.14: with rewindspace.protectGitDir false the content of the root
+// .git/ is excluded by the rule rewindspace.protectGitDir (spec 1.5), and
+// its directories stay in scope, so the watcher keeps watching .git/ for
+// git_op (TestWatcherKeepsGitDirWithoutProtectGitDir).
+func TestProtectGitDirFalse(t *testing.T) {
+	s, err := NewScope(gitFS, nil, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runChecks(t, s, []check{
+		file(".git/HEAD", byGitDir()),
+		file(".git/index", byGitDir()),
+		file(".git/refs/heads/main", byGitDir()),
+		file(".git/logs/HEAD", byGitDir()),
+		file(".git/objects/pack/pack-1.pack", byGitDir()),
+		file(".git/objects/info/alternates", byGitDir()),
+		file(".git/objects/info/commit-graph", byGitDir()),
+		file(".git/modules/a/HEAD", byGitDir()),
+		file(".git/modules/a/objects/pack/p.pack", byGitDir()),
+		dir(".git", in()),
+		dir(".git/refs/heads", in()),
+		dir(".git/objects/pack", in()),
+		// Nested repositories are not the workspace's .git/.
+		file("vendor/lib/.git/HEAD", in()),
+		file("vendor/lib/.git/objects/ab/cdef", in()),
+		file(".gitignore", in()),
+	})
 }

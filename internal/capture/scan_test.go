@@ -53,7 +53,7 @@ func diskStat(t *testing.T, root, rel string) Stat {
 
 func scopeFor(t *testing.T, root string, exclude ...string) *Scope {
 	t.Helper()
-	s, err := NewScope(os.DirFS(root), exclude, false)
+	s, err := NewScope(os.DirFS(root), exclude, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -122,6 +122,7 @@ type Scope struct {
 	fsys           fs.FS
 	rules          []userRule
 	protectSecrets bool
+	protectGitDir  bool
 }
 
 // NewScope returns the engine for a workspace. fsys is the workspace root
@@ -130,9 +131,10 @@ type Scope struct {
 // each, added to the defaults: they exclude more but never re-include
 // what a default or the secret policy excludes. protectSecrets is the
 // user's answer to the secret prompt; an unanswered prompt is false.
+// protectGitDir is rewindspace.protectGitDir (spec 1.5).
 // An entry that is not a valid pattern is an error that names it.
-func NewScope(fsys fs.FS, exclude []string, protectSecrets bool) (*Scope, error) {
-	s := &Scope{fsys: fsys, protectSecrets: protectSecrets}
+func NewScope(fsys fs.FS, exclude []string, protectSecrets, protectGitDir bool) (*Scope, error) {
+	s := &Scope{fsys: fsys, protectSecrets: protectSecrets, protectGitDir: protectGitDir}
 	for _, e := range exclude {
 		r, ok, err := compileRule(e)
 		if err != nil {

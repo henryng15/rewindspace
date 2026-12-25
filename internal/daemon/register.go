@@ -285,7 +285,7 @@ func estimate(root string, list []mounts.Mount, budget time.Duration) (est proto
 			nested[d] = true
 		}
 	}
-	scope, err := capture.NewScope(os.DirFS(root), nil, false)
+	scope, err := capture.NewScope(os.DirFS(root), nil, false, true)
 	if err != nil { // only a bad user rule fails, and there is none
 		est.Partial = true
 		return est, nil
