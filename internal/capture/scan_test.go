@@ -500,6 +500,13 @@ func TestScanPermissionDenied(t *testing.T) {
 		t.Errorf("subtree unreadable %q, want %q", sub.Unreadable, want)
 	}
 	wantState(t, sub, "locked/sub/b.txt")
+
+	file := scanOK(t, root, scope, "noexec/c.txt", known)
+	wantChanges(t, file)
+	if want := []string{"noexec"}; !slices.Equal(file.Unreadable, want) {
+		t.Errorf("file unreadable %q, want %q", file.Unreadable, want)
+	}
+	wantState(t, file, "noexec/c.txt")
 }
 
 // TestScanRootMissing checks that a missing root is an error, not the
@@ -566,12 +573,15 @@ func TestScanConcurrentWrites(t *testing.T) {
 	}()
 
 	var state map[string]Stat
-	for range 20 {
+	changes := 0
+	for start := time.Now(); time.Since(start) < 300*time.Millisecond; {
 		res := scanOK(t, root, scope, ".", state)
+		changes += len(res.Changes)
 		state = res.State
 	}
 	close(stop)
 	wg.Wait()
+	t.Logf("%d candidates while the writer ran", changes)
 
 	final := scanOK(t, root, scope, ".", state)
 	fresh := scanOK(t, root, scope, ".", nil)
