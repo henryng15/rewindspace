@@ -1960,3 +1960,29 @@ func modelSequence(rt *rapid.T, base string, paths []string, scans bool) *modelS
 		return m
 	}
 }
+
+// TestSchedCloseOffersNoReadOrScan is issue #65 item 1: after Close the
+// scheduler offers notes only. A read, a scan and a scan-mode scan that
+// were queued at Close are never offered, so the shutdown order in the
+// Close doc (wait for the reads and renames taken before Close, then
+// drain the notes) cannot let a read run while the daemon exits.
+func TestSchedCloseOffersNoReadOrScan(t *testing.T) {
+	t.Run("read, scan and note queued", func(t *testing.T) {
+		h := newSched(t)
+		h.durable("b.txt", 1)
+		h.w.room = 0
+		h.ev(OpModify, "a.txt")
+		h.move(OpCreate, "d", true, 0)
+		h.ev(OpDelete, "b.txt")
+		h.s.Close()
+		h.w.room = -1
+		h.after(time.Hour)
+		h.want(tomb("b.txt", 1))
+	})
+	t.Run("scan-mode scan queued", func(t *testing.T) {
+		h := hotFolder(t)
+		h.s.Close()
+		h.after(time.Hour)
+		h.want()
+	})
+}
