@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -458,33 +457,78 @@ func TestFsckFindsDamagedOrphanRecord(t *testing.T) {
 }
 
 // PR #87 review: a record damaged before its pack was sealed passes
-// Verify; plain rws fsck still finds it once its row is gone.
+// Verify; plain rws fsck still finds it once its row is gone, and prints
+// it once. Since issue #88 the object store no longer seals such a record
+// in, so the pack is sealed through the pack layer, which has no key, as
+// an older binary did.
 func TestFsckFindsDamageSealedIn(t *testing.T) {
 	e := newEnv(t)
 	id := registered(t, e, 1)[0]
 	putObjects(t, e, id, 2)
 	flipLastByte(t, e, id) // the store is closed: no writer sees it
-	sealPack(t, e, id)
+	w, err := store.OpenPackWriter(filepath.Join(e.wsDir(id), "packs", "00", store.PackFileName(1, false)), packStoreID(t, e))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Seal(); err != nil {
+		t.Fatal(err)
+	}
 	execSQL(t, e, id, `DELETE FROM objects`)
 	r := rws(t, e, "", "fsck")
 	t.Logf("rws fsck:\n%s", r.stdout)
 	if r.code != 1 || strings.Contains(r.stdout, ": clean") {
 		t.Errorf("rws fsck with a damaged record sealed in: %+v, want exit 1 and no clean line", r)
 	}
+	if n := len(regexp.MustCompile(`(?m)^  pack 1: .*offset \d+`).FindAllString(r.stdout, -1)); n != 1 {
+		t.Errorf("rws fsck: %d lines for the damaged record, want 1:\n%s", n, r.stdout)
+	}
+	if n := strings.Count(r.stdout, "message authentication failed"); n != 1 {
+		t.Errorf("rws fsck: the damage is printed %d times, want once:\n%s", n, r.stdout)
+	}
 }
 
-// sealPack reopens the object store of workspace id and fills pack 1 with
-// 1 MiB blobs of random content until a new pack starts, so pack 1 is
-// sealed.
-func sealPack(t *testing.T, e env, id string) {
+// Issue #88: a record of the open pack damaged while the store was closed
+// sets the pack aside when the object store reopens it, so it is never
+// sealed in, and rws fsck reports its object as corrupt, once.
+func TestFsckAfterReopenSetsAsideDamage(t *testing.T) {
+	e := newEnv(t)
+	id := registered(t, e, 1)[0]
+	putObjects(t, e, id, 2)
+	flipLastByte(t, e, id)
+	reopenStore(t, e, id)
+	packs := filepath.Join(e.wsDir(id), "packs", "00")
+	if _, err := os.Stat(filepath.Join(packs, "0000000001"+store.DamagedPackExt)); err != nil {
+		t.Errorf("damaged pack 1 after reopen: %v, want it set aside", err)
+	}
+	if _, err := os.Stat(filepath.Join(packs, store.PackFileName(1, false))); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("open pack 1 after reopen: %v, want it gone", err)
+	}
+	r := rws(t, e, "", "fsck")
+	t.Logf("rws fsck:\n%s", r.stdout)
+	if r.code != 1 || strings.Contains(r.stdout, ": clean") {
+		t.Errorf("rws fsck after the set-aside: %+v, want exit 1 and no clean line", r)
+	}
+	if n := strings.Count(r.stdout, "message authentication failed"); n != 1 {
+		t.Errorf("rws fsck: the damage is printed %d times, want once:\n%s", n, r.stdout)
+	}
+}
+
+// packStoreID is the store id of e as pack headers hold it.
+func packStoreID(t *testing.T, e env) [16]byte {
 	t.Helper()
-	sid := storeID(t, e)
-	key, _, err := store.OpenMasterKey(e.dataDir(), sid, noKeychain{})
-	if err != nil {
+	var sid [16]byte
+	if _, err := hex.Decode(sid[:], []byte(storeID(t, e))); err != nil {
 		t.Fatal(err)
 	}
-	var sidb [16]byte
-	if _, err := hex.Decode(sidb[:], []byte(sid)); err != nil {
+	return sid
+}
+
+// reopenStore opens the object store of workspace id, as the daemon does
+// at start, and closes it.
+func reopenStore(t *testing.T, e env, id string) {
+	t.Helper()
+	key, _, err := store.OpenMasterKey(e.dataDir(), storeID(t, e), noKeychain{})
+	if err != nil {
 		t.Fatal(err)
 	}
 	m, err := store.OpenMeta(t.Context(), e.wsDir(id))
@@ -492,23 +536,13 @@ func sealPack(t *testing.T, e env, id string) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	s, err := store.OpenObjectStore(t.Context(), m, filepath.Join(e.wsDir(id), "packs", "00"), sidb, store.DeriveKeys(key))
+	s, err := store.OpenObjectStore(t.Context(), m, filepath.Join(e.wsDir(id), "packs", "00"), packStoreID(t, e), store.DeriveKeys(key))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
-	sealed := filepath.Join(e.wsDir(id), "packs", "00", store.PackFileName(1, true))
-	buf := make([]byte, 1<<20)
-	for range 100 {
-		if _, err := os.Stat(sealed); err == nil {
-			return
-		}
-		rand.Read(buf)
-		if _, err := s.Put(t.Context(), buf); err != nil {
-			t.Fatal(err)
-		}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
 	}
-	t.Fatal("pack 1 is not sealed after 100 MiB")
 }
 
 // PR #87 review nit 1: a damaged record that a row references is one

@@ -247,7 +247,7 @@ Every period that was not **Protected** is stored as a **gap** with start, end a
 
 | Failure | Expected behaviour |
 |---|---|
-| Daemon killed (`SIGKILL`) | On restart: open SQLite (WAL recovery), keep unreferenced pack bytes for compaction (recovery cuts only a torn tail at the end of the open pack; an open pack with a hole in the middle is never cut: it is kept read-only and a new one is started), reconcile-scan workspaces, resume or roll back in-flight restores, record a gap for the downtime |
+| Daemon killed (`SIGKILL`) | On restart: open SQLite (WAL recovery), keep unreferenced pack bytes for compaction (recovery cuts only a torn tail at the end of the open pack; an open pack with a hole in the middle, or with a record that fails authentication when the store reopens it (issue #88), is never cut: it is kept read-only and a new one is started), reconcile-scan workspaces, resume or roll back in-flight restores, record a gap for the downtime |
 | VS Code crash or reload | Daemon keeps running; extension reconnects |
 | Power loss | Same as daemon kill. Only L3 versions survive. No metadata row references non-durable bytes (verified with LazyFS-style tests) |
 | Disk full (`ENOSPC`) on store | Stop new captures, keep existing data intact, status Unprotected for new changes, notify |

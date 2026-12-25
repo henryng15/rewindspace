@@ -182,19 +182,9 @@ func (c *RecordCodec) encode(kind RecordKind, id [32]byte, plaintext []byte, non
 // data, so any change to it fails authentication. A compressed payload is
 // decoded only after authentication and never past plain_len bytes.
 func (c *RecordCodec) Decode(rec []byte) (RecordHeader, []byte, error) {
-	h, err := ParseRecordHeader(rec)
+	h, payload, err := c.open(nil, rec)
 	if err != nil {
 		return RecordHeader{}, nil, err
-	}
-	switch size := h.Size(); {
-	case len(rec) < size:
-		return RecordHeader{}, nil, fmt.Errorf("%w: %d of %d bytes", ErrRecordTruncated, len(rec), size)
-	case len(rec) > size:
-		return RecordHeader{}, nil, fmt.Errorf("%w: %d bytes after the record", ErrRecordMalformed, len(rec)-size)
-	}
-	payload, err := c.aead.Open(nil, h.Nonce[:], rec[RecordHeaderSize:], rec[:recordADSize])
-	if err != nil {
-		return RecordHeader{}, nil, fmt.Errorf("%w: %v", ErrRecordAuth, err)
 	}
 	if h.Flags&FlagZstd == 0 {
 		return h, payload, nil
@@ -215,6 +205,27 @@ func (c *RecordCodec) Decode(rec []byte) (RecordHeader, []byte, error) {
 		return RecordHeader{}, nil, fmt.Errorf("%w: decoded %d bytes, plain_len %d", ErrRecordMalformed, len(plain), h.PlainLen)
 	}
 	return h, plain, nil
+}
+
+// open checks the structure of exactly one record and authenticates it,
+// as Decode does, and returns its header and its stored payload, appended
+// to dst (which may be nil); a compressed payload is not decoded.
+func (c *RecordCodec) open(dst, rec []byte) (RecordHeader, []byte, error) {
+	h, err := ParseRecordHeader(rec)
+	if err != nil {
+		return RecordHeader{}, nil, err
+	}
+	switch size := h.Size(); {
+	case len(rec) < size:
+		return RecordHeader{}, nil, fmt.Errorf("%w: %d of %d bytes", ErrRecordTruncated, len(rec), size)
+	case len(rec) > size:
+		return RecordHeader{}, nil, fmt.Errorf("%w: %d bytes after the record", ErrRecordMalformed, len(rec)-size)
+	}
+	payload, err := c.aead.Open(dst, h.Nonce[:], rec[RecordHeaderSize:], rec[:recordADSize])
+	if err != nil {
+		return RecordHeader{}, nil, fmt.Errorf("%w: %v", ErrRecordAuth, err)
+	}
+	return h, payload, nil
 }
 
 // oneZstdFrame checks that b is exactly one zstd frame and not a

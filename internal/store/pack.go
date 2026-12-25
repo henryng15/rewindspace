@@ -31,7 +31,8 @@ const (
 	OpenPackExt   = ".pack.open"
 	SealedPackExt = ".pack"
 	// DamagedPackExt names an open pack set aside because it has a hole
-	// in the middle (T1.1.9): read-only, never appended to again.
+	// in the middle (T1.1.9) or a record that fails authentication (issue
+	// #88): read-only, never appended to again.
 	DamagedPackExt = ".pack.damaged"
 
 	packMagic   = "RWSP"
@@ -328,7 +329,8 @@ func createPack(dir string, storeID [16]byte, seq uint64) (*PackWriter, error) {
 // ErrPackSealed.
 //
 // Recovery checks record structure, not authenticity: it needs no key, so
-// a wrong key can never truncate a pack. A SIGKILL leaves at most a torn
+// a wrong key can never truncate a pack. The object store authenticates
+// the records after OpenPackWriter returns (issue #88). A SIGKILL leaves at most a torn
 // last record; power-loss reordering is covered by the fault tests.
 func OpenPackWriter(path string, storeID [16]byte) (*PackWriter, error) {
 	seq, ext, err := parsePackFileName(path)
@@ -531,8 +533,9 @@ func finishRename(path, sealedPath string) error {
 }
 
 // setAsideDamaged sets aside the open pack at path, which has a hole in
-// the middle (OpenPackWriter reported errPackHole), and returns its new
-// path: it fsyncs the file once, so its bytes are durable as they are,
+// the middle (OpenPackWriter reported errPackHole) or a record that fails
+// authentication (the object store found it, issue #88), and returns its
+// new path: it fsyncs the file once, so its bytes are durable as they are,
 // renames it to its damaged name and fsyncs the directory (T1.1.9, issue
 // #35). It never replaces an existing file and never changes a byte.
 func setAsideDamaged(path string) (string, error) {

@@ -122,7 +122,12 @@ func PackDir(workspaceDir string) string { return filepath.Join(workspaceDir, "p
 //
 // A newest open pack with a hole in the middle is never cut: it is set
 // aside as damaged (setAsideDamaged, T1.1.9) and the next Put creates a
-// new open pack. In one transaction its packs row gets the damaged name,
+// new open pack. So is a newest open pack with a record that is whole in
+// structure but fails authentication: recovery has no key, so
+// OpenObjectStore reads every record of the pack once more and
+// authenticates it (authenticate, issue #88), and no damaged record is
+// sealed in later. A permission or other I/O error in that pass fails the
+// open. In one transaction its packs row gets the damaged name,
 // every objects row whose record in it does not read back as Get reads it
 // gets corrupt = 1, and so does every manifest that lists one of those as
 // a chunk. A damaged pack whose row does not have the damaged name yet (a
@@ -264,7 +269,14 @@ func (s *ObjectStore) openPacks(ctx context.Context) error {
 			// its rename (both names on one file included).
 			path := filepath.Join(s.dir, PackFileName(seq, false))
 			w, err := OpenPackWriter(path, s.storeID)
-			if errors.Is(err, errPackHole) {
+			if err == nil && !w.Sealed() {
+				// Recovery checks structure only, since the pack layer has
+				// no key: the records are authenticated here (issue #88).
+				if err = s.authenticate(w); err != nil {
+					w.Close()
+				}
+			}
+			if errors.Is(err, errPackHole) || errors.Is(err, errPackUnauthenticated) {
 				// Only the newest pack gets here: an older writable one was
 				// refused above.
 				damaged, err := setAsideDamaged(path)
@@ -336,6 +348,38 @@ func (s *ObjectStore) openPacks(ctx context.Context) error {
 		return fmt.Errorf("object store: record packs: %w", err)
 	}
 	s.nextSeq = newest + 1
+	return nil
+}
+
+// errPackUnauthenticated: a record of the open pack the object store
+// reopened fails authentication, though its structure is whole (issue
+// #88). It also matches ErrPackCorrupt; the pack is set aside as damaged,
+// as a pack with a hole is.
+var errPackUnauthenticated = errors.New("object store: open pack record fails authentication")
+
+// authenticate reads every record of the open pack w, which recovery has
+// just checked for structure, and authenticates it with the store's AEAD
+// key, as Decode does, without decompressing it: the cost is bounded by
+// the pack size, not by the plaintext, and a record that authenticates was
+// written with the key, so accidental damage cannot pass. The first record
+// that fails is returned, matching errPackUnauthenticated and
+// ErrPackCorrupt. Any other error, such as a permission or other I/O
+// error, is not damage and is returned as it is. It changes nothing.
+func (s *ObjectStore) authenticate(w *PackWriter) error {
+	var buf []byte
+	for off := int64(PackHeaderSize); off < w.size; {
+		_, rec, err := readRecordAt(w.f, off, w.size)
+		if err != nil && !isRecordError(err) {
+			return fmt.Errorf("object store: authenticate open pack %d: %w", w.seq, err)
+		}
+		if err == nil {
+			_, buf, err = s.codec.open(buf[:0], rec)
+		}
+		if err != nil {
+			return fmt.Errorf("%w: %w: %s: record at offset %d: %w", ErrPackCorrupt, errPackUnauthenticated, w.path, off, err)
+		}
+		off += int64(len(rec))
+	}
 	return nil
 }
 

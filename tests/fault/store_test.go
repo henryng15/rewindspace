@@ -43,6 +43,10 @@ const (
 	// wHole reopens a store whose open pack has a hole in the middle
 	// (the store sets it aside as damaged), then puts more.
 	wHole = "hole"
+	// wAuth reopens a store whose open pack has a record that fails
+	// authentication but is whole in structure (the store sets the pack
+	// aside as damaged, issue #88), then puts more.
+	wAuth = "auth"
 	// wHeader reopens a store whose open pack holds only part of its
 	// header, as a crash in CreatePack leaves it (recovery rewrites it),
 	// then puts more.
@@ -90,6 +94,10 @@ var failpoints = []fpCase{
 	{"pack-damage-rename", wHole, []int{1}},
 	{"pack-damage-syncdir", wHole, []int{1}},
 	{"object-open-commit", wHole, []int{1}},
+	{"pack-damage-sync", wAuth, []int{1}},
+	{"pack-damage-rename", wAuth, []int{1}},
+	{"pack-damage-syncdir", wAuth, []int{1}},
+	{"object-open-commit", wAuth, []int{1}},
 	{"pack-mkdir", wPut, []int{1, 2}},
 	{"pack-mkdir-syncdir", wPut, []int{1, 2}},
 	{"pack-recover-header", wHeader, []int{1}},
@@ -123,7 +131,7 @@ func content(i int) []byte {
 	return randBytes(uint64(i)+0xfa17, n)
 }
 
-// baseBlob is base item i of wTail and wHole: 3000 incompressible bytes.
+// baseBlob is base item i of wTail, wHole and wAuth: 3000 incompressible bytes.
 func baseBlob(i int) []byte { return randBytes(uint64(i)+0xba5e, 3000) }
 
 func randBytes(seed uint64, n int) []byte {
@@ -134,17 +142,19 @@ func randBytes(seed uint64, n int) []byte {
 	return b
 }
 
-// Items of the workloads: wPut stores 0 to putItems-1, the base of wTail
-// and wHole is 0 to baseItems-1 (blobs of 3000 bytes, one pack), and
-// both then store 100 to 100+moreItems-1.
+// Items of the workloads: wPut stores 0 to putItems-1, the base of wTail,
+// wHole and wAuth is 0 to baseItems-1 (blobs of 3000 bytes, one pack), and
+// each then stores 100 to 100+moreItems-1.
 const (
 	putItems  = 24
 	baseItems = 7
 	moreItems = 6
 )
 
-// hole is the base items whose records the hole of wHole overlaps.
-var hole = []int{2, 3, 4}
+// damagedItems is, by workload, the base items whose records setup
+// damaged: those the hole of wHole overlaps, and the one record of wAuth
+// whose tag it flipped.
+var damagedItems = map[string][]int{wHole: {2, 3, 4}, wAuth: {3}}
 
 // open opens the store in dir.
 func open(ctx context.Context, dir string) (*store.Meta, *store.ObjectStore, error) {
@@ -184,11 +194,11 @@ func count(t *testing.T, db *sql.DB, q string, args ...any) int {
 type prepared struct {
 	base    map[int][32]byte // base items stored, by item
 	acked   map[int][32]byte // wSeal: items the crashed wPut acknowledged
-	damaged []byte           // wHole: the pack bytes after the damage
+	damaged []byte           // wHole, wAuth: the pack bytes after the damage
 }
 
 // setup prepares dir for workload w: a paths row for the versions of
-// wPut; for wTail, wHole and wReindex a pack of base items, then the
+// wPut; for wTail, wHole, wAuth and wReindex a pack of base items, then the
 // damage; for wHeader a cut header; for wSeal a crashed wPut. It runs
 // with every failpoint disarmed.
 func setup(t *testing.T, dir, w string) prepared {
@@ -269,6 +279,24 @@ func setup(t *testing.T, dir, w string) prepared {
 	case wHole: // from inside record 2's payload to inside record 4's header
 		from := off(2) + store.RecordHeaderSize + 100
 		if _, err := f.WriteAt(make([]byte, off(4)+10-from), from); err != nil {
+			t.Fatal(err)
+		}
+		if p.damaged, err = os.ReadFile(path); err != nil {
+			t.Fatal(err)
+		}
+	case wAuth: // one bit of record 3's tag: the record stays whole
+		var storedLen int64
+		id := p.base[3]
+		if err := db.QueryRow(`SELECT stored_len FROM objects WHERE id = ?`, id[:]).Scan(&storedLen); err != nil {
+			t.Fatal(err)
+		}
+		at := off(3) + store.RecordHeaderSize + storedLen
+		b := []byte{0}
+		if _, err := f.ReadAt(b, at); err != nil {
+			t.Fatal(err)
+		}
+		b[0] ^= 1
+		if _, err := f.WriteAt(b, at); err != nil {
 			t.Fatal(err)
 		}
 		if p.damaged, err = os.ReadFile(path); err != nil {
@@ -365,7 +393,7 @@ func acks(t *testing.T, lines []string) map[int][32]byte {
 // invariants: the store opens; every acknowledged item reads back (the
 // durability of spec section 3); every versions row's object reads back
 // and hashes to its id (invariants 1 and 2); Fsck finds no corruption
-// but the hole that setup made; and the store takes new writes.
+// but the damage that setup made; and the store takes new writes.
 func check(t *testing.T, dir, w string, p prepared, acked map[int][32]byte) {
 	t.Helper()
 	ctx := t.Context()
@@ -394,10 +422,10 @@ func check(t *testing.T, dir, w string, p prepared, acked map[int][32]byte) {
 	inHole := map[[32]byte]bool{}
 	for i, id := range p.base {
 		got, err := s.Get(ctx, id)
-		if w == wHole && slices.Contains(hole, i) {
+		if slices.Contains(damagedItems[w], i) {
 			inHole[id] = true
 			if !errors.Is(err, store.ErrObjectCorrupt) {
-				t.Errorf("base item %d in the hole: %v, want ErrObjectCorrupt", i, err)
+				t.Errorf("damaged base item %d: %v, want ErrObjectCorrupt", i, err)
 			}
 			continue
 		}
@@ -455,20 +483,20 @@ func check(t *testing.T, dir, w string, p prepared, acked map[int][32]byte) {
 		}
 	}
 	if len(rep.Corrupt) != len(inHole) {
-		t.Errorf("Fsck found %d corrupt objects, want the %d in the hole", len(rep.Corrupt), len(inHole))
+		t.Errorf("Fsck found %d corrupt objects, want the %d damaged ones", len(rep.Corrupt), len(inHole))
 	}
 	for _, pp := range rep.PackProblems {
 		if w != wHole || pp.Seq != 1 {
 			t.Errorf("Fsck: pack %d: %v", pp.Seq, pp.Err)
 		}
 	}
-	if w == wHole {
+	if p.damaged != nil {
 		got, err := os.ReadFile(filepath.Join(packsDir(dir), "0000000001"+store.DamagedPackExt))
 		if err != nil || !bytes.Equal(got, p.damaged) {
 			t.Errorf("damaged pack: %v; want it kept byte for byte", err)
 		}
-		if n := count(t, db, `SELECT count(*) FROM objects WHERE corrupt <> 0`); n != len(hole) {
-			t.Errorf("%d objects marked corrupt, want %d", n, len(hole))
+		if n := count(t, db, `SELECT count(*) FROM objects WHERE corrupt <> 0`); n != len(damagedItems[w]) {
+			t.Errorf("%d objects marked corrupt, want %d", n, len(damagedItems[w]))
 		}
 	}
 }
@@ -575,7 +603,7 @@ func TestFailpointTableIsComplete(t *testing.T) {
 	old := store.MaxPackSize
 	t.Cleanup(func() { store.MaxPackSize = old; failpoint.Reset() })
 	reached := map[string]bool{}
-	for _, w := range []string{wPut, wTail, wHole, wHeader, wSeal, wReindex} {
+	for _, w := range []string{wPut, wTail, wHole, wAuth, wHeader, wSeal, wReindex} {
 		dir := t.TempDir()
 		setup(t, dir, w)
 		failpoint.Reset()
