@@ -235,9 +235,11 @@ The extension MUST show one of these states, computed by the daemon:
 |---|---|
 | **Protected** | Daemon running, watches healthy, lag p99 under target, budget OK |
 | **Catching up** | Initial ingest or reconcile scan in progress; shows progress and what is already protected |
-| **Degraded** | Unwatched subtrees, unsupported subtrees (section 6.3), queue backpressure or a scan that failed or could not read a folder, budget near limit (store at or above 90% of the disk quota), or stored copies failed verification (found by the scrubber, `rws fsck` or when the store opens) |
+| **Degraded** | Unwatched subtrees, unsupported subtrees (section 6.3), queue backpressure or a scan that failed or could not read a folder, capture running behind (below), budget near limit (store at or above 90% of the disk quota), or stored copies failed verification (found by the scrubber, `rws fsck` or when the store opens) |
 | **Paused** | User paused protection (see below) |
 | **Unprotected** | Daemon down, unsupported filesystem, budget exhausted, a write to the store failed (section 8), or the folder was unregistered with its history kept (cause `unregistered`) |
+
+**Capture running behind** (`capture_slow`, owner decision of 2026-12-25, issue #106) is a live warning over the last 60 s. A sample is the time from the last event a durable read covers to its commit, or, for a file with a change not yet durable, its age since the first event no durable version covers. The state is Degraded exactly while the p99 of the samples is over 1 s and at least 3 samples are over 1 s, or one such file has waited over 10 s (the 3 and the 10 s are provisional). It does not replace, and is not evidence for, the target of section 2.1 or P1-NFR-03, which the benchmark measures from the last write.
 
 The status counts the folders that the user excluded by a rule as excluded and not protected, without changing the state, and the Protection Report lists them (section 2.2).
 
