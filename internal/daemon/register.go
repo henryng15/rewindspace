@@ -398,7 +398,7 @@ func parseStoreFile(b []byte) (storeFile, error) {
 	if f.Format != 1 {
 		return storeFile{}, fmt.Errorf("%w: format %d, want 1", errStoreFileInvalid, f.Format)
 	}
-	if !validHexID(f.StoreID) {
+	if !ValidHexID(f.StoreID) {
 		return storeFile{}, fmt.Errorf("%w: store_id %q is not 32 lowercase hex digits", errStoreFileInvalid, f.StoreID)
 	}
 	return f, nil
@@ -416,9 +416,9 @@ func readStoreFile(path string) (storeFile, error) {
 	return f, nil
 }
 
-// validHexID reports whether s is a store or workspace id: 32 lowercase hex
+// ValidHexID reports whether s is a store or workspace id: 32 lowercase hex
 // digits.
-func validHexID(s string) bool {
+func ValidHexID(s string) bool {
 	if len(s) != 32 {
 		return false
 	}
@@ -572,7 +572,7 @@ func (r *registry) load(ctx context.Context) error {
 			r.log.Info("removed an unfinished registration", "dir", p)
 			continue
 		}
-		if !e.IsDir() || !validHexID(name) {
+		if !e.IsDir() || !ValidHexID(name) {
 			r.log.Warn("skipping an entry that is not a workspace", "path", p)
 			continue
 		}

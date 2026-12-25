@@ -250,11 +250,6 @@ func openMetaReadOnly(ctx context.Context, dir string, minVersion int) (*Meta, e
 		err = &SchemaTooNewError{Path: path, Version: v, Known: SchemaVersion}
 	case v < minVersion:
 		err = fmt.Errorf("%s has schema version %d, older than version %d", path, v, minVersion)
-		if v >= rootVersion {
-			// The daemon migrates such a database when it next writes it.
-			// One without a root it never opens (issue #82).
-			err = fmt.Errorf("%w: open the store with the daemon first", err)
-		}
 	}
 	if err != nil {
 		db.Close()

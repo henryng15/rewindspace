@@ -38,11 +38,11 @@ func runFsck(reindex bool, stdout, stderr io.Writer) int {
 	lock, err := daemon.Lock(paths.StateDir)
 	var running *daemon.AlreadyRunningError
 	if errors.As(err, &running) {
-		pid := "unknown"
+		pid := "an unknown pid"
 		if running.PID > 0 {
-			pid = fmt.Sprint(running.PID)
+			pid = fmt.Sprint("pid ", running.PID)
 		}
-		return fail("the daemon is running (pid %s): stop it before rws fsck", pid)
+		return fail("the store is in use by %s (the daemon or another rws fsck): stop it before rws fsck", pid)
 	}
 	if err != nil {
 		return fail("%v", err)
@@ -80,7 +80,7 @@ func runFsck(reindex bool, stdout, stderr io.Writer) int {
 	code := 0
 	ctx := context.Background()
 	for _, e := range entries {
-		if !e.IsDir() || !workspaceID(e.Name()) {
+		if !e.IsDir() || !daemon.ValidHexID(e.Name()) {
 			continue // a .new-* registration in progress, or not a workspace
 		}
 		if !checkWorkspace(ctx, stdout, filepath.Join(wsDir, e.Name()), e.Name(), sid, keys, reindex) {
@@ -88,13 +88,6 @@ func runFsck(reindex bool, stdout, stderr io.Writer) int {
 		}
 	}
 	return code
-}
-
-// workspaceID reports whether name is a workspace id: 32 lowercase hex
-// digits.
-func workspaceID(name string) bool {
-	_, err := hex.DecodeString(name)
-	return len(name) == 32 && err == nil && strings.ToLower(name) == name
 }
 
 // checkWorkspace runs Reindex (when reindex is set) and Fsck on one
@@ -123,18 +116,25 @@ func checkWorkspace(ctx context.Context, w io.Writer, dir, id string, sid [16]by
 	}
 	defer m.Close()
 	packs := store.PackDir(dir)
+	// skipped are the records Reindex could not index: objects that cannot
+	// be restored. A torn tail of an open pack is not one, as for Fsck; a
+	// sealed pack with a bad tail also fails Verify, which Fsck reports.
+	var skipped []store.PackProblem
 	if reindex {
 		rep, err := store.Reindex(ctx, m, packs, sid, keys)
 		if err != nil {
 			fmt.Fprintf(w, "%s: reindex failed: %v\n", name, err)
 			return false
 		}
+		for _, p := range rep.Skipped {
+			var region *store.BadRegion
+			if !errors.As(p.Err, &region) || !region.Tail {
+				skipped = append(skipped, p)
+			}
+		}
 		fmt.Fprintf(w, "%s: reindexed (%s, %s, %s added, %d repaired, %s cleared, %d skipped)\n",
 			name, count(rep.Packs, "pack"), count(rep.Records, "record"), count(rep.Added, "row"),
-			rep.Repaired, count(rep.Cleared, "corrupt mark"), len(rep.Skipped))
-		for _, p := range rep.Skipped {
-			fmt.Fprintf(w, "  pack %d: %v\n", p.Seq, p.Err)
-		}
+			rep.Repaired, count(rep.Cleared, "corrupt mark"), len(skipped))
 	}
 	rep, err := store.Fsck(ctx, m, packs, sid, keys, time.Now())
 	if err != nil {
@@ -151,7 +151,7 @@ func checkWorkspace(ctx context.Context, w io.Writer, dir, id string, sid [16]by
 	if len(rep.Unindexed) > 0 {
 		counts += ", " + count(len(rep.Unindexed), "pack") + " without an index row"
 	}
-	if rep.OK() {
+	if rep.OK() && len(skipped) == 0 {
 		fmt.Fprintf(w, "%s: clean (%s)\n", name, counts)
 		return true
 	}
@@ -165,12 +165,25 @@ func checkWorkspace(ctx context.Context, w io.Writer, dir, id string, sid [16]by
 	if n := len(rep.PackProblems); n > 0 {
 		parts = append(parts, count(n, "damaged pack"))
 	}
+	if n := len(skipped); n > 0 {
+		parts = append(parts, count(n, "damaged record")+" that reindex could not restore")
+	}
 	fmt.Fprintf(w, "%s: %s (%s)\n", name, strings.Join(parts, ", "), counts)
 	for _, o := range rep.Corrupt {
-		fmt.Fprintf(w, "  object %x: %v\n", o.ID, o.Err)
+		// The error names the object already, as "object <id>: ..." or
+		// "... object <id> in pack ...".
+		msg := o.Err.Error()
+		if !strings.Contains(msg, hex.EncodeToString(o.ID[:])) {
+			msg = fmt.Sprintf("object %x: %s", o.ID, msg)
+		}
+		fmt.Fprintf(w, "  %s\n", msg)
 	}
-	for _, p := range rep.PackProblems {
-		fmt.Fprintf(w, "  pack %d: %v\n", p.Seq, p.Err)
+	for _, p := range append(rep.PackProblems, skipped...) {
+		msg, seq := p.Err.Error(), fmt.Sprintf("pack %d", p.Seq)
+		if !strings.HasPrefix(msg, seq+":") && !strings.HasPrefix(msg, seq+" ") {
+			msg = seq + ": " + msg
+		}
+		fmt.Fprintf(w, "  %s\n", msg)
 	}
 	return false
 }
