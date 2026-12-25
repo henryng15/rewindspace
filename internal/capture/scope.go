@@ -94,12 +94,14 @@ var defaultDirs = map[string]defaultRule{
 }
 
 // The rules of the spec 1.3 row for Git objects: the objects/** of the
-// root .git/, and of each submodule Git directory under .git/modules/.
-// They are anchored at the workspace root, so the .git/ of a nested
+// root .git/, and of each submodule Git directory under .git/modules/ or,
+// for a submodule checked out in a linked worktree, under
+// .git/worktrees/<id>/modules/. They are anchored at the workspace root, so the .git/ of a nested
 // repository outside .git/ stays in the general store.
 const (
 	gitObjectsRule    = ".git/objects/**"
 	subObjectsRule    = ".git/modules/**/objects/**"
+	wtObjectsRule     = ".git/worktrees/*/modules/**/objects/**"
 	protectGitDirRule = "rewindspace.protectGitDir"
 )
 
@@ -187,8 +189,8 @@ func (s *Scope) decideOne(segs []string, isDir bool) Decision {
 	// Inside the root .git/ the default directory rules do not apply, and
 	// the secret patterns do not apply to the names that Git chooses, under
 	// the refs/, logs/ and objects/ of a Git directory and under the refs/
-	// and logs/ of a linked worktree (spec 1.3, owner decision of
-	// 2026-12-25 on issue #97).
+	// and logs/ of a linked worktree (spec 1.3, owner decisions of
+	// 2026-12-25 on issues #97 and #110).
 	inGit := segs[0] == ".git" && n > 1
 	gitNamed := false
 	if inGit && !isDir {
@@ -232,12 +234,12 @@ func (s *Scope) gitContentOut(segs []string) bool {
 // gitObject returns the rule that sends the file segs, under the root
 // .git/, to Git protection, or "" when it is versioned; named says that
 // the file is under the refs/, logs/ or objects/ of a Git directory, or the
-// refs/ or logs/ of a linked worktree (.git/worktrees/<id>/), where Git
-// chooses the names. It walks down from
+// refs/ or logs/ of a linked worktree (worktrees/<id>/ of a Git
+// directory), where Git chooses the names. It walks down from
 // the root .git/ one Git directory at a time: in a Git directory, objects/
 // holds its objects, refs/ and logs/ hold no Git directory, and any other
 // entry may hold a submodule Git directory (spec 1.3), except at the root,
-// where only modules/ may.
+// where only modules/ and worktrees/<id>/modules/ may.
 func (s *Scope) gitObject(segs []string) (rule string, named bool) {
 	rule = gitObjectsRule
 	for b := 1; b < len(segs)-1; {
@@ -250,16 +252,21 @@ func (s *Scope) gitObject(segs []string) (rule string, named bool) {
 			return rule, true
 		case "refs", "logs":
 			return "", true
-		}
-		first := b + 1
-		if b == 1 { // the root: only .git/modules/<name>/...
-			if segs[1] == "worktrees" && len(segs) > 4 && (segs[3] == "refs" || segs[3] == "logs") {
+		case "worktrees":
+			if len(segs) > b+3 && (segs[b+2] == "refs" || segs[b+2] == "logs") {
 				return "", true
 			}
-			if segs[1] != "modules" {
+		}
+		first := b + 1
+		if b == 1 { // the root
+			switch {
+			case segs[1] == "modules": // .git/modules/<name>/...
+				first, rule = 3, subObjectsRule
+			case segs[1] == "worktrees" && len(segs) > 4 && segs[3] == "modules":
+				first, rule = 5, wtObjectsRule // .git/worktrees/<id>/modules/<name>/...
+			default:
 				return "", false
 			}
-			first = 3
 		}
 		// The shallowest Git directory below segs[b] that holds the file.
 		next := 0
@@ -272,7 +279,7 @@ func (s *Scope) gitObject(segs []string) (rule string, named bool) {
 		if next == 0 {
 			return "", false
 		}
-		b, rule = next, subObjectsRule
+		b = next
 	}
 	return "", false
 }

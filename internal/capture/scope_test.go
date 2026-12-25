@@ -647,6 +647,22 @@ var gitFS = func() fstest.MapFS {
 		// Files that Git does not name: secret patterns apply to them.
 		".git/hooks/id_rsa", ".git/info/deploy.pem", ".git/modules/a/hooks/id_rsa",
 		".git/modules/a/logs/refs/heads/release.key",
+		// A submodule libs/a, with a nested submodule, checked out inside
+		// the linked worktree wt, and a linked worktree of it (issue #110).
+		".git/worktrees/wt/HEAD", ".git/worktrees/wt/commondir",
+		".git/worktrees/wt/modules/libs/a/HEAD", ".git/worktrees/wt/modules/libs/a/objects/ab/cdef",
+		".git/worktrees/wt/modules/libs/a/refs/heads/main",
+		".git/worktrees/wt/modules/libs/a/modules/nested/HEAD",
+		".git/worktrees/wt/modules/libs/a/modules/nested/objects/ab/cdef",
+		".git/worktrees/wt/modules/libs/a/modules/nested/refs/heads/main",
+		".git/worktrees/wt/modules/libs/a/worktrees/w2/HEAD",
+		// A linked worktree of the submodule a, with a submodule checked
+		// out in it, and branches that look like a Git directory.
+		".git/modules/a/worktrees/wt/HEAD", ".git/modules/a/worktrees/wt/commondir",
+		".git/modules/a/worktrees/wt/refs/bisect/x/HEAD", ".git/modules/a/worktrees/wt/refs/bisect/x/objects/y",
+		".git/modules/a/worktrees/wt/refs/bisect/x/refs/z",
+		".git/modules/a/worktrees/wt/modules/b/HEAD", ".git/modules/a/worktrees/wt/modules/b/objects/ab/cdef",
+		".git/modules/a/worktrees/wt/modules/b/refs/heads/main",
 	} {
 		m[f] = &fstest.MapFile{}
 	}
@@ -815,7 +831,7 @@ func TestUserRulesApplyInsideGitDir(t *testing.T) {
 // under the refs/ and logs/ of a linked worktree's Git directory. Its other
 // files keep the rule.
 func TestLinkedWorktreeRefsAreNotSecret(t *testing.T) {
-	runChecks(t, newScope(t, nil, nil, false), []check{
+	runChecks(t, newScope(t, gitFS, nil, false), []check{
 		file(".git/worktrees/wt/refs/worktree/release.key", in()),
 		file(".git/worktrees/wt/refs/bisect/id_rsa-rotation", in()),
 		file(".git/worktrees/wt/logs/refs/worktree/release.key", in()),
@@ -825,12 +841,43 @@ func TestLinkedWorktreeRefsAreNotSecret(t *testing.T) {
 		// No refs/ or logs/ of a worktree: here they are the <id> itself.
 		file(".git/worktrees/refs/release.key", bySecret("*.key")),
 		file(".git/worktrees/logs/release.key", bySecret("*.key")),
-		// The decision does not cover a submodule's linked worktrees.
-		file(".git/modules/a/worktrees/wt/refs/worktree/release.key", bySecret("*.key")),
 		// A nested repository follows the normal rules.
 		file("vendor/lib/.git/worktrees/wt/refs/worktree/release.key", bySecret("*.key")),
 	})
-	runChecks(t, newScope(t, nil, []string{"*.key"}, false), []check{
+	runChecks(t, newScope(t, gitFS, []string{"*.key"}, false), []check{
 		file(".git/worktrees/wt/refs/worktree/release.key", byUser("*.key")),
+	})
+}
+
+// Spec 1.3 (owner decision on issue #110): a submodule checked out inside a
+// linked worktree and a linked worktree of a submodule follow the rules of
+// the other Git directories.
+func TestSubmoduleAndWorktreeGitDirs(t *testing.T) {
+	wtObjects := Decision{Class: GitObjects, Rule: ".git/worktrees/*/modules/**/objects/**"}
+	runChecks(t, newScope(t, gitFS, nil, false), []check{
+		// Submodules inside a linked worktree.
+		file(".git/worktrees/wt/modules/libs/a/objects/ab/cdef", wtObjects),
+		file(".git/worktrees/wt/modules/libs/a/objects/info/alternates", in()),
+		file(".git/worktrees/wt/modules/libs/a/refs/heads/release.key", in()),
+		file(".git/worktrees/wt/modules/libs/a/logs/refs/heads/release.key", in()),
+		file(".git/worktrees/wt/modules/libs/a/config", in()),
+		file(".git/worktrees/wt/modules/libs/a/hooks/id_rsa", bySecret("id_rsa*")),
+		file(".git/worktrees/wt/modules/libs/a/modules/nested/objects/ab/cdef", wtObjects),
+		file(".git/worktrees/wt/modules/libs/a/modules/nested/refs/heads/release.key", in()),
+		file(".git/worktrees/wt/modules/libs/a/worktrees/w2/refs/worktree/release.key", in()),
+		file(".git/worktrees/wt/modules/libs/a/worktrees/w2/id_rsa", bySecret("id_rsa*")),
+		// Linked worktrees of a submodule.
+		file(".git/modules/a/worktrees/wt/refs/worktree/release.key", in()),
+		file(".git/modules/a/worktrees/wt/logs/refs/worktree/release.key", in()),
+		file(".git/modules/a/worktrees/wt/refs/bisect/x/objects/y", in()),
+		file(".git/modules/a/worktrees/wt/id_rsa", bySecret("id_rsa*")),
+		file(".git/modules/a/worktrees/wt/.env", bySecret(".env")),
+		file(".git/modules/a/worktrees/wt/modules/b/objects/ab/cdef", subObjects()),
+		file(".git/modules/a/worktrees/wt/modules/b/refs/heads/release.key", in()),
+		// No refs/ or logs/ of a worktree: here they are the <id> itself.
+		file(".git/modules/a/worktrees/refs/release.key", bySecret("*.key")),
+		// A nested repository follows the normal rules.
+		file("vendor/lib/.git/modules/a/worktrees/wt/refs/worktree/release.key", bySecret("*.key")),
+		file("vendor/lib/.git/worktrees/wt/modules/a/refs/heads/release.key", bySecret("*.key")),
 	})
 }
