@@ -63,7 +63,7 @@ func scopeFor(t *testing.T, root string, exclude ...string) *Scope {
 // is consistent with known.
 func scanOK(t *testing.T, root string, scope *Scope, dir string, known map[string]Stat) ScanResult {
 	t.Helper()
-	res, err := Scan(root, scope, dir, known)
+	res, err := Scan(root, scope, dir, KnownMap(known))
 	if err != nil {
 		t.Fatalf("Scan(%q): %v", dir, err)
 	}
@@ -519,11 +519,11 @@ func TestScanRootMissing(t *testing.T) {
 	if err := os.RemoveAll(root); err != nil {
 		t.Fatal(err)
 	}
-	if res, err := Scan(root, scope, ".", known); err == nil {
+	if res, err := Scan(root, scope, ".", KnownMap(known)); err == nil {
 		t.Errorf("Scan of a missing root: no error, changes %q", changeList(res))
 	}
 	put(t, filepath.Dir(root), "ws", "a file")
-	if res, err := Scan(root, scope, "a.txt", known); err == nil {
+	if res, err := Scan(root, scope, "a.txt", KnownMap(known)); err == nil {
 		t.Errorf("Scan of a root that is a file: no error, changes %q", changeList(res))
 	}
 }
@@ -673,7 +673,7 @@ func TestScanRaces(t *testing.T) {
 			}
 			t.Cleanup(func() { scanHook = func(string, string) {} })
 
-			res, err := Scan(root, scope, ".", known)
+			res, err := Scan(root, scope, ".", KnownMap(known))
 			if !hit {
 				t.Fatalf("hook for %s %s never ran", c.step, c.target)
 			}

@@ -57,7 +57,7 @@ git ───────┘                         │                        
 |---|---|---|
 | **Watcher** | OS notifications (inotify first) | One watch per directory; handles `ENOSPC` and `IN_Q_OVERFLOW` by degrading to scans |
 | **Reconcile Scanner** | Full or subtree stat scan comparing `(mode, size, mtime_ns, ctime_ns, inode)` with the Path State Table (phase 1 section 5.4) | Used for initial ingest, overflow recovery, unwatched subtrees, barriers |
-| **Path State Table** | In-memory map path → last known stat, last durable version, dirty flag, settle deadline | Rebuilt from SQLite on start; bounded memory (compact path interning) |
+| **Path State Table** | In-memory map path → last known stat, last durable version, capture state, settle deadline (phase 1 section 5.2) | Rebuilt from SQLite on start (not yet: [issue #54](https://github.com/henryng15/rewindspace/issues/54)); bounded memory (paths interned as a component tree) |
 | **Ingest Queue** | Priority queue of paths to capture | Priority: deletions-pending first (none to read, just tombstone), then untracked/ignored-but-in-scope files, then modified tracked files, then clean tracked files during initial ingest |
 | **Reader + torn-read check** | Read file once, stat before and after | Retry 3 times with backoff; mark `unstable` |
 | **Hasher** | Keyed BLAKE3 over plaintext | Object id; dedup lookup before compress/encrypt |
