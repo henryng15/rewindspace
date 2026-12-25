@@ -207,15 +207,22 @@ func syncDirAt(dir, fp string) error {
 }
 
 // mkdirAllSync creates dir and its missing parents with mode 0700 and
-// syncs the parent of every directory it creates.
+// syncs the parent of every directory it creates. It syncs the parent of
+// dir even when dir exists, and so the parent of the deepest existing
+// ancestor of a missing dir: that directory may come from an earlier call
+// whose parent sync failed, and nothing else would sync its entry again
+// (issue #42).
 func mkdirAllSync(dir string) error {
+	parent := filepath.Dir(dir)
 	if fi, err := os.Stat(dir); err == nil {
 		if !fi.IsDir() {
 			return fmt.Errorf("pack directory %s: not a directory", dir)
 		}
-		return nil
+		if parent == dir {
+			return nil
+		}
+		return syncDirAt(parent, "pack-mkdir-syncdir")
 	}
-	parent := filepath.Dir(dir)
 	if parent != dir {
 		if err := mkdirAllSync(parent); err != nil {
 			return err
@@ -256,13 +263,20 @@ type PackWriter struct {
 
 // CreatePack creates the open pack dir/PackFileName(seq, false) with mode
 // 0600, creating dir with mode 0700 if needed. The header is fsynced and
-// so is the directory, so the new pack survives a crash before any record
-// is appended. An existing open or sealed pack of the same sequence is an
+// so is the directory, and so is the parent of dir, also when dir exists
+// (mkdirAllSync), so the new pack survives a crash before any record is
+// appended. An existing open or sealed pack of the same sequence is an
 // error matching fs.ErrExist.
 func CreatePack(dir string, storeID [16]byte, seq uint64) (*PackWriter, error) {
 	if err := mkdirAllSync(dir); err != nil {
 		return nil, err
 	}
+	return createPack(dir, storeID, seq)
+}
+
+// createPack is CreatePack in a directory whose entry, and its parents',
+// the caller has made durable (mkdirAllSync).
+func createPack(dir string, storeID [16]byte, seq uint64) (*PackWriter, error) {
 	if err := refuseSealed(filepath.Join(dir, PackFileName(seq, true))); err != nil {
 		return nil, fmt.Errorf("create pack: %w", err)
 	}

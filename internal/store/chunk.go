@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 
 	"github.com/zeebo/blake3"
@@ -158,44 +157,4 @@ func (s *ObjectStore) chunkRecords(ctx context.Context, b *batch, id [32]byte, c
 	}
 	recs = append(recs, newRecord{id: id, kind: KindManifest, plain: encodeManifest(entries), objLen: int64(len(content))})
 	return recs, entries, nil
-}
-
-// getManifest reassembles object id from the manifest plaintext m and
-// checks the result against the id. plainLen is the objects row's length
-// of the whole content.
-func (s *ObjectStore) getManifest(ctx context.Context, id [32]byte, plainLen int64, m []byte) ([]byte, error) {
-	corrupt := func(format string, args ...any) error {
-		return fmt.Errorf("%w: object %x: %s", ErrObjectCorrupt, id, fmt.Sprintf(format, args...))
-	}
-	entries, err := decodeManifest(m)
-	if err != nil {
-		return nil, corrupt("%v", err)
-	}
-	var total int64
-	for _, e := range entries {
-		total += int64(e.len)
-	}
-	if total != plainLen {
-		return nil, corrupt("manifest chunks hold %d bytes, objects row says %d", total, plainLen)
-	}
-	out := make([]byte, 0, total)
-	for i, e := range entries {
-		c, err := s.get(ctx, e.id, true)
-		if errors.Is(err, ErrObjectNotFound) {
-			// A known id with a missing chunk is damaged, not unknown: it
-			// must not match ErrObjectNotFound.
-			return nil, corrupt("chunk %d: %v", i, err)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("%w: object %x: chunk %d: %w", ErrObjectCorrupt, id, i, err)
-		}
-		if len(c) != e.len {
-			return nil, corrupt("chunk %d has %d bytes, manifest says %d", i, len(c), e.len)
-		}
-		out = append(out, c...)
-	}
-	if s.objectID(out) != id {
-		return nil, corrupt("reassembled content does not hash to the id")
-	}
-	return out, nil
 }
