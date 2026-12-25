@@ -182,15 +182,19 @@ func (s *Scope) Decide(rel string, isDir bool) Decision {
 // Defaults come first, then the secret policy, then user rules.
 func (s *Scope) decideOne(segs []string, isDir bool) Decision {
 	n := len(segs)
-	// Inside the root .git/ the default and secret rules do not apply:
-	// Git protection and versioning decide, and only user rules still
-	// exclude (spec 1.3).
+	// Inside the root .git/ the default directory rules do not apply, and
+	// the secret patterns do not apply to the names that Git chooses, under
+	// the refs/, logs/ and objects/ of a Git directory (spec 1.3,
+	// provisional decision of 2026-12-25).
 	inGit := segs[0] == ".git" && n > 1
+	gitNamed := false
 	if inGit && !isDir {
 		if !s.protectGitDir {
 			return Decision{Class: ExcludedUser, Rule: protectGitDirRule}
 		}
-		if rule := s.gitObject(segs); rule != "" {
+		var rule string
+		rule, gitNamed = s.gitObject(segs)
+		if rule != "" {
 			return Decision{Class: GitObjects, Rule: rule}
 		}
 	}
@@ -200,7 +204,7 @@ func (s *Scope) decideOne(segs []string, isDir bool) Decision {
 		}
 	}
 	var secret string
-	if !isDir && !inGit {
+	if !isDir && !gitNamed {
 		secret = secretPattern(segs[n-1])
 		if secret != "" && !s.protectSecrets {
 			return Decision{Class: ExcludedSecret, Rule: secret, Secret: true}
@@ -213,37 +217,40 @@ func (s *Scope) decideOne(segs []string, isDir bool) Decision {
 }
 
 // gitContentOut reports whether segs is the root .git/ or below it while
-// protectGitDir is false: nothing there is in scope, so a scan does not
-// enter it and status does not count its folders as unreadable or
-// unwatched (spec 1.5 and 2.2), though the watcher still watches it for
-// git_op.
+// protectGitDir is false: no file there is in scope, so a scan does not
+// enter the .git/ folder and status does not count its folders as
+// unreadable or unwatched (spec 1.5 and 2.2), though the watcher still
+// watches and retries it for git_op. A .git that is a file stays in
+// scope: callers test it only for folders.
 func (s *Scope) gitContentOut(segs []string) bool {
 	return !s.protectGitDir && segs[0] == ".git"
 }
 
 // gitObject returns the rule that sends the file segs, under the root
-// .git/, to Git protection, or "" when it is versioned. It walks down from
+// .git/, to Git protection, or "" when it is versioned; named says that
+// the file is under the refs/, logs/ or objects/ of a Git directory, where
+// Git chooses the names. It walks down from
 // the root .git/ one Git directory at a time: in a Git directory, objects/
 // holds its objects, refs/ and logs/ hold no Git directory, and any other
 // entry may hold a submodule Git directory (spec 1.3), except at the root,
 // where only modules/ may.
-func (s *Scope) gitObject(segs []string) string {
-	rule := gitObjectsRule
+func (s *Scope) gitObject(segs []string) (rule string, named bool) {
+	rule = gitObjectsRule
 	for b := 1; b < len(segs)-1; {
 		// segs[:b] is a Git directory and the file is below segs[b].
 		switch segs[b] {
 		case "objects":
 			if slices.Contains(versionedObjects, strings.Join(segs[b+1:], "/")) {
-				return ""
+				return "", true
 			}
-			return rule
+			return rule, true
 		case "refs", "logs":
-			return ""
+			return "", true
 		}
 		first := b + 1
 		if b == 1 { // the root: only .git/modules/<name>/...
 			if segs[1] != "modules" {
-				return ""
+				return "", false
 			}
 			first = 3
 		}
@@ -256,11 +263,11 @@ func (s *Scope) gitObject(segs []string) string {
 			}
 		}
 		if next == 0 {
-			return ""
+			return "", false
 		}
 		b, rule = next, subObjectsRule
 	}
-	return ""
+	return "", false
 }
 
 // isGitDir is Git's is_git_directory test (spec 1.3): the directory segs

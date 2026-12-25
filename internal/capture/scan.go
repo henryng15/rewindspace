@@ -137,7 +137,8 @@ type ScanResult struct {
 // ever followed, also not when an ancestor of dir was replaced by a link
 // (then nothing at or below dir is on disk). A dir that is a file or a
 // link is scanned as that one entry. Directories that scope excludes are
-// not entered, nor is the root .git/ while protectGitDir is false; other file types (FIFOs, sockets, devices) are not files
+// not entered, nor is the root .git/ folder while protectGitDir is
+// false; other file types (FIFOs, sockets, devices) are not files
 // in scope. An entry or directory that vanishes or is replaced while the
 // scan runs (between openat, getdents and fstatat) counts as absent. The
 // root must be a directory that can be opened and listed: a missing root
@@ -195,7 +196,9 @@ func (w *scanner) start(rootDir *os.File, dir string) error {
 		return w.walk(rootDir, ".")
 	}
 	segs := strings.Split(dir, "/")
-	if w.scope.gitContentOut(segs) {
+	// Below a .git/ folder nothing is in scope; .git itself is visited,
+	// and visit enters it only if it is in scope.
+	if len(segs) > 1 && w.scope.gitContentOut(segs) {
 		return nil
 	}
 	parent := rootDir
@@ -442,8 +445,11 @@ func (l *UnwatchedLoop) Run(ctx context.Context) {
 // later one comes as an event. A pass with nothing unwatched does
 // nothing.
 func (l *UnwatchedLoop) Tick() {
+	// The retry covers every folder without a watch, also those of .git/
+	// that UnwatchedDirs leaves out while protectGitDir is false: they are
+	// watched for git_op. Only the listed ones are scanned.
 	dirs := l.w.UnwatchedDirs()
-	if len(dirs) == 0 {
+	if len(dirs) == 0 && !l.w.anyUnwatched() {
 		return
 	}
 	l.w.RetryWatches()

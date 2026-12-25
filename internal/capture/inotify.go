@@ -245,6 +245,12 @@ func (w *Watcher) UnwatchedDirs() []string {
 	})
 }
 
+// anyUnwatched reports whether a directory has no live watch, including
+// those that UnwatchedDirs leaves out.
+func (w *Watcher) anyUnwatched() bool {
+	return len(w.dirs(func(n *dirNode, _ string) bool { return n.wd < 0 })) > 0
+}
+
 // RetryWatches tries again to watch the directories that have no live
 // watch (spec 6.2), so a raised fs.inotify.max_user_watches, or a
 // directory that became readable, takes effect without a restart. Each
