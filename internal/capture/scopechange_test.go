@@ -2,6 +2,7 @@ package capture
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -139,5 +140,50 @@ func TestSchedScopeChangeScanned(t *testing.T) {
 			h.want()
 			h.wantGone(c.path)
 		})
+	}
+}
+
+// Review of PR #104, should-fix 1: a scan that started with the old scope
+// reports the delete of a path the new scope took out. The scheduler
+// judges it by its own scope, as it judges a delete event: no tombstone,
+// and the path stays clean at its durable version. A read in progress of
+// the path ends as its outcome says; here the daemon's reader found the
+// path out of scope and did not read it.
+func TestSchedScopeChangeScannedDeleted(t *testing.T) {
+	for _, c := range scopeChanges() {
+		for _, inFlight := range []bool{false, true} {
+			name := c.name
+			if inFlight {
+				name += " in flight"
+			}
+			t.Run(name, func(t *testing.T) {
+				h := newSched(t)
+				old := c.before(t, h.root)
+				h.s.SetScope(old)
+				put(t, h.root, c.path, "before")
+				h.durable(c.path, 3)
+				if inFlight {
+					h.ev(OpModify, c.path)
+					h.after(settleDelay)
+					h.want(read(c.path))
+				}
+				h.s.SetScope(c.next(t, h.root))
+				if err := os.Remove(filepath.Join(h.root, c.path)); err != nil {
+					t.Fatal(err)
+				}
+				res, err := Scan(h.root, old, ".", h.tab)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h.s.Scanned(scanOf("."), res, nil)
+				if inFlight {
+					h.s.Complete(read(c.path), Result{Outcome: OutcomeChanged})
+				}
+				h.after(settleDelay)
+				h.after(quietDelay)
+				h.want()
+				h.wantClean(c.path, 3)
+			})
+		}
 	}
 }
