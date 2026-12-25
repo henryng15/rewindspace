@@ -49,6 +49,9 @@ type linker struct {
 	pending map[string]bool
 	// failed holds the paths whose link failed, until a retry ends it.
 	failed map[string]bool
+	// asked counts the walks of .git/ asked for (walk), and walked how
+	// many of them are done.
+	asked, walked int
 
 	// dark holds the folders of .git/ found without a watch since the last
 	// tick. Only run reads and writes it.
@@ -78,6 +81,23 @@ func (l *linker) add(rel string) {
 	}
 }
 
+// walk queues a walk of the whole .git/ that the status waits for
+// (walking): at start, after a rescan and after an overflow.
+func (l *linker) walk() {
+	l.mu.Lock()
+	l.asked++
+	l.mu.Unlock()
+	l.add(".git")
+}
+
+// walking reports whether a walk asked for is not done. A walk is done
+// once every object in it was tried, linked or not.
+func (l *linker) walking() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.walked < l.asked
+}
+
 // event queues what the watcher event e may give to link. A file is new
 // under .git/ only when it is created or renamed into place; Git never
 // writes an object in place. HEAD, objects/ and refs/ can complete a
@@ -85,7 +105,7 @@ func (l *linker) add(rel string) {
 // it.
 func (l *linker) event(e capture.Event) {
 	if e.Op == capture.OpOverflow {
-		l.add(".git")
+		l.walk()
 		return
 	}
 	if e.Op != capture.OpCreate && e.Op != capture.OpMovedTo || !inGitDir(e.Path) {
@@ -132,7 +152,7 @@ func (l *linker) run(ctx context.Context) {
 			l.mu.Unlock()
 		}
 		l.mu.Lock()
-		batch := l.pending
+		batch, asked := l.pending, l.asked
 		l.pending = map[string]bool{}
 		l.mu.Unlock()
 		for _, p := range retry {
@@ -149,6 +169,12 @@ func (l *linker) run(ctx context.Context) {
 			}
 			walked = l.look(ctx, rel) || walked
 		}
+		if ctx.Err() != nil {
+			return
+		}
+		l.mu.Lock()
+		l.walked = asked
+		l.mu.Unlock()
 		if walked {
 			l.dark = append(l.dark, l.darkNow()...)
 			slices.Sort(l.dark)

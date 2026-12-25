@@ -341,7 +341,8 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 	if c.reg.holdRefresh != nil {
 		c.reg.holdRefresh()
 	}
-	catching := reason != "" && (scanning || stats.Reconciling > 0)
+	// The linker is asked before the scan it goes with is reported done.
+	catching := reason != "" && (scanning || stats.Reconciling > 0 || c.links.walking())
 	if reason != "" && !catching {
 		c.mu.Lock()
 		if c.catchGen == gen {

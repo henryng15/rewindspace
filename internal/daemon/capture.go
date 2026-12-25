@@ -332,7 +332,7 @@ func (c *wsCapture) rescanner() {
 		}
 		// The objects there before their folders were watched, or before
 		// the scope took them in.
-		c.links.add(".git")
+		c.links.walk()
 		if full {
 			dirs = []string{"."}
 		}
