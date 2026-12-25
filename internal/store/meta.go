@@ -557,3 +557,55 @@ func (m *Meta) LastSeq(ctx context.Context) (int64, error) {
 	}
 	return n, nil
 }
+
+// Gap is a gaps row (docs/01-protection-guarantees.md section 7): a period
+// that was not protected. ToMS is 0 while the gap is open; Scope is empty
+// for the whole workspace, else a workspace-relative path.
+type Gap struct {
+	ID           int64
+	FromMS, ToMS int64
+	Scope        string
+	Reason       string
+}
+
+// OpenGap inserts a gap from fromMS with no end yet and returns its id.
+// toMS other than 0 inserts a closed gap. An empty scope is the whole
+// workspace (NULL).
+func (m *Meta) OpenGap(ctx context.Context, fromMS, toMS int64, scope, reason string) (int64, error) {
+	return 0, errors.New("not implemented")
+}
+
+// CloseGap ends the open gap id at toMS. A gap already closed is left as
+// it is.
+func (m *Meta) CloseGap(ctx context.Context, id, toMS int64) error {
+	return errors.New("not implemented")
+}
+
+// CloseOpenGaps ends every open gap at toMS and returns how many it
+// ended: at capture start, the gaps a stop or a crash left open end
+// there.
+func (m *Meta) CloseOpenGaps(ctx context.Context, toMS int64) (int64, error) {
+	return 0, errors.New("not implemented")
+}
+
+// Gaps returns every gaps row, by id.
+func (m *Meta) Gaps(ctx context.Context) ([]Gap, error) {
+	return nil, errors.New("not implemented")
+}
+
+// RecentGaps counts the gaps open now or ended at or after sinceMS.
+func (m *Meta) RecentGaps(ctx context.Context, sinceMS int64) (int64, error) {
+	return 0, errors.New("not implemented")
+}
+
+// CorruptObjects counts the objects rows marked corrupt: the stored copies
+// that failed verification (status cause scrub_corrupt).
+func (m *Meta) CorruptObjects(ctx context.Context) (int64, error) {
+	return 0, errors.New("not implemented")
+}
+
+// LastCaptureMS is the captured_at_ms of the newest version, or 0 when
+// there is none.
+func (m *Meta) LastCaptureMS(ctx context.Context) (int64, error) {
+	return 0, errors.New("not implemented")
+}

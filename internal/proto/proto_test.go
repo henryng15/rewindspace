@@ -34,6 +34,9 @@ var goldens = []struct {
 	{MethodWorkspaceRegister + ".result.json", func() any { return new(WorkspaceRegisterResult) }},
 	{MethodSettingsSet + ".params.json", func() any { return new(SettingsSetParams) }},
 	{MethodSettingsSet + ".result.json", func() any { return new(SettingsSetResult) }},
+	{MethodWorkspaceStatus + ".params.json", func() any { return new(WorkspaceStatusParams) }},
+	{MethodWorkspaceStatus + ".result.json", func() any { return new(WorkspaceStatusResult) }},
+	{NotifyStatusChanged + ".params.json", func() any { return new(StatusChangedParams) }},
 	{"error.protocol_mismatch.data.json", func() any { return new(ProtocolMismatchData) }},
 	{"error.unsupported_filesystem.data.json", func() any { return new(UnsupportedFilesystemData) }},
 	{"error.store_damaged.data.json", func() any { return new(StoreDamagedData) }},
@@ -145,6 +148,41 @@ func TestGoldenCheckNested(t *testing.T) {
 				t.Fatalf("error %v, want one containing %q", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+// StatusChangedParams repeats the fields of WorkspaceStatusResult after
+// workspace_id, with the same names, types and tags, and StatusChanged
+// copies every one of them.
+func TestStatusChangedMatchesStatus(t *testing.T) {
+	res, note := reflect.TypeOf(WorkspaceStatusResult{}), reflect.TypeOf(StatusChangedParams{})
+	if note.NumField() != res.NumField()+1 || note.Field(0).Tag.Get("json") != "workspace_id" {
+		t.Fatalf("StatusChangedParams has %d fields, want workspace_id and the %d of WorkspaceStatusResult", note.NumField(), res.NumField())
+	}
+	for i := range res.NumField() {
+		a, b := res.Field(i), note.Field(i+1)
+		if a.Name != b.Name || a.Type != b.Type || a.Tag != b.Tag {
+			t.Errorf("field %d: %s %v %q, want %s %v %q", i+1, b.Name, b.Type, b.Tag, a.Name, a.Type, a.Tag)
+		}
+	}
+	var st WorkspaceStatusResult
+	data, err := os.ReadFile(filepath.Join(goldenDir, MethodWorkspaceStatus+".result.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &st); err != nil {
+		t.Fatal(err)
+	}
+	var want StatusChangedParams
+	data, err = os.ReadFile(filepath.Join(goldenDir, NotifyStatusChanged+".params.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &want); err != nil {
+		t.Fatal(err)
+	}
+	if got := StatusChanged(want.WorkspaceID, st); !reflect.DeepEqual(got, want) {
+		t.Errorf("StatusChanged = %+v, want %+v", got, want)
 	}
 }
 

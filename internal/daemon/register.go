@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/henryng15/rewindspace/internal/capture"
@@ -72,6 +73,11 @@ type registry struct {
 	// captures holds the running capture of each registered workspace,
 	// by id (capture.go).
 	captures map[string]*wsCapture
+	// notify sends status.changed to the connected clients (server.go).
+	notify atomic.Pointer[func(proto.StatusChangedParams)]
+	// holdWork is a seam for tests: a capture worker calls it before it
+	// carries out a work item.
+	holdWork func(context.Context, capture.Work)
 }
 
 func newRegistry(dataDir string, kc store.Keychain, log *slog.Logger) *registry {

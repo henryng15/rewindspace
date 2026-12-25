@@ -1659,3 +1659,46 @@ func (s *Scheduler) lstatBeneath(rel string) (Stat, error) {
 	}
 	return statOf(&st), nil
 }
+
+// Stats is a snapshot of the scheduler for the status engine (T1.2.12).
+type Stats struct {
+	// Pending counts the paths with a change waiting to be read, and
+	// Reconciling those of them that a scan found.
+	Pending, Reconciling int
+	// LagP99 is the p99 of the time from the last event on a path to the
+	// end of its durable read, over the reads of events (not those of a
+	// scan, nor second reads) that ended in the last minute; 0 when there
+	// are none.
+	LagP99 time.Duration
+}
+
+// Stats returns a snapshot of the scheduler.
+func (s *Scheduler) Stats() Stats {
+	return Stats{}
+}
+
+// ScanModePeriod is a period a folder spent in scan mode: From is when it
+// entered, To when it left, zero while it is still in scan mode.
+type ScanModePeriod struct {
+	Dir      string
+	From, To time.Time
+}
+
+// ScanModePeriods returns the folders in scan mode now, sorted, each with
+// the time it entered, and the periods of scan mode that ended since the
+// last call, in the order they ended, so the status engine records a gap
+// for every period, also one that began and ended between two calls.
+func (s *Scheduler) ScanModePeriods() (open, ended []ScanModePeriod) {
+	return nil, nil
+}
+
+// Unfinished returns, sorted and once each, the paths of the work not
+// done: the tombstones, renames and missed markers not offered yet, and
+// the reads and renames offered and not reported with Complete. After
+// Close it is empty once the shutdown drain is over; what it still holds
+// when the drain's bound runs out is what the daemon records a gap for.
+// Work handed to the worker that needs no report (a tombstone, a missed
+// marker) is the worker's to account for.
+func (s *Scheduler) Unfinished() []string {
+	return nil
+}

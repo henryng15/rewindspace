@@ -1992,3 +1992,104 @@ func TestSchedCloseOffersNoReadOrScan(t *testing.T) {
 		h.want()
 	})
 }
+
+// T1.2.12: the status engine's snapshot. Pending counts the paths waiting
+// to be read, Reconciling those a scan found, and the lag is the p99 time
+// from the last event to the end of a durable read, over the event reads
+// of the last minute only.
+func TestSchedStats(t *testing.T) {
+	h := newSched(t)
+	if got := h.s.Stats(); got != (Stats{}) {
+		t.Errorf("Stats of a new scheduler = %+v, want zero", got)
+	}
+	h.ev(OpCreate, "a.txt")
+	h.ev(OpCreate, "b.txt")
+	put(t, h.root, "c.txt", "c")
+	h.s.Scanned(scanOf("."), ScanResult{Changes: []Change{{Path: "c.txt", Kind: ChangeCreated, Stat: diskStat(t, h.root, "c.txt")}}}, nil)
+	if got := h.s.Stats(); got.Pending != 3 || got.Reconciling != 1 {
+		t.Errorf("Stats with two events and a scan candidate = %+v, want 3 pending, 1 reconciling", got)
+	}
+	h.after(150 * time.Millisecond)
+	h.want(read("a.txt"), read("b.txt"), reconcile("c.txt"))
+	h.clock.add(50 * time.Millisecond)
+	h.s.Complete(read("a.txt"), durableResult(Stat{Size: 1}, 1))
+	h.clock.add(100 * time.Millisecond)
+	h.s.Complete(read("b.txt"), durableResult(Stat{Size: 1}, 2))
+	// A scan's read does not count: its time is the scan's, not an event's.
+	h.clock.add(30 * time.Second)
+	h.s.Complete(reconcile("c.txt"), durableResult(Stat{Size: 1}, 3))
+	got := h.s.Stats()
+	if got.Pending != 0 || got.Reconciling != 0 || got.LagP99 != 300*time.Millisecond {
+		// a.txt took 200 ms, b.txt 300 ms: the p99 of two reads is the larger.
+		t.Errorf("Stats after the reads = %+v, want none pending and a p99 lag of 300ms", got)
+	}
+	h.clock.add(time.Hour)
+	if got := h.s.Stats(); got.LagP99 != 0 {
+		t.Errorf("lag an hour later = %v, want 0: no read in the last minute", got.LagP99)
+	}
+}
+
+// T1.2.12: every period a folder spends in scan mode is reported once,
+// also one that began and ended between two calls, so the status engine
+// records a gap for it.
+func TestSchedScanModePeriods(t *testing.T) {
+	h := newSched(t)
+	if err := os.Mkdir(filepath.Join(h.root, "d"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.s.Scanned(scanOf("d"), ScanResult{}, errors.New("open failed"))
+	from := h.clock.now()
+	open, ended := h.s.ScanModePeriods()
+	if want := []ScanModePeriod{{Dir: "d", From: from}}; !slices.Equal(open, want) || len(ended) != 0 {
+		t.Fatalf("ScanModePeriods = %+v, %+v; want %+v open and none ended", open, ended, want)
+	}
+	h.after(time.Second)
+	h.want(modeScan("d", 1))
+	h.s.Scanned(modeScan("d", 1), ScanResult{}, nil)
+	to := h.clock.now()
+	open, ended = h.s.ScanModePeriods()
+	if want := []ScanModePeriod{{Dir: "d", From: from, To: to}}; len(open) != 0 || !slices.Equal(ended, want) {
+		t.Fatalf("ScanModePeriods after the scan = %+v, %+v; want none open and %+v ended", open, ended, want)
+	}
+	if open, ended = h.s.ScanModePeriods(); len(open) != 0 || len(ended) != 0 {
+		t.Errorf("ScanModePeriods again = %+v, %+v; want nothing: each period is reported once", open, ended)
+	}
+	// In and out between two calls.
+	h.s.Scanned(scanOf("d"), ScanResult{}, errors.New("open failed"))
+	from = h.clock.now()
+	h.after(time.Second)
+	h.want(modeScan("d", 2))
+	h.s.Scanned(modeScan("d", 2), ScanResult{}, nil)
+	if open, ended = h.s.ScanModePeriods(); len(open) != 0 || !slices.Equal(ended, []ScanModePeriod{{Dir: "d", From: from, To: h.clock.now()}}) {
+		t.Errorf("ScanModePeriods after a short period = %+v, %+v; want it ended", open, ended)
+	}
+}
+
+// T1.2.12 (issue #65, issue #75): Unfinished names the paths of the work
+// the shutdown drain waits for: notes not offered, and reads and renames
+// offered and not reported. It is empty once every one is done.
+func TestSchedUnfinished(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "a", "a")
+	h.durable("a", 1)
+	h.durable("gone.txt", 2)
+	h.mv("a", "b", 1)
+	h.want(renamed("a", "b", 1))
+	h.ev(OpModify, "r.txt")
+	h.after(150 * time.Millisecond)
+	h.want(read("r.txt"))
+	h.w.room = 0
+	h.ev(OpDelete, "gone.txt")
+	h.s.Close()
+	if got, want := h.s.Unfinished(), []string{"a", "b", "gone.txt", "r.txt"}; !slices.Equal(got, want) {
+		t.Errorf("Unfinished = %q, want %q", got, want)
+	}
+	h.w.room = -1
+	h.after(retryDelay)
+	h.want(tomb("gone.txt", 2))
+	h.s.Complete(renamed("a", "b", 1), durableResult(Stat{}, 3))
+	h.s.Complete(read("r.txt"), durableResult(Stat{Size: 1}, 4))
+	if got := h.s.Unfinished(); len(got) != 0 {
+		t.Errorf("Unfinished once all is done = %q, want none", got)
+	}
+}

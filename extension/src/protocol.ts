@@ -13,6 +13,12 @@ export const Method = {
   WorkspaceProbe: "workspace.probe",
   WorkspaceRegister: "workspace.register",
   SettingsSet: "settings.set",
+  WorkspaceStatus: "workspace.status",
+} as const;
+
+/** Notifications the daemon sends, with no id, after a successful daemon.hello. */
+export const Notification = {
+  StatusChanged: "status.changed",
 } as const;
 
 /**
@@ -156,4 +162,77 @@ export type StoreDamagedReason = "store_toml_missing" | "store_toml_invalid" | "
 /** Error data of ErrorCode.StoreDamaged. */
 export interface StoreDamagedData {
   reason: StoreDamagedReason;
+}
+
+export interface WorkspaceStatusParams {
+  /** 32 lowercase hex digits. */
+  workspace_id: string;
+}
+
+/** The states of docs/01-protection-guarantees.md section 7. */
+export type WorkspaceState = "protected" | "catching_up" | "degraded" | "paused" | "unprotected";
+
+/** The cause ids of docs/design/EXPERIENCE.md, status reasons, that the daemon sends. */
+export type StatusCause =
+  | "unwatched_dirs"
+  | "backpressure"
+  | "user_excluded"
+  | "quota_near"
+  | "scrub_corrupt"
+  | "memory_ceiling"
+  | "quota_reached"
+  | "retention_shortened"
+  | "key_file"
+  | "git_objects_unprotected"
+  | "store_permissions"
+  | "store_disk_full"
+  | "store_deleted"
+  | "store_damaged"
+  | "workspace_unreadable"
+  | "unsupported_subtree"
+  | "unsupported_fs";
+
+/** A folder a status reason names. */
+export interface StatusItem {
+  /** Relative to the workspace root. */
+  path: string;
+  /** For example the filesystem type. */
+  detail: string;
+}
+
+export interface StatusReason {
+  cause: StatusCause;
+  /** The number the cause's copy names; absent when it names none. */
+  count?: number;
+  /** At most 3 folders, for a cause whose copy names them. */
+  items?: StatusItem[];
+}
+
+export interface UnprotectedCounts {
+  /** Folders excluded by a user rule (user_excluded). */
+  excluded: number;
+  /** Files over the size limit. */
+  oversize: number;
+  /** Folders counted under unwatched_dirs. */
+  unwatched_dirs: number;
+}
+
+export interface WorkspaceStatusResult {
+  state: WorkspaceState;
+  /** Worst state first. */
+  reasons: StatusReason[];
+  /** Unix milliseconds; set only while paused. */
+  paused_at?: number;
+  lag_ms_p99: number;
+  queue_depth: number;
+  store_bytes: number;
+  quota_bytes: number;
+  unprotected: UnprotectedCounts;
+  /** Gap records open now or ended in the last 24 h. */
+  gaps_recent: number;
+}
+
+/** status.changed: sent when the state, the reasons or paused_at change. */
+export interface StatusChangedParams extends WorkspaceStatusResult {
+  workspace_id: string;
 }

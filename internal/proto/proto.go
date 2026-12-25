@@ -23,6 +23,16 @@ const (
 	MethodWorkspaceRegister = "workspace.register"
 
 	MethodSettingsSet = "settings.set"
+
+	MethodWorkspaceStatus = "workspace.status"
+)
+
+// Notification names: the daemon sends these, with no id, to every
+// connection that opened with a successful daemon.hello.
+const (
+	// NotifyStatusChanged carries a StatusChangedParams when the state,
+	// the reasons or paused_at of a workspace change.
+	NotifyStatusChanged = "status.changed"
 )
 
 // Error codes. The JSON-RPC 2.0 standard codes are listed only where the
@@ -174,3 +184,89 @@ type SettingsSetParams struct {
 
 // SettingsSetResult is empty.
 type SettingsSetResult struct{}
+
+// WorkspaceStatusParams asks for the status of one workspace.
+type WorkspaceStatusParams struct {
+	WorkspaceID string `json:"workspace_id"`
+}
+
+// Status states (docs/01-protection-guarantees.md section 7).
+const (
+	StateProtected   = "protected"
+	StateCatchingUp  = "catching_up"
+	StateDegraded    = "degraded"
+	StatePaused      = "paused"
+	StateUnprotected = "unprotected"
+)
+
+// WorkspaceStatusResult is the status of one workspace (docs/phases/
+// phase-1-workspace-protection.md section 6). T1.2.8 adds the ingest
+// progress (issue #95).
+type WorkspaceStatusResult struct {
+	State string `json:"state"` // one of the State constants
+	// Reasons holds one entry per cause, worst state first. Its cause ids
+	// are those of docs/design/EXPERIENCE.md, status reasons.
+	Reasons []StatusReason `json:"reasons"`
+	// PausedAt is the time of the pause in Unix milliseconds, set only
+	// while the state is paused.
+	PausedAt int64 `json:"paused_at,omitempty"`
+	// LagMSP99 is the p99 time from the last event on a file to its
+	// durable version, over the reads of the last minute; 0 when none.
+	LagMSP99   int64 `json:"lag_ms_p99"`
+	QueueDepth int64 `json:"queue_depth"` // paths with a change waiting to be read
+	StoreBytes int64 `json:"store_bytes"` // bytes the workspace store holds on disk
+	QuotaBytes int64 `json:"quota_bytes"`
+	// Unprotected counts what is not protected without changing the state.
+	Unprotected UnprotectedCounts `json:"unprotected"`
+	// GapsRecent counts the gap records open now or ended in the last 24 h.
+	GapsRecent int64 `json:"gaps_recent"`
+}
+
+// StatusReason is one cause of the status.
+type StatusReason struct {
+	Cause string `json:"cause"`
+	// Count is the number the cause's copy names (folders, stored copies,
+	// files, days), absent when it names none.
+	Count int64 `json:"count,omitempty"`
+	// Items names at most 3 folders for a cause whose copy names them.
+	Items []StatusItem `json:"items,omitempty"`
+}
+
+// StatusItem is a folder a status reason names.
+type StatusItem struct {
+	Path   string `json:"path"`   // relative to the workspace root
+	Detail string `json:"detail"` // for example the filesystem type
+}
+
+// UnprotectedCounts counts what is not protected.
+type UnprotectedCounts struct {
+	Excluded      int64 `json:"excluded"`       // folders excluded by a user rule (user_excluded)
+	Oversize      int64 `json:"oversize"`       // files over the size limit
+	UnwatchedDirs int64 `json:"unwatched_dirs"` // folders counted under unwatched_dirs
+}
+
+// StatusChangedParams is the status.changed notification: the workspace
+// id and the fields of WorkspaceStatusResult, which it repeats (the
+// golden check rejects embedded structs; a test keeps the two in step).
+type StatusChangedParams struct {
+	WorkspaceID string            `json:"workspace_id"`
+	State       string            `json:"state"`
+	Reasons     []StatusReason    `json:"reasons"`
+	PausedAt    int64             `json:"paused_at,omitempty"`
+	LagMSP99    int64             `json:"lag_ms_p99"`
+	QueueDepth  int64             `json:"queue_depth"`
+	StoreBytes  int64             `json:"store_bytes"`
+	QuotaBytes  int64             `json:"quota_bytes"`
+	Unprotected UnprotectedCounts `json:"unprotected"`
+	GapsRecent  int64             `json:"gaps_recent"`
+}
+
+// StatusChanged returns the status.changed notification of workspace id
+// with status st.
+func StatusChanged(id string, st WorkspaceStatusResult) StatusChangedParams {
+	return StatusChangedParams{
+		WorkspaceID: id, State: st.State, Reasons: st.Reasons, PausedAt: st.PausedAt,
+		LagMSP99: st.LagMSP99, QueueDepth: st.QueueDepth, StoreBytes: st.StoreBytes,
+		QuotaBytes: st.QuotaBytes, Unprotected: st.Unprotected, GapsRecent: st.GapsRecent,
+	}
+}
