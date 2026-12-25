@@ -119,11 +119,11 @@ func (m Mount) option(opt string) bool {
 type Class int
 
 const (
-	// Unlisted is a type that spec section 6.1 does not support and
+	// Untested is a type that spec section 6.1 does not support and
 	// section 6.3 does not name, for example tmpfs, overlay, virtiofs or
 	// 9p over virtio. It is not refused until issue #48 settles it
 	// (before T1.2.13).
-	Unlisted  Class = iota
+	Untested  Class = iota
 	Supported       // ext4, btrfs, xfs (spec 6.1)
 	Drvfs           // a Windows drive in WSL (spec 6.3)
 	NFS             // spec 6.3
@@ -178,11 +178,11 @@ func (m Mount) Class() Class {
 	case strings.HasPrefix(m.Type, "fuse.") && len(m.Type) > len("fuse."):
 		return FUSE
 	}
-	return Unlisted
+	return Untested
 }
 
 var ids = [...]string{
-	Unlisted:  "unlisted",
+	Untested:  "unlisted",
 	Supported: "supported",
 	Drvfs:     "drvfs",
 	NFS:       "nfs",
@@ -220,3 +220,7 @@ var reasons = map[Class]string{
 // Reason returns the copy that says why c is refused and what to do, or
 // "" when c is not refused.
 func (c Class) Reason() string { return reasons[c] }
+
+// Reason returns the copy that says why registration refuses m and what
+// to do, or "" when m is supported.
+func (m Mount) Reason() string { return "" } // stub: issue #48

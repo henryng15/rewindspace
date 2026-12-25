@@ -360,10 +360,14 @@ func TestDoctor(t *testing.T) {
 	}
 	e := newEnv(t)
 	r := rws(t, e, "", "doctor", dir)
-	if r.code != 0 || r.stderr != "" {
-		t.Fatalf("rws doctor %s: %+v", dir, r)
-	}
 	f := fields(t, r.stdout, doctorNames...)
+	// Issue #48: a temp dir that is not on ext4, btrfs or xfs is a
+	// filesystem problem, so doctor exits 1 there.
+	kind, _, _ := strings.Cut(f["filesystem"], ",")
+	supported := kind == "ext4" || kind == "btrfs" || kind == "xfs"
+	if (r.code == 0) != supported || r.stderr != "" {
+		t.Fatalf("rws doctor %s on %s: %+v", dir, kind, r)
+	}
 	// The test bus address has nothing behind it; a missing keychain is
 	// not a problem (P1-FR-80 file fallback).
 	if !strings.HasPrefix(f["keychain"], "not available (") || !strings.Contains(f["keychain"], "0600 file") {
@@ -404,11 +408,11 @@ func TestDoctor(t *testing.T) {
 		t.Errorf("filesystem %q", f["filesystem"])
 	}
 	// T1.2.3: the temp dir is one in-scope directory and no daemon runs;
-	// a temp dir on a filesystem registration does not support (tmpfs)
-	// is not counted.
+	// a temp dir on a filesystem registration refuses (tmpfs) is not
+	// counted.
 	want := " in use + 1 for this workspace = "
-	if kind, _, _ := strings.Cut(f["filesystem"], ","); kind != "ext4" && kind != "btrfs" && kind != "xfs" {
-		want = "; workspace not counted (unsupported filesystem)"
+	if !supported {
+		want = "; workspace not counted (unsupported filesystem: "
 	}
 	if got := f["inotify_watches"]; !strings.Contains(got, want) {
 		t.Errorf("inotify_watches %q, want it to contain %q", got, want)

@@ -79,24 +79,24 @@ func TestFor(t *testing.T) {
 		// A name that only starts like a mount point is not inside it.
 		{"mounts-wsl2.txt", "/mnt/cdrom/x", "/", "ext4", Supported},
 		// 9p without aname=drvfs is not a Windows drive.
-		{"mounts-wsl2.txt", "/usr/lib/wsl/drivers/x", "/usr/lib/wsl/drivers", "9p", Unlisted},
-		{"mounts-wsl2.txt", "/usr/lib/wsl/lib/libcuda.so", "/usr/lib/wsl/lib", "overlay", Unlisted},
+		{"mounts-wsl2.txt", "/usr/lib/wsl/drivers/x", "/usr/lib/wsl/drivers", "9p", Untested},
+		{"mounts-wsl2.txt", "/usr/lib/wsl/lib/libcuda.so", "/usr/lib/wsl/lib", "overlay", Untested},
 		// The deepest mount wins over its parents.
 		{"mounts-wsl2.txt", "/mnt/wslg/distro/etc", "/mnt/wslg/distro", "ext4", Supported},
 		// The same mount point twice: the later mount is on top.
-		{"mounts-wsl2.txt", "/run/user/7", "/run/user", "tmpfs", Unlisted},
+		{"mounts-wsl2.txt", "/run/user/7", "/run/user", "tmpfs", Untested},
 		{"mounts-wsl2.txt", "/snap/core24/2307/usr", "/snap/core24/2307", "fuse.snapfuse", FUSE},
-		{"mounts-wsl2.txt", "/sys/fs/fuse/connections/40", "/sys/fs/fuse/connections", "fusectl", Unlisted},
+		{"mounts-wsl2.txt", "/sys/fs/fuse/connections/40", "/sys/fs/fuse/connections", "fusectl", Untested},
 		{"mounts-wsl1.txt", "/mnt/c/work", "/mnt/c", "drvfs", Drvfs},
-		{"mounts-wsl1.txt", "/home/u", "/", "lxfs", Unlisted},
+		{"mounts-wsl1.txt", "/home/u", "/", "lxfs", Untested},
 		{"mounts-linux.txt", "/home/ana/src", "/home", "xfs", Supported},
 		{"mounts-linux.txt", "/home/ana/cache/x", "/home/ana/cache", "xfs", Supported},
 		{"mounts-linux.txt", "/media/ana/My Disk/proj", "/media/ana/My Disk", "ext4", Supported},
 		{"mounts-linux.txt", "/srv/tab\tand\\back slash/a", "/srv/tab\tand\\back slash", "btrfs", Supported},
-		{"mounts-linux.txt", "/var/lib/docker/overlay2/3f2a9c/merged/app", "/var/lib/docker/overlay2/3f2a9c/merged", "overlay", Unlisted},
-		{"mounts-linux.txt", "/mnt/shared/p", "/mnt/shared", "9p", Unlisted},
-		{"mounts-linux.txt", "/tmp/x", "/tmp", "tmpfs", Unlisted},
-		{"mounts-linux.txt", "/boot/efi/x", "/boot/efi", "vfat", Unlisted},
+		{"mounts-linux.txt", "/var/lib/docker/overlay2/3f2a9c/merged/app", "/var/lib/docker/overlay2/3f2a9c/merged", "overlay", Untested},
+		{"mounts-linux.txt", "/mnt/shared/p", "/mnt/shared", "9p", Untested},
+		{"mounts-linux.txt", "/tmp/x", "/tmp", "tmpfs", Untested},
+		{"mounts-linux.txt", "/boot/efi/x", "/boot/efi", "vfat", Untested},
 		// Unclean input is cleaned before matching.
 		{"mounts-linux.txt", "/tmp/../home//ana/", "/home", "xfs", Supported},
 		{"mounts-network.txt", "/net/home/ana/app", "/net/home", "nfs4", NFS},
@@ -117,7 +117,7 @@ func TestFor(t *testing.T) {
 		{"mounts-network.txt", "/coda/app", "/coda", "coda", Network},
 		{"mounts-network.txt", "/mnt/gluster/app", "/mnt/gluster", "glusterfs", Network},
 		// 9p from a remote server is network; 9p over virtio or a WSL file
-		// descriptor is not (issue #48 decides those).
+		// descriptor is untested (issue #48).
 		{"mounts-network.txt", "/mnt/9p-tcp/app", "/mnt/9p-tcp", "9p", Network},
 		{"mounts-network.txt", "/mnt/9p-rdma/app", "/mnt/9p-rdma", "9p", Network},
 		{"mounts-network.txt", "/home/ana/gdrive/app", "/home/ana/gdrive", "fuse.rclone", FUSE},
@@ -150,7 +150,7 @@ func TestClass(t *testing.T) {
 		id      string
 		refused bool
 	}{
-		{Unlisted, "unlisted", false},
+		{Untested, "untested", true},
 		{Supported, "supported", false},
 		{Drvfs, "drvfs", true},
 		{NFS, "nfs", true},
@@ -166,45 +166,92 @@ func TestClass(t *testing.T) {
 		if got := tc.class.Refused(); got != tc.refused {
 			t.Errorf("%s: Refused() = %v, want %v", tc.id, got, tc.refused)
 		}
-		if r := tc.class.Reason(); (r != "") != tc.refused {
-			t.Errorf("%s: Reason() = %q; want copy exactly when refused", tc.id, r)
+		if r := reasons[tc.class]; (r != "") != tc.refused {
+			t.Errorf("%s: copy %q; want copy exactly when refused", tc.id, r)
 		}
 	}
 	// The drvfs copy is the one T0.6 shipped in rws doctor.
-	if got, want := Drvfs.Reason(), "WSL does not report file changes on Windows drives. "+
+	if got, want := (Mount{Type: "drvfs"}).Reason(), "WSL does not report file changes on Windows drives. "+
 		"Move the project into the Linux filesystem, for example ~/projects."; got != want {
 		t.Errorf("drvfs copy = %q, want %q", got, want)
 	}
 	// fuseblk is a local disk (ntfs-3g, exfat-fuse on a USB disk), so the
 	// FUSE copy must not send the user to a local disk (PR 47 review, nit 1).
-	if r := FUSE.Reason(); strings.Contains(r, "local disk") || !strings.Contains(r, "~/projects") {
+	if r := (Mount{Type: "fuseblk"}).Reason(); strings.Contains(r, "local disk") || !strings.Contains(r, "~/projects") {
 		t.Errorf("FUSE copy %q must fit fuseblk: no \"local disk\" advice, still an example path", r)
 	}
 	// Only a transport to a remote server makes 9p a network filesystem.
 	for _, opts := range []string{"rw,trans=virtio", "rw,trans=fd,rfd=8,wfd=8", "rw,aname=drivers;trans=tcp", "rw,transport=tcp", ""} {
-		if c := (Mount{Type: "9p", Options: opts}).Class(); c != Unlisted {
-			t.Errorf("9p %q: class %v, want unlisted", opts, c)
+		if c := (Mount{Type: "9p", Options: opts}).Class(); c != Untested {
+			t.Errorf("9p %q: class %v, want untested", opts, c)
 		}
 	}
-	// Type names are matched exactly: a prefix of a refused type is not refused.
+	// Type names are matched exactly: a prefix of a listed type is not that type.
 	for _, typ := range []string{"nfsd", "cifsx", "fusectl", "fuse_", "ext4dev", "EXT4"} {
-		if c := (Mount{Type: typ}).Class(); c != Unlisted {
-			t.Errorf("type %q: class %v, want unlisted", typ, c)
+		if c := (Mount{Type: typ}).Class(); c != Untested {
+			t.Errorf("type %q: class %v, want untested", typ, c)
+		}
+	}
+}
+
+// Issue #48: only ext4, btrfs and xfs are accepted. Every other type is
+// refused, and its reason says why: the copy of its class, or for a type
+// that is not tested the untested copy, which names the type.
+func TestAllowList(t *testing.T) {
+	untested := func(typ string) string {
+		return "Rewindspace has not been tested on " + typ + " and cannot promise that it sees every change there. " +
+			"Move the project to an ext4, btrfs or xfs folder, for example ~/projects."
+	}
+	cases := []struct {
+		m      Mount
+		class  Class
+		reason string
+	}{
+		{Mount{Type: "ext4", Options: "rw,relatime"}, Supported, ""},
+		{Mount{Type: "btrfs", Options: "rw,relatime,subvol=/home"}, Supported, ""},
+		{Mount{Type: "xfs", Options: "rw,relatime"}, Supported, ""},
+		{Mount{Type: "tmpfs", Options: "rw,nosuid,nodev"}, Untested, untested("tmpfs")},
+		{Mount{Type: "overlay", Options: "rw,lowerdir=/l,upperdir=/u,workdir=/w"}, Untested, untested("overlay")},
+		{Mount{Type: "zfs", Options: "rw,xattr,noacl"}, Untested, untested("zfs")},
+		{Mount{Type: "vfat", Options: "rw,fmask=0077"}, Untested, untested("vfat")},
+		{Mount{Type: "9p", Options: "rw,trans=virtio,version=9p2000.L"}, Untested, untested("9p")},
+		{Mount{Type: "virtiofs", Options: "rw,relatime"}, Untested, untested("virtiofs")},
+		{Mount{Type: "lxfs", Options: "rw,noatime"}, Untested, untested("lxfs")},
+		{Mount{Type: "rwsunknownfs", Options: "rw"}, Untested, untested("rwsunknownfs")},
+		// A Windows drive over 9p keeps its own copy, not the untested one.
+		{Mount{Type: "9p", Options: "rw,noatime,aname=drvfs;path=C:\\;uid=1000,trans=fd"}, Drvfs, reasons[Drvfs]},
+		{Mount{Type: "nfs4", Options: "rw"}, NFS, reasons[NFS]},
+		{Mount{Type: "fuse.rclone", Options: "rw"}, FUSE, reasons[FUSE]},
+	}
+	for _, tc := range cases {
+		c := tc.m.Class()
+		if c != tc.class {
+			t.Errorf("%s %q: class %v, want %v", tc.m.Type, tc.m.Options, c, tc.class)
+		}
+		if got, want := c.Refused(), tc.class != Supported; got != want {
+			t.Errorf("%s: Refused() = %v, want %v", tc.m.Type, got, want)
+		}
+		if got := tc.m.Reason(); got != tc.reason {
+			t.Errorf("%s: Reason() = %q, want %q", tc.m.Type, got, tc.reason)
+		}
+		if tc.class != Supported && tc.reason == "" {
+			t.Errorf("%s: a refused type needs a reason", tc.m.Type)
 		}
 	}
 }
 
 // Every refused class has its copy in docs/design/EXPERIENCE.md, word for
 // word, so the code and the copy cannot drift apart (issue #23 item 2).
+// The untested copy keeps its {type} placeholder there.
 func TestReasonsInExperience(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("..", "..", "docs", "design", "EXPERIENCE.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	doc := string(b)
-	for _, c := range []Class{Drvfs, NFS, SMB, SSHFS, Network, FUSE} {
-		row := "`" + c.String() + "` | `" + c.Reason() + "`"
-		if c.Reason() == "" || !strings.Contains(doc, row) {
+	for _, c := range []Class{Untested, Drvfs, NFS, SMB, SSHFS, Network, FUSE} {
+		row := "`" + c.String() + "` | `" + reasons[c] + "`"
+		if reasons[c] == "" || !strings.Contains(doc, row) {
 			t.Errorf("%s: EXPERIENCE.md has no row %q", c, row)
 		}
 	}

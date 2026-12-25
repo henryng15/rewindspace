@@ -188,6 +188,30 @@ func TestCollectNetworkAndFUSE(t *testing.T) {
 	}
 }
 
+// Issue #48: a type that spec 6.1 does not list is not tested, so doctor
+// flags it on the filesystem line with the untested copy, which names the
+// type.
+func TestCollectUntested(t *testing.T) {
+	cases := []struct{ file, path, fs, typ string }{
+		{"mounts-linux.txt", "/tmp/proj", "tmpfs, mounted at /tmp", "tmpfs"},
+		{"mounts-linux.txt", "/boot/efi/proj", "vfat, mounted at /boot/efi", "vfat"},
+		{"mounts-linux.txt", "/var/lib/docker/overlay2/3f2a9c/merged/app", "overlay, mounted at /var/lib/docker/overlay2/3f2a9c/merged", "overlay"},
+		{"mounts-linux.txt", "/mnt/shared/app", "9p, mounted at /mnt/shared", "9p"},
+		{"mounts-wsl1.txt", "/home/u/app", "lxfs, mounted at /", "lxfs"},
+	}
+	for _, tc := range cases {
+		it := items(t, Collect(procFS(t, map[string]string{"proc/self/mounts": mountsData + tc.file}), tc.path))
+		want := Item{Name: "filesystem", Problem: true, Value: tc.fs + ". Not supported: Rewindspace has not been tested on " + tc.typ +
+			" and cannot promise that it sees every change there. Move the project to an ext4, btrfs or xfs folder, for example ~/projects."}
+		if f := it["filesystem"]; f != want {
+			t.Errorf("%s: filesystem = %+v, want %+v", tc.path, f, want)
+		}
+		if d := it["drvfs"]; d != (Item{Name: "drvfs", Value: "no"}) {
+			t.Errorf("%s: drvfs = %+v", tc.path, d)
+		}
+	}
+}
+
 // T1.2.2: rws doctor and the shared classifier give the same answer for
 // every mount point of every fixture: doctor flags the path exactly when
 // the classifier refuses it, says drvfs exactly for the drvfs class and
@@ -229,12 +253,12 @@ func TestCollectAgreesWithClassifier(t *testing.T) {
 			if !strings.HasPrefix(fsItem.Value, want.Type+", mounted at "+want.Dir) {
 				t.Errorf("%s %q: doctor filesystem %q, classifier mount %+v", file, p, fsItem.Value, want)
 			}
-			if c.Refused() && !strings.Contains(fsItem.Value+drvfs.Value, "Not supported: "+c.Reason()) {
+			if c.Refused() && !strings.Contains(fsItem.Value+drvfs.Value, "Not supported: "+want.Reason()) {
 				t.Errorf("%s %q: doctor does not print the %v copy: %+v, %+v", file, p, c, fsItem, drvfs)
 			}
 		}
 	}
-	for c := mounts.Unlisted; c <= mounts.FUSE; c++ {
+	for c := mounts.Untested; c <= mounts.FUSE; c++ {
 		if !classes[c] {
 			t.Errorf("no fixture mount has class %v", c)
 		}
