@@ -95,7 +95,6 @@ A barrier is a synchronous call `checkpoint.barrier(workspace, timeout)`:
    - `permission_denied`: an in-scope folder or file cannot be read (`EACCES` or `EPERM`), found by this barrier, by the last scan of that folder or by the last content read of that file. A file whose content read failed this way stays pending, never `clean`, until a read of it succeeds or it is deleted or leaves scope; step 3 of every barrier reads it again. This holds for as long as the folder or file stays in scope and unreadable: it is never silently skipped.
    - `unsupported_filesystem`: an in-scope folder is an unsupported subtree (section 6.3): the root of a mount whose type is not on the allow-list. The watcher and scans never enter it, so nothing under it is covered. The entry also carries `fs_type`, the type of that mount.
    - `scan_failed`: the step 2 scan of a folder in scan mode or of an unwatched subtree failed or did not complete, for any other reason.
-   - `young`: a file has its young-file second read pending (section 8) and the timeout ended before it completed. The barrier waits for such a read within its timeout. This reason comes with the scheduler wiring (Phase 1 T1.2.12, issue #74); until then no barrier returns it.
 
    Paths in `gaps` are relative to the workspace root. The barrier's own scans and reads are taken ahead of queued work and are not held back by the backpressure bounds (section 5); only the timeout limits them (provisional decision of 2026-12-25; the owner can override it).
 
