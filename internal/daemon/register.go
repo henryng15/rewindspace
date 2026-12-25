@@ -86,6 +86,9 @@ type registry struct {
 	// holdRefresh is a seam for tests: refresh calls it after it has read
 	// the scans in progress and the scheduler's counts.
 	holdRefresh func()
+	// holdLink is a seam for tests: the linker calls it before it links a
+	// Git object file.
+	holdLink func(context.Context, string)
 	// failPut is a seam for tests: an error it returns for a path is the
 	// store failing to write that file's content.
 	failPut func(string) error

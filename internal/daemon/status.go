@@ -341,7 +341,8 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 	if c.reg.holdRefresh != nil {
 		c.reg.holdRefresh()
 	}
-	catching := reason != "" && (scanning || stats.Reconciling > 0)
+	// The linker is asked before the scan it goes with is reported done.
+	catching := reason != "" && (scanning || stats.Reconciling > 0 || c.links.walking())
 	if reason != "" && !catching {
 		c.mu.Lock()
 		if c.catchGen == gen {
@@ -378,8 +379,9 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		catchingUp:      catching,
 		excludedFolders: st.excluded,
 		storeBytes:      st.storeBytes, quotaBytes: quota, corrupt: st.corrupt,
-		keyFile:      c.keyInFile,
-		gitObjects:   protectGitDir && otherDevice(filepath.Join(c.root, ".git", "objects"), c.dir),
+		keyFile: c.keyInFile,
+		gitObjects: protectGitDir &&
+			(c.links.failing() || otherDevice(filepath.Join(c.root, ".git", "objects"), c.dir)),
 		diskFull:     c.diskFull.Load() || stats.StoreFailedDiskFull > 0,
 		unreadableDB: c.reg.unreadableCount.Load() > 0,
 		rootGone:     c.rootGone.Load(),
@@ -660,16 +662,30 @@ next:
 	return out
 }
 
-// dirBytes is the size of the files below dir.
+// dirBytes is the size of the files below dir, the workspace store. A hard
+// link to a Git object costs nothing while the object is still in the
+// workspace (spec 1.5): a file under gitlinks/ counts once, and only when
+// every name of it is there.
 func dirBytes(dir string) int64 {
 	var n int64
-	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
-		if err == nil && d.Type().IsRegular() {
-			if info, err := d.Info(); err == nil {
-				n += info.Size()
+	links := filepath.Join(dir, gitlinksDir) + string(filepath.Separator)
+	seen := map[uint64]uint64{} // names found under gitlinks/, by inode
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return nil // what cannot be read is not counted
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && strings.HasPrefix(p, links) && st.Nlink > 1 {
+			seen[st.Ino]++
+			if seen[st.Ino] != uint64(st.Nlink) {
+				return nil
 			}
 		}
-		return nil // what cannot be read is not counted
+		n += info.Size()
+		return nil
 	})
 	return n
 }

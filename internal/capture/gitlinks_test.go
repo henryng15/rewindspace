@@ -223,8 +223,9 @@ func TestLinkGitObjectOtherFilesystem(t *testing.T) {
 	}
 }
 
-// A real repository with a submodule: every file under an objects/ of the
-// root .git/ or of the submodule's Git directory goes to Git protection,
+// A real repository with a submodule, also checked out in a linked
+// worktree: every file under an objects/ of the root .git/ or of a
+// submodule Git directory goes to Git protection,
 // except objects/info/alternates and objects/info/packs, and every other
 // file of .git/ is versioned. The linked objects keep their bytes after
 // git gc --prune=now deletes or repacks the originals.
@@ -257,12 +258,15 @@ func TestLinkGitObjectRealRepository(t *testing.T) {
 	}
 	gitCmd(root, "submodule", "add", "-q", sub, "libs/foo")
 	gitCmd(root, "commit", "-q", "-m", "sub")
+	wt := filepath.Join(base, "wt")
+	gitCmd(root, "worktree", "add", "-q", wt)
+	gitCmd(wt, "submodule", "update", "--init", "-q")
 	gitCmd(root, "commit-graph", "write", "--reachable")
 
 	scope := newScope(t, os.DirFS(root), nil, false)
 	gitlinks := filepath.Join(t.TempDir(), "gitlinks")
 	linked := map[string][]byte{}
-	sawSub := false
+	sawSub, sawWorktree := false, false
 	err := fs.WalkDir(os.DirFS(root), ".git", func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
@@ -277,6 +281,7 @@ func TestLinkGitObjectRealRepository(t *testing.T) {
 			return nil
 		}
 		sawSub = sawSub || dec.Rule == ".git/modules/**/objects/**"
+		sawWorktree = sawWorktree || dec.Rule == ".git/worktrees/*/modules/**/objects/**"
 		data, err := os.ReadFile(filepath.Join(root, p))
 		if err != nil {
 			return err
@@ -292,6 +297,9 @@ func TestLinkGitObjectRealRepository(t *testing.T) {
 	}
 	if !sawSub || linked[".git/objects/info/commit-graph"] == nil {
 		t.Fatalf("linked %d objects, submodule objects %v, commit-graph %v", len(linked), sawSub, linked[".git/objects/info/commit-graph"] != nil)
+	}
+	if !sawWorktree {
+		t.Error("no object of the submodule checked out in the linked worktree")
 	}
 	gitCmd(root, "gc", "-q", "--prune=now")
 	gone := 0

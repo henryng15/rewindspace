@@ -3,7 +3,8 @@ package daemon
 // This file wires capture into the daemon (T1.2.12 part 1): per registered
 // workspace it runs the watcher (T1.2.3), the scheduler (T1.2.6), the
 // unwatched loop (T1.2.4) and the reader (T1.2.7), and writes the versions
-// the scheduler's work items ask for to the workspace store (T1.1.6).
+// the scheduler's work items ask for to the workspace store (T1.1.6). Git
+// object files are hard-linked instead (gitlink.go).
 
 import (
 	"context"
@@ -49,6 +50,7 @@ type wsCapture struct {
 	sched   *capture.Scheduler
 	watcher *capture.Watcher
 	loop    *capture.UnwatchedLoop
+	links   *linker
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -188,6 +190,10 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	}
 	c.loop = capture.NewUnwatchedLoop(c.watcher, c.sched)
 	c.ctx, c.cancel = context.WithCancel(context.Background())
+	c.links = newLinker(c.root, filepath.Join(dir, gitlinksDir), c.log, c.currentScope, c.watcher.UnwatchedDirs)
+	if hold := r.holdLink; hold != nil {
+		c.links.hold = func(rel string) { hold(c.ctx, rel) }
+	}
 	// The watcher watches already, so a change after this scan's walk
 	// comes as an event.
 	c.request(nil, true)
@@ -195,7 +201,7 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	// recorded.
 	c.refresh()
 	go c.statusLoop(statusTick)
-	c.wg.Add(captureWorkers + 3)
+	c.wg.Add(captureWorkers + 4)
 	for range captureWorkers {
 		go c.worker()
 	}
@@ -204,6 +210,10 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	go func() {
 		defer c.wg.Done()
 		c.loop.Run(c.ctx)
+	}()
+	go func() {
+		defer c.wg.Done()
+		c.links.run(c.ctx)
 	}()
 	c.log.Info("capture started", "root", c.root)
 	return c, nil
@@ -320,6 +330,9 @@ func (c *wsCapture) rescanner() {
 			}
 			c.watched = next
 		}
+		// The objects there before their folders were watched, or before
+		// the scope took them in.
+		c.links.walk()
 		if full {
 			dirs = []string{"."}
 		}
@@ -487,6 +500,7 @@ func (c *wsCapture) event(ev capture.Event) {
 		c.mu.Unlock()
 		c.log.Warn("inotify queue overflow: the workspace is scanned again")
 	}
+	c.links.event(ev)
 	c.sched.Event(ev)
 }
 
