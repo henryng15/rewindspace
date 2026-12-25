@@ -97,9 +97,10 @@ type ScanResult struct {
 // (then nothing at or below dir is on disk). A dir that is a file or a
 // link is scanned as that one entry. Directories that scope excludes are
 // not entered; other file types (FIFOs, sockets, devices) are not files
-// in scope. A directory that vanishes or is replaced while the scan runs
-// counts as absent. The root must be a directory that can be opened: a
-// missing root is an error, never the deletion of every known file.
+// in scope. An entry or directory that vanishes or is replaced while the
+// scan runs (between openat, getdents and fstatat) counts as absent. The
+// root must be a directory that can be opened and listed: a missing root
+// is an error, never the deletion of every known file.
 //
 // Scan holds no state between calls and changes nothing on disk. Run
 // alongside writes, it sees each directory and each entry at some moment
@@ -203,6 +204,12 @@ func (w *scanner) walk(d *os.File, rel string) error {
 	scanHook("list", rel)
 	names, err := d.Readdirnames(-1)
 	if err != nil {
+		// A directory removed after it was opened fails getdents with
+		// ENOENT: it counts as absent, like one gone before openat. Only
+		// the root, which must exist, is an error.
+		if gone(err) && rel != "." {
+			return nil
+		}
 		return fmt.Errorf("list %s: %w", rel, err)
 	}
 	for _, name := range names {
@@ -301,11 +308,11 @@ func (w *scanner) result(dir string, known map[string]Stat) ScanResult {
 		if _, ok := w.state[p]; ok {
 			continue
 		}
-		if slices.ContainsFunc(w.unreadable, func(u string) bool { return inSubtree(p, u) }) {
-			w.state[p] = st
+		if w.scope.Decide(p, false).Class != InScope {
 			continue
 		}
-		if w.scope.Decide(p, false).Class != InScope {
+		if slices.ContainsFunc(w.unreadable, func(u string) bool { return inSubtree(p, u) }) {
+			w.state[p] = st
 			continue
 		}
 		res.Changes = append(res.Changes, Change{Kind: ChangeDeleted, Path: p})
@@ -318,7 +325,11 @@ func (w *scanner) result(dir string, known map[string]Stat) ScanResult {
 // (section 5.4): the whole workspace (".") after OpOverflow, events having
 // been lost, and the directory itself after a directory OpCreate or
 // OpMovedTo, since files may have been made in it before its watch
-// existed. Other events call for no scan.
+// existed. Other events call for no scan here. A directory OpDelete (the
+// 200 ms grace scan of section 5.4) and a directory OpMovedFrom without
+// its pair also end in a subtree scan of that directory, which reports
+// its known files deleted, but only after a delay or a pairing that is
+// the scheduler's (T1.2.6), so the scheduler starts those scans.
 func (e Event) ScanDir() (string, bool) {
 	switch {
 	case e.Op == OpOverflow:
