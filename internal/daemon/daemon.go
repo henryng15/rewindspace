@@ -85,10 +85,7 @@ func (e *AlreadyRunningError) Error() string {
 // Run starts the daemon and serves until ctx is done or a client sends
 // daemon.shutdown. On return the socket is removed and the lock released.
 func Run(ctx context.Context, p Paths, version string) error {
-	if err := privateDir(p.StateDir); err != nil {
-		return err
-	}
-	lock, err := acquireLock(filepath.Join(p.StateDir, LockName))
+	lock, err := Lock(p.StateDir)
 	if err != nil {
 		return err
 	}
@@ -120,6 +117,18 @@ func Run(ctx context.Context, p Paths, version string) error {
 	reason := newServer(version, log, reg).serve(ctx, ln)
 	log.Info("daemon stopped", "reason", reason)
 	return nil
+}
+
+// Lock takes the daemon lock, $STATE_DIR/daemon.lock in stateDir, as the
+// daemon does at start, creating stateDir (0700) when it is missing. A lock
+// that another process holds is an *AlreadyRunningError. Closing the file
+// releases the lock. rws fsck holds it, so no daemon writes the store
+// while it runs.
+func Lock(stateDir string) (*os.File, error) {
+	if err := privateDir(stateDir); err != nil {
+		return nil, err
+	}
+	return acquireLock(filepath.Join(stateDir, LockName))
 }
 
 // privateDir creates dir with mode 0700, or tightens an existing one to

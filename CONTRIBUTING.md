@@ -80,10 +80,11 @@ In a second terminal:
 ```sh
 go run ./cmd/rws status          # version, protocol, uptime, pid; exit 1 if no daemon runs
 go run ./cmd/rws doctor          # OS, kernel, WSL, filesystem of . (or a path), inotify, keychain, store
+go run ./cmd/rws fsck [--reindex] # check every workspace store; stop the daemon first
 go run ./cmd/rws --version
 ```
 
-`rws doctor` exits 1 when a check fails, for example on `/mnt/c`. Only one daemon runs per runtime directory (`$XDG_RUNTIME_DIR/rewindspace`), which the test-daemon tip below relies on: a second one prints `already running (pid N)` and exits with code 3 (under `go run` you see `exit status 3`). To build versioned binaries instead, see [README.md](README.md#build).
+`rws doctor` exits 1 when a check fails, for example on `/mnt/c`. `rws fsck` refuses while the daemon runs and exits 1 when it finds damage. Only one daemon runs per runtime directory (`$XDG_RUNTIME_DIR/rewindspace`), which the test-daemon tip below relies on: a second one prints `already running (pid N)` and exits with code 3 (under `go run` you see `exit status 3`). To build versioned binaries instead, see [README.md](README.md#build).
 
 **Where it keeps its files** (`internal/daemon` `DefaultPaths`):
 

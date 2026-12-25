@@ -36,9 +36,10 @@ bin/rws --version
 bin/rewindspaced &     # the daemon; the extension starts it for you later
 bin/rws status         # daemon version, protocol, uptime and pid; exit 1 if it is not running
 bin/rws doctor [path]  # OS, kernel, WSL, filesystem of path (default: .), drvfs, inotify limits
+bin/rws fsck [--reindex]  # check every workspace store; --reindex rebuilds the object index from the packs first
 ```
 
-`rws doctor` exits 1 when a check fails or finds a problem, for example a path on a Windows drive (`/mnt/c`), where WSL reports no file changes.
+`rws doctor` exits 1 when a check fails or finds a problem, for example a path on a Windows drive (`/mnt/c`), where WSL reports no file changes. `rws fsck` needs the daemon stopped and exits 1 when it finds damage.
 
 ![Roadmap](docs/diagrams/roadmap.svg)
 
