@@ -474,3 +474,42 @@ func TestGainedSubtrees(t *testing.T) {
 		}
 	}
 }
+
+// Second PR #99 review, finding 1: a scope change is in force in the
+// scheduler, and for the scans, when settings.set (or a register that
+// changes protect_secrets) returns, not only once the goroutine that
+// walks the tree gets to it: a change made after the reply is judged by
+// the new scope. No rescanner runs here, so nothing else applies it.
+func TestScopeChangedAppliesAtOnce(t *testing.T) {
+	root := realTemp(t)
+	scope := func(exclude ...string) *capture.Scope {
+		s, err := capture.NewScope(os.DirFS(root), exclude, false, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	cur := &wsState{root: root, scope: scope()}
+	next := &wsState{root: root, settings: store.Settings{Exclude: []string{"gen/"}}, scope: scope("gen/")}
+	table := capture.NewTable()
+	c := &wsCapture{id: "ws", root: root, table: table, scope: cur.scope, rescan: make(chan struct{}, 1)}
+	c.sched = capture.NewScheduler(root, cur.scope, table, refuseAll{})
+	c.sched.Event(capture.Event{Op: capture.OpModify, Path: "gen/x.txt"})
+	if _, ok := table.Lookup("gen/x.txt"); !ok {
+		t.Fatal("gen/x.txt is not pending before the scope change")
+	}
+
+	r := &registry{captures: map[string]*wsCapture{"ws": c}}
+	r.scopeChanged("ws", cur, next)
+	if e, ok := table.Lookup("gen/x.txt"); ok {
+		t.Errorf("scheduler entry of gen/x.txt after the change that excludes gen/ returned: %+v, want none", e)
+	}
+	if c.currentScope() != next.scope {
+		t.Error("the scans do not use the new scope after scopeChanged returned")
+	}
+}
+
+// refuseAll is a capture.Worker that takes nothing.
+type refuseAll struct{}
+
+func (refuseAll) Offer(capture.Work) bool { return false }
