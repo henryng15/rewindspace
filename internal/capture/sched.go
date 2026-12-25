@@ -7,8 +7,17 @@
 package capture
 
 import (
+	"cmp"
+	"container/heap"
 	"fmt"
+	"maps"
+	"path"
+	"slices"
+	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // WorkKind is the kind of a Work item.
@@ -116,38 +125,927 @@ type Result struct {
 	Version int64
 }
 
-// Scheduler schedules the capture of one workspace.
-type Scheduler struct {
-	lowPaths, highPaths int
-	maxBytes            int64
+// The timing of section 5.2 and 5.4 and the bounds of section 5.5.
+const (
+	// settleDelay is the wait after the last event on a path before it
+	// is read (spec 2.1).
+	settleDelay = 150 * time.Millisecond
+	// closeWriteSettle is the settle delay after IN_CLOSE_WRITE.
+	closeWriteSettle = 50 * time.Millisecond
+	// deleteGrace is the wait after a directory delete before its
+	// subtree is scanned for files without their own delete event.
+	deleteGrace = 200 * time.Millisecond
+	// quietDelay is how long an unstable path must see no event before
+	// it is read again.
+	quietDelay = 2 * time.Second
+	// tornReads is the number of reads with a changing stat after which
+	// a path is unstable.
+	tornReads = 3
+	// lowPaths and maxPendingBytes are the low bound of the live queue:
+	// above either, low-priority work (the initial ingest) pauses and
+	// folders in scan mode wait for their scan.
+	lowPaths        = 10_000
+	maxPendingBytes = 256 << 20
+	// highPaths is the high bound: above it, the folders with the most
+	// pending paths switch to scan mode.
+	highPaths = 50_000
+)
+
+// prio is a read queue, in the order the queues are served.
+type prio uint8
+
+const (
+	// prioLive holds the changes of steady-state capture: watcher
+	// events and scan candidates.
+	prioLive prio = iota
+	prioUntracked
+	prioModified
+	prioClean
+	numPrio
+)
+
+// item is a path with a change waiting to be read: dirty, or unstable
+// and waiting to be quiet.
+type item struct {
+	path  string
+	prio  prio
+	state PathState // PathDirty or PathUnstable
+	// due is the settle deadline (or the end of the quiet period) on the
+	// scheduler's clock.
+	due time.Duration
+	// last is the wall time of the last event on the path, or the time
+	// a scan or the ingest queued it: the time of a missed marker.
+	last      time.Time
+	tries     int   // reads in a row whose stat changed
+	size      int64 // last known size, for the pending bytes
+	reconcile bool
+	ready     bool // in the ready queue of its prio, else in the timer heap
+	index     int
 }
 
-// NewScheduler returns the scheduler of the workspace at root.
+// itemHeap orders items by due time, then by path.
+type itemHeap []*item
+
+func (h itemHeap) Len() int { return len(h) }
+func (h itemHeap) Less(i, j int) bool {
+	if h[i].due != h[j].due {
+		return h[i].due < h[j].due
+	}
+	return h[i].path < h[j].path
+}
+func (h itemHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index, h[j].index = i, j
+}
+func (h *itemHeap) Push(x any) {
+	it := x.(*item)
+	it.index = len(*h)
+	*h = append(*h, it)
+}
+func (h *itemHeap) Pop() any {
+	old := *h
+	it := old[len(old)-1]
+	old[len(old)-1] = nil
+	*h = old[:len(old)-1]
+	return it
+}
+
+// flight is a path being read.
+type flight struct {
+	version   int64 // the last durable version when the read started
+	last      time.Time
+	tries     int
+	reconcile bool
+	// dirtied says a change came during the read, gone that the path
+	// was deleted or moved away after its last change.
+	dirtied, gone bool
+}
+
+// held is a known path taken out of the table when it was deleted or
+// moved away, with its pending change if it had one.
+type held struct {
+	path  string
+	entry Entry
+	item  *item
+}
+
+// half is one half of a rename waiting for the other.
+type half struct {
+	op      Op
+	path    string
+	dir     bool
+	inScope bool
+	at      time.Time
+	expire  time.Duration
+	// held are the known paths at or below a moved-from path; flown
+	// the paths being read there, which the reader finishes.
+	held  []held
+	flown []string
+}
+
+// scanReq is a scan waiting to be offered.
+type scanReq struct {
+	dir string
+	due time.Duration
+	// backpressure marks the scan of a folder in scan mode: it waits
+	// until the live queue is at its low bound.
+	backpressure bool
+}
+
+// Scheduler schedules the capture of one workspace (phase 1 sections 5.2,
+// 5.4 and 5.5). It takes watcher events (Event), scan results (Scanned)
+// and ingest paths (Ingest), drives every path of the Path State Table
+// through the states of section 5.2 and offers work items to a Worker in
+// priority order: pending deletions (tombstones, renames and missed
+// markers, which read nothing), then scans, then live changes, then the
+// ingest classes (architecture section 3.1). The worker reports reads
+// and renames back with Complete.
+//
+// The scheduler is the only writer of the states in the table. It
+// stores dirty, unstable, reading and clean; durable and missed are
+// passed through within one call (a committed read is clean at once, a
+// missed path is clean or gone once its marker is queued).
+//
+// Time comes from an injected clock. Settle deadlines, the 100 ms rename
+// pairing window, the 200 ms delete grace and the 2 s quiet period are
+// acted on by Advance, which the caller runs at NextDeadline. The caller
+// must hand every event it has already received to Event before it calls
+// Advance, as the watcher drains the kernel queue before it gives up on
+// a rename pair: otherwise a rename half could expire while its pair
+// waits in the channel.
+//
+// A Scheduler is safe for use by several goroutines. Its methods hold
+// its lock while they offer work, so Offer must not call it.
+type Scheduler struct {
+	root   string
+	scope  *Scope
+	table  *Table
+	worker Worker
+	now    func() time.Time
+	// epoch is a moment before the scheduler was made: times on the
+	// scheduler's clock are durations since it, so a deadline is never
+	// zero, which the table reads as none.
+	epoch time.Time
+	lstat func(rel string) (Stat, error)
+
+	lowPaths, highPaths int
+	maxBytes            int64
+
+	mu        sync.Mutex
+	pending   map[string]*item
+	timers    itemHeap
+	ready     [numPrio]itemHeap
+	live      int // items of prioLive
+	liveBytes int64
+	flights   map[string]*flight
+	notes     []Work
+	scans     []scanReq
+	halves    map[uint32]*half
+	scanMode  map[string]bool
+}
+
+// NewScheduler returns the scheduler of the workspace at root (an
+// absolute path) with its scope and Path State Table. Work goes to
+// worker.
 func NewScheduler(root string, scope *Scope, table *Table, worker Worker) *Scheduler {
 	return newScheduler(root, scope, table, worker, time.Now)
 }
 
 func newScheduler(root string, scope *Scope, table *Table, worker Worker, now func() time.Time) *Scheduler {
-	return &Scheduler{}
+	s := &Scheduler{
+		root: root, scope: scope, table: table, worker: worker, now: now,
+		epoch:    now().Add(-time.Second),
+		lowPaths: lowPaths, highPaths: highPaths, maxBytes: maxPendingBytes,
+		pending:  map[string]*item{},
+		flights:  map[string]*flight{},
+		halves:   map[uint32]*half{},
+		scanMode: map[string]bool{},
+	}
+	s.lstat = s.lstatBeneath
+	return s
 }
 
-// Event handles one watcher event.
-func (s *Scheduler) Event(e Event) {}
+func (s *Scheduler) clock(t time.Time) time.Duration { return t.Sub(s.epoch) }
 
-// Scanned handles the result of a reconcile scan.
-func (s *Scheduler) Scanned(res ScanResult) {}
+func (s *Scheduler) inScope(p string, dir bool) bool {
+	return s.scope.Decide(p, dir).Class == InScope
+}
 
-// Ingest queues path for the initial ingest.
-func (s *Scheduler) Ingest(path string, class IngestClass, st Stat) {}
+// Event handles one watcher event, following the table of section 5.4.
+// Events on paths out of scope are dropped.
+func (s *Scheduler) Event(e Event) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	switch {
+	case e.Op == OpOverflow:
+		// The gap is the status engine's (T1.2.12).
+		s.scan(".", s.clock(now), false)
+	case e.Op == OpRootGone:
+		// The daemon stops the workspace.
+	case e.Op == OpMovedFrom || e.Op == OpMovedTo:
+		s.moved(e, now)
+	case e.Dir:
+		if !s.inScope(e.Path, true) {
+			break
+		}
+		switch e.Op {
+		case OpCreate:
+			s.scan(e.Path, s.clock(now), false)
+		case OpDelete:
+			s.scan(e.Path, s.clock(now)+deleteGrace, false)
+		}
+	case s.inScope(e.Path, false):
+		switch e.Op {
+		case OpDelete:
+			s.deleted(e.Path, false)
+		case OpAttrib:
+			st, err := s.lstat(e.Path)
+			if err != nil {
+				break // gone: its delete event follows
+			}
+			if old, ok := s.table.Lookup(e.Path); ok && old.Stat.Mode == st.Mode {
+				break
+			}
+			s.dirty(e.Path, now, settleDelay)
+		case OpCloseWrite:
+			s.dirty(e.Path, now, closeWriteSettle)
+		default:
+			s.dirty(e.Path, now, settleDelay)
+		}
+	}
+	s.pump(now)
+}
 
-// Complete reports how w, a WorkRead or WorkRename, ended.
-func (s *Scheduler) Complete(w Work, r Result) {}
+// Scanned handles the result of a reconcile scan (T1.2.4) that the
+// scheduler asked for or the caller ran. The scan read the live table
+// after its walk, so a candidate can be stale (issue #56): a file created
+// and recorded after its directory was listed comes out deleted, one
+// deleted after it was stat'ed comes out created. So a deleted candidate
+// gets its tombstone only if lstat no longer finds the path, and a
+// created or modified one is read only if the path is still there and
+// the table holds nothing newer (an equal tuple or a later ctime).
+func (s *Scheduler) Scanned(res ScanResult) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	for _, c := range res.Changes {
+		if s.flights[c.Path] != nil {
+			continue // the read in progress sees the change
+		}
+		if c.Kind == ChangeDeleted {
+			if _, err := s.lstat(c.Path); gone(err) {
+				s.deleted(c.Path, true)
+			}
+			continue
+		}
+		if old, ok := s.table.Lookup(c.Path); ok && (old.Stat == c.Stat || old.Stat.CtimeNs > c.Stat.CtimeNs) {
+			continue
+		}
+		if _, err := s.lstat(c.Path); err != nil {
+			continue // gone since the walk: its delete event follows
+		}
+		s.candidate(c.Path, c.Stat.Size, now)
+	}
+	s.pump(now)
+}
 
-// Advance handles the deadlines that passed and offers due work.
-func (s *Scheduler) Advance() {}
+// Ingest queues path, an in-scope file of the initial ingest (phase 1
+// section 5.3), in its class. st is its stat from the walk. A path that
+// already waits or is being read is left alone.
+func (s *Scheduler) Ingest(path string, class IngestClass, st Stat) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	if s.pending[path] == nil && s.flights[path] == nil {
+		p := prioClean
+		switch class {
+		case IngestUntracked:
+			p = prioUntracked
+		case IngestModified:
+			p = prioModified
+		}
+		s.enqueue(path, p, PathDirty, s.clock(now), now, st.Size, false, 0)
+	}
+	s.pump(now)
+}
 
-// NextDeadline returns when Advance has work to do next.
-func (s *Scheduler) NextDeadline() (time.Time, bool) { return time.Time{}, false }
+// Complete reports how w, a WorkRead or a WorkRename the worker took,
+// ended. Other work needs no report.
+//
+// For a read: OutcomeDurable makes the path clean with r.Stat and
+// r.Version, or dirty again if a change came during the read, or gives
+// it a tombstone if it was deleted meanwhile. OutcomeChanged retries the
+// read after the settle delay, and after 3 such reads the path is
+// unstable until it is quiet for 2 s. OutcomeVanished records a missed
+// marker, and a tombstone if the path had a durable version.
+//
+// For a rename, OutcomeDurable records r.Version, the new version of
+// w.Path, unless the path changed since.
+func (s *Scheduler) Complete(w Work, r Result) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	switch w.Kind {
+	case WorkRename:
+		if r.Outcome == OutcomeDurable {
+			_ = s.table.Upsert(w.Path, func(e *Entry) {
+				if e.State != 0 && e.Version == w.Version {
+					e.Version = r.Version
+				}
+			})
+		}
+	case WorkRead:
+		if f := s.flights[w.Path]; f != nil {
+			delete(s.flights, w.Path)
+			s.finish(w.Path, f, r, now)
+		}
+	}
+	s.pump(now)
+}
 
-// BackpressureDirs returns the directories in scan mode.
-func (s *Scheduler) BackpressureDirs() []string { return nil }
+// finish ends the read of p.
+func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
+	switch r.Outcome {
+	case OutcomeDurable:
+		if f.gone {
+			s.table.Delete(p)
+			if f.dirtied {
+				s.note(Work{Kind: WorkMissed, Path: p, LastEvent: f.last})
+			}
+			s.note(Work{Kind: WorkTombstone, Path: p, Version: r.Version})
+			return
+		}
+		_ = s.table.Upsert(p, func(e *Entry) { *e = Entry{Stat: r.Stat, Version: r.Version, State: PathClean} })
+		if f.dirtied {
+			s.dirty(p, f.last, settleDelay)
+		}
+	case OutcomeVanished:
+		s.note(Work{Kind: WorkMissed, Path: p, LastEvent: f.last})
+		if f.dirtied && !f.gone {
+			// Created again since: read the new file.
+			s.dirty(p, f.last, settleDelay)
+			return
+		}
+		s.table.Delete(p)
+		if f.version > 0 {
+			s.note(Work{Kind: WorkTombstone, Path: p, Version: f.version})
+		}
+	default: // OutcomeChanged
+		if f.gone {
+			s.table.Delete(p)
+			s.note(Work{Kind: WorkMissed, Path: p, LastEvent: f.last})
+			if f.version > 0 {
+				s.note(Work{Kind: WorkTombstone, Path: p, Version: f.version})
+			}
+			return
+		}
+		if f.tries+1 < tornReads {
+			s.enqueue(p, prioLive, PathDirty, s.clock(now)+settleDelay, f.last, -1, f.reconcile, f.tries+1)
+			return
+		}
+		s.enqueue(p, prioLive, PathUnstable, s.clock(now)+quietDelay, f.last, -1, f.reconcile, 0)
+	}
+}
+
+// Advance ends the rename halves whose pairing window passed and offers
+// the work that is due. The caller runs it at NextDeadline, after it has
+// handed every event it received to Event.
+func (s *Scheduler) Advance() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	var expired []*half
+	for c, h := range s.halves {
+		if h.expire <= s.clock(now) {
+			delete(s.halves, c)
+			expired = append(expired, h)
+		}
+	}
+	slices.SortFunc(expired, func(a, b *half) int {
+		if c := cmp.Compare(a.expire, b.expire); c != 0 {
+			return c
+		}
+		return strings.Compare(a.path, b.path)
+	})
+	for _, h := range expired {
+		s.unpaired(h)
+	}
+	s.pump(now)
+}
+
+// NextDeadline returns the next time Advance has something to do: a
+// settle deadline, the end of a pairing window, quiet period or delete
+// grace. ok is false when nothing waits for a time. Work that is due but
+// that the worker refused is offered again on the next call of any
+// method, so it sets no deadline.
+func (s *Scheduler) NextDeadline() (t time.Time, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.clock(s.now())
+	var next time.Duration
+	consider := func(d time.Duration) {
+		if d > now && (!ok || d < next) {
+			next, ok = d, true
+		}
+	}
+	if len(s.timers) > 0 {
+		consider(s.timers[0].due)
+	}
+	for _, h := range s.halves {
+		consider(h.expire)
+	}
+	for _, r := range s.scans {
+		consider(r.due)
+	}
+	if !ok {
+		return time.Time{}, false
+	}
+	return s.epoch.Add(next), true
+}
+
+// BackpressureDirs returns, sorted, the folders in scan mode (spec 5):
+// their changes are found by a scan instead of their events, which the
+// status shows as `backpressure` (EXPERIENCE). A folder leaves scan mode
+// when its scan is offered.
+func (s *Scheduler) BackpressureDirs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Sorted(maps.Keys(s.scanMode))
+}
+
+// dirty marks p dirty after an event seen at the wall time at: its
+// settle deadline is at+delay, or the quiet period starts again when it
+// is unstable.
+func (s *Scheduler) dirty(p string, at time.Time, delay time.Duration) {
+	if s.inScanMode(p) {
+		return
+	}
+	if f := s.flights[p]; f != nil {
+		f.dirtied, f.gone, f.last = true, false, at
+		return
+	}
+	due := s.clock(at) + delay
+	it := s.pending[p]
+	if it == nil {
+		s.enqueue(p, prioLive, PathDirty, due, at, -1, false, 0)
+		return
+	}
+	if it.state == PathUnstable {
+		due = s.clock(at) + quietDelay
+	}
+	s.unqueue(it)
+	it.prio, it.due, it.last, it.reconcile = prioLive, due, at, false
+	s.queue(it)
+	_ = s.table.Upsert(p, func(e *Entry) { e.Deadline = int64(due) })
+	s.backpressure()
+}
+
+// candidate queues the read of p, a change a scan found, at once.
+func (s *Scheduler) candidate(p string, size int64, now time.Time) {
+	if s.inScanMode(p) {
+		return
+	}
+	if it := s.pending[p]; it != nil {
+		if it.prio != prioLive {
+			s.unqueue(it)
+			it.prio = prioLive
+			s.queue(it)
+		}
+		return
+	}
+	s.enqueue(p, prioLive, PathDirty, s.clock(now), now, size, true, 0)
+}
+
+// enqueue adds an item for p, which has none, and sets its state in the
+// table. size < 0 takes the size the table knows.
+func (s *Scheduler) enqueue(p string, pr prio, state PathState, due time.Duration, last time.Time, size int64, reconcile bool, tries int) {
+	err := s.table.Upsert(p, func(e *Entry) {
+		if size < 0 {
+			size = e.Stat.Size
+		}
+		e.State, e.Deadline = state, int64(due)
+	})
+	if err != nil {
+		return
+	}
+	it := &item{path: p, prio: pr, state: state, due: due, last: last, tries: tries, size: size, reconcile: reconcile}
+	s.pending[p] = it
+	s.queue(it)
+	s.backpressure()
+}
+
+// queue puts it in the timer heap.
+func (s *Scheduler) queue(it *item) {
+	it.ready = false
+	heap.Push(&s.timers, it)
+	if it.prio == prioLive {
+		s.live++
+		s.liveBytes += it.size
+	}
+}
+
+// unqueue takes it out of its heap.
+func (s *Scheduler) unqueue(it *item) {
+	if it.ready {
+		heap.Remove(&s.ready[it.prio], it.index)
+	} else {
+		heap.Remove(&s.timers, it.index)
+	}
+	if it.prio == prioLive {
+		s.live--
+		s.liveBytes -= it.size
+	}
+}
+
+// drop forgets the item it.
+func (s *Scheduler) drop(it *item) {
+	s.unqueue(it)
+	delete(s.pending, it.path)
+}
+
+func (s *Scheduler) note(w Work) { s.notes = append(s.notes, w) }
+
+// scan queues a scan of dir, due at the given time, unless a queued scan
+// of dir or of a directory above it runs no earlier.
+func (s *Scheduler) scan(dir string, due time.Duration, backpressure bool) {
+	for _, r := range s.scans {
+		if !r.backpressure && r.due >= due && inSubtree(dir, r.dir) {
+			return
+		}
+	}
+	s.scans = append(s.scans, scanReq{dir: dir, due: due, backpressure: backpressure})
+}
+
+// deleted handles the deletion of the file p (IN_DELETE, or a scan that
+// no longer finds it): a missed marker if it had a change not read yet,
+// and a tombstone if it had a durable version.
+func (s *Scheduler) deleted(p string, reconcile bool) {
+	if f := s.flights[p]; f != nil {
+		f.gone = true
+		return
+	}
+	if h, ok := s.detach(p); ok {
+		s.gone(h, reconcile)
+	}
+}
+
+// detach takes p out of the table and the queue.
+func (s *Scheduler) detach(p string) (held, bool) {
+	e, ok := s.table.Delete(p)
+	if !ok {
+		return held{}, false
+	}
+	h := held{path: p, entry: e, item: s.pending[p]}
+	if h.item != nil {
+		s.drop(h.item)
+	}
+	return h, true
+}
+
+// gone records the end of a path taken out of the table.
+func (s *Scheduler) gone(h held, reconcile bool) {
+	if h.item != nil {
+		s.note(Work{Kind: WorkMissed, Path: h.path, LastEvent: h.item.last})
+	}
+	if h.entry.Version > 0 {
+		s.note(Work{Kind: WorkTombstone, Path: h.path, Version: h.entry.Version, Reconcile: reconcile})
+	}
+}
+
+// moved handles one half of a rename. The first half waits for the
+// second, with the same cookie, for 100 ms; a moved-from takes its paths
+// out of the table at once, so events on a new file at the old path are
+// not mixed up with the old one.
+func (s *Scheduler) moved(e Event, now time.Time) {
+	in := s.inScope(e.Path, e.Dir)
+	if other := s.halves[e.Cookie]; other != nil && other.op != e.Op {
+		delete(s.halves, e.Cookie)
+		if e.Op == OpMovedTo {
+			s.land(other, e.Path, in, now)
+			return
+		}
+		from := &half{op: OpMovedFrom, path: e.Path, dir: e.Dir, inScope: in}
+		s.detachMoved(from)
+		s.land(from, other.path, other.inScope, now)
+		return
+	} else if other != nil {
+		s.unpaired(other) // a second half of the same kind: the first has no pair
+	}
+	h := &half{op: e.Op, path: e.Path, dir: e.Dir, inScope: in, at: now, expire: s.clock(now) + movePairWindow}
+	if e.Op == OpMovedFrom {
+		s.detachMoved(h)
+	}
+	s.halves[e.Cookie] = h
+}
+
+// detachMoved takes the known paths at or below a moved-from path out
+// of the table and the queue into h. Paths being read are marked gone:
+// their reads end in a tombstone.
+func (s *Scheduler) detachMoved(h *half) {
+	if !h.inScope {
+		return
+	}
+	if !h.dir {
+		if f := s.flights[h.path]; f != nil {
+			f.gone = true
+			h.flown = []string{h.path}
+		} else if x, ok := s.detach(h.path); ok {
+			h.held = []held{x}
+		}
+		return
+	}
+	for p, f := range s.flights {
+		if inSubtree(p, h.path) {
+			f.gone = true
+			h.flown = append(h.flown, p)
+		}
+	}
+	s.table.DeleteSubtree(h.path, func(p string, e Entry) {
+		if s.flights[p] == nil {
+			h.held = append(h.held, held{path: p, entry: e})
+		}
+	})
+	for i := range h.held {
+		if it := s.pending[h.held[i].path]; it != nil {
+			h.held[i].item = it
+			s.drop(it)
+		}
+	}
+	slices.SortFunc(h.held, func(a, b held) int { return strings.Compare(a.path, b.path) })
+}
+
+// land completes the rename of from to the path to.
+func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
+	if !toInScope {
+		// Moved to an excluded name: out of scope, as a delete.
+		for _, h := range from.held {
+			s.gone(h, false)
+		}
+		return
+	}
+	if !from.dir {
+		if len(from.held) == 0 {
+			s.dirty(to, now, settleDelay) // nothing known moved: a create
+			return
+		}
+		s.landFile(from.held[0], to, now, true)
+		return
+	}
+	for _, h := range from.held {
+		q := to + h.path[len(from.path):]
+		if !s.inScope(q, false) {
+			s.gone(h, false)
+			continue
+		}
+		s.landFile(h, q, now, false)
+	}
+	for _, p := range from.flown {
+		s.dirty(to+p[len(from.path):], now, settleDelay)
+	}
+	s.scan(to, s.clock(now), false)
+}
+
+// landFile moves the known path h to q. The rename gives q a version
+// with the object of h's last durable version; if h had a change not
+// read yet, or the file on disk is not the one h knew, q is read after
+// that. A change of q that was not read yet is lost: it gets a missed
+// marker. With nothing durable at h, q is new content: a modify of q,
+// as for an atomic save. checkStat says to lstat q (a file rename keeps
+// the inode, size and mtime but changes the ctime); a directory move
+// keeps the tuple of the files below it.
+func (s *Scheduler) landFile(h held, q string, now time.Time, checkStat bool) {
+	if f := s.flights[q]; f != nil {
+		// q is being read: its reader sees a new file. h ends here.
+		f.dirtied, f.gone, f.last = true, false, now
+		if h.entry.Version > 0 {
+			s.note(Work{Kind: WorkTombstone, Path: h.path, Version: h.entry.Version})
+		}
+		return
+	}
+	if it := s.pending[q]; it != nil {
+		s.note(Work{Kind: WorkMissed, Path: q, LastEvent: it.last})
+		s.drop(it)
+	}
+	if h.entry.Version == 0 {
+		s.dirty(q, now, settleDelay)
+		return
+	}
+	st, changed := h.entry.Stat, h.item != nil
+	if checkStat {
+		cur, err := s.lstat(q)
+		if err == nil && cur.Mode == st.Mode && cur.Size == st.Size && cur.MtimeNs == st.MtimeNs && cur.Inode == st.Inode {
+			st = cur
+		} else {
+			changed = true
+		}
+	}
+	s.note(Work{Kind: WorkRename, Path: q, From: h.path, Version: h.entry.Version})
+	if err := s.table.Upsert(q, func(e *Entry) { *e = Entry{Stat: st, Version: h.entry.Version, State: PathClean} }); err != nil {
+		return
+	}
+	if changed {
+		s.dirty(q, now, settleDelay)
+	}
+}
+
+// unpaired ends a rename half whose pair did not come: a moved-from is a
+// delete of what it held, a moved-to a create (read after the settle
+// delay from its event, or a scan for a directory).
+func (s *Scheduler) unpaired(h *half) {
+	if h.op == OpMovedFrom {
+		for _, x := range h.held {
+			s.gone(x, false)
+		}
+		return
+	}
+	if !h.inScope {
+		return
+	}
+	if h.dir {
+		s.scan(h.path, s.clock(h.at), false)
+		return
+	}
+	s.dirty(h.path, h.at, settleDelay)
+}
+
+// backpressure switches folders to scan mode when the live queue holds
+// more than the high bound (section 5.5, spec 5). It takes the folders
+// (the parent directory of each pending path) with the most pending
+// paths, most first, until the queue is back at the low bound. A folder
+// in scan mode loses its pending reads: its paths are clean again with
+// the stat of their last durable version (or forgotten if they have
+// none), its events no longer queue reads (deletes and renames still
+// count) and one scan of its subtree, offered once the live queue is at
+// the low bound, finds its changes. The gap is the status engine's
+// (T1.2.12), from BackpressureDirs.
+func (s *Scheduler) backpressure() {
+	if s.live <= s.highPaths {
+		return
+	}
+	groups := map[string][]*item{}
+	for _, it := range s.pending {
+		if it.prio == prioLive {
+			d := path.Dir(it.path)
+			groups[d] = append(groups[d], it)
+		}
+	}
+	dirs := slices.Sorted(maps.Keys(groups))
+	byCount := slices.Clone(dirs)
+	slices.SortStableFunc(byCount, func(a, b string) int { return len(groups[b]) - len(groups[a]) })
+	counted := map[string]bool{}
+	remaining := s.live
+	var chosen []string
+	for _, d := range byCount {
+		if remaining <= s.lowPaths {
+			break
+		}
+		if counted[d] {
+			continue // below a folder chosen already
+		}
+		chosen = append(chosen, d)
+		// The groups at or below d: d itself and the sorted run of
+		// those with the prefix d/.
+		sub := []string{d}
+		if d == "." {
+			sub = dirs
+		} else {
+			i, _ := slices.BinarySearch(dirs, d+"/")
+			for ; i < len(dirs) && strings.HasPrefix(dirs[i], d+"/"); i++ {
+				sub = append(sub, dirs[i])
+			}
+		}
+		for _, g := range sub {
+			if !counted[g] {
+				counted[g] = true
+				remaining -= len(groups[g])
+			}
+		}
+	}
+	for g := range counted {
+		for _, it := range groups[g] {
+			s.drop(it)
+			if e, ok := s.table.Lookup(it.path); ok && e.Version > 0 {
+				_ = s.table.Upsert(it.path, func(e *Entry) { e.State, e.Deadline = PathClean, 0 })
+			} else {
+				s.table.Delete(it.path)
+			}
+		}
+	}
+	for _, d := range chosen {
+		s.scanMode[d] = true
+		s.scan(d, 0, true)
+	}
+}
+
+// inScanMode reports whether p is at or below a folder in scan mode.
+func (s *Scheduler) inScanMode(p string) bool {
+	if len(s.scanMode) == 0 {
+		return false
+	}
+	for d := p; d != "."; {
+		d = path.Dir(d)
+		if s.scanMode[d] {
+			return true
+		}
+	}
+	return false
+}
+
+// paused reports whether low-priority work waits: the live queue holds
+// more than the low bound of paths or pending bytes.
+func (s *Scheduler) paused() bool {
+	return s.live > s.lowPaths || s.liveBytes > s.maxBytes
+}
+
+// pump offers due work in priority order until the worker refuses or
+// nothing is left.
+func (s *Scheduler) pump(now time.Time) {
+	t := s.clock(now)
+	for len(s.timers) > 0 && s.timers[0].due <= t {
+		it := heap.Pop(&s.timers).(*item)
+		it.ready = true
+		heap.Push(&s.ready[it.prio], it)
+	}
+	for progress := true; progress; {
+		progress = false
+		for len(s.notes) > 0 {
+			if !s.worker.Offer(s.notes[0]) {
+				return
+			}
+			s.notes = s.notes[1:]
+			progress = true
+		}
+		s.notes = nil
+		for i := 0; i < len(s.scans); {
+			r := s.scans[i]
+			switch {
+			case r.due > t, r.backpressure && s.paused():
+				i++
+				continue
+			case r.backpressure && !s.scanMode[r.dir]:
+				// A scan above it ran first.
+			case !s.worker.Offer(Work{Kind: WorkScan, Path: r.dir}):
+				return
+			default:
+				// Events after this point are queued again, so the
+				// scan misses nothing.
+				for d := range s.scanMode {
+					if inSubtree(d, r.dir) {
+						delete(s.scanMode, d)
+					}
+				}
+				progress = true
+			}
+			s.scans = slices.Delete(s.scans, i, i+1)
+		}
+		for p := range numPrio {
+			if p != prioLive && s.paused() {
+				break
+			}
+			q := &s.ready[p]
+			for len(*q) > 0 {
+				it := (*q)[0]
+				if !s.worker.Offer(Work{Kind: WorkRead, Path: it.path, Reconcile: it.reconcile}) {
+					return
+				}
+				s.drop(it)
+				f := &flight{last: it.last, tries: it.tries, reconcile: it.reconcile}
+				_ = s.table.Upsert(it.path, func(e *Entry) {
+					f.version = e.Version
+					e.State, e.Deadline = PathReading, 0
+				})
+				s.flights[it.path] = f
+				progress = true
+			}
+		}
+	}
+}
+
+// lstatBeneath returns the tuple of rel, a path relative to the root,
+// without following a link anywhere below the root, as Scan does: a path
+// whose ancestor is a link is gone (ELOOP). A root that cannot be opened
+// is not the absence of rel: its error is not one that gone accepts.
+func (s *Scheduler) lstatBeneath(rel string) (Stat, error) {
+	rootFD, err := unix.Open(s.root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return Stat{}, fmt.Errorf("open root %s: %v", s.root, err)
+	}
+	defer unix.Close(rootFD)
+	dirFD := rootFD
+	if dir := path.Dir(rel); dir != "." {
+		dirFD, err = unix.Openat2(rootFD, dir, &unix.OpenHow{
+			Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+			Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_BENEATH,
+		})
+		if err != nil {
+			return Stat{}, err
+		}
+		defer unix.Close(dirFD)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstatat(dirFD, path.Base(rel), &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return Stat{}, err
+	}
+	return statOf(&st), nil
+}

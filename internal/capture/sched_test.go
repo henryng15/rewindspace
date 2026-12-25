@@ -835,3 +835,15 @@ func (c chanWorker) Offer(w Work) bool {
 		return false
 	}
 }
+
+// TestSchedScanDeletedBehindLink: the lstat that checks a deleted
+// candidate follows no link below the root, as Scan does: a file whose
+// directory was replaced by a link to a copy of it is gone.
+func TestSchedScanDeletedBehindLink(t *testing.T) {
+	h := newSched(t)
+	h.durable("d/a.txt", 3)
+	put(t, h.root, "../elsewhere/a.txt", "a")
+	symlink(t, filepath.Join(h.root, "../elsewhere"), filepath.Join(h.root, "d"))
+	h.s.Scanned(ScanResult{Changes: []Change{{Kind: ChangeDeleted, Path: "d/a.txt"}}})
+	h.want(Work{Kind: WorkTombstone, Path: "d/a.txt", Version: 3, Reconcile: true})
+}

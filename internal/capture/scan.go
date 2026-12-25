@@ -66,7 +66,13 @@ type Change struct {
 
 // Known is the last known state a scan compares with: the Path State
 // Table (Table) or a plain map (KnownMap). A scan reads it after its walk
-// and changes nothing in it.
+// and changes nothing in it. A nil Known and a nil *Table are the empty
+// state.
+//
+// Known may be live, as the table is (issue #56): a path recorded after
+// its directory was listed then comes out deleted, and one removed from
+// it after the path was stat'ed comes out created. The caller checks
+// such candidates before it acts on them, as Scheduler.Scanned does.
 type Known interface {
 	// LookupStat returns the tuple of path and whether path is known.
 	LookupStat(path string) (Stat, bool)
@@ -115,7 +121,7 @@ type ScanResult struct {
 //
 // root is the workspace root (an absolute path); dir is a slash-separated
 // path relative to it, "." for a full scan. known gives the last tuple of
-// paths relative to root (nil is the empty state); only its paths at or
+// paths relative to root (nil, or a nil *Table, is the empty state); only its paths at or
 // below dir count, and Scan does not change it. A path is created when it
 // is on disk and not in known, modified when its tuple differs (any
 // field) and deleted when it is in known, in scope (scope.Decide) and not
@@ -357,11 +363,12 @@ func (w *scanner) result(dir string, known Known) ScanResult {
 // (section 5.4): the whole workspace (".") after OpOverflow, events having
 // been lost, and the directory itself after a directory OpCreate or
 // OpMovedTo, since files may have been made in it before its watch
-// existed. Other events call for no scan here. A directory OpDelete (the
-// 200 ms grace scan of section 5.4) and a directory OpMovedFrom without
-// its pair also end in a subtree scan of that directory, which reports
-// its known files deleted, but only after a delay or a pairing that is
-// the scheduler's (T1.2.6), so the scheduler starts those scans.
+// existed. Other events call for no scan here. A directory OpDelete ends
+// in a subtree scan of that directory after the 200 ms grace of section
+// 5.4, which reports its known files deleted; the scheduler (T1.2.6)
+// starts it after the delay. A directory OpMovedFrom without its pair
+// needs no scan: the scheduler gives a tombstone to each known path it
+// took out of the table at the moved-from.
 func (e Event) ScanDir() (string, bool) {
 	switch {
 	case e.Op == OpOverflow:
