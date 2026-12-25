@@ -287,15 +287,46 @@ func logLines(t *testing.T, e env) []map[string]any {
 	if err != nil {
 		t.Fatal(err)
 	}
+	lines, err := parseLogLines(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lines
+}
+
+// parseLogLines parses the complete JSON lines of a log file. A read can
+// race the daemon's write, so a trailing line without its newline is not
+// yet a line and is left out (issue #84).
+func parseLogLines(b []byte) ([]map[string]any, error) {
+	s := string(b)
+	s = s[:strings.LastIndexByte(s, '\n')+1]
 	var lines []map[string]any
-	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+	for _, l := range strings.Split(strings.TrimSuffix(s, "\n"), "\n") {
+		if l == "" {
+			continue
+		}
 		var m map[string]any
 		if err := json.Unmarshal([]byte(l), &m); err != nil {
-			t.Fatalf("log line %q is not JSON: %v", l, err)
+			return nil, fmt.Errorf("log line %q is not JSON: %v", l, err)
 		}
 		lines = append(lines, m)
 	}
-	return lines
+	return lines, nil
+}
+
+// waitLog returns the log lines once one of them has msg (and key = value
+// when key is set). The daemon writes a line after the socket or exit that a
+// test waits for, so a single read can come too early (issue #84).
+func waitLog(t *testing.T, e env, msg, key string, value any) []map[string]any {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		lines := logLines(t, e)
+		if hasLog(lines, msg, key, value) || time.Now().After(deadline) {
+			return lines
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func hasLog(lines []map[string]any, msg string, key string, value any) bool {
@@ -352,7 +383,7 @@ func TestModesAndLog(t *testing.T) {
 			t.Errorf("%s: mode %v, want %v", c.path, got, c.want)
 		}
 	}
-	lines := logLines(t, e)
+	lines := waitLog(t, e, "daemon started", "pid", float64(p.cmd.Process.Pid))
 	if !hasLog(lines, "daemon started", "pid", float64(p.cmd.Process.Pid)) {
 		t.Errorf("log has no startup line with the pid: %v", lines)
 	}
@@ -540,7 +571,7 @@ func TestShutdownRPC(t *testing.T) {
 	if _, err := idle.recvRaw(); !errors.Is(err, io.EOF) {
 		t.Errorf("idle client: %v, want EOF", err)
 	}
-	lines := logLines(t, e)
+	lines := waitLog(t, e, "daemon stopped", "reason", "test")
 	if !hasLog(lines, "daemon stopped", "reason", "test") {
 		t.Errorf("log has no stop line with reason test: %v", lines)
 	}
@@ -668,5 +699,28 @@ func TestClientDisconnects(t *testing.T) {
 	}
 	if code := p.wait(t); code != 0 {
 		t.Fatalf("exit code %d, want 0\nstderr: %s", code, p.stderr)
+	}
+}
+
+// TestParseLogLinesIncompleteRead is the regression test of issue #84: a
+// log read before the daemon's first write is empty, and one during a write
+// ends in a partial line. Neither is a malformed log.
+func TestParseLogLinesIncompleteRead(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		want int
+	}{
+		{"", 0},
+		{`{"msg":"a"}` + "\n", 1},
+		{`{"msg":"a"}` + "\n" + `{"msg":"da`, 1},
+		{`{"msg":"a"}` + "\n" + `{"msg":"b"}` + "\n", 2},
+	} {
+		got, err := parseLogLines([]byte(c.in))
+		if err != nil || len(got) != c.want {
+			t.Errorf("parseLogLines(%q) = %d lines, %v; want %d lines", c.in, len(got), err, c.want)
+		}
+	}
+	if _, err := parseLogLines([]byte("not json\n")); err == nil {
+		t.Error("parseLogLines accepted a complete line that is not JSON")
 	}
 }
