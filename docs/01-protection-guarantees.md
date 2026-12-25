@@ -195,7 +195,7 @@ The extension MUST show one of these states, computed by the daemon:
 |---|---|
 | **Protected** | Daemon running, watches healthy, lag p99 under target, budget OK |
 | **Catching up** | Initial ingest or reconcile scan in progress; shows progress and what is already protected |
-| **Degraded** | Unwatched subtrees, queue backpressure, budget near limit (store at or above 90% of the disk quota), or scrub found corruption |
+| **Degraded** | Unwatched subtrees, queue backpressure, budget near limit (store at or above 90% of the disk quota), or stored copies failed verification (found by the scrubber, `rws fsck` or when the store opens) |
 | **Paused** | User paused protection (see below) |
 | **Unprotected** | Daemon down, unsupported filesystem, or budget exhausted |
 
@@ -213,7 +213,7 @@ Every period that was not **Protected** is stored as a **gap** with start, end a
 
 | Failure | Expected behaviour |
 |---|---|
-| Daemon killed (`SIGKILL`) | On restart: open SQLite (WAL recovery), keep unreferenced pack bytes for compaction (an open pack with a hole is kept read-only and a new one is started, never truncated), reconcile-scan workspaces, resume or roll back in-flight restores, record a gap for the downtime |
+| Daemon killed (`SIGKILL`) | On restart: open SQLite (WAL recovery), keep unreferenced pack bytes for compaction (recovery cuts only a torn tail at the end of the open pack; an open pack with a hole in the middle is never cut: it is kept read-only and a new one is started), reconcile-scan workspaces, resume or roll back in-flight restores, record a gap for the downtime |
 | VS Code crash or reload | Daemon keeps running; extension reconnects |
 | Power loss | Same as daemon kill. Only L3 versions survive. No metadata row references non-durable bytes (verified with LazyFS-style tests) |
 | Disk full (`ENOSPC`) on store | Stop new captures, keep existing data intact, status Unprotected for new changes, notify |

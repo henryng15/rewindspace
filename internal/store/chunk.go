@@ -148,12 +148,12 @@ func (s *ObjectStore) chunkRecords(ctx context.Context, b *batch, id [32]byte, c
 			continue
 		}
 		seen[cid] = true
-		known, err := s.known(ctx, cid)
+		known, corrupt, err := s.lookup(ctx, cid)
 		if err != nil {
 			return nil, nil, err
 		}
-		if !known {
-			recs = append(recs, newRecord{id: cid, kind: KindChunk, plain: c})
+		if !known || corrupt {
+			recs = append(recs, newRecord{id: cid, kind: KindChunk, plain: c, replace: corrupt})
 		}
 	}
 	recs = append(recs, newRecord{id: id, kind: KindManifest, plain: encodeManifest(entries), objLen: int64(len(content))})

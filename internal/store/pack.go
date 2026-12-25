@@ -14,6 +14,8 @@ import (
 	"strings"
 
 	"github.com/zeebo/blake3"
+
+	"github.com/henryng15/rewindspace/internal/failpoint"
 )
 
 // Pack file format constants (docs/02-architecture.md section 4.1).
@@ -28,6 +30,9 @@ const (
 	// names a sealed, read-only pack.
 	OpenPackExt   = ".pack.open"
 	SealedPackExt = ".pack"
+	// DamagedPackExt names an open pack set aside because it has a hole
+	// in the middle (T1.1.9): read-only, never appended to again.
+	DamagedPackExt = ".pack.damaged"
 
 	packMagic   = "RWSP"
 	footerMagic = "RWSF"
@@ -54,39 +59,47 @@ var (
 	ErrPackSealed = errors.New("pack: sealed")
 	// ErrPackCorrupt: a sealed pack whose footer, hash or records do not
 	// verify, or an open pack with a bad record that is not a torn tail
-	// (a record header follows it). Such a pack is reported, never
-	// truncated.
+	// (a record header follows it), or a damaged pack opened for appends.
+	// Such a pack is reported, never truncated.
 	ErrPackCorrupt = errors.New("pack: corrupt")
+
+	// errPackHole: OpenPackWriter found a hole in the middle of an open
+	// pack (it also matches ErrPackCorrupt), which the object store sets
+	// aside as damaged (T1.1.9).
+	errPackHole = errors.New("pack: hole in an open pack")
 )
 
 // PackFileName is the file name of pack seq: seq as at least 10 decimal
 // digits, then OpenPackExt or SealedPackExt.
 func PackFileName(seq uint64, sealed bool) string {
-	ext := OpenPackExt
 	if sealed {
-		ext = SealedPackExt
+		return packName(seq, SealedPackExt)
 	}
-	return fmt.Sprintf("%010d%s", seq, ext)
+	return packName(seq, OpenPackExt)
 }
 
-// parsePackName returns the sequence of a pack file name and whether the
-// name is a sealed one. The name must be exactly PackFileName(seq, sealed).
-func parsePackName(path string) (seq uint64, sealed bool, err error) {
+// packName is the file name of pack seq with extension ext (OpenPackExt,
+// SealedPackExt or DamagedPackExt).
+func packName(seq uint64, ext string) string { return fmt.Sprintf("%010d%s", seq, ext) }
+
+// parsePackFileName returns the sequence and the extension of a pack file
+// name, which must be exactly packName(seq, ext).
+func parsePackFileName(path string) (uint64, string, error) {
 	base := filepath.Base(path)
-	stem, ok := strings.CutSuffix(base, OpenPackExt)
-	if !ok {
-		stem, sealed = strings.CutSuffix(base, SealedPackExt)
-		if !sealed {
-			return 0, false, fmt.Errorf("%w: %q is not a pack file name", ErrPackHeader, base)
+	for _, ext := range []string{OpenPackExt, DamagedPackExt, SealedPackExt} {
+		stem, ok := strings.CutSuffix(base, ext)
+		if !ok {
+			continue
 		}
+		// Exactly one name of each kind per sequence: no other spelling of
+		// the same number, so no two files can stand for one pack.
+		seq, err := strconv.ParseUint(stem, 10, 64)
+		if err != nil || base != packName(seq, ext) {
+			break
+		}
+		return seq, ext, nil
 	}
-	// Exactly one open and one sealed name per sequence: no other spelling
-	// of the same number, so no two files can stand for one pack.
-	seq, err = strconv.ParseUint(stem, 10, 64)
-	if err != nil || base != PackFileName(seq, sealed) {
-		return 0, false, fmt.Errorf("%w: %q is not a pack file name", ErrPackHeader, base)
-	}
-	return seq, sealed, nil
+	return 0, "", fmt.Errorf("%w: %q is not a pack file name", ErrPackHeader, base)
 }
 
 func packHeader(storeID [16]byte, seq uint64) []byte {
@@ -177,6 +190,22 @@ func syncDir(dir string) error {
 	return nil
 }
 
+// syncFile fsyncs f, unless failpoint fp fails the step first.
+func syncFile(f *os.File, fp string) error {
+	if err := failpoint.Inject(fp); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+// syncDirAt is syncDir behind failpoint fp.
+func syncDirAt(dir, fp string) error {
+	if err := failpoint.Inject(fp); err != nil {
+		return fmt.Errorf("sync directory %s: %w", dir, err)
+	}
+	return syncDir(dir)
+}
+
 // mkdirAllSync creates dir and its missing parents with mode 0700 and
 // syncs the parent of every directory it creates.
 func mkdirAllSync(dir string) error {
@@ -192,13 +221,17 @@ func mkdirAllSync(dir string) error {
 			return err
 		}
 	}
-	if err := os.Mkdir(dir, 0o700); err != nil {
+	err := failpoint.Inject("pack-mkdir")
+	if err == nil {
+		err = os.Mkdir(dir, 0o700)
+	}
+	if err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			return nil
 		}
 		return fmt.Errorf("create pack directory: %w", err)
 	}
-	return syncDir(parent)
+	return syncDirAt(parent, "pack-mkdir-syncdir")
 }
 
 // PackWriter appends records to one pack. It is not safe for concurrent
@@ -239,15 +272,19 @@ func CreatePack(dir string, storeID [16]byte, seq uint64) (*PackWriter, error) {
 		return nil, fmt.Errorf("create pack: %w", err)
 	}
 	hdr := packHeader(storeID, seq)
-	if _, err := f.WriteAt(hdr, 0); err != nil {
+	err = failpoint.Inject("pack-create-header")
+	if err == nil {
+		_, err = f.WriteAt(hdr, 0)
+	}
+	if err != nil {
 		f.Close()
 		return nil, fmt.Errorf("write pack header: %w", err)
 	}
-	if err := f.Sync(); err != nil {
+	if err := syncFile(f, "pack-create-sync"); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("sync pack: %w", err)
 	}
-	if err := syncDir(dir); err != nil {
+	if err := syncDirAt(dir, "pack-create-syncdir"); err != nil {
 		f.Close()
 		return nil, err
 	}
@@ -262,8 +299,10 @@ func CreatePack(dir string, storeID [16]byte, seq uint64) (*PackWriter, error) {
 // that point, the rest is a torn tail: the file is truncated to the valid
 // prefix and fsynced, and TornBytes says how much was cut. Otherwise the
 // bad record is corruption, not a torn write: OpenPackWriter returns
-// ErrPackCorrupt and changes nothing. A header cut short by a crash during
-// CreatePack is rewritten. A header of the wrong format or store is an
+// ErrPackCorrupt and changes nothing; the caller may set the pack aside
+// with setAsideDamaged. A header cut short by a crash during CreatePack is
+// rewritten. A damaged pack (DamagedPackExt) is refused with
+// ErrPackCorrupt. A header of the wrong format or store is an
 // error and the file is left as it is. The directory is fsynced, since
 // the crash may have come before CreatePack synced it.
 //
@@ -278,12 +317,14 @@ func CreatePack(dir string, storeID [16]byte, seq uint64) (*PackWriter, error) {
 // a wrong key can never truncate a pack. A SIGKILL leaves at most a torn
 // last record; power-loss reordering is covered by the fault tests.
 func OpenPackWriter(path string, storeID [16]byte) (*PackWriter, error) {
-	seq, sealed, err := parsePackName(path)
-	if err != nil {
+	seq, ext, err := parsePackFileName(path)
+	switch {
+	case err != nil:
 		return nil, err
-	}
-	if sealed {
+	case ext == SealedPackExt:
 		return nil, fmt.Errorf("%w: %s", ErrPackSealed, path)
+	case ext == DamagedPackExt:
+		return nil, fmt.Errorf("%w: %s is damaged and takes no appends", ErrPackCorrupt, path)
 	}
 	fi, err := os.Stat(path)
 	if err != nil {
@@ -321,10 +362,14 @@ func recoverPack(f *os.File, path string, storeID [16]byte, seq uint64) (*PackWr
 		if !bytes.Equal(got, want[:size]) {
 			return nil, fmt.Errorf("%w: %d-byte file is not a header of this pack", ErrPackHeader, size)
 		}
-		if _, err := f.WriteAt(want, 0); err != nil {
+		err := failpoint.Inject("pack-recover-header")
+		if err == nil {
+			_, err = f.WriteAt(want, 0)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("rewrite pack header: %w", err)
 		}
-		if err := f.Sync(); err != nil {
+		if err := syncFile(f, "pack-recover-header-sync"); err != nil {
 			return nil, fmt.Errorf("sync pack: %w", err)
 		}
 		size = PackHeaderSize
@@ -351,16 +396,20 @@ func recoverPack(f *os.File, path string, storeID [16]byte, seq uint64) (*PackWr
 			return nil, err
 		}
 		if at >= 0 {
-			return nil, fmt.Errorf("%w: open pack %s: %v, but a record header follows at offset %d", ErrPackCorrupt, path, scanErr, at)
+			return nil, fmt.Errorf("%w: %w: open pack %s: %v, but a record header follows at offset %d", ErrPackCorrupt, errPackHole, path, scanErr, at)
 		}
-		if err := f.Truncate(end); err != nil {
+		err = failpoint.Inject("pack-recover-truncate")
+		if err == nil {
+			err = f.Truncate(end)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("truncate torn pack tail: %w", err)
 		}
-		if err := f.Sync(); err != nil {
+		if err := syncFile(f, "pack-recover-sync"); err != nil {
 			return nil, fmt.Errorf("sync pack: %w", err)
 		}
 	}
-	if err := syncDir(filepath.Dir(path)); err != nil {
+	if err := syncDirAt(filepath.Dir(path), "pack-recover-syncdir"); err != nil {
 		return nil, err
 	}
 	return &PackWriter{f: f, path: path, seq: seq, size: end, count: count, hash: hash, torn: size - end}, nil
@@ -407,16 +456,6 @@ func refuseSealed(sealedPath string) error {
 	}
 }
 
-// renameNoReplace moves old to new, failing with an error matching
-// fs.ErrExist if new exists: link, then unlink. A crash between the two
-// leaves both names on one file, which finishSeal resolves.
-func renameNoReplace(old, new string) error {
-	if err := os.Link(old, new); err != nil {
-		return err
-	}
-	return os.Remove(old)
-}
-
 func isRecordError(err error) bool {
 	for _, e := range []error{ErrRecordTruncated, ErrRecordMagic, ErrRecordVersion, ErrRecordMalformed} {
 		if errors.Is(err, e) {
@@ -441,7 +480,7 @@ func finishSeal(path string, storeID [16]byte, seq uint64) (*PackWriter, error) 
 	if err := finishRename(path, sealedPath); err != nil {
 		return nil, err
 	}
-	if err := syncDir(filepath.Dir(path)); err != nil {
+	if err := syncDirAt(filepath.Dir(path), "pack-finish-seal-syncdir"); err != nil {
 		return nil, err
 	}
 	return &PackWriter{path: sealedPath, seq: seq, size: r.size, count: r.count, sealed: true}, nil
@@ -451,18 +490,73 @@ func finishSeal(path string, storeID [16]byte, seq uint64) (*PackWriter, error) 
 // is already the same file, a seal died between link and unlink and only
 // the open name is removed; any other file there is never replaced.
 func finishRename(path, sealedPath string) error {
+	linked := false
 	if sfi, err := os.Lstat(sealedPath); err == nil {
-		if ofi, err := os.Lstat(path); err == nil && os.SameFile(sfi, ofi) {
-			if err := os.Remove(path); err != nil {
-				return fmt.Errorf("finish pack seal: %w", err)
-			}
-			return nil
+		ofi, err := os.Lstat(path)
+		linked = err == nil && os.SameFile(sfi, ofi)
+	}
+	if !linked {
+		// Link, then unlink: a rename that never replaces sealedPath
+		// (link fails with fs.ErrExist if it exists).
+		err := failpoint.Inject("pack-finish-seal-rename")
+		if err == nil {
+			err = os.Link(path, sealedPath)
+		}
+		if err != nil {
+			return fmt.Errorf("finish pack seal: %w", err)
 		}
 	}
-	if err := renameNoReplace(path, sealedPath); err != nil {
+	err := failpoint.Inject("pack-finish-seal-unlink")
+	if err == nil {
+		err = os.Remove(path)
+	}
+	if err != nil {
 		return fmt.Errorf("finish pack seal: %w", err)
 	}
 	return nil
+}
+
+// setAsideDamaged sets aside the open pack at path, which has a hole in
+// the middle (OpenPackWriter reported errPackHole), and returns its new
+// path: it fsyncs the file once, so its bytes are durable as they are,
+// renames it to its damaged name and fsyncs the directory (T1.1.9, issue
+// #35). It never replaces an existing file and never changes a byte.
+func setAsideDamaged(path string) (string, error) {
+	seq, ext, err := parsePackFileName(path)
+	if err != nil {
+		return "", err
+	}
+	if ext != OpenPackExt {
+		return "", fmt.Errorf("set aside pack %s: not an open pack", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("set aside pack: %w", err)
+	}
+	err = syncFile(f, "pack-damage-sync")
+	f.Close()
+	if err != nil {
+		return "", fmt.Errorf("set aside pack %s: sync: %w", path, err)
+	}
+	dir := filepath.Dir(path)
+	damaged := filepath.Join(dir, packName(seq, DamagedPackExt))
+	if _, err := os.Lstat(damaged); !errors.Is(err, fs.ErrNotExist) {
+		if err == nil {
+			err = fs.ErrExist
+		}
+		return "", fmt.Errorf("set aside pack %s: %s: %w", path, damaged, err)
+	}
+	err = failpoint.Inject("pack-damage-rename")
+	if err == nil {
+		err = os.Rename(path, damaged)
+	}
+	if err != nil {
+		return "", fmt.Errorf("set aside pack %s: %w", path, err)
+	}
+	if err := syncDirAt(dir, "pack-damage-syncdir"); err != nil {
+		return "", err
+	}
+	return damaged, nil
 }
 
 // Append writes one encoded record (RecordCodec.Encode) at the end of the
@@ -493,6 +587,9 @@ func (w *PackWriter) Append(rec []byte) (int64, int, error) {
 		return 0, 0, fmt.Errorf("%w: sealed %s", ErrPackFull, w.path)
 	}
 	off := w.size
+	if err := failpoint.Inject("pack-append"); err != nil {
+		return 0, 0, fmt.Errorf("write pack %s: %w", w.path, err)
+	}
 	if err := w.writeAt(rec, off); err != nil {
 		return 0, 0, err
 	}
@@ -525,7 +622,7 @@ func (w *PackWriter) Sync() error {
 	if w.sealed {
 		return nil
 	}
-	if err := w.f.Sync(); err != nil {
+	if err := syncFile(w.f, "pack-sync"); err != nil {
 		// After a failed fsync the page cache state is unknown: stop.
 		w.err = fmt.Errorf("sync pack %s: %w", w.path, err)
 		return w.err
@@ -556,24 +653,32 @@ func (w *PackWriter) Seal() error {
 	binary.LittleEndian.PutUint64(footer[4:], w.count)
 	w.hash.Write(footer)
 	footer = w.hash.Sum(footer)
-	if err := w.writeAt(footer, w.size); err != nil {
+	err := failpoint.Inject("pack-seal-footer")
+	if err == nil {
+		err = w.writeAt(footer, w.size)
+	}
+	if err != nil {
 		w.err = err // the running hash now includes the footer
 		return err
 	}
 	openPath := w.path
 	steps := []struct {
-		what string
-		do   func() error
+		what, fp string
+		do       func() error
 	}{
-		{"sync", w.f.Sync},
-		{"make read-only", func() error { return w.f.Chmod(sealedMode) }},
-		{"sync", w.f.Sync},
-		{"link sealed name", func() error { return os.Link(openPath, sealedPath) }},
-		{"remove open name", func() error { return os.Remove(openPath) }},
-		{"sync directory", func() error { return syncDir(dir) }},
+		{"sync", "pack-seal-sync", w.f.Sync},
+		{"make read-only", "pack-seal-chmod", func() error { return w.f.Chmod(sealedMode) }},
+		{"sync", "pack-seal-sync-readonly", w.f.Sync},
+		{"link sealed name", "pack-seal-link", func() error { return os.Link(openPath, sealedPath) }},
+		{"remove open name", "pack-seal-unlink", func() error { return os.Remove(openPath) }},
+		{"sync directory", "pack-seal-syncdir", func() error { return syncDir(dir) }},
 	}
 	for _, s := range steps {
-		if err := s.do(); err != nil {
+		err := failpoint.Inject(s.fp)
+		if err == nil {
+			err = s.do()
+		}
+		if err != nil {
 			w.err = fmt.Errorf("seal pack %s: %s: %w", w.path, s.what, err)
 			return w.err
 		}
@@ -586,7 +691,7 @@ func (w *PackWriter) Seal() error {
 	w.size += PackFooterSize
 	w.sealed = true
 	w.hash = nil
-	err := w.f.Close()
+	err = w.f.Close()
 	w.f = nil
 	if err != nil {
 		return fmt.Errorf("close sealed pack: %w", err)
@@ -648,14 +753,14 @@ type PackReader struct {
 // OpenPackReader opens a pack for reading and checks its header against
 // the store and its file name (ErrPackHeader, ErrPackStoreID). A sealed
 // pack (SealedPackExt) must also end in a footer; a missing or bad footer
-// is ErrPackCorrupt. Open packs are
-// read up to their size at the time of each call.
+// is ErrPackCorrupt. Open and damaged packs have no footer and are read up
+// to their size at the time of each call.
 func OpenPackReader(path string, storeID [16]byte) (*PackReader, error) {
-	seq, sealed, err := parsePackName(path)
+	seq, ext, err := parsePackFileName(path)
 	if err != nil {
 		return nil, err
 	}
-	return openReader(path, storeID, seq, sealed)
+	return openReader(path, storeID, seq, ext == SealedPackExt)
 }
 
 func openReader(path string, storeID [16]byte, seq uint64, sealed bool) (*PackReader, error) {

@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/zeebo/blake3"
+
+	"github.com/henryng15/rewindspace/internal/failpoint"
 )
 
 // WorkspacesDirName is the directory of $DATA_DIR that holds one store
@@ -44,7 +46,8 @@ type FsckReport struct {
 	// set their objects.corrupt to 1 and cleared it on every other row.
 	Corrupt []ObjectProblem
 	// PackProblems lists damaged packs. A torn tail of an open pack is
-	// not damage: it is counted in TornTails, and the next open cuts it.
+	// not damage: it is counted in TornTails, and the next open cuts it
+	// (a damaged pack keeps its tail until compaction).
 	PackProblems []PackProblem
 	TornTails    int
 	// Orphans are records that no objects row references, such as those
@@ -98,7 +101,8 @@ func readStore(meta *Meta, dir string, storeID [16]byte, keys DerivedKeys) (*Obj
 
 // listPackFiles returns the pack file names in dir by sequence. When a
 // seal stopped between its link and its unlink, both names are one file
-// and the sealed name is returned.
+// and the sealed name is returned. A damaged pack has only its damaged
+// name, since it is renamed, not linked.
 func listPackFiles(dir string) (map[uint64]string, error) {
 	ents, err := os.ReadDir(dir)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -106,11 +110,11 @@ func listPackFiles(dir string) (map[uint64]string, error) {
 	}
 	files := map[uint64]string{}
 	for _, e := range ents {
-		seq, sealed, err := parsePackName(e.Name())
+		seq, ext, err := parsePackFileName(e.Name())
 		if err != nil {
 			continue // not a pack file
 		}
-		if _, ok := files[seq]; !ok || sealed {
+		if _, ok := files[seq]; !ok || ext != OpenPackExt {
 			files[seq] = e.Name()
 		}
 	}
@@ -323,8 +327,12 @@ type ReindexReport struct {
 	Records int // records that authenticated and were indexed or already were
 	Added   int // objects rows added
 	// Repaired counts objects rows repointed from a damaged record to an
-	// intact copy of the same id.
+	// intact copy of the same id, and rows that pointed at an intact
+	// record but disagreed with it on kind or a length, set from it.
 	Repaired int
+	// Cleared counts stale corrupt marks cleared on rows whose own
+	// record Reindex authenticated (issue #39).
+	Cleared int
 	// Skipped lists the bytes that hold no valid record and the records
 	// that failed authentication or their id check.
 	Skipped []PackProblem
@@ -348,7 +356,10 @@ type ReindexReport struct {
 // existing row is kept unless its own record is damaged and this record
 // is an intact copy of the same id; then the row is repointed to the copy
 // and its corrupt mark cleared (Repaired). A row with no intact copy stays
-// for Fsck to report. Every pack file gets its packs row (path, size,
+// for Fsck to report. A row that already points at a record this scan
+// authenticated loses a stale corrupt mark, such as one Fsck set while
+// the row's packs row was lost (Cleared, issue #39); a manifest's mark is
+// cleared only when none of its chunks is missing or still marked. Every pack file gets its packs row (path, size,
 // sealed), and live_bytes is recomputed from the objects rows. Each pack
 // is fsynced before the transaction that indexes it, so no row ever
 // references bytes that are not durable (spec section 3). Pack files are
@@ -363,10 +374,14 @@ func Reindex(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys
 	if err != nil {
 		return rep, err
 	}
+	var here []authRecord
 	for _, seq := range slices.Sorted(maps.Keys(files)) {
-		if err := s.reindexPack(ctx, seq, files[seq], &rep); err != nil {
+		if err := s.reindexPack(ctx, seq, files[seq], &rep, &here); err != nil {
 			return rep, err
 		}
+	}
+	if err := clearStaleMarks(ctx, meta, here, &rep); err != nil {
+		return rep, err
 	}
 	if _, err := meta.db.ExecContext(ctx, `UPDATE packs SET live_bytes =
 		(SELECT coalesce(sum(stored_len + ?), 0) FROM objects WHERE pack_id = packs.id)`,
@@ -376,8 +391,57 @@ func Reindex(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys
 	return rep, nil
 }
 
-// reindexPack indexes the records of pack seq in one transaction.
-func (s *ObjectStore) reindexPack(ctx context.Context, seq uint64, name string, rep *ReindexReport) error {
+// authRecord is a record Reindex authenticated that its objects row
+// already pointed at.
+type authRecord struct {
+	id   [32]byte
+	kind int64 // objects.kind
+	seq  uint64
+	off  int64
+}
+
+// clearStaleMarks clears corrupt = 1 on the rows in here that still point
+// at the record the scan authenticated: blobs and chunks first, then the
+// manifests none of whose chunks is missing or still marked.
+func clearStaleMarks(ctx context.Context, meta *Meta, here []authRecord, rep *ReindexReport) error {
+	tx, err := meta.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("reindex: %w", err)
+	}
+	defer tx.Rollback()
+	for _, manifests := range []bool{false, true} {
+		for _, p := range here {
+			if (p.kind == objectKindManifest) != manifests {
+				continue
+			}
+			q := `UPDATE objects SET corrupt = 0 WHERE id = ?1 AND pack_id = ?2 AND offset = ?3 AND corrupt <> 0`
+			if manifests {
+				q += ` AND NOT EXISTS (SELECT 1 FROM chunks c LEFT JOIN objects o ON o.id = c.chunk_id
+					WHERE c.object_id = ?1 AND (o.id IS NULL OR o.corrupt <> 0))`
+			}
+			res, err := tx.ExecContext(ctx, q, p.id[:], int64(p.seq), p.off)
+			if err != nil {
+				return fmt.Errorf("reindex: clear corrupt mark: %w", err)
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("reindex: clear corrupt mark: %w", err)
+			}
+			rep.Cleared += int(n)
+		}
+	}
+	if err := failpoint.Inject("reindex-clear-commit"); err != nil {
+		return fmt.Errorf("reindex: commit: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("reindex: commit: %w", err)
+	}
+	return nil
+}
+
+// reindexPack indexes the records of pack seq in one transaction, and adds
+// to here the records whose existing row already points at them.
+func (s *ObjectStore) reindexPack(ctx context.Context, seq uint64, name string, rep *ReindexReport, here *[]authRecord) error {
 	skip := func(err error) { rep.Skipped = append(rep.Skipped, PackProblem{seq, err}) }
 	r, err := OpenPackReader(filepath.Join(s.dir, name), s.storeID)
 	if err != nil {
@@ -422,6 +486,9 @@ func (s *ObjectStore) reindexPack(ctx context.Context, seq uint64, name string, 
 	}
 	// Step 1 of spec section 3: the records are durable before any row
 	// references them.
+	if err := failpoint.Inject("reindex-sync"); err != nil {
+		return fmt.Errorf("reindex: sync pack %d: %w", seq, err)
+	}
 	if err := r.sync(); err != nil {
 		return err
 	}
@@ -452,12 +519,15 @@ func (s *ObjectStore) reindexPack(ctx context.Context, seq uint64, name string, 
 		rep.Records++
 		rep.Added += int(n)
 		if n == 0 {
-			repaired, err := s.repoint(ctx, tx, seq, p)
+			repaired, pointsHere, err := s.repoint(ctx, tx, seq, p)
 			if err != nil {
 				return err
 			}
 			if repaired {
 				rep.Repaired++
+			}
+			if pointsHere {
+				*here = append(*here, authRecord{p.id, p.kind, seq, p.off})
 			}
 		}
 	}
@@ -469,6 +539,9 @@ func (s *ObjectStore) reindexPack(ctx context.Context, seq uint64, name string, 
 			}
 		}
 	}
+	if err := failpoint.Inject("reindex-commit"); err != nil {
+		return fmt.Errorf("reindex: commit: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("reindex: commit: %w", err)
 	}
@@ -477,29 +550,41 @@ func (s *ObjectStore) reindexPack(ctx context.Context, seq uint64, name string, 
 
 // repoint points the existing objects row of p.id at p, an intact record
 // in pack seq, when the record the row points at is damaged, and reports
-// whether it did. The row's record is read through the committed state, so
-// a row added earlier in tx (an intact record of this pack) is not found
-// there and is kept.
-func (s *ObjectStore) repoint(ctx context.Context, tx *sql.Tx, seq uint64, p placedRecord) (bool, error) {
-	var packID, off sql.NullInt64
-	if err := tx.QueryRowContext(ctx, `SELECT pack_id, offset FROM objects WHERE id = ?`, p.id[:]).Scan(&packID, &off); err != nil {
-		return false, fmt.Errorf("reindex: look up object: %w", err)
+// whether it did, and whether the row already pointed at p. A row that
+// points at p but disagrees with it on kind, plain_len or stored_len,
+// which Get rejects, is repaired from p, since p authenticated (PR #41
+// review): only then may a stale mark be cleared. The row's record is read
+// through the committed state, so a row added earlier in tx (an intact
+// record of this pack) is not found there and is kept.
+func (s *ObjectStore) repoint(ctx context.Context, tx *sql.Tx, seq uint64, p placedRecord) (repaired, pointsHere bool, err error) {
+	var packID, off, kind, plainLen, storedLen sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT pack_id, offset, kind, plain_len, stored_len FROM objects WHERE id = ?`,
+		p.id[:]).Scan(&packID, &off, &kind, &plainLen, &storedLen); err != nil {
+		return false, false, fmt.Errorf("reindex: look up object: %w", err)
 	}
 	if packID.Valid && off.Valid && packID.Int64 == int64(seq) && off.Int64 == p.off {
-		return false, nil // the row already points here
+		if kind.Int64 == p.kind && plainLen.Int64 == p.plainLen && storedLen.Int64 == p.storedLen &&
+			kind.Valid && plainLen.Valid && storedLen.Valid {
+			return false, true, nil
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE objects SET kind = ?, plain_len = ?, stored_len = ? WHERE id = ?`,
+			p.kind, p.plainLen, p.storedLen, p.id[:]); err != nil {
+			return false, false, fmt.Errorf("reindex: repair object: %w", err)
+		}
+		return true, true, nil
 	}
-	_, _, _, err := s.getRecord(ctx, p.id, false)
+	_, _, _, err = s.getRecord(ctx, p.id, false)
 	switch {
 	case err == nil, errors.Is(err, ErrObjectNotFound):
-		return false, nil
+		return false, false, nil
 	case !damaged(err):
-		return false, fmt.Errorf("reindex: object %x: %w", p.id, err)
+		return false, false, fmt.Errorf("reindex: object %x: %w", p.id, err)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE objects SET kind = ?, plain_len = ?, pack_id = ?, offset = ?, stored_len = ?,
 		corrupt = 0 WHERE id = ?`, p.kind, p.plainLen, int64(seq), p.off, p.storedLen, p.id[:]); err != nil {
-		return false, fmt.Errorf("reindex: repoint object: %w", err)
+		return false, false, fmt.Errorf("reindex: repoint object: %w", err)
 	}
-	return true, nil
+	return true, false, nil
 }
 
 // Integrity is the store integrity summary of one workspace, for rws
