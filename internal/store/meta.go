@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -25,6 +26,7 @@ const MetaFileName = "meta.sqlite3"
 var migrations = [...]string{
 	schemaV1,
 	migrationV2,
+	migrationV3,
 }
 
 // SchemaVersion is the newest metadata schema version this binary knows.
@@ -122,6 +124,19 @@ CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at_ms INTEGE
 const migrationV2 = `
 ALTER TABLE workspace ADD COLUMN root TEXT;   -- absolute real path of the workspace root; NULL only in a v1 database
 ALTER TABLE workspace ADD COLUMN protect_secrets INTEGER NOT NULL DEFAULT 0;
+`
+
+// migrationV3 adds the per-workspace settings (T1.2.15), docs/02-architecture.md
+// section 4.2 "Migration 3".
+const migrationV3 = `
+ALTER TABLE workspace ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE workspace ADD COLUMN max_file_size_mib INTEGER NOT NULL DEFAULT 32;
+ALTER TABLE workspace ADD COLUMN quota_gib REAL;               -- NULL: the default, 5 GiB or 10% of free space
+ALTER TABLE workspace ADD COLUMN retention_days INTEGER NOT NULL DEFAULT 7;
+ALTER TABLE workspace ADD COLUMN exclude TEXT NOT NULL DEFAULT '[]';  -- JSON array of gitignore patterns, added to the defaults
+ALTER TABLE workspace ADD COLUMN protect_git_dir INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE workspace ADD COLUMN risky_min_deleted_files INTEGER NOT NULL DEFAULT 20;
+ALTER TABLE workspace ADD COLUMN risky_min_changed_mib INTEGER NOT NULL DEFAULT 50;
 `
 
 // busyTimeoutMS is how long a connection waits for a lock before SQLITE_BUSY.
@@ -413,15 +428,53 @@ type Settings struct {
 // DefaultSettings are the section 8 defaults, the values of a workspace
 // row that no settings.set has changed.
 func DefaultSettings() Settings {
-	return Settings{}
+	return Settings{Enabled: true, MaxFileSizeMiB: 32, RetentionDays: 7, Exclude: []string{},
+		ProtectGitDir: true, RiskyMinDeletedFiles: 20, RiskyMinChangedMiB: 50}
 }
 
-// Settings returns the settings of the workspace row.
+// Settings returns the settings of the workspace row. A database without
+// the row is an error.
 func (m *Meta) Settings(ctx context.Context) (Settings, error) {
-	return Settings{}, errors.New("not implemented")
+	var s Settings
+	var quota sql.NullFloat64
+	var exclude string
+	err := m.db.QueryRowContext(ctx, `SELECT enabled, max_file_size_mib, quota_gib, retention_days, exclude,
+		protect_git_dir, risky_min_deleted_files, risky_min_changed_mib FROM workspace WHERE id = 1`).
+		Scan(&s.Enabled, &s.MaxFileSizeMiB, &quota, &s.RetentionDays, &exclude,
+			&s.ProtectGitDir, &s.RiskyMinDeletedFiles, &s.RiskyMinChangedMiB)
+	if err != nil {
+		return Settings{}, fmt.Errorf("read workspace settings: %w", err)
+	}
+	if quota.Valid {
+		s.QuotaGiB = &quota.Float64
+	}
+	if err := json.Unmarshal([]byte(exclude), &s.Exclude); err != nil || s.Exclude == nil {
+		return Settings{}, fmt.Errorf("read workspace settings: exclude %q is not a JSON array of strings", exclude)
+	}
+	return s, nil
 }
 
-// SetSettings writes s into the workspace row, which must exist.
+// SetSettings writes s into the workspace row, which must exist. The
+// row's other columns are kept.
 func (m *Meta) SetSettings(ctx context.Context, s Settings) error {
-	return errors.New("not implemented")
+	exclude := s.Exclude
+	if exclude == nil {
+		exclude = []string{}
+	}
+	ex, err := json.Marshal(exclude)
+	if err != nil {
+		return fmt.Errorf("write workspace settings: %w", err)
+	}
+	res, err := m.db.ExecContext(ctx, `UPDATE workspace SET enabled = ?, max_file_size_mib = ?, quota_gib = ?,
+		retention_days = ?, exclude = ?, protect_git_dir = ?, risky_min_deleted_files = ?, risky_min_changed_mib = ?
+		WHERE id = 1`,
+		s.Enabled, s.MaxFileSizeMiB, s.QuotaGiB, s.RetentionDays, string(ex),
+		s.ProtectGitDir, s.RiskyMinDeletedFiles, s.RiskyMinChangedMiB)
+	if err != nil {
+		return fmt.Errorf("write workspace settings: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return fmt.Errorf("write workspace settings: no workspace row")
+	}
+	return nil
 }
