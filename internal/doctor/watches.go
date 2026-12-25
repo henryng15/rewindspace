@@ -72,12 +72,49 @@ var dirIdentity = func(d fs.DirEntry) (Watch, bool) {
 	if err != nil {
 		return Watch{}, false
 	}
+	return WatchOf(info)
+}
+
+// WatchOf returns the device and inode a watch on the file of info would
+// have, false when info has no stat data.
+func WatchOf(info fs.FileInfo) (Watch, bool) {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return Watch{}, false
 	}
 	return Watch{Major: unix.Major(st.Dev), Minor: unix.Minor(st.Dev), Ino: st.Ino}, true
 }
+
+// Budget is the in-use side of the watch budget check (phase 1 section
+// 5.4), shared by rws doctor and the registration probe.
+type Budget struct {
+	InUse int64 // watches of the user, each counted once
+	Max   int64 // fs.inotify.max_user_watches
+	// Daemon holds the watches of the daemon's own instances: a
+	// workspace directory among them is part of InUse already.
+	Daemon map[Watch]bool
+	// Partial is set when a process of the user could not be read, so
+	// InUse is a lower bound.
+	Partial bool
+}
+
+// UserBudget counts the watches user uid has in use from fsys's /proc,
+// with the daemon's own in Daemon, and reads the limit.
+func UserBudget(fsys fs.FS, uid, daemonPID int) (Budget, error) {
+	limit, err := parseFile(fsys, ParseLimit, "proc/sys/fs/inotify/max_user_watches")
+	if err != nil {
+		return Budget{}, err
+	}
+	n, daemon, partial, err := userWatches(fsys, uid, daemonPID)
+	if err != nil {
+		return Budget{}, err
+	}
+	return Budget{InUse: int64(n), Max: limit, Daemon: daemon, Partial: partial}, nil
+}
+
+// OverBudget reports whether total watches exceed 80% of limit, where
+// rws doctor flags a problem and the probe warns.
+func OverBudget(total, limit int64) bool { return 10*total > 8*limit }
 
 // Watches reports the inotify watches that user uid has in use, from the
 // fdinfo of every process in /proc, against fs.inotify.max_user_watches,
@@ -117,18 +154,15 @@ var dirIdentity = func(d fs.DirEntry) (Watch, bool) {
 // with the command to raise it.
 func Watches(fsys fs.FS, p string, uid, daemonPID int) Item {
 	item := func(v string, problem bool) Item { return Item{Name: "inotify_watches", Value: v, Problem: problem} }
-	limit, err := parseFile(fsys, ParseLimit, "proc/sys/fs/inotify/max_user_watches")
+	b, err := UserBudget(fsys, uid, daemonPID)
 	if err != nil {
 		return item(unknown(err), true)
 	}
-	inUse, daemon, partial, err := userWatches(fsys, uid, daemonPID)
-	if err != nil {
-		return item(unknown(err), true)
-	}
+	limit, inUse, daemon, partial := b.Max, b.InUse, b.Daemon, b.Partial
 	pct := func(n int64) int64 { return n * 100 / max(limit, 1) }
 
 	var v string
-	total := int64(inUse)
+	total := inUse
 	list, err := parseFile(fsys, mounts.Parse, "proc/self/mounts")
 	m, found := mounts.For(list, p)
 	switch {
@@ -158,7 +192,7 @@ func Watches(fsys fs.FS, p string, uid, daemonPID int) Item {
 	if partial {
 		v = "at least " + v
 	}
-	if 10*total <= 8*limit {
+	if !OverBudget(total, limit) {
 		return item(v, false)
 	}
 	n := max(1048576, 2*limit)
