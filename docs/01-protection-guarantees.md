@@ -35,7 +35,7 @@ Regenerable directories are excluded by default because they are large and can b
 | `__pycache__/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/` | always |
 | `target/` | a sibling `Cargo.toml` exists |
 | `.next/`, `.turbo/`, `.nuxt/`, `.parcel-cache/`, `.gradle/` | always |
-| `.git/objects/pack/*` | handled by Git protection (section 1.5), not by the general store |
+| `.git/objects/**`, `.git/modules/**/objects/**` (the workspace root `.git/` only) | handled by Git protection (section 1.5), not by the general store |
 
 Not excluded by default: `dist/`, `build/`, `out/`, `data/`. They may contain hand-made content; the user can exclude them.
 
@@ -52,9 +52,10 @@ Files matching secret patterns (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `
 Losing `.git/` loses history ([evidence](https://github.com/anthropics/claude-code/issues/107274)). Rewindspace protects it cheaply:
 
 - Small mutable files (`HEAD`, `config`, `index`, `packed-refs`, `refs/**`, `logs/**`) are versioned like normal files.
-- Immutable object files (`objects/pack/*.pack`, `*.idx`, loose objects) are protected by **hard links** into the store, which costs no space while the original exists. Git never modifies these files in place (it writes new files and renames), so a hard link is a safe snapshot.
+- Immutable object files (`objects/pack/*.pack`, `*.idx`, loose objects, and the same files of submodules under `modules/**/objects/`) are protected by **hard links** into the store, which costs no space while the original exists. Git never modifies these files in place (it writes new files and renames), so a hard link is a safe snapshot.
 - After `git gc` or `git prune` deletes old objects, the hard links keep them alive, so they start to cost disk space. They count against the quota and are released when retention expires.
 - Hard links work only when the store is on the same filesystem. If not, `.git/` objects are protected only if the user enables "copy Git objects" (disk cost shown).
+- With `rewindspace.protectGitDir` set to `false`, the whole `.git/` is out of scope: no versions of its mutable files and no hard links. Status and the protection report count it as excluded by the rule `rewindspace.protectGitDir`.
 
 ## 2. Protection levels
 
