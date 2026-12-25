@@ -2122,3 +2122,59 @@ func TestSchedStatsReconcileInFlight(t *testing.T) {
 		t.Errorf("Stats while it is read again = %+v, want 1 pending, none reconciling", got)
 	}
 }
+
+// Third PR #105 review: a path whose write to the store failed is read
+// again without end and stays counted until it is stored, deleted, moved
+// or out of scope; a move carries it to the new path.
+func TestSchedStoreFailed(t *testing.T) {
+	failed := func(h *sched, path string) {
+		h.t.Helper()
+		put(h.t, h.root, path, path)
+		h.ev(OpCreate, path)
+		h.after(settleDelay)
+		h.want(read(path))
+		h.s.Complete(read(path), Result{Outcome: OutcomeStoreFailed})
+	}
+	count := func(h *sched, want int, when string) {
+		h.t.Helper()
+		if got := h.s.Stats().StoreFailed; got != want {
+			h.t.Errorf("%s: StoreFailed = %d, want %d", when, got, want)
+		}
+	}
+	t.Run("retried until stored", func(t *testing.T) {
+		h := newSched(t)
+		failed(h, "a")
+		for range 2 * tornReads {
+			count(h, 1, "while it fails")
+			h.after(quietDelay)
+			h.want(read("a"))
+			h.s.Complete(read("a"), Result{Outcome: OutcomeStoreFailed})
+		}
+		h.after(quietDelay)
+		h.want(read("a"))
+		count(h, 1, "during the retry")
+		h.s.Complete(read("a"), durableResult(Stat{Size: 1}, 1))
+		count(h, 0, "once stored")
+	})
+	t.Run("deleted", func(t *testing.T) {
+		h := newSched(t)
+		failed(h, "a")
+		h.ev(OpDelete, "a")
+		count(h, 0, "deleted")
+	})
+	t.Run("moved", func(t *testing.T) {
+		h := newSched(t)
+		failed(h, "a")
+		h.mv("a", "b", 1)
+		count(h, 1, "moved")
+		h.after(quietDelay)
+		h.s.Complete(read("b"), durableResult(Stat{Size: 1}, 1))
+		count(h, 0, "new path stored")
+	})
+	t.Run("out of scope", func(t *testing.T) {
+		h := newSched(t)
+		failed(h, "a")
+		h.s.SetScope(scopeFor(t, h.root, "a"))
+		count(h, 0, "excluded")
+	})
+}

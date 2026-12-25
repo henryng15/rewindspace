@@ -132,6 +132,9 @@ const (
 	// version of an in-scope file was lost, so it records no missed
 	// marker (spec 2.1).
 	OutcomeNotFile
+	// OutcomeStoreFailed is content read but not stored: a write to the
+	// store failed.
+	OutcomeStoreFailed
 )
 
 // Result is what Complete reports.
@@ -1695,6 +1698,9 @@ type Stats struct {
 	// read, and Reconciling those of them that a scan found and whose
 	// reads have not run out of tries.
 	Pending, Reconciling int
+	// StoreFailed counts the paths whose write to the store failed and
+	// that are not stored, deleted, moved or out of scope since.
+	StoreFailed int
 	// LagP99 is the p99 of the time from the last event on a path to the
 	// end of its durable read, over the reads of events (not those of a
 	// scan, nor second reads) that ended in the last minute; 0 when there

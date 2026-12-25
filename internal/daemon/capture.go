@@ -553,7 +553,7 @@ func (c *wsCapture) read(j job) capture.Result {
 	start := time.Now()
 	var storeErr error
 	res, err := capture.ReadFile(c.root, w.Path, func(r io.Reader) ([32]byte, error) {
-		return c.put(r, &storeErr)
+		return c.put(w.Path, r, &storeErr)
 	})
 	if err == nil && res.Status == capture.ReadNotRegular {
 		// A symlink is recorded as its target (P1-FR-21). Anything else
@@ -602,7 +602,13 @@ func (c *wsCapture) read(j job) capture.Result {
 }
 
 // put stores the content r. It sets storeErr when the store, not r, failed.
-func (c *wsCapture) put(r io.Reader, storeErr *error) ([32]byte, error) {
+func (c *wsCapture) put(rel string, r io.Reader, storeErr *error) ([32]byte, error) {
+	if c.reg.failPut != nil {
+		if err := c.reg.failPut(rel); err != nil {
+			*storeErr = err
+			return [32]byte{}, err
+		}
+	}
 	in := &sourceReader{r: r}
 	id, err := c.objs.PutReader(c.ctx, in)
 	if in.err == nil {
