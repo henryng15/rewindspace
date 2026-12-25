@@ -3,11 +3,13 @@ package store
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -638,7 +640,82 @@ func TestReindexRepointsToIntactCopy(t *testing.T) {
 	if got := readObjectRow(t, s.meta, id); got.offset != first.offset || got.corrupt != 0 {
 		t.Fatalf("row after reindex at offset %d corrupt %d, want the intact copy at %d", got.offset, got.corrupt, first.offset)
 	}
-	if rep := runFsck(t, s); len(rep.Corrupt) != 0 || rep.Orphans != 1 {
-		t.Fatalf("Fsck after reindex: %+v, want no corrupt object and the damaged copy as an orphan", rep)
+	// The damaged copy is in the open pack, so Fsck authenticates it and
+	// reports it as damage, not as an orphan (issue #86).
+	if rep := runFsck(t, s); len(rep.Corrupt) != 0 || rep.Orphans != 0 || len(rep.PackProblems) != 1 {
+		t.Fatalf("Fsck after reindex: %+v, want no corrupt object and the damaged copy as a pack problem", rep)
+	}
+}
+
+// Issue #86 (P1-FR-36): Fsck authenticates every whole record of the open
+// pack, orphans included. With the objects rows lost, a damaged record
+// there is damage, not an orphan; a damaged record that a row references
+// is that row's corruption only, not also a damaged pack.
+func TestFsckAuthenticatesOpenPackOrphans(t *testing.T) {
+	dir := t.TempDir()
+	s := openObjStore(t, dir, testKeys(1))
+	var ids [][32]byte
+	for i := range 3 {
+		ids = append(ids, mustPut(t, s, detBytes(uint64(20+i), 3000)))
+	}
+	r1 := readObjectRow(t, s.meta, ids[1])
+	path := packPath(t, dir, r1)
+	if !strings.HasSuffix(path, OpenPackExt) {
+		t.Fatalf("pack %s, want the open pack", path)
+	}
+	flipByte(t, path, r1.offset+RecordHeaderSize+r1.storedLen) // its tag
+
+	rep := runFsck(t, s)
+	if got := corruptIDs(t, rep); len(got) != 1 || got[ids[1]] == nil || len(rep.PackProblems) != 0 {
+		t.Fatalf("Fsck with a damaged referenced record: %+v, want only its row corrupt", rep)
+	}
+
+	if _, err := s.meta.db.ExecContext(t.Context(), `DELETE FROM objects`); err != nil {
+		t.Fatal(err)
+	}
+	rep = runFsck(t, s)
+	if rep.OK() || len(rep.PackProblems) != 1 || rep.PackProblems[0].Seq != uint64(r1.packID) {
+		t.Fatalf("Fsck with a damaged unreferenced record: %+v, want one problem in pack %d", rep, r1.packID)
+	}
+	if msg := rep.PackProblems[0].Err.Error(); !strings.Contains(msg, fmt.Sprintf("offset %d", r1.offset)) {
+		t.Errorf("problem %q, want it to name offset %d", msg, r1.offset)
+	}
+	if rep.Orphans != 2 || rep.Records != 3 {
+		t.Errorf("Orphans %d, Records %d; want the 2 intact records as orphans of 3", rep.Orphans, rep.Records)
+	}
+}
+
+// PR #87 review: a record damaged while the open pack had no writer is
+// folded into the footer hash at the next seal, so Verify passes. Fsck
+// still authenticates it once its row is gone.
+func TestFsckAuthenticatesSealedPackOrphans(t *testing.T) {
+	dir := t.TempDir()
+	keys := testKeys(1)
+	s := openObjStore(t, dir, keys)
+	var ids [][32]byte
+	for i := range 3 {
+		ids = append(ids, mustPut(t, s, detBytes(uint64(30+i), 3000)))
+	}
+	r1 := readObjectRow(t, s.meta, ids[1])
+	path := packPath(t, dir, r1)
+	s.close()
+	flipByte(t, path, r1.offset+RecordHeaderSize+r1.storedLen) // its tag
+
+	s = openObjStore(t, dir, keys)
+	if err := s.w.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	if p := packPath(t, dir, r1); !strings.HasSuffix(p, SealedPackExt) {
+		t.Fatalf("pack %s, want it sealed", p)
+	}
+	if _, err := s.meta.db.ExecContext(t.Context(), `DELETE FROM objects`); err != nil {
+		t.Fatal(err)
+	}
+	rep := runFsck(t, s)
+	if rep.OK() || len(rep.PackProblems) != 1 || rep.Orphans != 2 {
+		t.Fatalf("Fsck with a damaged record in a sealed pack: %+v, want one pack problem and 2 orphans", rep)
+	}
+	if msg := rep.PackProblems[0].Err.Error(); !strings.Contains(msg, fmt.Sprintf("offset %d", r1.offset)) {
+		t.Errorf("problem %q, want it to name offset %d", msg, r1.offset)
 	}
 }
