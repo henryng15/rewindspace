@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -456,6 +457,77 @@ func TestFsckFindsDamagedOrphanRecord(t *testing.T) {
 	}
 }
 
+// PR #87 review: a record damaged before its pack was sealed passes
+// Verify; plain rws fsck still finds it once its row is gone.
+func TestFsckFindsDamageSealedIn(t *testing.T) {
+	e := newEnv(t)
+	id := registered(t, e, 1)[0]
+	putObjects(t, e, id, 2)
+	flipLastByte(t, e, id) // the store is closed: no writer sees it
+	sealPack(t, e, id)
+	execSQL(t, e, id, `DELETE FROM objects`)
+	r := rws(t, e, "", "fsck")
+	t.Logf("rws fsck:\n%s", r.stdout)
+	if r.code != 1 || strings.Contains(r.stdout, ": clean") {
+		t.Errorf("rws fsck with a damaged record sealed in: %+v, want exit 1 and no clean line", r)
+	}
+}
+
+// sealPack reopens the object store of workspace id and fills pack 1 with
+// 1 MiB blobs of random content until a new pack starts, so pack 1 is
+// sealed.
+func sealPack(t *testing.T, e env, id string) {
+	t.Helper()
+	sid := storeID(t, e)
+	key, _, err := store.OpenMasterKey(e.dataDir(), sid, noKeychain{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sidb [16]byte
+	if _, err := hex.Decode(sidb[:], []byte(sid)); err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.OpenMeta(t.Context(), e.wsDir(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	s, err := store.OpenObjectStore(t.Context(), m, filepath.Join(e.wsDir(id), "packs", "00"), sidb, store.DeriveKeys(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	sealed := filepath.Join(e.wsDir(id), "packs", "00", store.PackFileName(1, true))
+	buf := make([]byte, 1<<20)
+	for range 100 {
+		if _, err := os.Stat(sealed); err == nil {
+			return
+		}
+		rand.Read(buf)
+		if _, err := s.Put(t.Context(), buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("pack 1 is not sealed after 100 MiB")
+}
+
+// PR #87 review nit 1: a damaged record that a row references is one
+// corrupt object under --reindex, not also a damaged record.
+func TestFsckReindexReferencedDamageOnce(t *testing.T) {
+	e := newEnv(t)
+	id := registered(t, e, 1)[0]
+	putObjects(t, e, id, 2)
+	flipLastByte(t, e, id)
+	r := rws(t, e, "", "fsck", "--reindex")
+	t.Logf("rws fsck --reindex:\n%s", r.stdout)
+	if r.code != 1 || strings.Contains(r.stdout, "damaged record") {
+		t.Errorf("rws fsck --reindex: %+v, want exit 1 and the damage only as a corrupt object", r)
+	}
+	if n := strings.Count(r.stdout, "message authentication failed"); n != 1 {
+		t.Errorf("rws fsck --reindex: the damage is printed %d times, want once:\n%s", n, r.stdout)
+	}
+}
+
 // Issue #86: a hole in the open pack is one damaged pack, not also a
 // damaged record that reindex skipped.
 func TestFsckHoleReportedOnce(t *testing.T) {
@@ -501,6 +573,10 @@ func TestFsckTornTailIsClean(t *testing.T) {
 		r := rws(t, e, "", args...)
 		if r.code != 0 || !strings.Contains(r.stdout, ": clean") || !strings.Contains(r.stdout, "1 torn tail") {
 			t.Errorf("rws %v with a torn tail: %+v, want exit 0, clean and 1 torn tail", args, r)
+		}
+		// PR #87 review nit 2: a torn tail is not a skipped record.
+		if len(args) == 2 && !strings.Contains(r.stdout, " 0 skipped)") {
+			t.Errorf("rws %v with a torn tail: %q, want 0 skipped", args, r.stdout)
 		}
 	}
 	if got := objectIDs(t, e, id); !slices.Equal(got, want) {

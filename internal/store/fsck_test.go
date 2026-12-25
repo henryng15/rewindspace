@@ -684,3 +684,38 @@ func TestFsckAuthenticatesOpenPackOrphans(t *testing.T) {
 		t.Errorf("Orphans %d, Records %d; want the 2 intact records as orphans of 3", rep.Orphans, rep.Records)
 	}
 }
+
+// PR #87 review: a record damaged while the open pack had no writer is
+// folded into the footer hash at the next seal, so Verify passes. Fsck
+// still authenticates it once its row is gone.
+func TestFsckAuthenticatesSealedPackOrphans(t *testing.T) {
+	dir := t.TempDir()
+	keys := testKeys(1)
+	s := openObjStore(t, dir, keys)
+	var ids [][32]byte
+	for i := range 3 {
+		ids = append(ids, mustPut(t, s, detBytes(uint64(30+i), 3000)))
+	}
+	r1 := readObjectRow(t, s.meta, ids[1])
+	path := packPath(t, dir, r1)
+	s.close()
+	flipByte(t, path, r1.offset+RecordHeaderSize+r1.storedLen) // its tag
+
+	s = openObjStore(t, dir, keys)
+	if err := s.w.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	if p := packPath(t, dir, r1); !strings.HasSuffix(p, SealedPackExt) {
+		t.Fatalf("pack %s, want it sealed", p)
+	}
+	if _, err := s.meta.db.ExecContext(t.Context(), `DELETE FROM objects`); err != nil {
+		t.Fatal(err)
+	}
+	rep := runFsck(t, s)
+	if rep.OK() || len(rep.PackProblems) != 1 || rep.Orphans != 2 {
+		t.Fatalf("Fsck with a damaged record in a sealed pack: %+v, want one pack problem and 2 orphans", rep)
+	}
+	if msg := rep.PackProblems[0].Err.Error(); !strings.Contains(msg, fmt.Sprintf("offset %d", r1.offset)) {
+		t.Errorf("problem %q, want it to name offset %d", msg, r1.offset)
+	}
+}
