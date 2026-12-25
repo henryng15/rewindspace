@@ -436,6 +436,52 @@ func TestFsckReindexReportsSkippedRecord(t *testing.T) {
 	noDoubledPrefix(t, r)
 }
 
+// Issue #86: with the objects rows lost, plain rws fsck finds a damaged
+// record in the open pack too, not only --reindex.
+func TestFsckFindsDamagedOrphanRecord(t *testing.T) {
+	e := newEnv(t)
+	id := registered(t, e, 1)[0]
+	putObjects(t, e, id, 2)
+	execSQL(t, e, id, `DELETE FROM objects`)
+	flipLastByte(t, e, id)
+	for _, args := range [][]string{{"fsck"}, {"fsck", "--reindex"}} {
+		r := rws(t, e, "", args...)
+		t.Logf("rws %v:\n%s", args, r.stdout)
+		if r.code != 1 || strings.Contains(r.stdout, ": clean") {
+			t.Errorf("rws %v with a damaged unreferenced record: %+v, want exit 1 and no clean line", args, r)
+		}
+		if n := len(regexp.MustCompile(`(?m)^  pack 1: .*offset \d+`).FindAllString(r.stdout, -1)); n != 1 {
+			t.Errorf("rws %v: %d lines for the damaged record, want 1:\n%s", args, n, r.stdout)
+		}
+	}
+}
+
+// Issue #86: a hole in the open pack is one damaged pack, not also a
+// damaged record that reindex skipped.
+func TestFsckHoleReportedOnce(t *testing.T) {
+	e := newEnv(t)
+	id := registered(t, e, 1)[0]
+	putObjects(t, e, id, 3)
+	pack := filepath.Join(e.wsDir(id), "packs", "00", store.PackFileName(1, false))
+	f, err := os.OpenFile(pack, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The first record starts right after the pack header.
+	if _, err := f.WriteAt(make([]byte, 16), store.PackHeaderSize); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	r := rws(t, e, "", "fsck", "--reindex")
+	t.Logf("rws fsck --reindex:\n%s", r.stdout)
+	if r.code != 1 || !strings.Contains(r.stdout, "1 damaged pack") || strings.Contains(r.stdout, "damaged record") {
+		t.Errorf("rws fsck --reindex with a hole: %+v, want exit 1 and the hole once, as 1 damaged pack", r)
+	}
+	if n := strings.Count(r.stdout, "hold no valid record"); n != 1 {
+		t.Errorf("rws fsck --reindex: the hole is printed %d times, want once:\n%s", n, r.stdout)
+	}
+}
+
 // A torn tail of an open pack is what a crash during an append leaves. It
 // is not damage, with or without --reindex.
 func TestFsckTornTailIsClean(t *testing.T) {
