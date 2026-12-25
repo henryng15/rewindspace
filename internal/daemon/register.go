@@ -83,6 +83,9 @@ type registry struct {
 	// holdWork is a seam for tests: a capture worker calls it before it
 	// carries out a work item.
 	holdWork func(context.Context, capture.Work)
+	// holdRefresh is a seam for tests: refresh calls it after it has read
+	// the scans in progress and the scheduler's counts.
+	holdRefresh func()
 }
 
 func newRegistry(dataDir string, kc store.Keychain, log *slog.Logger) *registry {

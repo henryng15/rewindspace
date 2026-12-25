@@ -300,6 +300,9 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 	c.mu.Unlock()
 	stats := c.sched.Stats()
 	open, ended := c.sched.ScanModePeriods()
+	if c.reg.holdRefresh != nil {
+		c.reg.holdRefresh()
+	}
 	catching := reason != "" && (scanning || stats.Reconciling > 0)
 	if reason != "" && !catching {
 		c.mu.Lock()
@@ -595,14 +598,24 @@ func dirBytes(dir string) int64 {
 	return n
 }
 
+// diskFree returns the bytes free for the daemon on the filesystem of
+// dir. A var so tests can fill the disk.
+var diskFree = func(dir string) (int64, bool) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(dir, &st); err != nil {
+		return 0, false
+	}
+	return int64(st.Bavail) * int64(st.Bsize), true
+}
+
 // quotaFor is the default disk quota of the workspace store in dir: 5 GiB
 // or a tenth of the space free for it, whichever is smaller.
 func quotaFor(dir string) int64 {
-	var st unix.Statfs_t
-	if err := unix.Statfs(dir, &st); err != nil {
+	free, ok := diskFree(dir)
+	if !ok {
 		return defaultQuota
 	}
-	return min(defaultQuota, (int64(st.Bavail)*int64(st.Bsize)+dirBytes(dir))/10)
+	return min(defaultQuota, (free+dirBytes(dir))/10)
 }
 
 // otherDevice reports whether the folders a and b both exist on different

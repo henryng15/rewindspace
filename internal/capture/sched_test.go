@@ -2095,3 +2095,30 @@ func TestSchedUnfinished(t *testing.T) {
 		t.Errorf("Unfinished once all is done = %q, want none", got)
 	}
 }
+
+// PR #105 review, findings 1 and 7: a read of a scan candidate counts as
+// queued and reconciling until it has ended, and one that cannot succeed
+// stops counting as reconciling after its tries, while it is retried.
+func TestSchedStatsReconcileInFlight(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "c.txt", "c")
+	h.s.Scanned(scanOf("."), ScanResult{Changes: []Change{{Path: "c.txt", Kind: ChangeCreated, Stat: diskStat(t, h.root, "c.txt")}}}, nil)
+	for try := range tornReads {
+		h.want(reconcile("c.txt"))
+		if got := h.s.Stats(); got.Pending != 1 || got.Reconciling != 1 {
+			t.Fatalf("Stats during read %d = %+v, want 1 pending, 1 reconciling", try+1, got)
+		}
+		h.s.Complete(reconcile("c.txt"), Result{Outcome: OutcomeChanged})
+		if try < tornReads-1 {
+			h.after(settleDelay)
+		}
+	}
+	if got := h.s.Stats(); got.Pending != 1 || got.Reconciling != 0 {
+		t.Errorf("Stats of an unstable file = %+v, want 1 pending, none reconciling", got)
+	}
+	h.after(quietDelay)
+	h.want(reconcile("c.txt"))
+	if got := h.s.Stats(); got.Pending != 1 || got.Reconciling != 0 {
+		t.Errorf("Stats while it is read again = %+v, want 1 pending, none reconciling", got)
+	}
+}
