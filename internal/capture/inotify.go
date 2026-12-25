@@ -240,6 +240,11 @@ func (w *Watcher) UnwatchedDirs() []string {
 	return w.dirs(func(n *dirNode) bool { return n.wd < 0 })
 }
 
+// RetryWatches tries again to watch the directories that have no live
+// watch (spec 6.2), so a raised fs.inotify.max_user_watches takes effect
+// without a restart.
+func (w *Watcher) RetryWatches() {}
+
 // watchedDirs lists the directories that have a live watch, sorted.
 func (w *Watcher) watchedDirs() []string {
 	return w.dirs(func(n *dirNode) bool { return n.wd >= 0 })

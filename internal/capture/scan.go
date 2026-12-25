@@ -6,6 +6,7 @@
 package capture
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -378,3 +380,34 @@ func (e Event) ScanDir() (string, bool) {
 	}
 	return "", false
 }
+
+// unwatchedPeriod is the period of the stat scan of the directories
+// without a live watch (spec 6.2, scenario S-13).
+const unwatchedPeriod = 30 * time.Second
+
+// UnwatchedLoop scans the directories of one workspace that have no live
+// watch every 30 s and retries their watches (spec 6.2, issue #52).
+type UnwatchedLoop struct {
+	w *Watcher
+	s *Scheduler
+	// ticker returns the channel of a ticker with period d and its stop
+	// function. Tests replace it so they do not wait 30 s.
+	ticker func(d time.Duration) (<-chan time.Time, func())
+}
+
+// NewUnwatchedLoop returns the loop of the workspace that w watches and
+// s schedules.
+func NewUnwatchedLoop(w *Watcher, s *Scheduler) *UnwatchedLoop {
+	return &UnwatchedLoop{w: w, s: s, ticker: newTicker}
+}
+
+func newTicker(d time.Duration) (<-chan time.Time, func()) {
+	t := time.NewTicker(d)
+	return t.C, t.Stop
+}
+
+// Run runs Tick every 30 s until ctx is done.
+func (l *UnwatchedLoop) Run(ctx context.Context) {}
+
+// Tick runs one pass of the loop.
+func (l *UnwatchedLoop) Tick() {}
