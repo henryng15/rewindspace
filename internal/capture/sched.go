@@ -281,7 +281,8 @@ type flight struct {
 	tries     int
 	reconcile bool
 	tried     bool // as item.tried
-	// event is the last event the read covers, since and denied are as
+	// event is the last event the read covers, zero when no event caused
+	// it, since and denied are as
 	// item.since and item.denied when it started, and next is the first
 	// event after it started.
 	event, since, next time.Time
@@ -785,7 +786,7 @@ func (s *Scheduler) Complete(w Work, r Result) {
 	case WorkRead:
 		if f := s.flights[w.Path]; f != nil {
 			delete(s.flights, w.Path)
-			if r.Outcome == OutcomeDurable && !f.reconcile && !f.recheck {
+			if r.Outcome == OutcomeDurable && !f.event.IsZero() && !f.reconcile && !f.recheck {
 				s.addLag(now, now.Sub(f.event))
 			}
 			s.finish(w.Path, f, r, now)
@@ -1481,6 +1482,7 @@ func (s *Scheduler) landFile(h held, q string, now time.Time, checkStat bool) {
 	if f := s.flights[q]; f != nil {
 		// q is being read: its reader sees a new file. h ends here.
 		f.dirtied, f.gone, f.last = true, false, now
+		f.next = now // replaced cleared the clocks; carry may move it back
 		if h.entry.Version != 0 {
 			s.note(Work{Kind: WorkTombstone, Path: h.path, Version: h.entry.Version})
 		}
@@ -1801,7 +1803,10 @@ func (s *Scheduler) pump(now time.Time) {
 				s.drop(it)
 				f := &flight{
 					last: it.last, tries: it.tries, reconcile: it.reconcile, tried: it.tried,
-					event: it.last, since: it.since, denied: it.denied,
+					since: it.since, denied: it.denied,
+				}
+				if !it.since.IsZero() {
+					f.event = it.last
 				}
 				_ = s.table.Upsert(it.path, func(e *Entry) {
 					f.version = e.Version
