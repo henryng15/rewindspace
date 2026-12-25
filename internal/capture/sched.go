@@ -128,7 +128,9 @@ const (
 	// OutcomeVanished is a read that found the file gone or replaced.
 	OutcomeVanished
 	// OutcomeNotFile is a read that found the path is not a file in
-	// scope: a FIFO, a socket, a device or a directory (spec 1.1).
+	// scope: a FIFO, a socket, a device or a directory (spec 1.1). No
+	// version of an in-scope file was lost, so it records no missed
+	// marker (spec 2.1).
 	OutcomeNotFile
 )
 
@@ -662,12 +664,20 @@ func (s *Scheduler) Ingest(path string, class IngestClass, st Stat) {
 // read after the settle delay, and after 3 such reads the path is
 // unstable until it is quiet for 2 s. OutcomeVanished records a missed
 // marker, and a tombstone if the path had a durable version.
+// OutcomeNotFile forgets the path with no missed marker, and gives it a
+// tombstone if it had a durable version: the file it held was replaced.
 //
-// For a rename, OutcomeDurable gives w.Path its version r.Version, in
-// the table and in every waiting item that took the placeholder, and
-// lets the work on w.From and w.Path that waited for it go. Every
-// WorkRename must be reported, or that work waits for good; an outcome
-// other than durable gives w.Path the version of w.From.
+// For a rename, OutcomeDurable says both versions were stored: it gives
+// w.Path its version r.Version, in the table and in every waiting item
+// that took the placeholder, and lets the work on w.From and w.Path that
+// waited for it go. Every WorkRename must be reported, or that work
+// waits for good. Any other outcome says the rename was not stored, or
+// not whole: w.Path has no version of its own (0 in place of the
+// placeholder, and a tombstone of it waiting for the rename is dropped),
+// it is read again as new content if the table still knows it, and
+// w.From gets its tombstone again, ahead of the later work on w.From. A
+// part that was stored after all is then stored a second time, a
+// duplicate row but never a wrong latest version.
 //
 // After Close, Complete still records the outcome, and the tombstones
 // and missed markers it makes are offered (see Close).
@@ -687,11 +697,20 @@ func (s *Scheduler) Complete(w Work, r Result) {
 				delete(s.busy, p)
 			}
 		}
-		v := w.Version
 		if r.Outcome == OutcomeDurable {
-			v = r.Version
+			s.resolve(w.Path, ph, r.Version)
+			break
 		}
-		s.resolve(w.Path, ph, v)
+		s.notes = slices.DeleteFunc(s.notes, func(n note) bool {
+			return n.w.Kind == WorkTombstone && n.w.Path == w.Path && n.w.Version == ph
+		})
+		s.resolve(w.Path, ph, 0)
+		if w.Version != 0 {
+			s.notes = slices.Insert(s.notes, 0, note{w: Work{Kind: WorkTombstone, Path: w.From, Version: w.Version}})
+		}
+		if _, known := s.table.Lookup(w.Path); known {
+			s.dirty(w.Path, now, settleDelay)
+		}
 	case WorkRead:
 		if f := s.flights[w.Path]; f != nil {
 			delete(s.flights, w.Path)
@@ -764,6 +783,15 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 			s.redirty(p, f)
 		case r.Recheck:
 			s.rechecks = append(s.rechecks, recheckReq{path: p, version: r.Version, due: s.clock(now) + RecheckDelay})
+		}
+	case OutcomeNotFile:
+		if f.dirtied && !f.gone {
+			s.redirty(p, f)
+			return
+		}
+		s.table.Delete(p)
+		if f.version != 0 {
+			s.note(Work{Kind: WorkTombstone, Path: p, Version: f.version, Reconcile: f.byScan})
 		}
 	case OutcomeVanished:
 		if !f.moved {

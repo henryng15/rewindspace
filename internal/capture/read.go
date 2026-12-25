@@ -26,9 +26,9 @@ const (
 	// mtime, ctime or mode, or more or fewer bytes than its size (a torn
 	// read). It is the scheduler's OutcomeChanged.
 	ReadChanged
-	// ReadVanished is a read that found the file gone, replaced by
-	// another file, or not a regular file, at the start or at the end. It
-	// is the scheduler's OutcomeVanished.
+	// ReadVanished is a read that found the file gone or replaced by
+	// another file, at the start or at the end. It is the scheduler's
+	// OutcomeVanished.
 	ReadVanished
 	// ReadDenied is a read refused with EACCES or EPERM, of the file or
 	// of a directory above it; ReadResult.Err is that error. Spec section
@@ -70,7 +70,8 @@ var (
 // (store.ObjectStore.PutReader). No link is followed, at rel or above it,
 // and rel never resolves outside root (openat2 with RESOLVE_BENEATH and
 // RESOLVE_NO_SYMLINKS); a path that is not a regular file is not opened
-// for reading, so a FIFO or a device is never waited on.
+// for reading, so a FIFO or a device is never waited on: it ends
+// ReadNotRegular with its stat.
 //
 // The stat of the open file before the read is compared, when the read
 // reaches the end, with the stat of rel at that moment and with the stat
@@ -96,7 +97,7 @@ func ReadFile(root, rel string, put func(io.Reader) ([32]byte, error)) (ReadResu
 	// FIFO or a device is not opened for reading.
 	st, err := statBeneath(rootFD, rel)
 	if err == nil && st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return ReadResult{Status: ReadVanished}, nil
+		return ReadResult{Status: ReadNotRegular, Stat: st}, nil
 	}
 	fd := -1
 	if err == nil {
@@ -121,7 +122,9 @@ func ReadFile(root, rel string, put func(io.Reader) ([32]byte, error)) (ReadResu
 	}
 	before := readStat(&ust)
 	if before.Mode&unix.S_IFMT != unix.S_IFREG {
-		return ReadResult{Status: ReadVanished}, nil // replaced since the first stat
+		// Replaced since the first stat by what O_NOFOLLOW opens: a FIFO,
+		// a socket, a device or a directory.
+		return ReadResult{Status: ReadNotRegular, Stat: before}, nil
 	}
 	if racy(before.CtimeNs, sample) {
 		return ReadResult{Status: ReadRacy}, nil

@@ -32,8 +32,9 @@ func TestCaptureRenameCommitFails(t *testing.T) {
 	if err := os.Rename(filepath.Join(root, "a.txt"), filepath.Join(root, "b.txt")); err != nil {
 		t.Fatal(err)
 	}
-	waitLatest(t, r, id, "b.txt", content("moved"))
-	waitLatest(t, r, id, "a.txt", version{kind: store.VersionTombstone})
+	vb := waitLatest(t, r, id, "b.txt", content("moved"))
+	va := waitLatest(t, r, id, "a.txt", version{kind: store.VersionTombstone})
+	t.Logf("versions of a.txt: %v, of b.txt: %v", va, vb)
 	if n := failpoint.Hits()["object-commit"]; n < 2 {
 		t.Errorf("object-commit hit %d times, want the failed commit and a later one", n)
 	}

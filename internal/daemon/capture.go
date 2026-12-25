@@ -20,6 +20,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/henryng15/rewindspace/internal/capture"
@@ -431,9 +432,13 @@ func (c *wsCapture) read(j job) capture.Result {
 	res, err := capture.ReadFile(c.root, w.Path, func(r io.Reader) ([32]byte, error) {
 		return c.objs.PutReader(c.ctx, r)
 	})
-	if err == nil && res.Status == capture.ReadVanished {
-		// Not a regular file: a symlink is recorded as its target
-		// (P1-FR-21); anything else is gone for capture.
+	if err == nil && res.Status == capture.ReadNotRegular {
+		// A symlink is recorded as its target (P1-FR-21). Anything else
+		// (a FIFO, a socket, a device, a directory) is not a file in
+		// scope (spec 1.1): no version of it is missed.
+		if res.Stat.Mode&syscall.S_IFMT != syscall.S_IFLNK {
+			return capture.Result{Outcome: capture.OutcomeNotFile}
+		}
 		var target string
 		target, res, err = capture.ReadLink(c.root, w.Path)
 		if err == nil && res.Status == capture.ReadDone {
@@ -486,7 +491,10 @@ func (c *wsCapture) commitRead(j job, w store.Write, st capture.Stat, young bool
 // rename records the rename of w.From to w.Path: w.Path gets a version
 // with the object of w.Version, the last durable version of w.From, and
 // w.From a tombstone. The versions table has no renamed_to column, so
-// the tombstone does not name w.Path.
+// the tombstone does not name w.Path. It is durable only if both rows
+// committed; otherwise the scheduler reads w.Path again and queues the
+// tombstone again (Scheduler.Complete). Both rows go in one group commit,
+// so they almost always commit or fail together.
 func (c *wsCapture) rename(j job) capture.Result {
 	w := j.w
 	src, ok, err := c.meta.Version(c.ctx, w.Version)
@@ -501,19 +509,23 @@ func (c *wsCapture) rename(j job) capture.Result {
 	to, err := c.submit(w.Path, j.seq, store.Write{Object: &src.Object, Version: &store.Version{
 		Seq: j.seq, Kind: src.Kind, Size: src.Size, Mode: src.Mode, MtimeNS: src.MtimeNS, CapturedAtMS: now}})
 	if err != nil {
+		// Nothing is stored: the tombstone is not tried either, since it
+		// is queued again.
 		c.log.Error("rename: storing the new path failed", "from", w.From, "to", w.Path, "err", err)
 		return changed
 	}
-	from, err := c.submit(w.From, j.seq, store.Write{Version: &store.Version{Seq: j.seq, Kind: store.VersionTombstone, CapturedAtMS: now}})
-	if err == nil {
-		_, err = from.Wait(context.Background())
-	}
-	if err != nil {
-		c.log.Error("rename: storing the tombstone of the old path failed", "from", w.From, "err", err)
+	from, ferr := c.submit(w.From, j.seq, store.Write{Version: &store.Version{Seq: j.seq, Kind: store.VersionTombstone, CapturedAtMS: now}})
+	if ferr == nil {
+		_, ferr = from.Wait(context.Background())
 	}
 	done, err := to.Wait(context.Background())
 	if err != nil {
 		c.log.Error("rename: committing the new path failed", "from", w.From, "to", w.Path, "err", err)
+	}
+	if ferr != nil {
+		c.log.Error("rename: storing the tombstone of the old path failed", "from", w.From, "err", ferr)
+	}
+	if err != nil || ferr != nil {
 		return changed
 	}
 	return capture.Result{Outcome: capture.OutcomeDurable, Version: done.VersionID}
