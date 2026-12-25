@@ -236,7 +236,7 @@ The extension MUST show one of these states, computed by the daemon:
 | **Catching up** | Initial ingest or reconcile scan in progress; shows progress and what is already protected |
 | **Degraded** | Unwatched subtrees, unsupported subtrees (section 6.3), queue backpressure or a scan that failed or could not read a folder, budget near limit (store at or above 90% of the disk quota), or stored copies failed verification (found by the scrubber, `rws fsck` or when the store opens) |
 | **Paused** | User paused protection (see below) |
-| **Unprotected** | Daemon down, unsupported filesystem, or budget exhausted |
+| **Unprotected** | Daemon down, unsupported filesystem, budget exhausted, or a write to the store failed (section 8) |
 
 The status counts the folders that the user excluded by a rule as excluded and not protected, without changing the state, and the Protection Report lists them (section 2.2).
 
@@ -258,7 +258,7 @@ Every period that was not **Protected** is stored as a **gap** with start, end a
 | VS Code crash or reload | Daemon keeps running; extension reconnects |
 | Power loss | Same as daemon kill. Only L3 versions survive. No metadata row references non-durable bytes (verified with LazyFS-style tests) |
 | Disk full (`ENOSPC`) on store | Stop new captures, keep existing data intact, status Unprotected for new changes, notify |
-| Any other failed write to the store (`EIO`, `EDQUOT`, `EROFS`, a database error) | Status Unprotected with a gap until a write succeeds. A file that changes while it is read is not a failed write |
+| Any other failed write to the store (`EIO`, `EDQUOT`, `EROFS`, a database error) | Status Unprotected with a gap while a file whose content failed to be written is not stored, deleted, moved or out of scope; the write is retried. A failed tombstone or missed-version marker is not retried: it lasts until a write succeeds. A file that changes while it is read is not a failed write |
 | Disk full on workspace during restore | Restore stops at the failing batch, journal marks it `failed`, user is told; the user resumes it when space is available or undoes it (section 4.3 step 6) |
 | Watcher overflow / limit | Section 6.2 |
 | File changes while being read (torn read) | Detect via size/mtime/ctime/inode check before and after read, and the racy timestamp rule below; retry with backoff (3 tries, a racy read counts as a try); if still changing, mark `unstable` and capture again when it settles |
