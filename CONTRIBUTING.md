@@ -1,0 +1,127 @@
+# Contributing to Rewindspace
+
+For anyone who builds, tests or changes this repository: people and coding agents. It lists what to install, the exact commands CI runs, and how to run the daemon and CLI locally. The workflow rules themselves live in `AGENTS.md` (see [Workflow](#workflow)).
+
+## Prerequisites
+
+| Tool | Version | Why |
+|---|---|---|
+| **OS** | Linux x86_64 (kernel 5.10 or newer) or WSL2 | The daemon is Linux only for now ([ADR 0004](docs/adr/0004-linux-wsl2-first.md)) |
+| **Filesystem** | Clone onto ext4, btrfs or xfs; on WSL2, onto the Linux disk (ext4), not `/mnt/c` | The supported filesystems of [docs/01-protection-guarantees.md](docs/01-protection-guarantees.md) section 6. On drvfs (`/mnt/c`) inotify delivers no events |
+| **Git** | any recent | Clone and branches |
+| **Go** | `go1.27.5` (`go.mod`: `go 1.27.0`, `toolchain go1.27.5`) | Daemon, CLI, tests. CI reads the version from `go.mod` |
+| **C compiler** (`gcc`) | any | `go test -race` needs cgo |
+| **Node.js and npm** | an LTS release; CI uses the newest (`lts/*`), Node 24 also works | Extension build, lint and tests. `package.json` sets no Node engine; the bundle targets `node22` |
+| **staticcheck** | `v0.8.2` (staticcheck 2026.2.2) | Lint. Run with `go run`, nothing to install |
+| **govulncheck** | `v1.11.0` | Vulnerability check. Run with `go run`, nothing to install |
+| **sqlite3 CLI** | any 3.x | Only to rebuild the `meta_v1` test fixture |
+| **VS Code** | 1.140 or newer (`engines.vscode`) | Only to run the extension; no command below needs it |
+
+`staticcheck`, `govulncheck` and the npm packages are downloaded on first use, so the first run needs network access.
+
+## Get the code
+
+```sh
+git clone https://github.com/henryng15/rewindspace.git
+cd rewindspace
+go version          # go1.27.5
+```
+
+## Checks CI runs
+
+CI is one job named `ci` in [.github/workflows/ci.yml](.github/workflows/ci.yml). These are its commands in its order, run from the repository root unless a `cd` says otherwise. Run them all before you push.
+
+```sh
+# Go, main module
+gofmt -l .                      # must print nothing
+go vet ./...
+go run "honnef.co/go/tools/cmd/staticcheck@v0.8.2" ./...
+CGO_ENABLED=1 go test -race ./...
+
+# fault tests: failpoints exist only with the build tag failpoint
+go vet -tags failpoint ./...
+go run "honnef.co/go/tools/cmd/staticcheck@v0.8.2" -tags failpoint ./...
+go test -tags failpoint ./internal/failpoint/... ./tests/fault/...
+
+CGO_ENABLED=0 go build ./...    # cgo off, as in release
+go run "golang.org/x/vuln/cmd/govulncheck@v1.11.0" ./...
+
+# bench/spikes is a separate module, so ./... at the root skips it
+cd bench/spikes
+go vet ./...
+go run "honnef.co/go/tools/cmd/staticcheck@v0.8.2" ./...
+go run "golang.org/x/vuln/cmd/govulncheck@v1.11.0" ./...
+cd ../..
+
+# extension
+cd extension
+npm ci
+npm run build
+npm run lint
+npm test
+npm audit --omit=dev
+cd ..
+```
+
+- **Quick loop:** `go test ./...` skips the race detector and is faster while you work.
+- **Little RAM** (for example WSL2 with a small memory limit): add `-p 2` to `go test`, for example `CGO_ENABLED=1 go test -race -p 2 ./...`.
+- Protocol golden tests (`testdata/protocol/`) run inside `go test` and `npm test`; there is no separate step.
+
+## Run the daemon and CLI
+
+Start the daemon in one terminal; it stays in the foreground and logs to a file, not to the terminal. Stop it with Ctrl-C.
+
+```sh
+go run ./cmd/rewindspaced
+```
+
+In a second terminal:
+
+```sh
+go run ./cmd/rws status          # version, protocol, uptime, pid; exit 1 if no daemon runs
+go run ./cmd/rws doctor          # OS, kernel, WSL, filesystem of . (or a path), inotify, keychain, store
+go run ./cmd/rws --version
+```
+
+`rws doctor` exits 1 when a check fails, for example on `/mnt/c`. Only one daemon runs per OS user: a second one prints `already running (pid N)` and exits with code 3 (under `go run` you see `exit status 3`). To build versioned binaries instead, see [README.md](README.md#build).
+
+**Where it keeps its files** (`internal/daemon` `DefaultPaths`):
+
+| What | Path | Fallback without the XDG variable |
+|---|---|---|
+| Socket `daemon.sock` and lock `daemon.lock` | `$XDG_RUNTIME_DIR/rewindspace/` | `~/.local/state/rewindspace/run/` |
+| Log `daemon.log` | `$XDG_STATE_HOME/rewindspace/logs/` | `~/.local/state/rewindspace/logs/` |
+| Data (the store) | `$XDG_DATA_HOME/rewindspace/` | `~/.local/share/rewindspace/` |
+
+The XDG variables are used only when they hold an absolute path. To keep a test daemon apart from your real one, point all three at a temp directory before you start the daemon, and export the same three in the second terminal:
+
+```sh
+dev=$(mktemp -d); echo $dev      # second terminal: dev=<the printed path>
+export XDG_RUNTIME_DIR=$dev/run XDG_STATE_HOME=$dev/state XDG_DATA_HOME=$dev/data
+```
+
+## Rebuild the meta_v1 fixture
+
+`internal/store/testdata/meta_v1.sqlite3` is a database written at schema version 1. Its source is `meta_v1.sql` next to it. Rebuild it only after a fix to `meta_v1.sql`, never from newer code: it stands for a database an old release wrote.
+
+```sh
+cd internal/store/testdata
+rm meta_v1.sqlite3
+sqlite3 meta_v1.sqlite3 'PRAGMA journal_mode=WAL' '.read meta_v1.sql'   # prints: wal
+cd ../../..
+go test ./internal/store/
+```
+
+## Workflow
+
+The full rules are in `AGENTS.md`. It is kept out of git, so a fresh clone does not have it; [README.md](README.md) explains the local symlink. In brief:
+
+- **Plan first:** every change traces to a task in [docs/phases/](docs/phases/), a requirement id or an ADR. No task, no code: add the task first and get the owner's approval.
+- **Spec wins:** behaviour follows [docs/01-protection-guarantees.md](docs/01-protection-guarantees.md); change the spec first, then the code. Code, tests and Definition of Done: [docs/03-engineering-standards.md](docs/03-engineering-standards.md).
+- **Branch:** `<type>/<topic>`, for example `feat/pack-writer`. Never push to `main`.
+- **Commits:** one line, `<type>(<scope>): <imperative summary>`, at most 72 characters. Types: `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `build`, `ci`, `chore`, `style`.
+- **Red commit first:** a pull request that adds behaviour starts with `test(<scope>): add failing tests for <task id>`, holding only tests and stubs that compile and fail. Bug fixes start with a regression test.
+- **Pull request description:** what and why, plan ids or exemption, red and green test runs, risks and what was left out.
+- **Independent review:** a reviewer agent with a fresh context reviews every pull request using [docs/process/reviewer-prompt.md](docs/process/reviewer-prompt.md) and posts an `## Independent review` comment. Every finding gets a fix or a reasoned reply.
+- **Merge:** squash merge only, with the green `ci` check; the pull request title becomes the commit on `main`.
+- **Style:** English, plain hyphen only in docs (no em dash).
