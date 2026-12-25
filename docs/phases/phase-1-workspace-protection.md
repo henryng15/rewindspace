@@ -210,7 +210,7 @@ stateDiagram-v2
 
 ### 5.3 Initial ingest
 
-1. **Walk** the tree with a parallel walker (bounded to 2 threads by default on REF-WSL), applying excludes; record `(size, mtime, ctime, inode)` per file and add watches per directory as it goes (so changes during ingest are not missed).
+1. **Walk** the tree with a parallel walker (bounded to 2 threads by default on REF-WSL), applying excludes; record `(size, mtime, ctime, inode)` per file. The walk starts after the watcher (T1.2.3) has watched every in-scope directory in `NewWatcher`, so changes during ingest are not missed (see the watcher contract in section 5.4).
 2. **Classify** with Git when the root is a repository: one `git status --porcelain=v2 -z --ignored=matching --untracked-files=all` call.
 3. **Queue** files by priority:
    1. untracked and ignored (in-scope) files: Git cannot recover them;
@@ -240,6 +240,17 @@ Atomic-save editors (write temp, rename over target) show up as `IN_MOVED_TO` on
 - One inotify instance per workspace (provisional decision of 2026-12-24; the owner can override it). The queue limit and `IN_Q_OVERFLOW` are per instance, so an overflow gaps and rescans only its own workspace. Instances stay far below `max_user_instances` (S2: 15 of 128 in use). Every in-scope directory is watched; unwatched subtrees appear only after a real `ENOSPC` (spec section 6.2).
 - `rws doctor` and the registration probe count all inotify watches of the user (from `/proc/*/fdinfo`), not only the daemon's, and warn when the workspace's directories plus the watches in use exceed 80% of `max_user_watches`, printing the `sysctl` command to raise it. Each watch is counted once: for a workspace the daemon already watches, its directories are part of the in-use count and are not added again.
 - Raising `max_queued_events` (16384 on REF-WSL) is suggested only after an `IN_Q_OVERFLOW` gap was recorded.
+
+**Watcher contract** (T1.2.3, `internal/capture/inotify.go`):
+
+- Before it delivers any event, the watcher watches every in-scope directory (`capture.WalkDirs` with the scope of T1.2.1; no watch at or below an excluded directory, links never followed). Initial ingest (T1.2.8) walks after that, so no change during ingest is missed.
+- It delivers a typed stream: create, modify, close-write, attrib, delete, moved-from and moved-to with a path relative to the root and the rename cookie, plus `overflow` and `root_gone`. Paths may be excluded (a secret file, a `node_modules` created in a watched directory): the caller applies the scope. Rename pairing for versions is the scheduler's (T1.2.6).
+- A directory `IN_CREATE` or `IN_MOVED_TO` reaches the caller only after that directory and every in-scope directory below it are watched, so the caller's scan of the subtree misses nothing.
+- A directory `IN_MOVED_FROM` waits up to 100 ms for its `IN_MOVED_TO`. With the pair, the subtree keeps its watches under the new path (they go if the new name is excluded); without it, the directory left the workspace and the watches of its subtree are removed.
+- `ENOSPC` on a directory leaves it and its subtree without watches; other directories are still tried. `Watcher.UnwatchedDirs` lists every directory without a live watch, for the `unwatched_dirs` status cause and the periodic stat scan of spec 6.2. A directory that cannot be watched for another reason (for example `EACCES`) is listed too. No task runs that periodic scan yet: [issue #52](https://github.com/henryng15/rewindspace/issues/52) proposes adding it to T1.2.4 and waits for the owner.
+- On `IN_Q_OVERFLOW` the watcher first walks the workspace again, so the registry matches the disk (new directories watched, vanished ones dropped, directories without a watch tried again), then delivers `overflow`: the gap signal of this workspace for the status engine (T1.2.12) and its reconcile scan (T1.2.4).
+- No watcher interface yet: architecture section 7 puts the watcher behind an interface, but inotify is the only implementation in Phase 1. The interface comes with the second watcher (macOS FSEvents, spec 6.4).
+- Fault tests: a real `ENOSPC` from the kernel in a user namespace whose own limit (`/proc/sys/user/max_inotify_watches`) is lowered, skipped where unprivileged user namespaces are refused, plus an injected add-watch budget; a real `IN_Q_OVERFLOW` from flooding one of two workspaces whose events are not read.
 
 ### 5.5 Write path and group commit
 

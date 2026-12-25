@@ -340,7 +340,7 @@ func TestStatusProtocolMismatch(t *testing.T) {
 	}
 }
 
-var doctorNames = []string{"os", "kernel", "wsl", "path", "filesystem", "drvfs", "max_user_watches", "max_queued_events", "keychain", "store", "integrity", "daemon"}
+var doctorNames = []string{"os", "kernel", "wsl", "path", "filesystem", "drvfs", "max_user_watches", "max_queued_events", "inotify_watches", "keychain", "store", "integrity", "daemon"}
 
 func readProc(t *testing.T, name string) string {
 	t.Helper()
@@ -402,6 +402,16 @@ func TestDoctor(t *testing.T) {
 	}
 	if !strings.Contains(f["filesystem"], ", mounted at /") {
 		t.Errorf("filesystem %q", f["filesystem"])
+	}
+	// T1.2.3: the temp dir is one in-scope directory and no daemon runs;
+	// a temp dir on a filesystem registration does not support (tmpfs)
+	// is not counted.
+	want := " in use + 1 for this workspace = "
+	if kind, _, _ := strings.Cut(f["filesystem"], ","); kind != "ext4" && kind != "btrfs" && kind != "xfs" {
+		want = "; workspace not counted (unsupported filesystem)"
+	}
+	if got := f["inotify_watches"]; !strings.Contains(got, want) {
+		t.Errorf("inotify_watches %q, want it to contain %q", got, want)
 	}
 }
 
