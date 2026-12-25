@@ -59,6 +59,14 @@ func ParseFdinfo(r io.Reader) ([]Watch, error) {
 	return out, sc.Err()
 }
 
+// maxWorkspaceDirs bounds the walk of the workspace (stub for the PR 51
+// review regression tests).
+var maxWorkspaceDirs = 50000
+
+// dirIdentity returns the device and inode of a directory (stub for the
+// PR 51 review regression tests).
+var dirIdentity = func(d fs.DirEntry) (Watch, bool) { return Watch{}, false }
+
 // Watches reports the inotify watches that user uid has in use, from the
 // fdinfo of every process in /proc, against fs.inotify.max_user_watches,
 // plus what watching the workspace at p adds (phase 1 section 5.4). The

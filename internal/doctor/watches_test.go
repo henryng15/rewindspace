@@ -2,10 +2,12 @@ package doctor
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -123,6 +125,7 @@ func TestWatches(t *testing.T) {
 		"300/task/300":   stranger,
 		"100/task/10000": editor,
 	})
+	writeMounts(t, root, "/dev/sdd / ext4 rw,relatime 0 0\n")
 	fsys := os.DirFS(root)
 
 	// In use: editor 3 + 1, daemon 2 + 1. The workspace has 3 in-scope
@@ -184,4 +187,131 @@ func TestWatches(t *testing.T) {
 			t.Errorf("Watches = %+v, want unknown naming max_user_watches", got)
 		}
 	})
+}
+
+func writeMounts(t *testing.T, root, mounts string) {
+	t.Helper()
+	dir := filepath.Join(root, "proc/self")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "mounts"), []byte(mounts), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// countingFS records every name opened under prefix.
+type countingFS struct {
+	fs.FS
+	prefix string
+	mu     sync.Mutex
+	opened []string
+}
+
+func (c *countingFS) Open(name string) (fs.File, error) {
+	if name == c.prefix || strings.HasPrefix(name, c.prefix+"/") {
+		c.mu.Lock()
+		c.opened = append(c.opened, name)
+		c.mu.Unlock()
+	}
+	return c.FS.Open(name)
+}
+
+// smallProc is a fixture /proc with one process of uid 1000 holding two
+// watches, and a limit of 100.
+func smallProc(t *testing.T, root string) {
+	t.Helper()
+	other := filepath.Join(root, "other")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeProc(t, root, map[string]proc{"100": {uid: 1000, fdinfo: map[string]string{
+		"7": fdinfoHead + watchLine(t, 1, other) + watchLine(t, 2, root),
+	}}})
+	writeLimit(t, root, 100)
+}
+
+// PR 51 review, blocking 1: a path on a filesystem that registration
+// refuses (drvfs) or does not list (tmpfs) is not walked, so rws doctor
+// answers at once on /mnt/c; the in-use count is still reported.
+func TestWatchesSkipsUnsupportedFilesystem(t *testing.T) {
+	for _, tc := range []struct{ name, mount, path string }{
+		{"drvfs", `C:\134 /mnt/c 9p rw,noatime,aname=drvfs;path=C:\134 0 0`, "/mnt/c/proj"},
+		{"tmpfs", "tmpfs /scratch tmpfs rw 0 0", "/scratch/proj"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			smallProc(t, root)
+			writeMounts(t, root, "/dev/sdd / ext4 rw,relatime 0 0\n"+tc.mount+"\n")
+			sub := strings.TrimPrefix(tc.path, "/")
+			if err := os.MkdirAll(filepath.Join(root, sub, "a/b"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cfs := &countingFS{FS: os.DirFS(root), prefix: sub}
+			got := Watches(cfs, tc.path, 1000, 0)
+			want := Item{Name: "inotify_watches", Value: "2 in use of 100 (2%); workspace not counted (unsupported filesystem)"}
+			if got != want {
+				t.Errorf("Watches = %+v, want %+v", got, want)
+			}
+			if len(cfs.opened) != 0 {
+				t.Errorf("walked the unsupported path: opened %q", cfs.opened)
+			}
+		})
+	}
+}
+
+// PR 51 review, blocking 1: the walk stays on the device of the
+// workspace root, so / does not walk /proc, /sys or /mnt/c. The seam
+// reports directory m as another device.
+func TestWatchesStopsAtMountBoundary(t *testing.T) {
+	root := t.TempDir()
+	smallProc(t, root)
+	writeMounts(t, root, "/dev/sdd / ext4 rw,relatime 0 0\n")
+	for _, d := range []string{"ws/a", "ws/m/x/y"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	real := dirIdentity
+	t.Cleanup(func() { dirIdentity = real })
+	dirIdentity = func(d fs.DirEntry) (Watch, bool) {
+		w, ok := real(d)
+		if d.Name() == "m" {
+			w.Minor++
+		}
+		return w, ok
+	}
+	cfs := &countingFS{FS: os.DirFS(root), prefix: "ws/m"}
+	got := Watches(cfs, "/ws", 1000, 0)
+	if want := "2 in use + 2 for this workspace = 4 of 100 (4%)"; got.Value != want || got.Problem {
+		t.Errorf("Watches = %+v, want value %q", got, want)
+	}
+	if len(cfs.opened) != 0 {
+		t.Errorf("walked below the mount boundary: opened %q", cfs.opened)
+	}
+}
+
+// PR 51 review, blocking 1: the walk stops at a directory cap and the
+// count says it is a lower bound.
+func TestWatchesCapsTheWalk(t *testing.T) {
+	root := t.TempDir()
+	smallProc(t, root)
+	writeMounts(t, root, "/dev/sdd / ext4 rw,relatime 0 0\n")
+	for _, d := range []string{"ws/a", "ws/b", "ws/c", "ws/d"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved := maxWorkspaceDirs
+	t.Cleanup(func() { maxWorkspaceDirs = saved })
+	maxWorkspaceDirs = 3
+	cfs := &countingFS{FS: os.DirFS(root), prefix: "ws/c"}
+	got := Watches(cfs, "/ws", 1000, 0)
+	want := "at least 2 in use + 3 for this workspace = 5 of 100 (5%); the workspace walk stopped at 3 directories"
+	if got.Value != want || got.Problem {
+		t.Errorf("Watches = %+v, want value %q", got, want)
+	}
+	if len(cfs.opened) != 0 {
+		t.Errorf("walked on past the cap: opened %q", cfs.opened)
+	}
 }
