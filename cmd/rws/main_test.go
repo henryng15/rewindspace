@@ -340,7 +340,7 @@ func TestStatusProtocolMismatch(t *testing.T) {
 	}
 }
 
-var doctorNames = []string{"os", "kernel", "wsl", "path", "filesystem", "drvfs", "max_user_watches", "max_queued_events", "keychain", "store", "integrity", "daemon"}
+var doctorNames = []string{"os", "kernel", "wsl", "path", "filesystem", "drvfs", "max_user_watches", "max_queued_events", "inotify_watches", "keychain", "store", "integrity", "daemon"}
 
 func readProc(t *testing.T, name string) string {
 	t.Helper()
@@ -402,6 +402,10 @@ func TestDoctor(t *testing.T) {
 	}
 	if !strings.Contains(f["filesystem"], ", mounted at /") {
 		t.Errorf("filesystem %q", f["filesystem"])
+	}
+	// T1.2.3: the temp dir is one in-scope directory and no daemon runs.
+	if got := f["inotify_watches"]; !strings.Contains(got, " in use + 1 for this workspace = ") {
+		t.Errorf("inotify_watches %q, want the in-use count plus 1", got)
 	}
 }
 

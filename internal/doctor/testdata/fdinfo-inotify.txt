@@ -1,0 +1,7 @@
+pos:	0
+flags:	02004000
+mnt_id:	17
+ino:	1042
+inotify wd:fa1 ino:38f1 sdev:800030 mask:4000fc6 ignored_mask:0 fhandle-bytes:8 fhandle-type:1 f_handle:f1380000f37042f0
+inotify wd:fa0 ino:3d3ed sdev:800030 mask:4000fc6 ignored_mask:0 fhandle-bytes:8 fhandle-type:1 f_handle:edd303005373c009
+inotify wd:2 ino:1d99 sdev:10300005 mask:4000fc6 ignored_mask:0 fhandle-bytes:8 fhandle-type:1 f_handle:991d0000cbf55b51

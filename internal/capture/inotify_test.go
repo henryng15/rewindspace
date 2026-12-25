@@ -1,0 +1,539 @@
+package capture
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// eventTimeout bounds every wait for an event; the race detector is slow.
+const eventTimeout = 10 * time.Second
+
+func mkdirs(t *testing.T, root string, dirs ...string) {
+	t.Helper()
+	for _, d := range dirs {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func writeFile(t *testing.T, name string) {
+	t.Helper()
+	if err := os.WriteFile(name, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func rename(t *testing.T, from, to string) {
+	t.Helper()
+	if err := os.Rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// startWatcher watches root with the default scope plus exclude. add is
+// the add-watch function, nil for the real one.
+func startWatcher(t *testing.T, root string, exclude []string, add addWatchFunc) *Watcher {
+	t.Helper()
+	scope, err := NewScope(os.DirFS(root), exclude, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if add == nil {
+		add = unix.InotifyAddWatch
+	}
+	w, err := newWatcher(root, scope, add)
+	if err != nil {
+		t.Fatalf("newWatcher(%s): %v", root, err)
+	}
+	t.Cleanup(func() { w.Close() })
+	return w
+}
+
+// kernelWatches counts the watches the kernel holds for w's inotify
+// instance, from /proc/self/fdinfo.
+func kernelWatches(t *testing.T, w *Watcher) int {
+	t.Helper()
+	f, err := os.Open("/proc/self/fdinfo/" + strconv.Itoa(w.fd))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	n := 0
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		if strings.HasPrefix(sc.Text(), "inotify wd:") {
+			n++
+		}
+	}
+	return n
+}
+
+// next reads events of w until one matches and returns it with the events
+// it skipped. It fails the test after eventTimeout.
+func next(t *testing.T, w *Watcher, match func(Event) bool) (Event, []Event) {
+	t.Helper()
+	var skipped []Event
+	timeout := time.After(eventTimeout)
+	for {
+		select {
+		case ev, ok := <-w.Events():
+			if !ok {
+				t.Fatalf("event stream closed (err %v); skipped %v", w.Err(), skipped)
+			}
+			if match(ev) {
+				return ev, skipped
+			}
+			skipped = append(skipped, ev)
+		case <-timeout:
+			t.Fatalf("no matching event after %v; skipped %v", eventTimeout, skipped)
+		}
+	}
+}
+
+func is(op Op, path string) func(Event) bool {
+	return func(e Event) bool { return e.Op == op && e.Path == path }
+}
+
+// quiet fails if w delivers an event that matches within d.
+func quiet(t *testing.T, w *Watcher, d time.Duration, match func(Event) bool) {
+	t.Helper()
+	timeout := time.After(d)
+	for {
+		select {
+		case ev, ok := <-w.Events():
+			if !ok {
+				return
+			}
+			if match(ev) {
+				t.Fatalf("unexpected event %+v", ev)
+			}
+		case <-timeout:
+			return
+		}
+	}
+}
+
+// eventually polls cond until it holds or eventTimeout passes.
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(eventTimeout)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: not true after %v", what, eventTimeout)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func equal(t *testing.T, what string, got, want []string) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Errorf("%s = %q, want %q", what, got, want)
+	}
+}
+
+// T1.2.3: every in-scope directory gets one watch; excluded directories
+// (default, positively identified, user rule) and symlinks get none.
+func TestWatcherWatchesInScopeDirs(t *testing.T) {
+	root := t.TempDir()
+	mkdirs(t, root, "a/b", "node_modules/x", ".venv/lib", "build/out", "src")
+	writeFile(t, filepath.Join(root, ".venv/pyvenv.cfg"))
+	if err := os.Symlink("a", filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	w := startWatcher(t, root, []string{"build/"}, nil)
+	want := []string{".", "a", "a/b", "src"}
+	equal(t, "watched", w.watchedDirs(), want)
+	if got := kernelWatches(t, w); got != len(want) {
+		t.Errorf("kernel holds %d watches, want %d", got, len(want))
+	}
+	equal(t, "unwatched", w.UnwatchedDirs(), nil)
+
+	// An excluded directory created later gets no watch either; its
+	// event is still delivered, the caller applies the scope.
+	mkdirs(t, root, "src/node_modules")
+	ev, _ := next(t, w, is(OpCreate, "src/node_modules"))
+	if !ev.Dir {
+		t.Errorf("event %+v, want Dir", ev)
+	}
+	equal(t, "watched", w.watchedDirs(), want)
+	if got := kernelWatches(t, w); got != len(want) {
+		t.Errorf("kernel holds %d watches, want %d", got, len(want))
+	}
+}
+
+// T1.2.3, section 5.4: a created directory is watched before its event
+// reaches the caller, so the caller's scan of it misses nothing; a
+// subtree moved in is watched as a whole before its event.
+func TestWatcherCreateDirWatchedBeforeEvent(t *testing.T) {
+	root := t.TempDir()
+	w := startWatcher(t, root, nil, nil)
+
+	mkdirs(t, root, "d")
+	ev, _ := next(t, w, is(OpCreate, "d"))
+	if !ev.Dir {
+		t.Errorf("event %+v, want Dir", ev)
+	}
+	equal(t, "watched at the event", w.watchedDirs(), []string{".", "d"})
+	writeFile(t, filepath.Join(root, "d/f"))
+	next(t, w, is(OpCloseWrite, "d/f"))
+
+	outside := t.TempDir()
+	mkdirs(t, outside, "x/y/z")
+	rename(t, filepath.Join(outside, "x"), filepath.Join(root, "x"))
+	ev, _ = next(t, w, is(OpMovedTo, "x"))
+	if !ev.Dir {
+		t.Errorf("event %+v, want Dir", ev)
+	}
+	equal(t, "watched at the event", w.watchedDirs(), []string{".", "d", "x", "x/y", "x/y/z"})
+	if got := kernelWatches(t, w); got != 5 {
+		t.Errorf("kernel holds %d watches, want 5", got)
+	}
+	writeFile(t, filepath.Join(root, "x/y/z/f"))
+	next(t, w, is(OpCloseWrite, "x/y/z/f"))
+}
+
+// T1.2.3: raw inotify events become typed events with paths relative to
+// the root; a rename's two halves share a cookie.
+func TestWatcherTranslatesEvents(t *testing.T) {
+	root := t.TempDir()
+	mkdirs(t, root, "d")
+	w := startWatcher(t, root, nil, nil)
+	f := filepath.Join(root, "d/f")
+
+	writeFile(t, f)
+	next(t, w, is(OpCreate, "d/f"))
+	next(t, w, is(OpCloseWrite, "d/f"))
+	if err := os.Chmod(f, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	next(t, w, is(OpAttrib, "d/f"))
+	af, err := os.OpenFile(f, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	af.Write([]byte("y"))
+	next(t, w, is(OpModify, "d/f"))
+	af.Close()
+
+	rename(t, f, filepath.Join(root, "g"))
+	from, _ := next(t, w, is(OpMovedFrom, "d/f"))
+	to, _ := next(t, w, is(OpMovedTo, "g"))
+	if from.Cookie == 0 || from.Cookie != to.Cookie || from.Dir || to.Dir {
+		t.Errorf("rename events %+v, %+v: want one nonzero cookie, not Dir", from, to)
+	}
+	if err := os.Remove(filepath.Join(root, "g")); err != nil {
+		t.Fatal(err)
+	}
+	next(t, w, is(OpDelete, "g"))
+	if err := os.Remove(filepath.Join(root, "d")); err != nil {
+		t.Fatal(err)
+	}
+	ev, _ := next(t, w, is(OpDelete, "d"))
+	if !ev.Dir {
+		t.Errorf("event %+v, want Dir", ev)
+	}
+	eventually(t, "d unwatched after its delete", func() bool {
+		return slices.Equal(w.watchedDirs(), []string{"."}) && kernelWatches(t, w) == 1
+	})
+}
+
+// T1.2.3, P1-FR-17: a directory renamed inside the tree keeps its watches
+// under the new path; renamed to an excluded name, it loses them.
+func TestWatcherRenameDirInsideTree(t *testing.T) {
+	root := t.TempDir()
+	mkdirs(t, root, "a/b")
+	w := startWatcher(t, root, nil, nil)
+
+	rename(t, filepath.Join(root, "a"), filepath.Join(root, "z"))
+	next(t, w, is(OpMovedFrom, "a"))
+	next(t, w, is(OpMovedTo, "z"))
+	equal(t, "watched after rename", w.watchedDirs(), []string{".", "z", "z/b"})
+	writeFile(t, filepath.Join(root, "z/b/f"))
+	next(t, w, is(OpCloseWrite, "z/b/f"))
+
+	rename(t, filepath.Join(root, "z"), filepath.Join(root, "node_modules"))
+	next(t, w, is(OpMovedTo, "node_modules"))
+	equal(t, "watched after rename to node_modules", w.watchedDirs(), []string{"."})
+	if got := kernelWatches(t, w); got != 1 {
+		t.Errorf("kernel holds %d watches, want 1", got)
+	}
+}
+
+// T1.2.3, P1-FR-17: a directory moved out of the tree drops the watches
+// of its whole subtree, and changes out there are not reported.
+func TestWatcherMoveOutDropsWatches(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	mkdirs(t, root, "a/b/c", "keep")
+	w := startWatcher(t, root, nil, nil)
+	if got := kernelWatches(t, w); got != 5 {
+		t.Fatalf("kernel holds %d watches, want 5", got)
+	}
+
+	rename(t, filepath.Join(root, "a"), filepath.Join(outside, "a"))
+	ev, _ := next(t, w, is(OpMovedFrom, "a"))
+	if !ev.Dir || ev.Cookie == 0 {
+		t.Errorf("event %+v, want Dir with a cookie", ev)
+	}
+	eventually(t, "moved-out subtree unwatched", func() bool {
+		return slices.Equal(w.watchedDirs(), []string{".", "keep"}) && kernelWatches(t, w) == 2
+	})
+	writeFile(t, filepath.Join(outside, "a/b/c/f"))
+	quiet(t, w, 300*time.Millisecond, func(Event) bool { return true })
+	writeFile(t, filepath.Join(root, "keep/f"))
+	next(t, w, is(OpCloseWrite, "keep/f"))
+}
+
+// budget returns an add-watch function that adds real watches until n
+// distinct watches exist, then fails with ENOSPC as the kernel does when
+// fs.inotify.max_user_watches is reached. Adding a watch the instance
+// already holds returns its descriptor and costs nothing, as in the
+// kernel. Removed watches are not given back.
+func budget(n int) addWatchFunc {
+	var mu sync.Mutex
+	known := map[int]bool{}
+	return func(fd int, path string, mask uint32) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		wd, err := unix.InotifyAddWatch(fd, path, mask)
+		if err != nil || known[wd] {
+			return wd, err
+		}
+		if len(known) >= n {
+			unix.InotifyRmWatch(fd, uint32(wd))
+			return -1, unix.ENOSPC
+		}
+		known[wd] = true
+		return wd, nil
+	}
+}
+
+// enospcTree is the tree of both ENOSPC tests. In lexical pre-order the
+// first three directories are ".", "a" and "a/x".
+var enospcTree = []string{"a/x", "b/y", "c"}
+
+// T1.2.3, spec 6.2, P1-FR-18: once a watch fails with ENOSPC, that
+// directory and its subtree are unwatched and listed; the watcher keeps
+// running and still reports events of the watched directories.
+func TestWatcherENOSPC(t *testing.T) {
+	root := t.TempDir()
+	mkdirs(t, root, enospcTree...)
+	w := startWatcher(t, root, nil, budget(3))
+	equal(t, "watched", w.watchedDirs(), []string{".", "a", "a/x"})
+	equal(t, "unwatched", w.UnwatchedDirs(), []string{"b", "b/y", "c"})
+	if got := kernelWatches(t, w); got != 3 {
+		t.Errorf("kernel holds %d watches, want 3", got)
+	}
+
+	mkdirs(t, root, "d")
+	ev, _ := next(t, w, is(OpCreate, "d"))
+	if !ev.Dir {
+		t.Errorf("event %+v, want Dir", ev)
+	}
+	equal(t, "unwatched after mkdir d", w.UnwatchedDirs(), []string{"b", "b/y", "c", "d"})
+
+	// An unwatched directory removed through a watched parent leaves the list.
+	if err := os.Remove(filepath.Join(root, "c")); err != nil {
+		t.Fatal(err)
+	}
+	next(t, w, is(OpDelete, "c"))
+	equal(t, "unwatched after rmdir c", w.UnwatchedDirs(), []string{"b", "b/y", "d"})
+
+	writeFile(t, filepath.Join(root, "a/x/f"))
+	next(t, w, is(OpCloseWrite, "a/x/f"))
+}
+
+// T1.2.3, P1-FR-18, fault test with a lowered limit: the child runs in a
+// new user namespace where it lowers the per-namespace inotify watch limit
+// (/proc/sys/user/max_inotify_watches) to 3, so the kernel itself returns
+// ENOSPC on the fourth watch. No root and no global sysctl are needed.
+// The test skips where unprivileged user namespaces are not allowed.
+func TestWatcherRealENOSPC(t *testing.T) {
+	if root := os.Getenv("RWS_ENOSPC_CHILD"); root != "" {
+		enospcChild(t, root)
+		return
+	}
+	root := t.TempDir()
+	mkdirs(t, root, enospcTree...)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestWatcherRealENOSPC$", "-test.v", "-test.count=1")
+	cmd.Env = append(os.Environ(), "RWS_ENOSPC_CHILD="+root)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:  syscall.CLONE_NEWUSER,
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+	}
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	switch {
+	case err != nil && !errors.As(err, &exit):
+		t.Skipf("cannot start a process in a new user namespace: %v", err)
+	case err != nil:
+		t.Fatalf("child: %v\n%s", err, out)
+	case strings.Contains(string(out), "--- SKIP"):
+		t.Skipf("child skipped:\n%s", out)
+	case !strings.Contains(string(out), "--- PASS: TestWatcherRealENOSPC"):
+		t.Fatalf("child did not run the test:\n%s", out)
+	}
+}
+
+func enospcChild(t *testing.T, root string) {
+	const limit = "/proc/sys/user/max_inotify_watches"
+	if err := os.WriteFile(limit, []byte("3\n"), 0o644); err != nil {
+		t.Skipf("cannot lower %s in the user namespace: %v", limit, err)
+	}
+	w := startWatcher(t, root, nil, nil)
+	equal(t, "watched", w.watchedDirs(), []string{".", "a", "a/x"})
+	equal(t, "unwatched", w.UnwatchedDirs(), []string{"b", "b/y", "c"})
+	if got := kernelWatches(t, w); got != 3 {
+		t.Errorf("kernel holds %d watches, want 3", got)
+	}
+	writeFile(t, filepath.Join(root, "a/x/f"))
+	next(t, w, is(OpCloseWrite, "a/x/f"))
+}
+
+// T1.2.3, section 5.4, spec 6.2: a real IN_Q_OVERFLOW in one of two
+// workspaces is a gap signal for that workspace only. Workspace A's
+// events are not read, so its reader stalls on the full channel and the
+// kernel queue of A's own inotify instance overflows; B keeps delivering.
+// After the overflow A watches a directory whose IN_CREATE was lost.
+func TestWatcherOverflowGapsOnlyItsWorkspace(t *testing.T) {
+	b, err := os.ReadFile("/proc/sys/fs/inotify/max_queued_events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queue > 1<<17 {
+		t.Skipf("max_queued_events is %d; overflowing it takes too many files", queue)
+	}
+	rootA, rootB := t.TempDir(), t.TempDir()
+	wa := startWatcher(t, rootA, nil, nil)
+	wb := startWatcher(t, rootB, nil, nil)
+	if wa.fd == wb.fd {
+		t.Fatalf("both workspaces use inotify fd %d", wa.fd)
+	}
+
+	// Each file gives IN_CREATE, IN_MODIFY and IN_CLOSE_WRITE: well over
+	// the kernel queue plus the channel plus one read buffer.
+	files := queue/2 + eventBuffer + 4096
+	for i := range files {
+		writeFile(t, filepath.Join(rootA, fmt.Sprintf("f%06d", i)))
+	}
+	mkdirs(t, rootA, "lost")
+
+	writeFile(t, filepath.Join(rootB, "b.txt"))
+	_, skippedB := next(t, wb, is(OpCloseWrite, "b.txt"))
+
+	_, skippedA := next(t, wa, func(e Event) bool { return e.Op == OpOverflow })
+	for _, e := range skippedA {
+		if e.Path == "lost" {
+			t.Fatalf("the IN_CREATE of lost was delivered (%+v); the queue did not overflow", e)
+		}
+	}
+	if !slices.Contains(wa.watchedDirs(), "lost") {
+		t.Errorf("after the overflow A watches %q, want lost among them", wa.watchedDirs())
+	}
+
+	for _, e := range skippedB {
+		if e.Op == OpOverflow {
+			t.Fatalf("workspace B got an overflow: %+v", e)
+		}
+	}
+	quiet(t, wb, 200*time.Millisecond, func(e Event) bool { return e.Op == OpOverflow })
+}
+
+// T1.2.3: deleting the workspace root is reported once.
+func TestWatcherRootGone(t *testing.T) {
+	root := t.TempDir()
+	mkdirs(t, root, "a")
+	w := startWatcher(t, root, nil, nil)
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	next(t, w, func(e Event) bool { return e.Op == OpRootGone })
+	quiet(t, w, 200*time.Millisecond, func(e Event) bool { return e.Op == OpRootGone })
+}
+
+// T1.2.3: Close ends the stream and releases the instance; a second Close
+// is harmless.
+func TestWatcherClose(t *testing.T) {
+	root := t.TempDir()
+	w := startWatcher(t, root, nil, nil)
+	fd := w.fd
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := <-w.Events(); ok {
+		t.Error("event stream still open after Close")
+	}
+	if err := w.Close(); err != nil {
+		t.Errorf("second Close: %v", err)
+	}
+	if _, err := os.Stat("/proc/self/fdinfo/" + strconv.Itoa(fd)); err == nil {
+		// The number may be reused by another open file; it must not be
+		// an inotify instance with our watch.
+		if b, _ := os.ReadFile("/proc/self/fdinfo/" + strconv.Itoa(fd)); strings.Contains(string(b), "inotify wd:") {
+			t.Errorf("fd %d still holds inotify watches after Close", fd)
+		}
+	}
+}
+
+// T1.2.3: a missing root is an error, not an empty watcher.
+func TestWatcherMissingRoot(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "missing")
+	scope, err := NewScope(os.DirFS(root), nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w, err := NewWatcher(root, scope); err == nil {
+		w.Close()
+		t.Fatal("NewWatcher on a missing root succeeded")
+	}
+}
+
+// T1.2.3: WalkDirs visits exactly the directories the watcher watches,
+// in lexical pre-order, from any start.
+func TestWalkDirs(t *testing.T) {
+	root := t.TempDir()
+	mkdirs(t, root, "a/b", "a/node_modules/x", "c")
+	writeFile(t, filepath.Join(root, "a/file"))
+	fsys := os.DirFS(root)
+	scope, err := NewScope(fsys, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	walk := func(start string) []string {
+		var got []string
+		err := WalkDirs(fsys, scope, start, func(rel string, d fs.DirEntry) error {
+			got = append(got, rel)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("WalkDirs(%q): %v", start, err)
+		}
+		return got
+	}
+	equal(t, "from .", walk("."), []string{".", "a", "a/b", "c"})
+	equal(t, "from a", walk("a"), []string{"a", "a/b"})
+	equal(t, "from an excluded start", walk("a/node_modules"), nil)
+	if err := WalkDirs(fsys, scope, "missing", func(string, fs.DirEntry) error { return nil }); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("WalkDirs(missing) = %v, want ErrNotExist", err)
+	}
+}
