@@ -287,15 +287,18 @@ func logLines(t *testing.T, e env) []map[string]any {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var lines []map[string]any
-	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
-		var m map[string]any
-		if err := json.Unmarshal([]byte(l), &m); err != nil {
-			t.Fatalf("log line %q is not JSON: %v", l, err)
-		}
-		lines = append(lines, m)
+	lines, err := parseLogLines(b)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return lines
+}
+
+// parseLogLines parses the complete JSON lines of a log file. A read can
+// race the daemon's write, so a trailing line without its newline is not
+// yet a line and is left out (issue #84).
+func parseLogLines(b []byte) ([]map[string]any, error) {
+	panic("not implemented")
 }
 
 func hasLog(lines []map[string]any, msg string, key string, value any) bool {
@@ -668,5 +671,28 @@ func TestClientDisconnects(t *testing.T) {
 	}
 	if code := p.wait(t); code != 0 {
 		t.Fatalf("exit code %d, want 0\nstderr: %s", code, p.stderr)
+	}
+}
+
+// TestParseLogLinesIncompleteRead is the regression test of issue #84: a
+// log read before the daemon's first write is empty, and one during a write
+// ends in a partial line. Neither is a malformed log.
+func TestParseLogLinesIncompleteRead(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		want int
+	}{
+		{"", 0},
+		{`{"msg":"a"}` + "\n", 1},
+		{`{"msg":"a"}` + "\n" + `{"msg":"da`, 1},
+		{`{"msg":"a"}` + "\n" + `{"msg":"b"}` + "\n", 2},
+	} {
+		got, err := parseLogLines([]byte(c.in))
+		if err != nil || len(got) != c.want {
+			t.Errorf("parseLogLines(%q) = %d lines, %v; want %d lines", c.in, len(got), err, c.want)
+		}
+	}
+	if _, err := parseLogLines([]byte("not json\n")); err == nil {
+		t.Error("parseLogLines accepted a complete line that is not JSON")
 	}
 }
