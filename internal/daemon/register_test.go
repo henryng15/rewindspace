@@ -10,7 +10,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -175,11 +174,14 @@ func writeTree(t *testing.T, root string, files, links map[string]string) {
 	t.Helper()
 	for p, data := range files {
 		full := filepath.Join(root, p)
+		if strings.HasSuffix(p, "/") { // a directory
+			if err := os.MkdirAll(full, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			t.Fatal(err)
-		}
-		if strings.HasSuffix(p, "/") {
-			continue
 		}
 		if err := os.WriteFile(full, []byte(data), 0o644); err != nil {
 			t.Fatal(err)
@@ -358,7 +360,7 @@ func TestProbeWatchesMatchDoctor(t *testing.T) {
 				t.Errorf("watches %+v, dirs %d; want %+v and 3 dirs", *res.Watches, res.Estimate.Dirs, want)
 			}
 
-			it := doctor.Watches(procFS, path.Join("/", "ws"), uid, daemonPID)
+			it := doctor.Watches(procFS, "/ws", uid, daemonPID)
 			var inUse, add, total, limit int64
 			if _, err := fmt.Sscanf(it.Value, "%d in use + %d for this workspace = %d of %d", &inUse, &add, &total, &limit); err != nil {
 				t.Fatalf("doctor value %q: %v", it.Value, err)
@@ -367,5 +369,28 @@ func TestProbeWatchesMatchDoctor(t *testing.T) {
 				t.Errorf("doctor %+v, probe %+v: they disagree", it, *res.Watches)
 			}
 		})
+	}
+}
+
+// A registered root whose workspace directory was deleted while the
+// daemon runs is registered anew, as the next daemon start would do,
+// instead of recreating an empty database under the old id.
+func TestRegisterAfterWorkspaceDirDeleted(t *testing.T) {
+	ctx := context.Background()
+	r := testRegistry(t, rootExt4)
+	root := realTemp(t)
+	first, rerr := r.register(ctx, proto.WorkspaceRegisterParams{Root: root})
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if err := os.RemoveAll(filepath.Join(r.dataDir, workspacesDir, first.WorkspaceID)); err != nil {
+		t.Fatal(err)
+	}
+	second, rerr := r.register(ctx, proto.WorkspaceRegisterParams{Root: root})
+	if rerr != nil || second.WorkspaceID == first.WorkspaceID || !idPattern.MatchString(second.WorkspaceID) {
+		t.Fatalf("register after the delete = %+v, %+v; want a new id", second, rerr)
+	}
+	if _, err := os.Lstat(filepath.Join(r.dataDir, workspacesDir, first.WorkspaceID)); !os.IsNotExist(err) {
+		t.Errorf("the deleted workspace directory was recreated: %v", err)
 	}
 }

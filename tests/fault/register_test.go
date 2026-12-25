@@ -36,6 +36,15 @@ var (
 	daemonErr  error
 )
 
+// TestMain removes the daemon binary that daemonBinary built.
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if daemonBin != "" {
+		os.RemoveAll(filepath.Dir(daemonBin))
+	}
+	os.Exit(code)
+}
+
 // daemonBinary builds rewindspaced with the failpoint tag, once.
 func daemonBinary(t *testing.T) string {
 	t.Helper()

@@ -268,6 +268,28 @@ func (s *server) dispatch(method string, params json.RawMessage) (any, *rpcError
 		default: // a shutdown is already on its way
 		}
 		return proto.ShutdownResult{}, nil
+
+	case proto.MethodWorkspaceProbe:
+		var p proto.WorkspaceProbeParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.probe(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
+
+	case proto.MethodWorkspaceRegister:
+		var p proto.WorkspaceRegisterParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.register(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
 	}
 	return nil, &rpcError{Code: proto.CodeMethodNotFound, Message: "Method not found"}
 }
