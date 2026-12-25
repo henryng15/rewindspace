@@ -97,6 +97,42 @@ func versionsOf(t *testing.T, r *registry, id, rel string) []version {
 	return out
 }
 
+// row is the sequence number and object id of one versions row.
+type row struct {
+	seq    int64
+	object string
+}
+
+// rowsOf returns the rows of the versions of rel in workspace id, in seq
+// order.
+func rowsOf(t *testing.T, r *registry, id, rel string) []row {
+	t.Helper()
+	path := filepath.Join(r.dataDir, workspacesDir, id, store.MetaFileName)
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.Query(`SELECT v.seq, hex(v.object_id) FROM versions v JOIN paths p ON p.id = v.path_id
+		WHERE p.rel_path = ? ORDER BY v.seq`, rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []row
+	for rows.Next() {
+		var x row
+		if err := rows.Scan(&x.seq, &x.object); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, x)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
 // waitLatest waits until the latest version of rel is want.
 func waitLatest(t *testing.T, r *registry, id, rel string, want version) []version {
 	t.Helper()
@@ -143,8 +179,9 @@ func mustSet(t *testing.T, r *registry, id, key, value string) {
 
 // T1.2.12: a registered workspace is captured: what is there at
 // registration (the start scan, a placeholder for T1.2.8), and what
-// changes after it, with deletes as tombstones and links as symlink
-// versions. A restart goes on capturing into the same store.
+// changes after it, with deletes as tombstones, renames as a version of
+// the target with the source's object, losses as missed markers and links
+// as symlink versions. A restart goes on capturing into the same store.
 func TestCaptureWritesVersions(t *testing.T) {
 	r := testRegistry(t, rootExt4)
 	root := realTemp(t)
@@ -164,6 +201,31 @@ func TestCaptureWritesVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitLatest(t, r, id, "old.txt", version{kind: store.VersionTombstone})
+
+	// A rename (PR #99 review, finding 6): the target gets a version that
+	// reuses the source's object, nothing is read, and the source gets a
+	// tombstone; both rows take the rename's sequence number.
+	writeFile(t, filepath.Join(root, "ren/a.txt"), "renamed")
+	waitLatest(t, r, id, "ren/a.txt", content("renamed"))
+	if err := os.Rename(filepath.Join(root, "ren/a.txt"), filepath.Join(root, "ren/b.txt")); err != nil {
+		t.Fatal(err)
+	}
+	waitLatest(t, r, id, "ren/b.txt", content("renamed"))
+	waitLatest(t, r, id, "ren/a.txt", version{kind: store.VersionTombstone})
+	src, dst := rowsOf(t, r, id, "ren/a.txt"), rowsOf(t, r, id, "ren/b.txt")
+	if len(src) != 2 || len(dst) != 1 || dst[0].object != src[0].object || dst[0].seq != src[1].seq {
+		t.Errorf("rows of ren/a.txt %+v and ren/b.txt %+v: want b's one row with a's object and the seq of a's tombstone", src, dst)
+	}
+
+	// A missed marker (P1-FR-15): a file created and deleted before it is
+	// read.
+	writeFile(t, filepath.Join(root, "gone.txt"), "never read")
+	if err := os.Remove(filepath.Join(root, "gone.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if vs := waitLatest(t, r, id, "gone.txt", version{kind: store.VersionMissed}); len(vs) != 1 {
+		t.Errorf("versions of gone.txt: %v, want one missed marker", vs)
+	}
 
 	n := restart(t, r)
 	writeFile(t, filepath.Join(root, "after.txt"), "after a restart")
