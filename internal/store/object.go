@@ -445,8 +445,12 @@ func (s *ObjectStore) Put(ctx context.Context, content []byte) ([32]byte, error)
 }
 
 // PutReader stores the content that r yields until io.EOF, as Put stores
-// it: the same object id, the same records and the same rows (T1.2.7,
-// issue #34). It chunks the content as it reads (FastCDC, chunk.go) and
+// it: the same object id and, for content not stored yet, the same
+// records and rows (T1.2.7, issue #34). One case differs: when the
+// content is stored already as a healthy manifest but one of its chunk
+// rows is marked corrupt, PutReader, which looks each chunk up, stores
+// that chunk again, while Put, which looks the whole content up first,
+// writes nothing. It chunks the content as it reads (FastCDC, chunk.go) and
 // appends each new chunk record before it reads on, so it holds at most
 // one chunk of content, and its record, at a time, whatever the size.
 //
@@ -1010,19 +1014,23 @@ func (s *ObjectStore) Get(ctx context.Context, id [32]byte) ([]byte, error) {
 // object: a later chunk may be damaged, or the whole content may not hash
 // to id, so the caller discards them.
 func (s *ObjectStore) GetWriter(ctx context.Context, id [32]byte, w io.Writer) error {
-	return s.each(ctx, id, func(p []byte) error {
+	return s.each(ctx, id, func(p []byte, _ int64) error {
 		_, err := w.Write(p)
 		return err
 	})
 }
 
-// get is Get.
+// get is Get. It allocates the plain length of chunked content once, at
+// the first chunk, so Get and Fsck hold the object and nothing more.
 func (s *ObjectStore) get(ctx context.Context, id [32]byte) ([]byte, error) {
 	var out []byte
-	err := s.each(ctx, id, func(p []byte) error {
-		if out == nil {
-			out = p // a blob, or the first chunk; each hands over fresh bytes
-		} else {
+	err := s.each(ctx, id, func(p []byte, plainLen int64) error {
+		switch {
+		case int64(len(p)) == plainLen && out == nil:
+			out = p // a blob, or the only chunk; each hands over fresh bytes
+		case out == nil:
+			out = append(make([]byte, 0, plainLen), p...)
+		default:
 			out = append(out, p...)
 		}
 		return nil
@@ -1037,17 +1045,18 @@ func (s *ObjectStore) get(ctx context.Context, id [32]byte) ([]byte, error) {
 // in one call, a manifest one chunk at a time, each chunk once it is read
 // and checked. The whole content is checked against id after the last
 // chunk, so an error may come after emit took bytes that are not the
-// object. Each call of emit gets bytes of its own. A chunk of a manifest
+// object. Each call of emit gets bytes of its own, and the plain length
+// of the whole object as its objects row gives it. A chunk of a manifest
 // must be a blob or chunk object: FastCDC never cuts a chunk equal to
 // content it cuts into more than one chunk (chunk.go), so a manifest
 // there is corruption.
-func (s *ObjectStore) each(ctx context.Context, id [32]byte, emit func([]byte) error) error {
+func (s *ObjectStore) each(ctx context.Context, id [32]byte, emit func(p []byte, plainLen int64) error) error {
 	kind, plainLen, plain, err := s.getRecord(ctx, id, false)
 	if err != nil {
 		return err
 	}
 	if kind != KindManifest {
-		return emit(plain)
+		return emit(plain, plainLen)
 	}
 	corrupt := func(format string, args ...any) error {
 		return fmt.Errorf("%w: object %x: %s", ErrObjectCorrupt, id, fmt.Sprintf(format, args...))
@@ -1078,7 +1087,7 @@ func (s *ObjectStore) each(ctx context.Context, id [32]byte, emit func([]byte) e
 			return corrupt("chunk %d has %d bytes, manifest says %d", i, len(c), e.len)
 		}
 		whole.Write(c)
-		if err := emit(c); err != nil {
+		if err := emit(c, plainLen); err != nil {
 			return err
 		}
 	}
