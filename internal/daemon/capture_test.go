@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -567,7 +568,7 @@ func TestCaptureReadAfterScopeChange(t *testing.T) {
 
 			tc.change(t, r, id, root)
 			writeFile(t, filepath.Join(root, tc.rel), "after")
-			time.Sleep(50 * time.Millisecond) // past the coarse clock tick: the read is not racy
+			waitNotRacy(t, root, tc.rel)
 			c := captureOf(r, id)
 			res := c.read(job{w: capture.Work{Kind: capture.WorkRead, Path: tc.rel}, seq: c.seq.Add(1)})
 			if res.Outcome == capture.OutcomeDurable {
@@ -577,5 +578,29 @@ func TestCaptureReadAfterScopeChange(t *testing.T) {
 				t.Errorf("versions of %s after the change that takes it out: %v, want the earlier one only", tc.rel, vs)
 			}
 		})
+	}
+}
+
+// waitNotRacy waits until a read of rel is no longer racy (the file's
+// mtime is past the coarse clock tick), so that a read of it after this
+// is durable unless something stops it. Nothing is stored.
+func waitNotRacy(t *testing.T, root, rel string) {
+	t.Helper()
+	discard := func(r io.Reader) ([32]byte, error) {
+		_, err := io.Copy(io.Discard, r)
+		return [32]byte{}, err
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		res, err := capture.ReadFile(root, rel, discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Status == capture.ReadDone {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("read of %s still %v after 5 s", rel, res.Status)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
