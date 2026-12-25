@@ -671,3 +671,21 @@ func BenchmarkTableInsert(b *testing.B) {
 	}
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/path")
 }
+
+// TestTableNilKnown is issue #56 item 3: a nil *Table passed as Known is
+// the empty state, as a nil Known is, and does not panic.
+func TestTableNilKnown(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "ws")
+	put(t, root, "a.txt", "a")
+	var tab *Table
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("Scan with a nil *Table panicked: %v", r)
+		}
+	}()
+	res, err := Scan(root, scopeFor(t, root), ".", tab)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantChanges(t, res, "created a.txt")
+}

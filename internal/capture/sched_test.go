@@ -1,0 +1,837 @@
+package capture
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeClock is the scheduler's injected clock. It moves only when a test
+// moves it, so no timing test sleeps.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *fakeClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) add(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
+// fakeWorker records the work it is offered. It takes up to room items
+// (any number when room is negative) and refuses the rest.
+type fakeWorker struct {
+	room int
+	got  []Work
+}
+
+func (w *fakeWorker) Offer(x Work) bool {
+	if w.room == 0 {
+		return false
+	}
+	if w.room > 0 {
+		w.room--
+	}
+	w.got = append(w.got, x)
+	return true
+}
+
+// sched is a scheduler under test with its clock, worker and table, on a
+// workspace in a temporary directory.
+type sched struct {
+	t     *testing.T
+	root  string
+	clock *fakeClock
+	w     *fakeWorker
+	tab   *Table
+	s     *Scheduler
+}
+
+var t0 = time.Date(2026, 12, 24, 15, 41, 55, 0, time.UTC)
+
+func newSched(t *testing.T, exclude ...string) *sched {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "ws")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h := &sched{t: t, root: root, clock: &fakeClock{t: t0}, w: &fakeWorker{room: -1}, tab: NewTable()}
+	h.s = newScheduler(root, scopeFor(t, root, exclude...), h.tab, h.w, h.clock.now)
+	return h
+}
+
+// after moves the clock by d and lets the scheduler act on it.
+func (h *sched) after(d time.Duration) {
+	h.clock.add(d)
+	h.s.Advance()
+}
+
+func (h *sched) ev(op Op, path string) {
+	h.s.Event(Event{Op: op, Path: path})
+}
+
+func (h *sched) move(op Op, path string, dir bool, cookie uint32) {
+	h.s.Event(Event{Op: op, Path: path, Dir: dir, Cookie: cookie})
+}
+
+// durable records path as captured with version v: its stat is the one
+// on disk, or a made-up one when the file does not exist.
+func (h *sched) durable(path string, v int64) {
+	h.t.Helper()
+	st := Stat{Mode: 0o100600, Size: 1, MtimeNs: 1, CtimeNs: 1, Inode: 1}
+	if _, err := os.Lstat(filepath.Join(h.root, path)); err == nil {
+		st = diskStat(h.t, h.root, path)
+	}
+	set(h.t, h.tab, path, Entry{Stat: st, Version: v, State: PathClean})
+}
+
+// want checks the work offered since the last call, in order.
+func (h *sched) want(ws ...Work) {
+	h.t.Helper()
+	got := h.w.got
+	h.w.got = nil
+	if !slices.Equal(got, ws) {
+		h.t.Errorf("offered:\n%s\nwant:\n%s", workList(got), workList(ws))
+	}
+}
+
+func workList(ws []Work) string {
+	if len(ws) == 0 {
+		return "  (nothing)"
+	}
+	var s string
+	for _, w := range ws {
+		s += fmt.Sprintf("  %+v\n", w)
+	}
+	return s
+}
+
+func (h *sched) state(path string) PathState {
+	e, _ := h.tab.Lookup(path)
+	return e.State
+}
+
+func (h *sched) wantState(path string, want PathState) {
+	h.t.Helper()
+	if got := h.state(path); got != want {
+		h.t.Errorf("state of %s = %v, want %v", path, got, want)
+	}
+}
+
+func read(path string) Work      { return Work{Kind: WorkRead, Path: path} }
+func reconcile(path string) Work { return Work{Kind: WorkRead, Path: path, Reconcile: true} }
+func scanOf(dir string) Work     { return Work{Kind: WorkScan, Path: dir} }
+
+func tomb(path string, v int64) Work {
+	return Work{Kind: WorkTombstone, Path: path, Version: v}
+}
+
+func missed(path string, at time.Time) Work {
+	return Work{Kind: WorkMissed, Path: path, LastEvent: at}
+}
+
+func renamed(from, to string, v int64) Work {
+	return Work{Kind: WorkRename, Path: to, From: from, Version: v}
+}
+
+func durableResult(st Stat, v int64) Result {
+	return Result{Outcome: OutcomeDurable, Stat: st, Version: v}
+}
+
+// TestSchedSettle is P1-FR-12: a path is read once no event came for the
+// settle delay (150 ms), and every event resets the deadline.
+func TestSchedSettle(t *testing.T) {
+	h := newSched(t)
+	h.ev(OpCreate, "a.txt")
+	h.wantState("a.txt", PathDirty)
+	if e, _ := h.tab.Lookup("a.txt"); e.Deadline == 0 {
+		t.Error("dirty entry has no settle deadline")
+	}
+	h.after(100 * time.Millisecond)
+	h.ev(OpModify, "a.txt")
+	h.after(149 * time.Millisecond)
+	h.want()
+	h.wantState("a.txt", PathDirty)
+	h.after(time.Millisecond)
+	h.want(read("a.txt"))
+	h.wantState("a.txt", PathReading)
+	h.after(time.Second)
+	h.want()
+}
+
+// TestSchedCloseWrite: IN_CLOSE_WRITE shortens the settle delay to 50 ms
+// (section 5.4).
+func TestSchedCloseWrite(t *testing.T) {
+	h := newSched(t)
+	h.ev(OpModify, "a.txt")
+	h.after(10 * time.Millisecond)
+	h.ev(OpCloseWrite, "a.txt")
+	h.after(49 * time.Millisecond)
+	h.want()
+	h.after(time.Millisecond)
+	h.want(read("a.txt"))
+}
+
+// TestSchedDurable: a committed read makes the path clean with its stat
+// and version (Reading, Durable, Clean).
+func TestSchedDurable(t *testing.T) {
+	h := newSched(t)
+	h.ev(OpCreate, "a.txt")
+	h.after(150 * time.Millisecond)
+	h.want(read("a.txt"))
+	st := Stat{Mode: 0o100644, Size: 3, MtimeNs: 10, CtimeNs: 11, Inode: 12}
+	h.s.Complete(read("a.txt"), durableResult(st, 9))
+	e, ok := h.tab.Lookup("a.txt")
+	if !ok || e.State != PathClean || e.Stat != st || e.Version != 9 {
+		t.Errorf("after commit: %+v, %v; want clean with the read stat and version 9", e, ok)
+	}
+	h.after(time.Second)
+	h.want()
+}
+
+// TestSchedEventDuringRead: a change that comes while the path is read
+// makes it dirty again once the read is committed.
+func TestSchedEventDuringRead(t *testing.T) {
+	h := newSched(t)
+	h.ev(OpModify, "a.txt")
+	h.after(150 * time.Millisecond)
+	h.want(read("a.txt"))
+	h.ev(OpModify, "a.txt")
+	h.wantState("a.txt", PathReading)
+	h.s.Complete(read("a.txt"), durableResult(Stat{Size: 1}, 9))
+	h.wantState("a.txt", PathDirty)
+	if e, _ := h.tab.Lookup("a.txt"); e.Version != 9 {
+		t.Errorf("version = %d, want 9", e.Version)
+	}
+	h.after(150 * time.Millisecond)
+	h.want(read("a.txt"))
+}
+
+// TestSchedTornRead: a read whose stat changed is retried after the
+// settle delay; after 3 such reads the path is unstable and is read again
+// once it has been quiet for 2 s (section 5.2, spec section 8).
+func TestSchedTornRead(t *testing.T) {
+	h := newSched(t)
+	h.ev(OpModify, "a.txt")
+	for i := range 3 {
+		h.after(150 * time.Millisecond)
+		h.want(read("a.txt"))
+		h.s.Complete(read("a.txt"), Result{Outcome: OutcomeChanged})
+		if i < 2 {
+			h.wantState("a.txt", PathDirty)
+		}
+	}
+	h.wantState("a.txt", PathUnstable)
+	h.after(time.Second)
+	h.want()
+	h.ev(OpModify, "a.txt") // resets the quiet period
+	h.after(1999 * time.Millisecond)
+	h.want()
+	h.wantState("a.txt", PathUnstable)
+	h.after(time.Millisecond)
+	h.want(read("a.txt"))
+	h.wantState("a.txt", PathReading)
+	// A torn read after that counts from zero again.
+	h.s.Complete(read("a.txt"), Result{Outcome: OutcomeChanged})
+	h.wantState("a.txt", PathDirty)
+}
+
+// TestSchedVanished: a file gone before it could be read gets a missed
+// marker with the time of its last event and, since it is absent, a
+// tombstone that points back to its last durable version (section 5.2).
+func TestSchedVanished(t *testing.T) {
+	h := newSched(t)
+	h.durable("a.txt", 4)
+	h.after(time.Second)
+	at := h.clock.now()
+	h.ev(OpModify, "a.txt")
+	h.after(150 * time.Millisecond)
+	h.want(read("a.txt"))
+	h.s.Complete(read("a.txt"), Result{Outcome: OutcomeVanished})
+	h.want(missed("a.txt", at), tomb("a.txt", 4))
+	if _, ok := h.tab.Lookup("a.txt"); ok {
+		t.Error("vanished path still in the table")
+	}
+}
+
+// TestSchedDelete: IN_DELETE handling of section 5.4.
+func TestSchedDelete(t *testing.T) {
+	t.Run("durable", func(t *testing.T) {
+		h := newSched(t)
+		h.durable("a.txt", 4)
+		h.ev(OpDelete, "a.txt")
+		h.want(tomb("a.txt", 4))
+		if _, ok := h.tab.Lookup("a.txt"); ok {
+			t.Error("deleted path still in the table")
+		}
+	})
+	t.Run("dirty, never durable", func(t *testing.T) {
+		h := newSched(t)
+		h.ev(OpCreate, "a.txt")
+		h.after(10 * time.Millisecond)
+		at := h.clock.now()
+		h.ev(OpModify, "a.txt")
+		h.ev(OpDelete, "a.txt")
+		h.want(missed("a.txt", at))
+		h.after(time.Second)
+		h.want()
+		if _, ok := h.tab.Lookup("a.txt"); ok {
+			t.Error("deleted path still in the table")
+		}
+	})
+	t.Run("dirty with a durable version", func(t *testing.T) {
+		h := newSched(t)
+		h.durable("a.txt", 4)
+		h.ev(OpModify, "a.txt")
+		h.ev(OpDelete, "a.txt")
+		h.want(missed("a.txt", t0), tomb("a.txt", 4))
+	})
+	t.Run("while reading", func(t *testing.T) {
+		h := newSched(t)
+		h.durable("a.txt", 4)
+		h.ev(OpModify, "a.txt")
+		h.after(150 * time.Millisecond)
+		h.want(read("a.txt"))
+		h.ev(OpDelete, "a.txt")
+		h.want()
+		h.s.Complete(read("a.txt"), durableResult(Stat{Size: 2}, 5))
+		h.want(tomb("a.txt", 5))
+		if _, ok := h.tab.Lookup("a.txt"); ok {
+			t.Error("deleted path still in the table")
+		}
+	})
+	t.Run("unknown", func(t *testing.T) {
+		h := newSched(t)
+		h.ev(OpDelete, "a.txt")
+		h.after(time.Second)
+		h.want()
+	})
+}
+
+// TestSchedAttrib: IN_ATTRIB marks a path dirty only if its mode changed.
+func TestSchedAttrib(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "a.sh", "echo")
+	h.durable("a.sh", 1)
+	h.ev(OpAttrib, "a.sh")
+	h.wantState("a.sh", PathClean)
+	if err := os.Chmod(filepath.Join(h.root, "a.sh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.ev(OpAttrib, "a.sh")
+	h.wantState("a.sh", PathDirty)
+	h.after(150 * time.Millisecond)
+	h.want(read("a.sh"))
+}
+
+// TestSchedExcluded: the scheduler applies the scope to every event.
+func TestSchedExcluded(t *testing.T) {
+	h := newSched(t, "*.log")
+	for _, p := range []string{"build.log", ".env", "node_modules/x/index.js"} {
+		h.ev(OpCreate, p)
+		h.ev(OpModify, p)
+	}
+	h.after(time.Second)
+	h.want()
+	if n := h.tab.Len(); n != 0 {
+		t.Errorf("table holds %d entries for excluded paths", n)
+	}
+}
+
+// TestSchedPriority: work is offered in the priority order of
+// architecture section 3.1: pending deletions first (nothing to read),
+// then scans, then live changes, then the ingest classes of section 5.3.
+// Work the worker refuses stays queued.
+func TestSchedPriority(t *testing.T) {
+	h := newSched(t)
+	h.w.room = 0
+	h.s.Ingest("clean.go", IngestClean, Stat{Size: 1})
+	h.s.Ingest("modified.go", IngestModified, Stat{Size: 1})
+	h.s.Ingest("untracked.go", IngestUntracked, Stat{Size: 1})
+	h.ev(OpModify, "live.go")
+	h.durable("gone.go", 3)
+	h.ev(OpDelete, "gone.go")
+	h.move(OpCreate, "newdir", true, 0)
+	h.after(150 * time.Millisecond)
+	h.want()
+	h.w.room = 3
+	h.s.Advance()
+	h.want(tomb("gone.go", 3), scanOf("newdir"), read("live.go"))
+	h.w.room = -1
+	h.s.Advance()
+	h.want(read("untracked.go"), read("modified.go"), read("clean.go"))
+}
+
+// TestSchedIngestPaused: ingest is low-priority work and pauses while
+// the live queue holds more than the low bound of section 5.5 (10k paths
+// or 256 MiB of pending bytes).
+func TestSchedIngestPaused(t *testing.T) {
+	t.Run("paths", func(t *testing.T) {
+		h := newSched(t)
+		h.s.lowPaths = 4
+		for i := range 5 {
+			h.ev(OpModify, fmt.Sprintf("f%d", i))
+		}
+		h.s.Ingest("ingest.go", IngestUntracked, Stat{Size: 1})
+		h.s.Advance()
+		h.want()
+		h.after(150 * time.Millisecond)
+		h.want(read("f0"), read("f1"), read("f2"), read("f3"), read("f4"), read("ingest.go"))
+	})
+	t.Run("bytes", func(t *testing.T) {
+		h := newSched(t)
+		h.s.maxBytes = 100
+		set(t, h.tab, "big.bin", Entry{Stat: Stat{Size: 200}, Version: 1, State: PathClean})
+		h.ev(OpModify, "big.bin")
+		h.s.Ingest("ingest.go", IngestUntracked, Stat{Size: 1})
+		h.s.Advance()
+		h.want()
+		h.after(150 * time.Millisecond)
+		h.want(read("big.bin"), read("ingest.go"))
+	})
+}
+
+// TestSchedBackpressure: above the high bound (50k paths) the folders
+// with the most pending paths switch to scan mode until the queue is
+// back at the low bound; their events no longer queue reads but deletes
+// still make tombstones; the scan of each is offered once the queue is
+// at the low bound, and the folder leaves scan mode then (spec 5).
+func TestSchedBackpressure(t *testing.T) {
+	h := newSched(t)
+	h.s.lowPaths, h.s.highPaths = 4, 8
+	h.w.room = 0
+	h.durable("hot/kept.go", 2)
+	for i := range 6 {
+		h.ev(OpModify, fmt.Sprintf("hot/f%d", i))
+	}
+	h.ev(OpModify, "warm/a")
+	h.ev(OpModify, "warm/b")
+	if got := h.s.BackpressureDirs(); len(got) != 0 {
+		t.Errorf("BackpressureDirs at 8 paths = %q, want none", got)
+	}
+	h.ev(OpModify, "r") // 9 > 8
+	if got := h.s.BackpressureDirs(); !slices.Equal(got, []string{"hot"}) {
+		t.Errorf("BackpressureDirs = %q, want [hot]", got)
+	}
+	for i := range 6 {
+		if st := h.state(fmt.Sprintf("hot/f%d", i)); st == PathDirty {
+			t.Errorf("hot/f%d still dirty in scan mode", i)
+		}
+	}
+	h.ev(OpModify, "hot/f0")
+	h.ev(OpCreate, "hot/sub/new")
+	h.wantState("hot/sub/new", 0)
+	h.ev(OpDelete, "hot/kept.go")
+
+	h.w.room = -1
+	h.s.Advance()
+	h.want(tomb("hot/kept.go", 2), scanOf("hot"))
+	if got := h.s.BackpressureDirs(); len(got) != 0 {
+		t.Errorf("BackpressureDirs after the scan started = %q, want none", got)
+	}
+	h.ev(OpModify, "hot/f0")
+	h.after(150 * time.Millisecond)
+	h.want(read("hot/f0"), read("r"), read("warm/a"), read("warm/b"))
+}
+
+// TestSchedBackpressureScanWaits: the scan of a folder in scan mode
+// waits until the live queue is back at the low bound.
+func TestSchedBackpressureScanWaits(t *testing.T) {
+	h := newSched(t)
+	h.s.lowPaths, h.s.highPaths = 1, 4
+	h.w.room = 0
+	for i := range 3 {
+		h.ev(OpModify, fmt.Sprintf("hot/f%d", i))
+	}
+	h.ev(OpModify, "a/x")
+	h.ev(OpModify, "b/y") // 5 > 4: hot (2 left), then a (1 left)
+	if got := h.s.BackpressureDirs(); !slices.Equal(got, []string{"a", "hot"}) {
+		t.Errorf("BackpressureDirs = %q, want [a hot]", got)
+	}
+	h.ev(OpModify, "c/z") // 2 > 1: scans wait
+	h.w.room = -1
+	h.s.Advance()
+	h.want()
+	h.after(150 * time.Millisecond)
+	h.want(read("b/y"), read("c/z"), scanOf("hot"), scanOf("a"))
+}
+
+// TestSchedRename: IN_MOVED_FROM and IN_MOVED_TO with the same cookie
+// within 100 ms are one rename: the new path gets a version with the
+// same object, nothing is read (P1-FR-16), in either order.
+func TestSchedRename(t *testing.T) {
+	for _, toFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("to first %v", toFirst), func(t *testing.T) {
+			h := newSched(t)
+			put(t, h.root, "a.txt", "content")
+			h.durable("a.txt", 7)
+			if err := os.Rename(filepath.Join(h.root, "a.txt"), filepath.Join(h.root, "b.txt")); err != nil {
+				t.Fatal(err)
+			}
+			if toFirst {
+				h.move(OpMovedTo, "b.txt", false, 5)
+				h.after(99 * time.Millisecond)
+				h.want()
+				h.move(OpMovedFrom, "a.txt", false, 5)
+			} else {
+				h.move(OpMovedFrom, "a.txt", false, 5)
+				h.after(99 * time.Millisecond)
+				h.want()
+				h.move(OpMovedTo, "b.txt", false, 5)
+			}
+			h.want(renamed("a.txt", "b.txt", 7))
+			if _, ok := h.tab.Lookup("a.txt"); ok {
+				t.Error("old path still in the table")
+			}
+			e, _ := h.tab.Lookup("b.txt")
+			if e.State != PathClean || e.Stat != diskStat(t, h.root, "b.txt") {
+				t.Errorf("new path: %+v, want clean with the stat on disk", e)
+			}
+			h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
+			if e, _ := h.tab.Lookup("b.txt"); e.Version != 8 {
+				t.Errorf("version of the new path = %d, want 8", e.Version)
+			}
+			h.after(time.Second)
+			h.want()
+		})
+	}
+}
+
+// TestSchedRenameUnpaired: a moved-from without its pair is a delete, a
+// moved-to without its pair a create, after the 100 ms window; a pair
+// that comes later is not one.
+func TestSchedRenameUnpaired(t *testing.T) {
+	t.Run("from", func(t *testing.T) {
+		h := newSched(t)
+		h.durable("a.txt", 7)
+		h.move(OpMovedFrom, "a.txt", false, 9)
+		h.after(99 * time.Millisecond)
+		h.want()
+		h.after(time.Millisecond)
+		h.want(tomb("a.txt", 7))
+		h.move(OpMovedTo, "b.txt", false, 9)
+		h.after(150 * time.Millisecond)
+		h.want(read("b.txt"))
+	})
+	t.Run("to", func(t *testing.T) {
+		h := newSched(t)
+		h.move(OpMovedTo, "b.txt", false, 9)
+		h.after(100 * time.Millisecond)
+		h.want()
+		h.wantState("b.txt", PathDirty)
+		h.after(50 * time.Millisecond)
+		h.want(read("b.txt"))
+	})
+}
+
+// TestSchedAtomicSave: an editor writes a temp file and renames it over
+// the target: a modify of the target, with no marker or tombstone for
+// the temp file (section 5.4).
+func TestSchedAtomicSave(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "f.txt", "old")
+	h.durable("f.txt", 3)
+	h.ev(OpCreate, "f.txt.tmp")
+	h.ev(OpModify, "f.txt.tmp")
+	h.ev(OpCloseWrite, "f.txt.tmp")
+	h.move(OpMovedFrom, "f.txt.tmp", false, 4)
+	h.move(OpMovedTo, "f.txt", false, 4)
+	h.want()
+	if _, ok := h.tab.Lookup("f.txt.tmp"); ok {
+		t.Error("temp file still in the table")
+	}
+	h.after(150 * time.Millisecond)
+	h.want(read("f.txt"))
+}
+
+// TestSchedRenameDirty: a file renamed before its change was read keeps
+// its history (rename) and its change is read at the new path; a target
+// whose change was not read yet gets a missed marker.
+func TestSchedRenameDirty(t *testing.T) {
+	t.Run("source", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "a.txt", "v1")
+		h.durable("a.txt", 7)
+		put(t, h.root, "a.txt", "v2 longer")
+		h.ev(OpModify, "a.txt")
+		if err := os.Rename(filepath.Join(h.root, "a.txt"), filepath.Join(h.root, "b.txt")); err != nil {
+			t.Fatal(err)
+		}
+		h.move(OpMovedFrom, "a.txt", false, 5)
+		h.move(OpMovedTo, "b.txt", false, 5)
+		h.want(renamed("a.txt", "b.txt", 7))
+		h.wantState("b.txt", PathDirty)
+		h.after(150 * time.Millisecond)
+		h.want(read("b.txt"))
+	})
+	t.Run("target", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "a.txt", "a")
+		h.durable("a.txt", 7)
+		h.ev(OpModify, "b.txt")
+		if err := os.Rename(filepath.Join(h.root, "a.txt"), filepath.Join(h.root, "b.txt")); err != nil {
+			t.Fatal(err)
+		}
+		h.move(OpMovedFrom, "a.txt", false, 5)
+		h.move(OpMovedTo, "b.txt", false, 5)
+		h.want(missed("b.txt", t0), renamed("a.txt", "b.txt", 7))
+		h.wantState("b.txt", PathClean)
+		h.after(time.Second)
+		h.want()
+	})
+}
+
+// TestSchedDirMove: a directory renamed inside the workspace renames
+// every known file below it (P1-FR-17), then its new path is scanned.
+func TestSchedDirMove(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "src/x.go", "x")
+	put(t, h.root, "src/sub/y.go", "y")
+	h.durable("src/x.go", 1)
+	h.durable("src/sub/y.go", 2)
+	if err := os.Rename(filepath.Join(h.root, "src"), filepath.Join(h.root, "dst")); err != nil {
+		t.Fatal(err)
+	}
+	h.move(OpMovedFrom, "src", true, 3)
+	h.move(OpMovedTo, "dst", true, 3)
+	h.want(renamed("src/sub/y.go", "dst/sub/y.go", 2), renamed("src/x.go", "dst/x.go", 1), scanOf("dst"))
+	if n := len(contents(h.tab, "src")); n != 0 {
+		t.Errorf("%d entries left under src", n)
+	}
+	for p, v := range map[string]int64{"dst/x.go": 1, "dst/sub/y.go": 2} {
+		if e, _ := h.tab.Lookup(p); e.State != PathClean || e.Version != v {
+			t.Errorf("%s: %+v, want clean with version %d", p, e, v)
+		}
+	}
+}
+
+// TestSchedDirMoveOut: a directory moved out of the workspace (no pair
+// within 100 ms, or a pair whose new name is excluded) gets a tombstone
+// for every known file below it.
+func TestSchedDirMoveOut(t *testing.T) {
+	t.Run("unpaired", func(t *testing.T) {
+		h := newSched(t)
+		h.durable("src/x.go", 1)
+		h.durable("src/y.go", 2)
+		h.move(OpMovedFrom, "src", true, 3)
+		h.after(99 * time.Millisecond)
+		h.want()
+		h.after(time.Millisecond)
+		h.want(tomb("src/x.go", 1), tomb("src/y.go", 2))
+	})
+	t.Run("excluded", func(t *testing.T) {
+		h := newSched(t)
+		h.durable("src/x.go", 1)
+		h.move(OpMovedFrom, "src", true, 3)
+		h.move(OpMovedTo, "node_modules", true, 3)
+		h.want(tomb("src/x.go", 1))
+	})
+}
+
+// TestSchedDirScans: the scans section 5.4 asks for: the new directory
+// at once, the whole workspace after an overflow, and a deleted
+// directory after a 200 ms grace period.
+func TestSchedDirScans(t *testing.T) {
+	h := newSched(t)
+	h.move(OpCreate, "d", true, 0)
+	h.want(scanOf("d"))
+	h.s.Event(Event{Op: OpOverflow})
+	h.want(scanOf("."))
+	h.move(OpDelete, "gone", true, 0)
+	h.after(199 * time.Millisecond)
+	h.want()
+	h.after(time.Millisecond)
+	h.want(scanOf("gone"))
+}
+
+// TestSchedScanned: scan candidates are read at once with source
+// reconcile; a deleted candidate gets its tombstone.
+func TestSchedScanned(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "mod.txt", "old")
+	h.durable("mod.txt", 1)
+	h.durable("gone.txt", 5)
+	put(t, h.root, "mod.txt", "new content")
+	put(t, h.root, "new.txt", "n")
+	res, err := Scan(h.root, scopeFor(t, h.root), ".", h.tab)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.s.Scanned(res)
+	h.want(
+		Work{Kind: WorkTombstone, Path: "gone.txt", Version: 5, Reconcile: true},
+		reconcile("mod.txt"), reconcile("new.txt"))
+}
+
+// TestSchedScanStale: a candidate older than what the table already
+// holds is dropped.
+func TestSchedScanStale(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "a.txt", "a")
+	set(t, h.tab, "a.txt", Entry{Stat: Stat{CtimeNs: 9}, Version: 2, State: PathClean})
+	h.s.Scanned(ScanResult{Changes: []Change{{Kind: ChangeModified, Path: "a.txt", Stat: Stat{CtimeNs: 5}}}})
+	h.after(time.Second)
+	h.want()
+}
+
+// TestSchedScanRace is the regression test of issue #56 item 1: a scan
+// reads the live table after its walk, so an event handled during the
+// walk turns into a false candidate. A file created after its directory
+// was listed comes out deleted, a file deleted after it was stat'ed comes
+// out created. Neither may give a tombstone, a missed marker or a read.
+func TestSchedScanRace(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "d/one", "1")
+	put(t, h.root, "d/two", "2")
+	h.durable("d/one", 1)
+	h.durable("d/two", 2)
+	h.w.room = 0
+
+	var first string
+	scanHook = func(step, rel string) {
+		if step != "stat" || filepath.Dir(rel) != "d" {
+			return
+		}
+		if first == "" {
+			first = rel
+			return
+		}
+		// d is listed and first is stat'ed: the event router handles a
+		// delete of first and a create in d.
+		if err := os.Remove(filepath.Join(h.root, first)); err != nil {
+			t.Error(err)
+		}
+		h.ev(OpDelete, first)
+		put(t, h.root, "d/new", "n")
+		h.ev(OpCreate, "d/new")
+	}
+	defer func() { scanHook = func(string, string) {} }()
+	res, err := Scan(h.root, scopeFor(t, h.root), ".", h.tab)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanHook = func(string, string) {}
+	if got := changeList(res); !slices.Contains(got, "created "+first) || !slices.Contains(got, "deleted d/new") {
+		t.Fatalf("the race did not happen: changes %q", got)
+	}
+	h.s.Scanned(res)
+	h.w.room = -1
+	v := map[string]int64{"d/one": 1, "d/two": 2}[first]
+	h.after(150 * time.Millisecond)
+	h.want(tomb(first, v), read("d/new"))
+	h.wantState("d/new", PathReading)
+}
+
+// TestSchedNextDeadline: the caller's timer wakes the scheduler for the
+// next settle deadline or pairing window.
+func TestSchedNextDeadline(t *testing.T) {
+	h := newSched(t)
+	if d, ok := h.s.NextDeadline(); ok {
+		t.Errorf("NextDeadline of an idle scheduler = %v", d)
+	}
+	h.ev(OpModify, "a.txt")
+	if d, ok := h.s.NextDeadline(); !ok || !d.Equal(t0.Add(150*time.Millisecond)) {
+		t.Errorf("NextDeadline = %v, %v; want the settle deadline", d, ok)
+	}
+	h.move(OpMovedFrom, "b.txt", false, 1)
+	if d, ok := h.s.NextDeadline(); !ok || !d.Equal(t0.Add(100*time.Millisecond)) {
+		t.Errorf("NextDeadline = %v, %v; want the end of the pairing window", d, ok)
+	}
+}
+
+// TestSchedConcurrent runs the event router, a reader pool and the timer
+// on their own goroutines, for the race detector; every path ends clean
+// with a version.
+func TestSchedConcurrent(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "ws")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	clock := &fakeClock{t: t0}
+	tab := NewTable()
+	work := make(chan Work, 1024)
+	s := newScheduler(root, scopeFor(t, root), tab, chanWorker(work), clock.now)
+
+	var wg sync.WaitGroup
+	var version sync.Mutex
+	next := int64(0)
+	for range 4 {
+		wg.Go(func() {
+			for w := range work {
+				if w.Kind != WorkRead {
+					continue
+				}
+				version.Lock()
+				next++
+				v := next
+				version.Unlock()
+				s.Complete(w, durableResult(Stat{Size: v}, v))
+			}
+		})
+	}
+	var router sync.WaitGroup
+	for g := range 4 {
+		router.Go(func() {
+			for i := range 200 {
+				p := fmt.Sprintf("g%d/f%d", g, i%50)
+				s.Event(Event{Op: OpModify, Path: p})
+				if i%7 == 0 {
+					s.Event(Event{Op: OpCloseWrite, Path: p})
+				}
+			}
+		})
+	}
+	router.Wait()
+	// The readers complete on their own goroutines: move the clock until
+	// every path is clean, without sleeping.
+	clean := func() bool {
+		for _, e := range tab.Subtree(".") {
+			if e.State != PathClean {
+				return false
+			}
+		}
+		return tab.Len() > 0
+	}
+	for i := 0; !clean(); i++ {
+		if i == 1_000_000 {
+			t.Fatal("paths never became clean")
+		}
+		clock.add(50 * time.Millisecond)
+		s.Advance()
+		runtime.Gosched()
+	}
+	close(work)
+	wg.Wait()
+	if n := tab.Len(); n != 200 {
+		t.Errorf("table holds %d paths, want 200", n)
+	}
+	for p, e := range tab.Subtree(".") {
+		if e.State != PathClean || e.Version == 0 {
+			t.Errorf("%s ended %+v, want clean with a version", p, e)
+		}
+	}
+}
+
+// chanWorker hands work to a reader pool through a buffered channel.
+type chanWorker chan Work
+
+func (c chanWorker) Offer(w Work) bool {
+	select {
+	case c <- w:
+		return true
+	default:
+		return false
+	}
+}
