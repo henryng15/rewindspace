@@ -72,7 +72,7 @@ Honest, short, numeric. The UI states facts the daemon can prove and nothing mor
 | Interrupted restore found at start | information | `A restore was interrupted. It was resumed: 198 of 198 files restored.` (or `It was rolled back to 15:44:10.`) | `Show` |
 | **Degraded** | warning, once per cause per session | Per cause, see [status reasons](#status-reasons) | Per cause |
 | **Unprotected** | error, once per cause per session | Per cause, see [status reasons](#status-reasons) | Per cause |
-| Register folder | information | `Protect this folder? About 20,000 files, 340 MiB.` | `Protect`, `Not now`, `Never` |
+| Register folder | information | `Protect this folder? About 20,000 files, 340 MiB.` When the probe walk was cut (`partial`): `Protect this folder? More than 20,000 files, 340 MiB.` | `Protect`, `Not now`, `Never` |
 | Secret files | information | `Protect secret files? They are stored encrypted on this machine only.` | `Yes`, `No` |
 | Unsupported filesystem | warning | `Rewindspace cannot protect {root}: {copy}`, with the copy of the refused class from [unsupported filesystems](#unsupported-filesystems), for example `Rewindspace cannot protect /mnt/c/work/app: WSL does not report file changes on Windows drives. Move the project into the Linux filesystem, for example ~/projects.` | `Learn more` |
 | Pause Protection | information | `Protection paused for app. New changes are not captured until you resume.` | `Resume` |

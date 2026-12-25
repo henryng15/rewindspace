@@ -105,8 +105,8 @@ Note: commands that Claude Code's Bash tool runs do **not** go through a VS Code
 ## 4. Storage layout
 
 ```
-$DATA_DIR/
-  store.toml                    # format version, store id, created_at
+$DATA_DIR/                      # 0700
+  store.toml                    # format, store id, created_at_ms; written once at store initialisation
   keys/                         # 0700; master.key (0600) if no keychain, else a `keychain` marker (Phase 1 section 5.9)
   workspaces/<workspace_id>/
     meta.sqlite3                # metadata journal (WAL)
@@ -116,7 +116,29 @@ $DATA_DIR/
       00/0000000002.pack.open   # current pack, append-only
     gitlinks/                   # hard links to .git immutable objects (section 1.5 of spec)
     drafts/<draft_id>/          # Phase 4
+  workspaces/.new-<workspace_id>/ # a registration in progress; removed at daemon start
 ```
+
+**Identifiers and initialisation** (`internal/daemon/register.go`, T1.2.13, issue #23):
+
+- **Store id:** 16 bytes from `crypto/rand`, written as 32 lowercase hex digits. The same 16 bytes are the `store_id` of every pack header (section 4.1.1), and the hex form is the keychain account (Phase 1 section 5.9).
+- **Workspace id:** 16 bytes from `crypto/rand`, written as 32 lowercase hex digits. It is the directory name under `workspaces/` and the protocol's `workspace_id`.
+- **`store.toml`** holds `format = 1`, `store_id = "<hex>"` and `created_at_ms`, mode `0600`. It is **valid** when `format` is `1` and `store_id` is 32 lowercase hex digits. A file that is not valid is refused and never rewritten.
+- **Store initialisation** runs in a `workspace.register` that finds no `store.toml`, and only when the store holds no data yet. The store holds data when `workspaces/` has an `<id>` directory, or when `keys/` exists and there is no valid `store.toml.new`. Then a lost `store.toml` is damage, not a new store: registration fails with `store_damaged` (Phase 1 section 6) and nothing is written, because a new store id would not match the old packs and the old key may be unreadable under it (spec section 8, "Store directory deleted"). The steps:
+  1. Create `$DATA_DIR` (`0700`) if it is missing, and `fsync` its parent when it was created.
+  2. Write a new store id to `store.toml.new` through a temp file, `fsync` it, rename it, then `fsync` `$DATA_DIR`, so the id is durable before any key exists. If a valid `store.toml.new` is already there, reuse its id. A torn or invalid one is replaced. Without this, a crash after step 3 would leave a key under an id that nothing names, and the keychain marker would make every retry fail with `ErrKeyUnavailable`.
+  3. `CreateMasterKey` with that id.
+  4. Rename `store.toml.new` to `store.toml`, then `fsync` `$DATA_DIR`.
+
+  `CreateMasterKey` therefore runs only before `store.toml` exists, and a retry after a crash at any step ends with one store id and one key.
+- **Workspace creation** is atomic. Its steps:
+  1. Create `workspaces/.new-<id>/` (`0700`). When `workspaces/` itself is new, `fsync` `$DATA_DIR` after creating it.
+  2. Open its `meta.sqlite3` with `OpenMeta`, which migrates it to the newest schema.
+  3. Insert the `workspace` row with `root` and `protect_secrets`, then close the database.
+  4. Rename the directory to `workspaces/<id>/`, then `fsync` `workspaces/`.
+
+  A registration that fails with an error removes its own `.new-<id>` directory. A crash leaves at most one, which daemon start removes, and the client's retry registers again.
+- **Lookup:** at start the daemon reads `workspace.root` from every `workspaces/<id>/meta.sqlite3` and keeps a map from root to id. A workspace database whose `root` is NULL (schema v1, which only test fixtures have) is skipped with a log line. Registrations run one at a time, so two calls for the same root get one id. Identity is by path (spec section 8): a new folder created at a registered root's path is that workspace, and its history is offered for restore. Unregistering takes a workspace out of the map for good. P1-FR-08 has no task yet (issue #79), and that task adds the column it needs with its own migration. Until it lands, nothing can unregister a workspace.
 
 ### 4.1 Pack record format (version 1)
 
@@ -195,7 +217,7 @@ Content of at least 1 MiB is cut into chunks by FastCDC (P1-FR-35, `internal/sto
 - **A chunk is never a manifest:** cutting starts afresh at every boundary, so content that FastCDC cuts into several chunks is cut at the same points inside any larger content, and no chunk equals it. `Get` treats a chunk whose row says manifest as corrupt.
 - **Memory:** `Put` and `Get` hold the whole content in memory, so they are for small content only; the per-file size limit (P1-FR-05) is configurable up to 1 GiB, so it does not bound their memory to the chunk size. Capture and restore use the streaming `PutReader` and `GetWriter` (T1.2.7, [issue #34](https://github.com/henryng15/rewindspace/issues/34)), which hold at most one chunk (4 MiB) at a time, so capture and restore stay under the RSS ceiling (P1-FR-73) for files of any size. `Fsck` still reads whole content with `get`; the scrubber verifies through `GetWriter` (T1.5.5, issue #39).
 
-### 4.2 Metadata schema (SQLite, version 1)
+### 4.2 Metadata schema (SQLite, version 1 and migrations)
 
 ```sql
 CREATE TABLE workspace(                   -- one row: this database belongs to one workspace
@@ -283,6 +305,15 @@ CREATE TABLE packs(
 CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);
 ```
 
+Migration 2 (registration, T1.2.13, issue #23 item 1):
+
+```sql
+ALTER TABLE workspace ADD COLUMN root TEXT;   -- absolute real path of the workspace root; NULL only in a v1 database
+ALTER TABLE workspace ADD COLUMN protect_secrets INTEGER NOT NULL DEFAULT 0;
+```
+
+Registration inserts the one `workspace` row. A second `workspace.register` of the same root writes its `protect_secrets` over the stored value. Capture applies the value: T1.2.12, which wires capture into the daemon, passes it to the scope at start and rebuilds the scope with a rescan when a re-register changes it.
+
 Phase 2-4 tables (`sessions`, `tool_calls`, `read_receipts`, `drafts`) are specified in their phase documents.
 
 **Connection setup and migrations** (`internal/store/meta.go`, T1.1.3):
@@ -290,7 +321,7 @@ Phase 2-4 tables (`sessions`, `tool_calls`, `read_receipts`, `drafts`) are speci
 - Every connection runs `journal_mode=WAL`, `synchronous=FULL`, `busy_timeout=5000` and `foreign_keys=ON`; write transactions start with `BEGIN IMMEDIATE`.
 - A new `meta.sqlite3` gets mode `0600` (SQLite gives `-wal` and `-shm` the same mode), and a directory that `OpenMeta` creates gets `0700`. Existing modes are checked by P1-FR-81.
 - Migrations are forward-only (P1-FR-38): migration N moves the schema from version N-1 to N in one transaction and records N in `schema_migrations`. A database with a newer version than the binary knows is refused and left unchanged.
-- A test builds a database from the SQL block above and compares it with a new one, so code and this section cannot drift. A committed v1 fixture (`internal/store/testdata/meta_v1.sqlite3`) must keep opening and migrating.
+- A test builds a database from the SQL block above plus every migration block after it and compares it with a new one, so code and this section cannot drift. A committed v1 fixture (`internal/store/testdata/meta_v1.sqlite3`) must keep opening and migrating.
 
 **Object store** (`internal/store/object.go`, T1.1.4; chunking in `internal/store/chunk.go`, T1.1.5):
 
