@@ -56,7 +56,7 @@ func reopen(t *testing.T, s *objStore) *ObjectStore {
 var holeItems = []int{2, 3, 4}
 
 // checkDamaged checks the store after damage was found in pack 1: the
-// pack is set aside unchanged, the objects bad names (for holeStore,
+// pack is set aside unchanged, the objects that bad names (for holeStore,
 // holeItems) are marked corrupt and fail Get, and the others read back,
 // by Get and by offset.
 func checkDamaged(t *testing.T, s *objStore, o *ObjectStore, ids [][32]byte, contents [][]byte, damaged []byte, bad []int) {
