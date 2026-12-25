@@ -3,13 +3,20 @@ package doctor
 import (
 	"errors"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
+
+	"github.com/henryng15/rewindspace/internal/mounts"
 )
+
+// mountsData holds the mounts fixtures, which moved to internal/mounts
+// with the parser (T1.2.2).
+const mountsData = "../mounts/testdata/"
 
 func open(t *testing.T, name string) *os.File {
 	t.Helper()
@@ -66,102 +73,6 @@ func TestParseOSRelease(t *testing.T) {
 	}
 }
 
-func parseMounts(t *testing.T, file string) []Mount {
-	t.Helper()
-	m, err := ParseMounts(open(t, file))
-	if err != nil {
-		t.Fatalf("ParseMounts(%s): %v", file, err)
-	}
-	return m
-}
-
-func TestParseMounts(t *testing.T) {
-	m := parseMounts(t, "mounts-linux.txt")
-	if len(m) != 13 {
-		t.Fatalf("got %d mounts, want 13: %+v", len(m), m)
-	}
-	want := Mount{Device: "/dev/nvme0n1p2", Dir: "/", Type: "ext4", Options: "rw,relatime,errors=remount-ro"}
-	if m[3] != want {
-		t.Errorf("line 4 = %+v, want %+v", m[3], want)
-	}
-	// Octal escapes: \040 space, \011 tab, \134 backslash.
-	if got := m[8].Dir; got != "/media/ana/My Disk" {
-		t.Errorf("escaped space: dir %q", got)
-	}
-	if got := m[9].Dir; got != "/srv/tab\tand\\back slash" {
-		t.Errorf("escaped tab and backslash: dir %q", got)
-	}
-
-	wsl := parseMounts(t, "mounts-wsl2.txt")
-	var c Mount
-	for _, x := range wsl {
-		if x.Dir == "/mnt/c" {
-			c = x
-		}
-	}
-	if c.Device != `C:\` || c.Type != "9p" || !strings.HasPrefix(c.Options, "rw,noatime,aname=drvfs;path=C:\\;") {
-		t.Errorf("/mnt/c = %+v", c)
-	}
-
-	for _, bad := range []string{"onlytwo fields\n", "a b c\n"} {
-		if got, err := ParseMounts(strings.NewReader(bad)); err == nil {
-			t.Errorf("ParseMounts(%q) = %+v, want an error", bad, got)
-		}
-	}
-	if got, err := ParseMounts(strings.NewReader("")); err != nil || len(got) != 0 {
-		t.Errorf("empty input: %+v, %v", got, err)
-	}
-}
-
-func TestMountFor(t *testing.T) {
-	cases := []struct {
-		file, path   string
-		dir, fstype  string
-		drvfs        bool
-		wantNotFound bool
-	}{
-		{"mounts-wsl2.txt", "/home/u/projects/app", "/", "ext4", false, false},
-		{"mounts-wsl2.txt", "/", "/", "ext4", false, false},
-		{"mounts-wsl2.txt", "/mnt/c", "/mnt/c", "9p", true, false},
-		{"mounts-wsl2.txt", "/mnt/c/Users/u/work/app", "/mnt/c", "9p", true, false},
-		{"mounts-wsl2.txt", "/mnt/d/x", "/mnt/d", "9p", true, false},
-		// A name that only starts like a mount point is not inside it.
-		{"mounts-wsl2.txt", "/mnt/cdrom/x", "/", "ext4", false, false},
-		// 9p without aname=drvfs is not a Windows drive.
-		{"mounts-wsl2.txt", "/usr/lib/wsl/drivers/x", "/usr/lib/wsl/drivers", "9p", false, false},
-		{"mounts-wsl2.txt", "/usr/lib/wsl/lib/libcuda.so", "/usr/lib/wsl/lib", "overlay", false, false},
-		// The deepest mount wins over its parents.
-		{"mounts-wsl2.txt", "/mnt/wslg/distro/etc", "/mnt/wslg/distro", "ext4", false, false},
-		// The same mount point twice: the later mount is on top.
-		{"mounts-wsl2.txt", "/run/user/7", "/run/user", "tmpfs", false, false},
-		{"mounts-wsl1.txt", "/mnt/c/work", "/mnt/c", "drvfs", true, false},
-		{"mounts-wsl1.txt", "/home/u", "/", "lxfs", false, false},
-		{"mounts-linux.txt", "/home/ana/src", "/home", "xfs", false, false},
-		{"mounts-linux.txt", "/home/ana/cache/x", "/home/ana/cache", "xfs", false, false},
-		{"mounts-linux.txt", "/media/ana/My Disk/proj", "/media/ana/My Disk", "ext4", false, false},
-		{"mounts-linux.txt", "/srv/tab\tand\\back slash/a", "/srv/tab\tand\\back slash", "btrfs", false, false},
-		{"mounts-linux.txt", "/var/lib/docker/overlay2/3f2a9c/merged/app", "/var/lib/docker/overlay2/3f2a9c/merged", "overlay", false, false},
-		{"mounts-linux.txt", "/mnt/shared/p", "/mnt/shared", "9p", false, false},
-		// Unclean input is cleaned before matching.
-		{"mounts-linux.txt", "/tmp/../home//ana/", "/home", "xfs", false, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.file+":"+tc.path, func(t *testing.T) {
-			got, ok := MountFor(parseMounts(t, tc.file), tc.path)
-			if !ok {
-				t.Fatalf("MountFor(%q) found nothing", tc.path)
-			}
-			if got.Dir != tc.dir || got.Type != tc.fstype || got.Drvfs() != tc.drvfs {
-				t.Errorf("MountFor(%q) = %+v (drvfs %v), want dir %q type %q drvfs %v",
-					tc.path, got, got.Drvfs(), tc.dir, tc.fstype, tc.drvfs)
-			}
-		})
-	}
-	if got, ok := MountFor([]Mount{{Dir: "/mnt/c", Type: "drvfs"}}, "/home/u"); ok {
-		t.Errorf("no covering mount: got %+v", got)
-	}
-}
-
 func TestParseLimit(t *testing.T) {
 	for file, want := range map[string]int64{"max_user_watches.txt": 524288, "max_queued_events.txt": 16384} {
 		got, err := ParseLimit(open(t, file))
@@ -176,13 +87,13 @@ func TestParseLimit(t *testing.T) {
 	}
 }
 
-// procFS builds a root filesystem from fixture files: fs path -> testdata
-// file name.
+// procFS builds a root filesystem from fixture files: fs path -> fixture
+// path relative to this package.
 func procFS(t *testing.T, files map[string]string) fstest.MapFS {
 	t.Helper()
 	fsys := fstest.MapFS{}
 	for name, file := range files {
-		b, err := os.ReadFile(filepath.Join("testdata", file))
+		b, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -193,11 +104,11 @@ func procFS(t *testing.T, files map[string]string) fstest.MapFS {
 
 func wslFS(t *testing.T) fstest.MapFS {
 	return procFS(t, map[string]string{
-		"etc/os-release":                        "os-release-ubuntu.txt",
-		"proc/version":                          "version-wsl2.txt",
-		"proc/self/mounts":                      "mounts-wsl2.txt",
-		"proc/sys/fs/inotify/max_user_watches":  "max_user_watches.txt",
-		"proc/sys/fs/inotify/max_queued_events": "max_queued_events.txt",
+		"etc/os-release":                        "testdata/os-release-ubuntu.txt",
+		"proc/version":                          "testdata/version-wsl2.txt",
+		"proc/self/mounts":                      mountsData + "mounts-wsl2.txt",
+		"proc/sys/fs/inotify/max_user_watches":  "testdata/max_user_watches.txt",
+		"proc/sys/fs/inotify/max_queued_events": "testdata/max_queued_events.txt",
 	})
 }
 
@@ -248,9 +159,91 @@ func TestCollectDrvfs(t *testing.T) {
 	}
 }
 
+// Network and FUSE mounts are refused (P1-FR-02): the filesystem line is
+// the problem and carries the copy of the class.
+func TestCollectNetworkAndFUSE(t *testing.T) {
+	fsys := procFS(t, map[string]string{"proc/self/mounts": mountsData + "mounts-network.txt"})
+	cases := []struct{ path, fs, reason string }{
+		{"/net/home/ana/app", "nfs4, mounted at /net/home", "NFS does not report file changes made on other machines"},
+		{"/mnt/nas/My Projects/app", "cifs, mounted at /mnt/nas/My Projects", "SMB shares do not report file changes made on other machines"},
+		{"/home/ana/remote/app", "fuse.sshfs, mounted at /home/ana/remote", "SSHFS does not report file changes made on the remote machine"},
+		{"/mnt/ceph/app", "ceph, mounted at /mnt/ceph", "Network filesystems do not report file changes made on other machines"},
+		{"/home/ana/gdrive/app", "fuse.rclone, mounted at /home/ana/gdrive", "FUSE filesystems do not report every file change"},
+	}
+	for _, tc := range cases {
+		it := items(t, Collect(fsys, tc.path))
+		f := it["filesystem"]
+		if !f.Problem || !strings.HasPrefix(f.Value, tc.fs+". Not supported: "+tc.reason+".") ||
+			!strings.Contains(f.Value, "~/projects") {
+			t.Errorf("%s: filesystem = %+v, want a problem that starts %q", tc.path, f, tc.fs+". Not supported: "+tc.reason)
+		}
+		if d := it["drvfs"]; d != (Item{Name: "drvfs", Value: "no"}) {
+			t.Errorf("%s: drvfs = %+v", tc.path, d)
+		}
+	}
+	// A local disk inside the NFS share is fine.
+	it := items(t, Collect(fsys, "/net/home/ana/local/app"))
+	if f := it["filesystem"]; f != (Item{Name: "filesystem", Value: "xfs, mounted at /net/home/ana/local"}) {
+		t.Errorf("local disk in a share: filesystem = %+v", f)
+	}
+}
+
+// T1.2.2: rws doctor and the shared classifier give the same answer for
+// every mount point of every fixture: doctor flags the path exactly when
+// the classifier refuses it, says drvfs exactly for the drvfs class and
+// prints the class copy. Registration (T1.2.13) adds its half.
+func TestCollectAgreesWithClassifier(t *testing.T) {
+	files, err := filepath.Glob(mountsData + "mounts-*.txt")
+	if err != nil || len(files) < 4 {
+		t.Fatalf("fixtures %v, %v; want at least 4", files, err)
+	}
+	classes := map[mounts.Class]bool{}
+	for _, file := range files {
+		f, err := os.Open(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, err := mounts.Parse(f)
+		f.Close()
+		if err != nil || len(list) == 0 {
+			t.Fatalf("%s: %d mounts, %v", file, len(list), err)
+		}
+		fsys := procFS(t, map[string]string{"proc/self/mounts": file})
+		for _, m := range list {
+			p := path.Join(m.Dir, "x")
+			want, ok := mounts.For(list, p)
+			if !ok {
+				t.Fatalf("%s: no mount for %q", file, p)
+			}
+			c := want.Class()
+			classes[c] = true
+			it := items(t, Collect(fsys, p))
+			fsItem, drvfs := it["filesystem"], it["drvfs"]
+			if got := fsItem.Problem || drvfs.Problem; got != c.Refused() {
+				t.Errorf("%s %q: doctor problem %v, classifier %v refused %v (%+v, %+v)",
+					file, p, got, c, c.Refused(), fsItem, drvfs)
+			}
+			if got := strings.HasPrefix(drvfs.Value, "yes"); got != (c == mounts.Drvfs) {
+				t.Errorf("%s %q: doctor drvfs %q, classifier %v", file, p, drvfs.Value, c)
+			}
+			if !strings.HasPrefix(fsItem.Value, want.Type+", mounted at "+want.Dir) {
+				t.Errorf("%s %q: doctor filesystem %q, classifier mount %+v", file, p, fsItem.Value, want)
+			}
+			if c.Refused() && !strings.Contains(fsItem.Value+drvfs.Value, "Not supported: "+c.Reason()) {
+				t.Errorf("%s %q: doctor does not print the %v copy: %+v, %+v", file, p, c, fsItem, drvfs)
+			}
+		}
+	}
+	for c := mounts.Unlisted; c <= mounts.FUSE; c++ {
+		if !classes[c] {
+			t.Errorf("no fixture mount has class %v", c)
+		}
+	}
+}
+
 func TestCollectMissingFiles(t *testing.T) {
 	// Only /proc/version: every other check reports unknown as a problem.
-	got := items(t, Collect(procFS(t, map[string]string{"proc/version": "version-linux.txt"}), "/home/u"))
+	got := items(t, Collect(procFS(t, map[string]string{"proc/version": "testdata/version-linux.txt"}), "/home/u"))
 	if os := got["os"]; os.Value != runtime.GOOS+"/"+runtime.GOARCH || os.Problem {
 		t.Errorf("os without os-release = %+v", os)
 	}
@@ -277,7 +270,7 @@ func TestCollectMissingFiles(t *testing.T) {
 
 // os-release falls back to /usr/lib/os-release, as os-release(5) says.
 func TestCollectOSReleaseFallback(t *testing.T) {
-	fsys := procFS(t, map[string]string{"usr/lib/os-release": "os-release-name-only.txt"})
+	fsys := procFS(t, map[string]string{"usr/lib/os-release": "testdata/os-release-name-only.txt"})
 	if got := items(t, Collect(fsys, "/"))["os"].Value; !strings.HasPrefix(got, "Alpine Linux (") {
 		t.Errorf("os = %q", got)
 	}

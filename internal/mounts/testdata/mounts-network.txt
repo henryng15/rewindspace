@@ -1,0 +1,15 @@
+/dev/sda2 / ext4 rw,relatime,errors=remount-ro 0 0
+proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
+sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0
+fusectl /sys/fs/fuse/connections fusectl rw,nosuid,nodev,noexec,relatime 0 0
+fileserver:/export/home /net/home nfs4 rw,relatime,vers=4.2,rsize=1048576,wsize=1048576,namlen=255,hard,proto=tcp,timeo=600,retrans=2,sec=sys,clientaddr=10.0.0.5,local_lock=none,addr=10.0.0.2 0 0
+fileserver:/export/old /net/old nfs rw,relatime,vers=3,rsize=65536,wsize=65536,namlen=255,hard,proto=tcp,timeo=600,retrans=2,sec=sys,mountaddr=10.0.0.2,mountvers=3,mountport=20048,mountproto=udp,local_lock=none,addr=10.0.0.2 0 0
+//nas/projects /mnt/nas/My\040Projects cifs rw,relatime,vers=3.1.1,cache=strict,uid=1000,noforceuid,gid=1000,noforcegid,addr=10.0.0.3,file_mode=0755,dir_mode=0755,soft,nounix,serverino,mapposix,rsize=4194304,wsize=4194304,bsize=1048576,echo_interval=60,actimeo=1,closetimeo=1 0 0
+//nas/media /mnt/media smb3 rw,relatime,vers=3.1.1,cache=strict,uid=1000,gid=1000,addr=10.0.0.3,file_mode=0755,dir_mode=0755,soft,nounix,serverino,mapposix 0 0
+ana@build:/home/ana /home/ana/remote fuse.sshfs rw,nosuid,nodev,relatime,user_id=1000,group_id=1000 0 0
+10.0.0.4:6789:/ /mnt/ceph ceph rw,relatime,name=admin,acl 0 0
+10.0.0.6@tcp:/lfs /lustre lustre rw,flock,lazystatfs 0 0
+gdrive: /home/ana/gdrive fuse.rclone rw,nosuid,nodev,relatime,user_id=1000,group_id=1000 0 0
+/dev/sdb1 /media/ana/USB fuseblk rw,nosuid,nodev,relatime,user_id=0,group_id=0,default_permissions,allow_other,blksize=4096 0 0
+/dev/fuse /home/ana/fused fuse rw,nosuid,nodev,relatime,user_id=1000,group_id=1000 0 0
+/dev/sdc1 /net/home/ana/local xfs rw,relatime,attr2,inode64,noquota 0 0

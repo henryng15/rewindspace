@@ -1,0 +1,186 @@
+package mounts
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func parse(t *testing.T, file string) []Mount {
+	t.Helper()
+	f, err := os.Open(filepath.Join("testdata", file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	m, err := Parse(f)
+	if err != nil {
+		t.Fatalf("Parse(%s): %v", file, err)
+	}
+	return m
+}
+
+func TestParse(t *testing.T) {
+	m := parse(t, "mounts-linux.txt")
+	if len(m) != 13 {
+		t.Fatalf("got %d mounts, want 13: %+v", len(m), m)
+	}
+	want := Mount{Device: "/dev/nvme0n1p2", Dir: "/", Type: "ext4", Options: "rw,relatime,errors=remount-ro"}
+	if m[3] != want {
+		t.Errorf("line 4 = %+v, want %+v", m[3], want)
+	}
+	// Octal escapes: \040 space, \011 tab, \134 backslash.
+	if got := m[8].Dir; got != "/media/ana/My Disk" {
+		t.Errorf("escaped space: dir %q", got)
+	}
+	if got := m[9].Dir; got != "/srv/tab\tand\\back slash" {
+		t.Errorf("escaped tab and backslash: dir %q", got)
+	}
+
+	wsl := parse(t, "mounts-wsl2.txt")
+	var c Mount
+	for _, x := range wsl {
+		if x.Dir == "/mnt/c" {
+			c = x
+		}
+	}
+	if c.Device != `C:\` || c.Type != "9p" || !strings.HasPrefix(c.Options, "rw,noatime,aname=drvfs;path=C:\\;") {
+		t.Errorf("/mnt/c = %+v", c)
+	}
+
+	if n := len(parse(t, "mounts-network.txt")); n != 15 {
+		t.Errorf("mounts-network.txt: got %d mounts, want 15", n)
+	}
+
+	for _, bad := range []string{"onlytwo fields\n", "a b c\n"} {
+		if got, err := Parse(strings.NewReader(bad)); err == nil {
+			t.Errorf("Parse(%q) = %+v, want an error", bad, got)
+		}
+	}
+	if got, err := Parse(strings.NewReader("")); err != nil || len(got) != 0 {
+		t.Errorf("empty input: %+v, %v", got, err)
+	}
+}
+
+// TestFor runs the T0.6 MountFor cases and the classifier on the mount it
+// finds. Every class has at least one fixture mount.
+func TestFor(t *testing.T) {
+	cases := []struct {
+		file, path  string
+		dir, fstype string
+		class       Class
+	}{
+		{"mounts-wsl2.txt", "/home/u/projects/app", "/", "ext4", Supported},
+		{"mounts-wsl2.txt", "/", "/", "ext4", Supported},
+		{"mounts-wsl2.txt", "/mnt/c", "/mnt/c", "9p", Drvfs},
+		{"mounts-wsl2.txt", "/mnt/c/Users/u/work/app", "/mnt/c", "9p", Drvfs},
+		{"mounts-wsl2.txt", "/mnt/d/x", "/mnt/d", "9p", Drvfs},
+		// A name that only starts like a mount point is not inside it.
+		{"mounts-wsl2.txt", "/mnt/cdrom/x", "/", "ext4", Supported},
+		// 9p without aname=drvfs is not a Windows drive.
+		{"mounts-wsl2.txt", "/usr/lib/wsl/drivers/x", "/usr/lib/wsl/drivers", "9p", Unlisted},
+		{"mounts-wsl2.txt", "/usr/lib/wsl/lib/libcuda.so", "/usr/lib/wsl/lib", "overlay", Unlisted},
+		// The deepest mount wins over its parents.
+		{"mounts-wsl2.txt", "/mnt/wslg/distro/etc", "/mnt/wslg/distro", "ext4", Supported},
+		// The same mount point twice: the later mount is on top.
+		{"mounts-wsl2.txt", "/run/user/7", "/run/user", "tmpfs", Unlisted},
+		{"mounts-wsl2.txt", "/snap/core24/2307/usr", "/snap/core24/2307", "fuse.snapfuse", FUSE},
+		{"mounts-wsl2.txt", "/sys/fs/fuse/connections/40", "/sys/fs/fuse/connections", "fusectl", Unlisted},
+		{"mounts-wsl1.txt", "/mnt/c/work", "/mnt/c", "drvfs", Drvfs},
+		{"mounts-wsl1.txt", "/home/u", "/", "lxfs", Unlisted},
+		{"mounts-linux.txt", "/home/ana/src", "/home", "xfs", Supported},
+		{"mounts-linux.txt", "/home/ana/cache/x", "/home/ana/cache", "xfs", Supported},
+		{"mounts-linux.txt", "/media/ana/My Disk/proj", "/media/ana/My Disk", "ext4", Supported},
+		{"mounts-linux.txt", "/srv/tab\tand\\back slash/a", "/srv/tab\tand\\back slash", "btrfs", Supported},
+		{"mounts-linux.txt", "/var/lib/docker/overlay2/3f2a9c/merged/app", "/var/lib/docker/overlay2/3f2a9c/merged", "overlay", Unlisted},
+		{"mounts-linux.txt", "/mnt/shared/p", "/mnt/shared", "9p", Unlisted},
+		{"mounts-linux.txt", "/tmp/x", "/tmp", "tmpfs", Unlisted},
+		{"mounts-linux.txt", "/boot/efi/x", "/boot/efi", "vfat", Unlisted},
+		// Unclean input is cleaned before matching.
+		{"mounts-linux.txt", "/tmp/../home//ana/", "/home", "xfs", Supported},
+		{"mounts-network.txt", "/net/home/ana/app", "/net/home", "nfs4", NFS},
+		{"mounts-network.txt", "/net/old/app", "/net/old", "nfs", NFS},
+		{"mounts-network.txt", "/mnt/nas/My Projects/app", "/mnt/nas/My Projects", "cifs", SMB},
+		{"mounts-network.txt", "/mnt/media/x", "/mnt/media", "smb3", SMB},
+		{"mounts-network.txt", "/home/ana/remote/app", "/home/ana/remote", "fuse.sshfs", SSHFS},
+		{"mounts-network.txt", "/mnt/ceph/app", "/mnt/ceph", "ceph", Network},
+		{"mounts-network.txt", "/lustre/app", "/lustre", "lustre", Network},
+		{"mounts-network.txt", "/home/ana/gdrive/app", "/home/ana/gdrive", "fuse.rclone", FUSE},
+		{"mounts-network.txt", "/media/ana/USB/app", "/media/ana/USB", "fuseblk", FUSE},
+		{"mounts-network.txt", "/home/ana/fused", "/home/ana/fused", "fuse", FUSE},
+		// A local disk mounted inside an NFS share is local.
+		{"mounts-network.txt", "/net/home/ana/local/app", "/net/home/ana/local", "xfs", Supported},
+		{"mounts-network.txt", "/home/ana/app", "/", "ext4", Supported},
+	}
+	for _, tc := range cases {
+		t.Run(tc.file+":"+tc.path, func(t *testing.T) {
+			got, ok := For(parse(t, tc.file), tc.path)
+			if !ok {
+				t.Fatalf("For(%q) found nothing", tc.path)
+			}
+			if got.Dir != tc.dir || got.Type != tc.fstype || got.Class() != tc.class || got.Drvfs() != (tc.class == Drvfs) {
+				t.Errorf("For(%q) = %+v (class %v, drvfs %v), want dir %q type %q class %v",
+					tc.path, got, got.Class(), got.Drvfs(), tc.dir, tc.fstype, tc.class)
+			}
+		})
+	}
+	if got, ok := For([]Mount{{Dir: "/mnt/c", Type: "drvfs"}}, "/home/u"); ok {
+		t.Errorf("no covering mount: got %+v", got)
+	}
+}
+
+func TestClass(t *testing.T) {
+	cases := []struct {
+		class   Class
+		id      string
+		refused bool
+	}{
+		{Unlisted, "unlisted", false},
+		{Supported, "supported", false},
+		{Drvfs, "drvfs", true},
+		{NFS, "nfs", true},
+		{SMB, "smb", true},
+		{SSHFS, "sshfs", true},
+		{Network, "network", true},
+		{FUSE, "fuse", true},
+	}
+	for _, tc := range cases {
+		if got := tc.class.String(); got != tc.id {
+			t.Errorf("Class(%d).String() = %q, want %q", tc.class, got, tc.id)
+		}
+		if got := tc.class.Refused(); got != tc.refused {
+			t.Errorf("%s: Refused() = %v, want %v", tc.id, got, tc.refused)
+		}
+		if r := tc.class.Reason(); (r != "") != tc.refused {
+			t.Errorf("%s: Reason() = %q; want copy exactly when refused", tc.id, r)
+		}
+	}
+	// The drvfs copy is the one T0.6 shipped in rws doctor.
+	if got, want := Drvfs.Reason(), "WSL does not report file changes on Windows drives. "+
+		"Move the project into the Linux filesystem, for example ~/projects."; got != want {
+		t.Errorf("drvfs copy = %q, want %q", got, want)
+	}
+	// Type names are matched exactly: a prefix of a refused type is not refused.
+	for _, typ := range []string{"nfsd", "cifsx", "fusectl", "fuse_", "ext4dev", "EXT4"} {
+		if c := (Mount{Type: typ}).Class(); c != Unlisted {
+			t.Errorf("type %q: class %v, want unlisted", typ, c)
+		}
+	}
+}
+
+// Every refused class has its copy in docs/design/EXPERIENCE.md, word for
+// word, so the code and the copy cannot drift apart (issue #23 item 2).
+func TestReasonsInExperience(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "docs", "design", "EXPERIENCE.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(b)
+	for _, c := range []Class{Drvfs, NFS, SMB, SSHFS, Network, FUSE} {
+		row := "`" + c.String() + "` | `" + c.Reason() + "`"
+		if c.Reason() == "" || !strings.Contains(doc, row) {
+			t.Errorf("%s: EXPERIENCE.md has no row %q", c, row)
+		}
+	}
+}
