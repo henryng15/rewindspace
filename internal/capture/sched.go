@@ -265,6 +265,11 @@ type flight struct {
 	// byScan says a scan, not an event, dirtied the path or found it
 	// gone: the re-read or the tombstone is reconcile work (P1-FR-19).
 	byScan bool
+	// lost is the time of the change the read was for, set when the file
+	// was deleted or renamed over during the read: if the read then finds
+	// no file in scope (OutcomeNotFile), that change was never read and
+	// gets a missed marker (second review of PR #99).
+	lost time.Time
 }
 
 // held is a known path taken out of the table when it was deleted or
@@ -664,8 +669,11 @@ func (s *Scheduler) Ingest(path string, class IngestClass, st Stat) {
 // read after the settle delay, and after 3 such reads the path is
 // unstable until it is quiet for 2 s. OutcomeVanished records a missed
 // marker, and a tombstone if the path had a durable version.
-// OutcomeNotFile forgets the path with no missed marker, and gives it a
-// tombstone if it had a durable version: the file it held was replaced.
+// OutcomeNotFile forgets the path, and gives it a tombstone if it had a
+// durable version: the file it held was replaced. The non-file gets no
+// missed marker, but a change of the file it replaced does when the file
+// was deleted or renamed over during the read, as that change was never
+// read.
 //
 // For a rename, OutcomeDurable says both versions were stored: it gives
 // w.Path its version r.Version, in the table and in every waiting item
@@ -674,8 +682,11 @@ func (s *Scheduler) Ingest(path string, class IngestClass, st Stat) {
 // waits for good. Any other outcome says the rename was not stored, or
 // not whole: w.Path has no version of its own (0 in place of the
 // placeholder, and a tombstone of it waiting for the rename is dropped),
-// it is read again as new content if the table still knows it, and
-// w.From gets its tombstone again, ahead of the later work on w.From. A
+// it is read again as new content if the table still knows it (in a
+// folder in scan mode it is forgotten, so the folder's scan finds it as
+// new), and w.From gets its tombstone again, ahead of the later work on
+// w.From. A rename waiting to copy the version of w.Path has nothing to
+// copy: it is not offered, and its target is handled the same way. A
 // part that was stored after all is then stored a second time, a
 // duplicate row but never a wrong latest version.
 //
@@ -701,16 +712,7 @@ func (s *Scheduler) Complete(w Work, r Result) {
 			s.resolve(w.Path, ph, r.Version)
 			break
 		}
-		s.notes = slices.DeleteFunc(s.notes, func(n note) bool {
-			return n.w.Kind == WorkTombstone && n.w.Path == w.Path && n.w.Version == ph
-		})
-		s.resolve(w.Path, ph, 0)
-		if w.Version != 0 {
-			s.notes = slices.Insert(s.notes, 0, note{w: Work{Kind: WorkTombstone, Path: w.From, Version: w.Version}})
-		}
-		if _, known := s.table.Lookup(w.Path); known {
-			s.dirty(w.Path, now, settleDelay)
-		}
+		s.renameLost(w, ph, now)
 	case WorkRead:
 		if f := s.flights[w.Path]; f != nil {
 			delete(s.flights, w.Path)
@@ -718,6 +720,42 @@ func (s *Scheduler) Complete(w Work, r Result) {
 		}
 	}
 	s.pump(now)
+}
+
+// renameLost handles the rename w with the placeholder ph that was not
+// stored (see Complete).
+func (s *Scheduler) renameLost(w Work, ph int64, now time.Time) {
+	var chained []note
+	s.notes = slices.DeleteFunc(s.notes, func(n note) bool {
+		switch {
+		case n.w.Version != ph:
+			return false
+		case n.w.Kind == WorkRename:
+			chained = append(chained, n)
+			return true
+		}
+		return n.w.Kind == WorkTombstone && n.w.Path == w.Path
+	})
+	s.resolve(w.Path, ph, 0)
+	if w.Version != 0 {
+		s.notes = slices.Insert(s.notes, 0, note{w: Work{Kind: WorkTombstone, Path: w.From, Version: w.Version}})
+	}
+	if _, known := s.table.Lookup(w.Path); known {
+		if s.dropping(w.Path) {
+			// No event queues a read in scan mode, and the entry has the
+			// stat on disk: the folder's scan finds an unknown path new.
+			s.table.Delete(w.Path)
+		} else {
+			s.dirty(w.Path, now, settleDelay)
+		}
+	}
+	for _, n := range chained {
+		// The source of n has no version: there is nothing to copy and
+		// no tombstone to give.
+		x := n.w
+		x.Version = 0
+		s.renameLost(x, n.placeholder, now)
+	}
 }
 
 // resolve replaces the placeholder version ph of the target p of a
@@ -785,6 +823,9 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 			s.rechecks = append(s.rechecks, recheckReq{path: p, version: r.Version, due: s.clock(now) + RecheckDelay})
 		}
 	case OutcomeNotFile:
+		if !f.lost.IsZero() && !f.moved {
+			s.note(Work{Kind: WorkMissed, Path: p, LastEvent: f.lost})
+		}
 		if f.dirtied && !f.gone {
 			s.redirty(p, f)
 			return
@@ -1092,6 +1133,7 @@ func (s *Scheduler) scan(dir string, due time.Duration) {
 func (s *Scheduler) deleted(p string, reconcile bool) {
 	if f := s.flights[p]; f != nil {
 		f.gone, f.byScan = true, reconcile
+		f.keepLost()
 		return
 	}
 	if h, ok := s.detach(p); ok {
@@ -1201,6 +1243,7 @@ func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
 					f.moved = true
 				}
 			}
+			s.replaced(to)
 			s.dirty(to, now, settleDelay)
 			return
 		}
@@ -1237,6 +1280,7 @@ func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
 // the inode, size and mtime but changes the ctime); a directory move
 // keeps the tuple of the files below it.
 func (s *Scheduler) landFile(h held, q string, now time.Time, checkStat bool) {
+	s.replaced(q)
 	if f := s.flights[q]; f != nil {
 		// q is being read: its reader sees a new file. h ends here.
 		f.dirtied, f.gone, f.last = true, false, now
@@ -1244,10 +1288,6 @@ func (s *Scheduler) landFile(h held, q string, now time.Time, checkStat bool) {
 			s.note(Work{Kind: WorkTombstone, Path: h.path, Version: h.entry.Version})
 		}
 		return
-	}
-	if it := s.pending[q]; it != nil {
-		s.note(Work{Kind: WorkMissed, Path: q, LastEvent: it.last})
-		s.drop(it)
 	}
 	if h.entry.Version == 0 {
 		s.dirty(q, now, settleDelay)
@@ -1270,6 +1310,30 @@ func (s *Scheduler) landFile(h held, q string, now time.Time, checkStat bool) {
 	s.notes = append(s.notes, note{w: Work{Kind: WorkRename, Path: q, From: h.path, Version: h.entry.Version}, placeholder: ph})
 	if changed {
 		s.dirty(q, now, settleDelay)
+	}
+}
+
+// replaced records that a rename replaced what was at p, the target. A
+// change of p not read yet is lost: a pending one gets its missed marker
+// at once, and a read in progress keeps the time of its change for the
+// marker it gets if it finds no file in scope (finish).
+func (s *Scheduler) replaced(p string) {
+	if f := s.flights[p]; f != nil {
+		f.keepLost()
+		return
+	}
+	if it := s.pending[p]; it != nil {
+		s.note(Work{Kind: WorkMissed, Path: p, LastEvent: it.last})
+		s.drop(it)
+	}
+}
+
+// keepLost keeps the time of the change the read f is for as lost, when
+// the file it reads is deleted or replaced, unless an earlier one was
+// kept.
+func (f *flight) keepLost() {
+	if f.lost.IsZero() {
+		f.lost = f.last
 	}
 }
 
