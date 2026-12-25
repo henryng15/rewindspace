@@ -11,7 +11,7 @@ For anyone who builds, tests or changes this repository: people and coding agent
 | **Git** | any recent | Clone and branches |
 | **Go** | `go1.27.5` (`go.mod`: `go 1.27.0`, `toolchain go1.27.5`) | Daemon, CLI, tests. CI reads the version from `go.mod` |
 | **C compiler** (`gcc`) | any | `go test -race` needs cgo |
-| **Node.js and npm** | Node 22.13 or newer (vitest 5.1.2 needs `^22.12 \|\| ^24 \|\| >=26`, eslint 10.17.0 needs `^20.19 \|\| ^22.13 \|\| >=24`); CI uses the newest LTS (`lts/*`), Node 24 also works | Extension build, lint and tests. `package.json` sets no Node engine; the bundle targets `node22` |
+| **Node.js and npm** | Node 22.13+, 24, or 26 and newer (vitest 5.1.2 needs `^22.12 \|\| ^24 \|\| >=26`, eslint 10.17.0 needs `^20.19 \|\| ^22.13 \|\| >=24`, so the odd releases are not supported: 23 by neither, 25 not by vitest). CI uses the newest LTS (`lts/*`), Node 26 today | Extension build, lint and tests. `package.json` sets no Node engine; the bundle targets `node22` |
 | **staticcheck** | `v0.8.2` (staticcheck 2026.2.2) | Lint. Run with `go run`, nothing to install |
 | **govulncheck** | `v1.11.0` | Vulnerability check. Run with `go run`, nothing to install |
 | **sqlite3 CLI** | any 3.x | Only to rebuild the `meta_v1` test fixture |

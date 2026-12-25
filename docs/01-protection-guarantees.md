@@ -35,7 +35,7 @@ Regenerable directories are excluded by default because they are large and can b
 | `__pycache__/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/` | always |
 | `target/` | a sibling `Cargo.toml` exists |
 | `.next/`, `.turbo/`, `.nuxt/`, `.parcel-cache/`, `.gradle/` | always |
-| `objects/**` of the workspace root `.git/` and of each submodule Git directory under it (`.git/modules/<name>/`, a directory that holds a `HEAD` file), except `objects/info/**` | handled by Git protection (section 1.5), not by the general store |
+| `objects/**` of the workspace root `.git/` and of each submodule Git directory under it, except `objects/info/alternates` and `objects/info/packs`. A submodule Git directory is one that passes Git's own `is_git_directory` test: a directory that holds `HEAD`, `objects/` and `refs/`, at any depth under `.git/modules/` (`.git/modules/libs/foo/`, or nested as `.git/modules/a/modules/b/`), and never inside the `refs/`, `logs/` or `objects/` of another Git directory | handled by Git protection (section 1.5), not by the general store |
 
 Not excluded by default: `dist/`, `build/`, `out/`, `data/`. They may contain hand-made content; the user can exclude them.
 
@@ -51,10 +51,10 @@ Files matching secret patterns (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `
 
 Losing `.git/` loses history ([evidence](https://github.com/anthropics/claude-code/issues/107274)). Rewindspace protects it cheaply:
 
-- Small mutable files (`HEAD`, `config`, `index`, `packed-refs`, `refs/**`, `logs/**`, `objects/info/**`) are versioned like normal files.
-- Immutable object files (every file under `objects/` except `objects/info/`: `pack/*.pack`, `*.idx`, loose objects, `commit-graph` and Git's temporary `tmp_*` and `incoming-*` files; the same under the `objects/` of each submodule Git directory in `modules/`) are protected by **hard links** into the store, which costs no space while the original exists. Git never modifies these files in place (it writes new files and renames), so a hard link is a safe snapshot.
+- Small mutable files (`HEAD`, `config`, `index`, `packed-refs`, `refs/**`, `logs/**`, and the small text files `objects/info/alternates` and `objects/info/packs`) are versioned like normal files.
+- Immutable object files (every other file under `objects/`: `pack/*.pack`, `*.idx`, loose objects, the commit-graph files `objects/info/commit-graph` and `objects/info/commit-graphs/**`, and Git's temporary `tmp_*` and `incoming-*` files; the same under the `objects/` of each submodule Git directory of section 1.3) are protected by **hard links** into the store, which costs no space while the original exists. Git never modifies these files in place (it writes new files and renames), so a hard link is a safe snapshot. Versioning the commit-graph files instead would store a large full copy on every `git gc` or `git fetch`.
 - After `git gc` or `git prune` deletes old objects, the hard links keep them alive, so they start to cost disk space. They count against the quota and are released when retention expires.
-- Hard links work only when the store is on the same filesystem. If not, `.git/` objects are protected only if the user enables "copy Git objects" (disk cost shown).
+- Hard links work only when the store is on the same filesystem. If not, in Phase 1 the `.git/` objects are not protected (L0, status cause `git_objects_unprotected`). A "copy Git objects" opt-in that protects them by copy (disk cost shown) comes in Phase 2.
 - With `rewindspace.protectGitDir` set to `false`, the whole `.git/` is out of scope: no versions of its mutable files and no hard links. Status and the protection report count it as excluded by the rule `rewindspace.protectGitDir`. `.git/` is still watched, so Git operations are still detected and labelled (`git_op`, Phase 1 section 5.6); only its content is not stored.
 
 ## 2. Protection levels
