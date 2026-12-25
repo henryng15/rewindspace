@@ -240,6 +240,47 @@ func (w *Watcher) UnwatchedDirs() []string {
 	return w.dirs(func(n *dirNode) bool { return n.wd < 0 })
 }
 
+// RetryWatches tries again to watch the directories that have no live
+// watch (spec 6.2), so a raised fs.inotify.max_user_watches, or a
+// directory that became readable, takes effect without a restart. Each
+// directory without a watch whose parent has one (or the root) is walked
+// again as at start: its subtree is watched as far as the limit now
+// allows, directories made in it meanwhile join the registry and those
+// removed meanwhile leave it, as no event reported them.
+//
+// A directory that gets its watch here reports no event for what changed
+// while it had none: the caller scans it after this call (UnwatchedLoop),
+// so a change from before the watch is found by that scan and a later one
+// comes as an event.
+func (w *Watcher) RetryWatches() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return
+	}
+	var tops []*dirNode
+	var visit func(n *dirNode)
+	visit = func(n *dirNode) {
+		if n.wd < 0 {
+			tops = append(tops, n)
+			return
+		}
+		for _, c := range n.children {
+			visit(c)
+		}
+	}
+	visit(w.rootDir)
+	for _, n := range tops {
+		rel, pm, ok := w.rel(n)
+		if !ok || pm != nil {
+			continue
+		}
+		seen := map[*dirNode]bool{n: true}
+		w.addTree(n, rel, seen)
+		w.prune(n, seen)
+	}
+}
+
 // watchedDirs lists the directories that have a live watch, sorted.
 func (w *Watcher) watchedDirs() []string {
 	return w.dirs(func(n *dirNode) bool { return n.wd >= 0 })
@@ -718,22 +759,24 @@ func (w *Watcher) resync() {
 	}
 	seen := map[*dirNode]bool{w.rootDir: true}
 	w.addTree(w.rootDir, ".", seen)
-	var prune func(n *dirNode)
-	prune = func(n *dirNode) {
-		for _, c := range n.children {
-			if seen[c] {
-				prune(c)
-			} else {
-				w.removeTree(c)
-			}
-		}
-	}
-	prune(w.rootDir)
+	w.prune(w.rootDir, seen)
 	for wd, n := range w.byWD {
 		if !seen[n] {
 			delete(w.byWD, wd)
 			_, _ = unix.InotifyRmWatch(w.fd, uint32(wd))
 			n.wd = -1
+		}
+	}
+}
+
+// prune drops every directory below n that seen does not hold: the walk
+// that filled seen did not find it.
+func (w *Watcher) prune(n *dirNode, seen map[*dirNode]bool) {
+	for _, c := range n.children {
+		if seen[c] {
+			w.prune(c, seen)
+		} else {
+			w.removeTree(c)
 		}
 	}
 }

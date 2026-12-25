@@ -73,6 +73,12 @@ func newSched(t *testing.T, exclude ...string) *sched {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	return schedOn(t, root, exclude...)
+}
+
+// schedOn is newSched on the existing workspace root.
+func schedOn(t *testing.T, root string, exclude ...string) *sched {
+	t.Helper()
 	h := &sched{t: t, root: root, clock: &fakeClock{t: t0}, w: &fakeWorker{room: -1}, tab: NewTable()}
 	h.s = newScheduler(root, scopeFor(t, root, exclude...), h.tab, h.w, h.clock.now)
 	return h
