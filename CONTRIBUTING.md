@@ -11,7 +11,7 @@ For anyone who builds, tests or changes this repository: people and coding agent
 | **Git** | any recent | Clone and branches |
 | **Go** | `go1.27.5` (`go.mod`: `go 1.27.0`, `toolchain go1.27.5`) | Daemon, CLI, tests. CI reads the version from `go.mod` |
 | **C compiler** (`gcc`) | any | `go test -race` needs cgo |
-| **Node.js and npm** | current LTS (CI uses `lts/*`) | Extension build, lint and tests. `package.json` sets no Node engine; the bundle targets `node22` |
+| **Node.js and npm** | an LTS release; CI uses the newest (`lts/*`), Node 24 also works | Extension build, lint and tests. `package.json` sets no Node engine; the bundle targets `node22` |
 | **staticcheck** | `v0.8.2` (staticcheck 2026.2.2) | Lint. Run with `go run`, nothing to install |
 | **govulncheck** | `v1.11.0` | Vulnerability check. Run with `go run`, nothing to install |
 | **sqlite3 CLI** | any 3.x | Only to rebuild the `meta_v1` test fixture |
@@ -79,11 +79,11 @@ In a second terminal:
 
 ```sh
 go run ./cmd/rws status          # version, protocol, uptime, pid; exit 1 if no daemon runs
-go run ./cmd/rws doctor          # OS, kernel, WSL, filesystem of . (or a path), inotify limits, store dir
+go run ./cmd/rws doctor          # OS, kernel, WSL, filesystem of . (or a path), inotify, keychain, store
 go run ./cmd/rws --version
 ```
 
-Only one daemon runs per OS user: a second one exits with code 3 and `already running (pid N)`. To build versioned binaries instead, see [README.md](README.md#build).
+`rws doctor` exits 1 when a check fails, for example on `/mnt/c`. Only one daemon runs per OS user: a second one prints `already running (pid N)` and exits with code 3 (under `go run` you see `exit status 3`). To build versioned binaries instead, see [README.md](README.md#build).
 
 **Where it keeps its files** (`internal/daemon` `DefaultPaths`):
 
@@ -93,7 +93,12 @@ Only one daemon runs per OS user: a second one exits with code 3 and `already ru
 | Log `daemon.log` | `$XDG_STATE_HOME/rewindspace/logs/` | `~/.local/state/rewindspace/logs/` |
 | Data (the store) | `$XDG_DATA_HOME/rewindspace/` | `~/.local/share/rewindspace/` |
 
-The XDG variables are used only when they hold an absolute path. To keep a test daemon apart from your real one, point all three at a temp directory, in both terminals.
+The XDG variables are used only when they hold an absolute path. To keep a test daemon apart from your real one, point all three at a temp directory before you start the daemon, and export the same three in the second terminal:
+
+```sh
+dev=$(mktemp -d); echo $dev      # second terminal: dev=<the printed path>
+export XDG_RUNTIME_DIR=$dev/run XDG_STATE_HOME=$dev/state XDG_DATA_HOME=$dev/data
+```
 
 ## Rebuild the meta_v1 fixture
 
@@ -102,7 +107,7 @@ The XDG variables are used only when they hold an absolute path. To keep a test 
 ```sh
 cd internal/store/testdata
 rm meta_v1.sqlite3
-sqlite3 meta_v1.sqlite3 'PRAGMA journal_mode=WAL' '.read meta_v1.sql'
+sqlite3 meta_v1.sqlite3 'PRAGMA journal_mode=WAL' '.read meta_v1.sql'   # prints: wal
 cd ../../..
 go test ./internal/store/
 ```
