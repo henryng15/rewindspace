@@ -71,7 +71,9 @@ type Work struct {
 	// From is the old path of a WorkRename.
 	From string
 	// Version is the last durable version a WorkTombstone points back
-	// to, or whose object a WorkRename reuses.
+	// to, or whose object a WorkRename reuses. It is always a version of
+	// the path it names: a tombstone or rename of a path whose own rename
+	// is not committed yet waits until it is (see Complete).
 	Version int64
 	// LastEvent is the wall time of the last event seen on the path of
 	// a WorkMissed.
@@ -85,8 +87,8 @@ type Work struct {
 type Worker interface {
 	// Offer hands w over. It returns false when the worker cannot take
 	// more work now: the scheduler keeps w and offers it again on a
-	// later call. Offer runs with the scheduler locked, so it must not
-	// block or call the scheduler.
+	// later call, at the latest at NextDeadline. Offer runs with the
+	// scheduler locked, so it must not block or call the scheduler.
 	Offer(w Work) bool
 }
 
@@ -149,6 +151,10 @@ const (
 	// highPaths is the high bound: above it, the folders with the most
 	// pending paths switch to scan mode.
 	highPaths = 50_000
+	// retryDelay is how soon NextDeadline asks to offer refused work
+	// again, so it comes back without a new event and without a busy
+	// loop while the worker is full.
+	retryDelay = 10 * time.Millisecond
 )
 
 // prio is a read queue, in the order the queues are served.
@@ -217,8 +223,10 @@ type flight struct {
 	tries     int
 	reconcile bool
 	// dirtied says a change came during the read, gone that the path
-	// was deleted or moved away after its last change.
-	dirtied, gone bool
+	// was deleted or moved away after its last change. moved says it was
+	// renamed to an in-scope path, which is read: its content is not
+	// lost, so it gets no missed marker.
+	dirtied, gone, moved bool
 }
 
 // held is a known path taken out of the table when it was deleted or
@@ -302,6 +310,19 @@ type Scheduler struct {
 	scans     []scanReq
 	halves    map[uint32]*half
 	scanMode  map[string]bool
+	// renames are the paths whose rename is not committed yet.
+	renames map[string]*pendingRename
+	// refused says the worker refused work in the last pump.
+	refused bool
+}
+
+// pendingRename is a rename onto a path that is not committed yet. Until
+// it is, the path's entry carries row, the version of the rename's
+// source; work that points back to that row for this path waits in held
+// for the rename's own row.
+type pendingRename struct {
+	row  int64
+	held []Work
 }
 
 // NewScheduler returns the scheduler of the workspace at root (an
@@ -320,6 +341,7 @@ func newScheduler(root string, scope *Scope, table *Table, worker Worker, now fu
 		flights:  map[string]*flight{},
 		halves:   map[uint32]*half{},
 		scanMode: map[string]bool{},
+		renames:  map[string]*pendingRename{},
 	}
 	s.lstat = s.lstatBeneath
 	return s
@@ -384,18 +406,26 @@ func (s *Scheduler) Event(e Event) {
 // deleted after it was stat'ed comes out created. So a deleted candidate
 // gets its tombstone only if lstat no longer finds the path, and a
 // created or modified one is read only if the path is still there and
-// the table holds nothing newer (an equal tuple or a later ctime).
+// the table holds nothing newer (an equal tuple or a later ctime). A
+// candidate on a path being read makes that read end in a tombstone
+// (deleted) or in another read (created or modified).
 func (s *Scheduler) Scanned(res ScanResult) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
 	for _, c := range res.Changes {
-		if s.flights[c.Path] != nil {
-			continue // the read in progress sees the change
-		}
 		if c.Kind == ChangeDeleted {
 			if _, err := s.lstat(c.Path); gone(err) {
-				s.deleted(c.Path, true)
+				s.deleted(c.Path, true) // a read in progress ends in a tombstone
+			}
+			continue
+		}
+		if f := s.flights[c.Path]; f != nil {
+			// The read in progress may have taken its last stat before
+			// this change, whose event may be lost (an overflow): read
+			// the path again after it.
+			if _, err := s.lstat(c.Path); err == nil {
+				f.dirtied, f.gone, f.last = true, false, now
 			}
 			continue
 		}
@@ -441,19 +471,37 @@ func (s *Scheduler) Ingest(path string, class IngestClass, st Stat) {
 // marker, and a tombstone if the path had a durable version.
 //
 // For a rename, OutcomeDurable records r.Version, the new version of
-// w.Path, unless the path changed since.
+// w.Path, unless the path changed since, and releases the tombstones and
+// renames of w.Path that waited for it, pointing at r.Version. Every
+// WorkRename must be reported, or that work waits for good.
 func (s *Scheduler) Complete(w Work, r Result) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
 	switch w.Kind {
 	case WorkRename:
+		row := w.Version
 		if r.Outcome == OutcomeDurable {
-			_ = s.table.Upsert(w.Path, func(e *Entry) {
-				if e.State != 0 && e.Version == w.Version {
-					e.Version = r.Version
+			row = r.Version
+			s.setVersion(w.Path, w.Version, row)
+		}
+		pr := s.renames[w.Path]
+		if pr == nil || pr.row != w.Version {
+			break
+		}
+		delete(s.renames, w.Path)
+		for _, x := range pr.held {
+			if x.Version == pr.row {
+				x.Version = row
+			}
+			if x.Kind == WorkRename {
+				// x renames w.Path on: its target took the old row too.
+				s.setVersion(x.Path, pr.row, row)
+				if t := s.renames[x.Path]; t != nil && t.row == pr.row {
+					t.row = row
 				}
-			})
+			}
+			s.note(x)
 		}
 	case WorkRead:
 		if f := s.flights[w.Path]; f != nil {
@@ -464,13 +512,22 @@ func (s *Scheduler) Complete(w Work, r Result) {
 	s.pump(now)
 }
 
+// setVersion sets the version of p to v if it is still old.
+func (s *Scheduler) setVersion(p string, old, v int64) {
+	_ = s.table.Upsert(p, func(e *Entry) {
+		if e.State != 0 && e.Version == old {
+			e.Version = v
+		}
+	})
+}
+
 // finish ends the read of p.
 func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 	switch r.Outcome {
 	case OutcomeDurable:
 		if f.gone {
 			s.table.Delete(p)
-			if f.dirtied {
+			if f.dirtied && !f.moved {
 				s.note(Work{Kind: WorkMissed, Path: p, LastEvent: f.last})
 			}
 			s.note(Work{Kind: WorkTombstone, Path: p, Version: r.Version})
@@ -481,7 +538,9 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 			s.dirty(p, f.last, settleDelay)
 		}
 	case OutcomeVanished:
-		s.note(Work{Kind: WorkMissed, Path: p, LastEvent: f.last})
+		if !f.moved {
+			s.note(Work{Kind: WorkMissed, Path: p, LastEvent: f.last})
+		}
 		if f.dirtied && !f.gone {
 			// Created again since: read the new file.
 			s.dirty(p, f.last, settleDelay)
@@ -489,14 +548,16 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 		}
 		s.table.Delete(p)
 		if f.version > 0 {
-			s.note(Work{Kind: WorkTombstone, Path: p, Version: f.version})
+			s.noteFor(p, Work{Kind: WorkTombstone, Path: p, Version: f.version})
 		}
 	default: // OutcomeChanged
 		if f.gone {
 			s.table.Delete(p)
-			s.note(Work{Kind: WorkMissed, Path: p, LastEvent: f.last})
+			if !f.moved {
+				s.note(Work{Kind: WorkMissed, Path: p, LastEvent: f.last})
+			}
 			if f.version > 0 {
-				s.note(Work{Kind: WorkTombstone, Path: p, Version: f.version})
+				s.noteFor(p, Work{Kind: WorkTombstone, Path: p, Version: f.version})
 			}
 			return
 		}
@@ -536,9 +597,9 @@ func (s *Scheduler) Advance() {
 
 // NextDeadline returns the next time Advance has something to do: a
 // settle deadline, the end of a pairing window, quiet period or delete
-// grace. ok is false when nothing waits for a time. Work that is due but
-// that the worker refused is offered again on the next call of any
-// method, so it sets no deadline.
+// grace. ok is false when nothing waits for a time. While work that is
+// due waits because the worker refused it, the deadline is at most 10 ms
+// away, so the work is offered again without a new event.
 func (s *Scheduler) NextDeadline() (t time.Time, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -551,6 +612,9 @@ func (s *Scheduler) NextDeadline() (t time.Time, ok bool) {
 	}
 	if len(s.timers) > 0 {
 		consider(s.timers[0].due)
+	}
+	if s.refused {
+		consider(now + retryDelay)
 	}
 	for _, h := range s.halves {
 		consider(h.expire)
@@ -578,11 +642,13 @@ func (s *Scheduler) BackpressureDirs() []string {
 // settle deadline is at+delay, or the quiet period starts again when it
 // is unstable.
 func (s *Scheduler) dirty(p string, at time.Time, delay time.Duration) {
-	if s.inScanMode(p) {
-		return
-	}
+	// A read in progress hears of the change even in scan mode: the
+	// folder's scan does not find a change that the read's stat missed.
 	if f := s.flights[p]; f != nil {
 		f.dirtied, f.gone, f.last = true, false, at
+		return
+	}
+	if s.inScanMode(p) {
 		return
 	}
 	due := s.clock(at) + delay
@@ -709,8 +775,22 @@ func (s *Scheduler) gone(h held, reconcile bool) {
 		s.note(Work{Kind: WorkMissed, Path: h.path, LastEvent: h.item.last})
 	}
 	if h.entry.Version > 0 {
-		s.note(Work{Kind: WorkTombstone, Path: h.path, Version: h.entry.Version, Reconcile: reconcile})
+		s.noteFor(h.path, Work{Kind: WorkTombstone, Path: h.path, Version: h.entry.Version, Reconcile: reconcile})
 	}
+}
+
+// noteFor queues w, a tombstone of subject or a rename from it, whose
+// Version is the version the table holds for subject. While a rename
+// onto subject is not committed, that version is the row of the rename's
+// source, not one of subject: w then waits for the rename to complete
+// and gets its row (P1-FR-14: a tombstone points back to the last
+// durable version of its own path).
+func (s *Scheduler) noteFor(subject string, w Work) {
+	if r := s.renames[subject]; r != nil && w.Version == r.row {
+		r.held = append(r.held, w)
+		return
+	}
+	s.note(w)
 }
 
 // moved handles one half of a rename. The first half waits for the
@@ -786,7 +866,13 @@ func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
 	}
 	if !from.dir {
 		if len(from.held) == 0 {
-			s.dirty(to, now, settleDelay) // nothing known moved: a create
+			// Nothing known moved (or it is being read): a create.
+			for _, p := range from.flown {
+				if f := s.flights[p]; f != nil {
+					f.moved = true
+				}
+			}
+			s.dirty(to, now, settleDelay)
 			return
 		}
 		s.landFile(from.held[0], to, now, true)
@@ -801,7 +887,14 @@ func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
 		s.landFile(h, q, now, false)
 	}
 	for _, p := range from.flown {
-		s.dirty(to+p[len(from.path):], now, settleDelay)
+		q := to + p[len(from.path):]
+		if !s.inScope(q, false) {
+			continue // the read ends in a tombstone of p
+		}
+		if f := s.flights[p]; f != nil {
+			f.moved = true
+		}
+		s.dirty(q, now, settleDelay)
 	}
 	s.scan(to, s.clock(now), false)
 }
@@ -819,7 +912,7 @@ func (s *Scheduler) landFile(h held, q string, now time.Time, checkStat bool) {
 		// q is being read: its reader sees a new file. h ends here.
 		f.dirtied, f.gone, f.last = true, false, now
 		if h.entry.Version > 0 {
-			s.note(Work{Kind: WorkTombstone, Path: h.path, Version: h.entry.Version})
+			s.noteFor(h.path, Work{Kind: WorkTombstone, Path: h.path, Version: h.entry.Version})
 		}
 		return
 	}
@@ -840,10 +933,16 @@ func (s *Scheduler) landFile(h held, q string, now time.Time, checkStat bool) {
 			changed = true
 		}
 	}
-	s.note(Work{Kind: WorkRename, Path: q, From: h.path, Version: h.entry.Version})
 	if err := s.table.Upsert(q, func(e *Entry) { *e = Entry{Stat: st, Version: h.entry.Version, State: PathClean} }); err != nil {
 		return
 	}
+	s.noteFor(h.path, Work{Kind: WorkRename, Path: q, From: h.path, Version: h.entry.Version})
+	if old := s.renames[q]; old != nil {
+		// q was renamed onto before and replaced again: what waited for
+		// that rename goes as it is.
+		s.notes = append(s.notes, old.held...)
+	}
+	s.renames[q] = &pendingRename{row: h.entry.Version}
 	if changed {
 		s.dirty(q, now, settleDelay)
 	}
@@ -962,6 +1061,7 @@ func (s *Scheduler) paused() bool {
 // nothing is left.
 func (s *Scheduler) pump(now time.Time) {
 	t := s.clock(now)
+	s.refused = true // until the loop below ends without a refusal
 	for len(s.timers) > 0 && s.timers[0].due <= t {
 		it := heap.Pop(&s.timers).(*item)
 		it.ready = true
@@ -1020,12 +1120,22 @@ func (s *Scheduler) pump(now time.Time) {
 			}
 		}
 	}
+	s.refused = false
 }
 
 // lstatBeneath returns the tuple of rel, a path relative to the root,
 // without following a link anywhere below the root, as Scan does: a path
 // whose ancestor is a link is gone (ELOOP). A root that cannot be opened
 // is not the absence of rel: its error is not one that gone accepts.
+//
+// It costs an open, an openat2, an fstatat and two closes, under the
+// scheduler lock, per scan candidate and per IN_ATTRIB. That is small
+// for the candidates of an overflow or a subtree scan. A scan where
+// every file is a candidate (the rebuild of issue #54) would hold the
+// lock for one such batch per file: keeping the root open for the
+// scheduler's life, or checking the candidates outside the lock, is the
+// fix if a measurement asks for it. Neither is done yet, since a cached
+// root descriptor would keep pointing at a root that was moved away.
 func (s *Scheduler) lstatBeneath(rel string) (Stat, error) {
 	rootFD, err := unix.Open(s.root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
