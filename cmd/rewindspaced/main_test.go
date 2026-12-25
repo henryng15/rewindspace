@@ -298,7 +298,35 @@ func logLines(t *testing.T, e env) []map[string]any {
 // race the daemon's write, so a trailing line without its newline is not
 // yet a line and is left out (issue #84).
 func parseLogLines(b []byte) ([]map[string]any, error) {
-	panic("not implemented")
+	s := string(b)
+	s = s[:strings.LastIndexByte(s, '\n')+1]
+	var lines []map[string]any
+	for _, l := range strings.Split(strings.TrimSuffix(s, "\n"), "\n") {
+		if l == "" {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(l), &m); err != nil {
+			return nil, fmt.Errorf("log line %q is not JSON: %v", l, err)
+		}
+		lines = append(lines, m)
+	}
+	return lines, nil
+}
+
+// waitLog returns the log lines once one of them has msg (and key = value
+// when key is set). The daemon writes a line after the socket or exit that a
+// test waits for, so a single read can come too early (issue #84).
+func waitLog(t *testing.T, e env, msg, key string, value any) []map[string]any {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		lines := logLines(t, e)
+		if hasLog(lines, msg, key, value) || time.Now().After(deadline) {
+			return lines
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func hasLog(lines []map[string]any, msg string, key string, value any) bool {
@@ -355,7 +383,7 @@ func TestModesAndLog(t *testing.T) {
 			t.Errorf("%s: mode %v, want %v", c.path, got, c.want)
 		}
 	}
-	lines := logLines(t, e)
+	lines := waitLog(t, e, "daemon started", "pid", float64(p.cmd.Process.Pid))
 	if !hasLog(lines, "daemon started", "pid", float64(p.cmd.Process.Pid)) {
 		t.Errorf("log has no startup line with the pid: %v", lines)
 	}
@@ -543,7 +571,7 @@ func TestShutdownRPC(t *testing.T) {
 	if _, err := idle.recvRaw(); !errors.Is(err, io.EOF) {
 		t.Errorf("idle client: %v, want EOF", err)
 	}
-	lines := logLines(t, e)
+	lines := waitLog(t, e, "daemon stopped", "reason", "test")
 	if !hasLog(lines, "daemon stopped", "reason", "test") {
 		t.Errorf("log has no stop line with reason test: %v", lines)
 	}
