@@ -125,7 +125,7 @@ export interface UnsupportedFilesystemData {
   reason: string;
 }
 
-export type StoreDamagedReason = "store_toml_missing" | "store_toml_invalid";
+export type StoreDamagedReason = "store_toml_missing" | "store_toml_invalid" | "workspace_unreadable";
 
 /** Error data of ErrorCode.StoreDamaged. */
 export interface StoreDamagedData {

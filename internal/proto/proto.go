@@ -48,6 +48,9 @@ const (
 const (
 	StoreTOMLMissing = "store_toml_missing"
 	StoreTOMLInvalid = "store_toml_invalid"
+	// WorkspaceUnreadable: a workspace database exists but does not open,
+	// and the root is not registered.
+	WorkspaceUnreadable = "workspace_unreadable"
 )
 
 // HelloParams opens every connection.
@@ -151,5 +154,5 @@ type UnsupportedFilesystemData struct {
 
 // StoreDamagedData is the error data of CodeStoreDamaged.
 type StoreDamagedData struct {
-	Reason string `json:"reason"` // StoreTOMLMissing or StoreTOMLInvalid
+	Reason string `json:"reason"` // StoreTOMLMissing, StoreTOMLInvalid or WorkspaceUnreadable
 }

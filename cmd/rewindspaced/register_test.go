@@ -515,3 +515,50 @@ func TestProbe(t *testing.T) {
 		t.Errorf("probe created $DATA_DIR: %v", err)
 	}
 }
+
+// PR #81 review, blocking: a workspace database that does not open at
+// start keeps its root's id. Registering that root fails with
+// store_damaged (workspace_unreadable) and adds no workspaces/ entry,
+// while a root whose database opens registers as usual. After the
+// database is restored and the daemon restarts, the root gets its old id.
+func TestRegisterUnreadableWorkspaceDB(t *testing.T) {
+	root, other := workspace(t), workspace(t)
+	e := newEnv(t)
+	p := start(t, e)
+	c := dial(t, e)
+	id := registerID(t, c, root, false)
+	otherID := registerID(t, c, other, false)
+	stop(t, e, p)
+
+	db := filepath.Join(e.dataDir(), "workspaces", id, store.MetaFileName)
+	good, err := os.ReadFile(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	junk := []byte(strings.Repeat("not a database ", 512))
+	if err := os.WriteFile(db, junk, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	p = start(t, e)
+	c = dial(t, e)
+	before := snapshot(t, e.dataDir())
+	wantStoreDamaged(t, register(t, c, root, false), proto.WorkspaceUnreadable)
+	wantStoreDamaged(t, register(t, c, workspace(t), false), proto.WorkspaceUnreadable)
+	sameSnapshot(t, "registration while a workspace database does not open", before, snapshot(t, e.dataDir()))
+	if got := registerID(t, c, other, false); got != otherID {
+		t.Errorf("registered root with a readable database: id %s, want %s", got, otherID)
+	}
+	stop(t, e, p)
+
+	if err := os.WriteFile(db, good, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start(t, e)
+	if got := registerID(t, dial(t, e), root, false); got != id {
+		t.Errorf("registration after the database was restored: id %s, want %s", got, id)
+	}
+	if dirs := workspaceDirs(t, e); len(dirs) != 2 {
+		t.Errorf("workspaces: %v, want the two registered roots only", dirs)
+	}
+}
