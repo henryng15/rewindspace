@@ -64,8 +64,16 @@ jobs:
       - name: staticcheck
         run: go run "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}" ./...
 
+      # Ubuntu runners restrict unprivileged user namespaces through
+      # AppArmor, so the tests that need one would skip (issue #100). The
+      # runner is thrown away after the job.
+      - name: allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      # -v so that a skipped test is named in the log; the last step lists them.
       - name: go test (race, cgo on)
-        run: CGO_ENABLED=1 go test -race ./...
+        shell: bash
+        run: CGO_ENABLED=1 go test -v -race ./... 2>&1 | tee "$RUNNER_TEMP/test-race.log"
 
       # Fault tests (T1.1.9): failpoints exist only with the build tag
       # failpoint, so the code behind the tag is vetted and tested here.
@@ -76,7 +84,8 @@ jobs:
         run: go run "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}" -tags failpoint ./...
 
       - name: fault tests (failpoint tag)
-        run: go test -tags failpoint ./internal/failpoint/... ./tests/fault/... ./internal/daemon/...
+        shell: bash
+        run: go test -v -tags failpoint ./internal/failpoint/... ./tests/fault/... ./internal/daemon/... 2>&1 | tee "$RUNNER_TEMP/test-failpoint.log"
 
       - name: go build (cgo off, as in release)
         run: CGO_ENABLED=0 go build ./...
@@ -116,3 +125,14 @@ jobs:
       - name: npm audit
         working-directory: extension
         run: npm audit --omit=dev
+
+      - name: list skipped Go tests
+        if: always()
+        run: |
+          # The line after each SKIP's "=== RUN" block gives the reason, so
+          # print it with the name.
+          for log in "$RUNNER_TEMP"/test-*.log; do
+            [ -f "$log" ] || continue
+            echo "== ${log##*/}: $(grep -cE -- '--- SKIP' "$log") skipped"
+            grep -E -B1 -- '--- SKIP' "$log" || true
+          done | tee -a "$GITHUB_STEP_SUMMARY"
