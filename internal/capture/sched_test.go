@@ -6,9 +6,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
+	"pgregory.net/rapid"
 )
 
 // fakeClock is the scheduler's injected clock. It moves only when a test
@@ -573,7 +577,11 @@ func TestSchedRenameDirty(t *testing.T) {
 		h.move(OpMovedTo, "b.txt", false, 5)
 		h.want(renamed("a.txt", "b.txt", 7))
 		h.wantState("b.txt", PathDirty)
+		// The read of b.txt waits for the rename onto it to commit, so
+		// the new content gets a later version than the renamed one.
 		h.after(150 * time.Millisecond)
+		h.want()
+		h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
 		h.want(read("b.txt"))
 	})
 	t.Run("target", func(t *testing.T) {
@@ -1018,4 +1026,297 @@ func TestSchedAtomicSaveTempRead(t *testing.T) {
 	h.want()
 	h.after(150 * time.Millisecond)
 	h.want(read("f.txt"))
+}
+
+// mv renames from to to on disk and hands the scheduler both halves.
+func (h *sched) mv(from, to string, cookie uint32) {
+	h.t.Helper()
+	if err := os.Rename(filepath.Join(h.root, from), filepath.Join(h.root, to)); err != nil {
+		h.t.Fatal(err)
+	}
+	h.move(OpMovedFrom, from, false, cookie)
+	h.move(OpMovedTo, to, false, cookie)
+}
+
+func (h *sched) rm(p string) {
+	h.t.Helper()
+	if err := os.Remove(filepath.Join(h.root, p)); err != nil {
+		h.t.Fatal(err)
+	}
+	h.ev(OpDelete, p)
+}
+
+// TestSchedRenameOrder is the regression test of the second review of
+// PR 57: rename and tombstone work on a path goes out in event order,
+// each item waits until every earlier rename on its paths has committed,
+// and its version id is the one its path holds by then.
+func TestSchedRenameOrder(t *testing.T) {
+	t.Run("mv a b; rm b; mv c b", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "a.txt", "aaa")
+		put(t, h.root, "c.txt", "cc")
+		h.durable("a.txt", 7)
+		h.durable("c.txt", 9)
+		h.mv("a.txt", "b.txt", 1)
+		h.want(renamed("a.txt", "b.txt", 7))
+		h.rm("b.txt")
+		h.mv("c.txt", "b.txt", 2)
+		h.want()
+		h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
+		h.want(tomb("b.txt", 8), renamed("c.txt", "b.txt", 9))
+	})
+	t.Run("mv a b; mv b c; mv d b", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "a.txt", "aaa")
+		put(t, h.root, "d.txt", "dd")
+		h.durable("a.txt", 7)
+		h.durable("d.txt", 20)
+		h.mv("a.txt", "b.txt", 1)
+		h.want(renamed("a.txt", "b.txt", 7))
+		h.mv("b.txt", "c.txt", 2)
+		h.mv("d.txt", "b.txt", 3)
+		h.want()
+		h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
+		h.want(renamed("b.txt", "c.txt", 8))
+		h.s.Complete(renamed("b.txt", "c.txt", 8), durableResult(Stat{}, 9))
+		h.want(renamed("d.txt", "b.txt", 20))
+	})
+	t.Run("mv a b; mv b c; rm c", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "a.txt", "aaa")
+		h.durable("a.txt", 7)
+		h.mv("a.txt", "b.txt", 1)
+		h.want(renamed("a.txt", "b.txt", 7))
+		h.mv("b.txt", "c.txt", 2)
+		h.rm("c.txt")
+		h.want()
+		h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
+		h.want(renamed("b.txt", "c.txt", 8))
+		h.s.Complete(renamed("b.txt", "c.txt", 8), durableResult(Stat{}, 9))
+		h.want(tomb("c.txt", 9))
+	})
+}
+
+// TestSchedScanReadReconcile is the regression test of the nit of the
+// second review of PR 57: a scan finding handed to a read in progress
+// keeps its source (P1-FR-19).
+func TestSchedScanReadReconcile(t *testing.T) {
+	t.Run("deleted", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "a.txt", "v1")
+		h.durable("a.txt", 1)
+		h.ev(OpModify, "a.txt")
+		h.after(150 * time.Millisecond)
+		h.want(read("a.txt"))
+		readStat := diskStat(t, h.root, "a.txt")
+		if err := os.Remove(filepath.Join(h.root, "a.txt")); err != nil {
+			t.Fatal(err)
+		}
+		h.s.Scanned(ScanResult{Changes: []Change{{Kind: ChangeDeleted, Path: "a.txt"}}})
+		h.s.Complete(read("a.txt"), durableResult(readStat, 2))
+		h.want(Work{Kind: WorkTombstone, Path: "a.txt", Version: 2, Reconcile: true})
+	})
+	t.Run("modified", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "a.txt", "v1")
+		h.durable("a.txt", 1)
+		h.ev(OpModify, "a.txt")
+		h.after(150 * time.Millisecond)
+		h.want(read("a.txt"))
+		readStat := diskStat(t, h.root, "a.txt")
+		put(t, h.root, "a.txt", "v2 longer")
+		h.s.Scanned(ScanResult{Changes: []Change{{Kind: ChangeModified, Path: "a.txt", Stat: diskStat(t, h.root, "a.txt")}}})
+		h.s.Complete(read("a.txt"), durableResult(readStat, 2))
+		h.after(150 * time.Millisecond)
+		h.want(reconcile("a.txt"))
+	})
+}
+
+// modelStore is the write path of TestSchedRenameModel: the versions it
+// committed and the last live version of each path.
+type modelStore struct {
+	t       *rapid.T
+	root    string
+	next    int64
+	content map[int64]string // version -> content
+	pathOf  map[int64]string // version -> path
+	latest  map[string]int64 // path -> last version, 0 when none or deleted
+	reads   []modelRead
+	renames []Work
+}
+
+type modelRead struct {
+	w       Work
+	content string
+	stat    Stat
+	gone    bool
+}
+
+// Offer checks every tombstone and rename against the versions the store
+// holds and keeps reads and renames to complete later, in any order.
+func (m *modelStore) Offer(w Work) bool {
+	switch w.Kind {
+	case WorkRead:
+		r := modelRead{w: w}
+		b, err := os.ReadFile(filepath.Join(m.root, w.Path))
+		if err != nil {
+			r.gone = true
+		} else {
+			var st Stat
+			st, err = lstatStat(filepath.Join(m.root, w.Path))
+			r.content, r.stat, r.gone = string(b), st, err != nil
+		}
+		m.reads = append(m.reads, r)
+	case WorkTombstone:
+		if w.Version == 0 || m.pathOf[w.Version] != w.Path || m.latest[w.Path] != w.Version {
+			m.t.Fatalf("tombstone %s version %d: that version is of %q, the last version of %s is %d",
+				w.Path, w.Version, m.pathOf[w.Version], w.Path, m.latest[w.Path])
+		}
+		m.latest[w.Path] = 0
+	case WorkRename:
+		if m.pathOf[w.Version] != w.From || m.latest[w.From] != w.Version {
+			m.t.Fatalf("rename %s -> %s version %d: that version is of %q, the last version of %s is %d",
+				w.From, w.Path, w.Version, m.pathOf[w.Version], w.From, m.latest[w.From])
+		}
+		m.renames = append(m.renames, w)
+	}
+	return true
+}
+
+func lstatStat(name string) (Stat, error) {
+	var st unix.Stat_t
+	if err := unix.Lstat(name, &st); err != nil {
+		return Stat{}, err
+	}
+	return statOf(&st), nil
+}
+
+// completeRead commits the i-th pending read.
+func (m *modelStore) completeRead(s *Scheduler, i int) {
+	r := m.reads[i]
+	m.reads = slices.Delete(m.reads, i, i+1)
+	if r.gone {
+		s.Complete(r.w, Result{Outcome: OutcomeVanished})
+		return
+	}
+	m.next++
+	m.content[m.next], m.pathOf[m.next], m.latest[r.w.Path] = r.content, r.w.Path, m.next
+	s.Complete(r.w, durableResult(r.stat, m.next))
+}
+
+// completeRename commits the i-th pending rename.
+func (m *modelStore) completeRename(s *Scheduler, i int) {
+	w := m.renames[i]
+	m.renames = slices.Delete(m.renames, i, i+1)
+	m.next++
+	m.content[m.next], m.pathOf[m.next] = m.content[w.Version], w.Path
+	m.latest[w.Path], m.latest[w.From] = m.next, 0
+	s.Complete(w, durableResult(Stat{}, m.next))
+}
+
+// TestSchedRenameModel runs random sequences of writes, deletes and
+// renames over 4 files, with reads and renames committed late and out of
+// order, against a model of the write path. Every tombstone and rename
+// must name the last version of its path when it is offered, and once
+// everything is committed the table must hold, for every file on disk,
+// the version of its content, and nothing for a deleted file.
+func TestSchedRenameModel(t *testing.T) {
+	base := t.TempDir()
+	paths := []string{"a", "b", "c", "d"}
+	rapid.Check(t, func(rt *rapid.T) {
+		root, err := os.MkdirTemp(base, "ws")
+		if err != nil {
+			rt.Fatal(err)
+		}
+		scope, err := NewScope(os.DirFS(root), nil, false)
+		if err != nil {
+			rt.Fatal(err)
+		}
+		clock := &fakeClock{t: t0}
+		tab := NewTable()
+		m := &modelStore{t: rt, root: root, content: map[int64]string{}, pathOf: map[int64]string{}, latest: map[string]int64{}}
+		s := newScheduler(root, scope, tab, m, clock.now)
+		exists := func(p string) bool {
+			_, err := os.Lstat(filepath.Join(root, p))
+			return err == nil
+		}
+		var writes int
+		var cookie uint32
+		steps := rapid.IntRange(1, 40).Draw(rt, "steps")
+		for range steps {
+			p := rapid.SampledFrom(paths).Draw(rt, "path")
+			switch rapid.IntRange(0, 5).Draw(rt, "op") {
+			case 0: // write
+				writes++
+				existed := exists(p)
+				content := fmt.Sprintf("w%d%s", writes, strings.Repeat("x", writes%5))
+				if err := os.WriteFile(filepath.Join(root, p), []byte(content), 0o600); err != nil {
+					rt.Fatal(err)
+				}
+				if !existed {
+					s.Event(Event{Op: OpCreate, Path: p})
+				}
+				s.Event(Event{Op: OpModify, Path: p})
+				s.Event(Event{Op: OpCloseWrite, Path: p})
+			case 1: // rm
+				if exists(p) {
+					if err := os.Remove(filepath.Join(root, p)); err != nil {
+						rt.Fatal(err)
+					}
+					s.Event(Event{Op: OpDelete, Path: p})
+				}
+			case 2: // mv
+				q := rapid.SampledFrom(paths).Draw(rt, "to")
+				if q != p && exists(p) {
+					if err := os.Rename(filepath.Join(root, p), filepath.Join(root, q)); err != nil {
+						rt.Fatal(err)
+					}
+					cookie++
+					s.Event(Event{Op: OpMovedFrom, Path: p, Cookie: cookie})
+					s.Event(Event{Op: OpMovedTo, Path: q, Cookie: cookie})
+				}
+			case 3: // commit a read
+				if len(m.reads) > 0 {
+					m.completeRead(s, rapid.IntRange(0, len(m.reads)-1).Draw(rt, "read"))
+				}
+			case 4: // commit a rename
+				if len(m.renames) > 0 {
+					m.completeRename(s, rapid.IntRange(0, len(m.renames)-1).Draw(rt, "rename"))
+				}
+			case 5:
+				clock.add(time.Duration(rapid.IntRange(1, 200).Draw(rt, "ms")) * time.Millisecond)
+				s.Advance()
+			}
+		}
+		for range 1000 {
+			for len(m.reads) > 0 {
+				m.completeRead(s, 0)
+			}
+			for len(m.renames) > 0 {
+				m.completeRename(s, 0)
+			}
+			clock.add(3 * time.Second)
+			s.Advance()
+			if _, ok := s.NextDeadline(); !ok && len(m.reads) == 0 && len(m.renames) == 0 {
+				break
+			}
+		}
+		if len(m.reads) > 0 || len(m.renames) > 0 {
+			rt.Fatalf("work never settled: %d reads, %d renames", len(m.reads), len(m.renames))
+		}
+		for _, p := range paths {
+			e, ok := tab.Lookup(p)
+			b, err := os.ReadFile(filepath.Join(root, p))
+			if err != nil {
+				if ok || m.latest[p] != 0 {
+					rt.Fatalf("%s is deleted: table %+v (%v), last version %d", p, e, ok, m.latest[p])
+				}
+				continue
+			}
+			v := m.latest[p]
+			if !ok || e.State != PathClean || e.Version != v || m.content[v] != string(b) {
+				rt.Fatalf("%s holds %q: table %+v (%v), last version %d with %q", p, b, e, ok, v, m.content[v])
+			}
+		}
+	})
 }
