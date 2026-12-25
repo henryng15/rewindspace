@@ -76,7 +76,7 @@ For a non-integrated change, a version can be lost if the file changes again or 
 
 - `settle_delay` (default 150 ms): wait after the last event on a path before reading, to avoid reading half-written files.
 - `queue_wait`: time waiting behind other work. Bounded by backpressure (section 5).
-- `read_time`: time to read and hash the file.
+- `read_time`: time to read and hash the file, plus a retry after the settle delay when the read was racy (section 8).
 
 **Target (to be validated in Phase 1 benchmarks):** p99 time from last write to durable version ≤ 1 s at 100 file changes per second on the reference machine.
 
@@ -253,11 +253,18 @@ Every period that was not **Protected** is stored as a **gap** with start, end a
 | Disk full (`ENOSPC`) on store | Stop new captures, keep existing data intact, status Unprotected for new changes, notify |
 | Disk full on workspace during restore | Restore stops at the failing batch, journal marks it `failed`, user is told; the user resumes it when space is available or undoes it (section 4.3 step 6) |
 | Watcher overflow / limit | Section 6.2 |
-| File changes while being read (torn read) | Detect via size/mtime/ctime/inode check before and after read; retry with backoff (3 tries); if still changing, mark `unstable` and capture again when it settles |
+| File changes while being read (torn read) | Detect via size/mtime/ctime/inode check before and after read, and the racy timestamp rule below; retry with backoff (3 tries, a racy read counts as a try); if still changing, mark `unstable` and capture again when it settles |
 | Clock jumps | Ordering uses a per-workspace monotonic sequence number; wall-clock time is display-only |
 | Corrupt object | AEAD failure on read: mark corrupt, exclude from restore, report |
 | Store directory deleted | Detected on next access; status Unprotected; history is gone and the UI says so |
 | Workspace renamed or moved | Workspace identity is by root path plus a stored id file under the store (not inside the workspace); a moved root is re-registered and can be linked to the old history by user action |
+
+**Racy timestamps** (owner decision of 2026-12-25 in PR #72, issue #54). Before Linux 6.13 a file's ctime is taken from a coarse clock that advances once per tick (`CLOCK_REALTIME_COARSE`, 4 ms on REF-WSL). Two writes of the same size in one tick then leave size, mtime and ctime equal, so a stat comparison alone cannot see the second one, during a read or after it. Since 6.13, multigrain timestamps give a change after a stat a newer ctime, so the stat comparison sees it; REF-WSL (6.18) never showed equal stats after a second write in 2000 tries. The reader adds Git's racy-clean rule:
+
+- **Rule:** the reader samples the coarse clock just before it takes the stat that the read is compared with. If that stat's ctime is not older than the sample, the file changed in the current tick: the read is **racy**, stores nothing, and is retried later (status `ReadRacy`). Otherwise every later write gets a ctime at or after the sample, so it differs from the stat and the stat comparison catches it.
+- **What it detects:** every change that updates ctime and lands in the same tick as the file's previous change, during the read or after it. A stat recorded by a read that was not racy cannot become racily clean, so the reconcile scan of section 6.2 and P1-FR-19 can trust it.
+- **No endless re-reads:** a racy read counts toward the 3 tries of a torn read, and the next try after the settle delay (50 ms or more, longer than a tick) is not racy unless the file changed again. A file that keeps changing becomes `unstable`, as any torn read. A ctime more than 1 s after the sample means the wall clock stepped back: the rule is skipped for that read, so a clock step cannot keep a file unread.
+- **Limits that remain:** a change that does not update ctime is not seen: a write through a shared memory map until the kernel updates the timestamps, a writer that opens the file with `O_NOCMTIME` (owner or `CAP_FOWNER` only), or a change in the same tick after the wall clock stepped back by more than 1 s. Nothing here claims that every torn read is detected; only the cases above are, and the reproduction tests of T1.2.7 are the evidence.
 
 ## 9. What the UI is allowed to say
 
