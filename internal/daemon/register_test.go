@@ -394,3 +394,39 @@ func TestRegisterAfterWorkspaceDirDeleted(t *testing.T) {
 		t.Errorf("the deleted workspace directory was recreated: %v", err)
 	}
 }
+
+// Each registration opens an unreadable workspace database again, so a
+// database that opens later joins the map without a daemon restart.
+func TestRegisterRetriesUnreadableWorkspaceDB(t *testing.T) {
+	ctx := context.Background()
+	r := testRegistry(t, rootExt4)
+	root := realTemp(t)
+	first, rerr := r.register(ctx, proto.WorkspaceRegisterParams{Root: root})
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	db := filepath.Join(r.dataDir, workspacesDir, first.WorkspaceID, store.MetaFileName)
+	good, err := os.ReadFile(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, db, strings.Repeat("not a database ", 512))
+
+	restarted := newRegistry(r.dataDir, r.kc, r.log)
+	restarted.readMounts, restarted.procFS = r.readMounts, r.procFS
+	restarted.start(ctx)
+	_, rerr = restarted.register(ctx, proto.WorkspaceRegisterParams{Root: realTemp(t)})
+	if rerr == nil || rerr.Code != proto.CodeStoreDamaged || rerr.Data != (proto.StoreDamagedData{Reason: proto.WorkspaceUnreadable}) {
+		t.Fatalf("register while a database does not open = %+v, want store_damaged workspace_unreadable", rerr)
+	}
+	if err := os.WriteFile(db, good, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, rerr := restarted.register(ctx, proto.WorkspaceRegisterParams{Root: root})
+	if rerr != nil || got.WorkspaceID != first.WorkspaceID {
+		t.Fatalf("register after the database opens again = %+v, %+v; want id %s", got, rerr, first.WorkspaceID)
+	}
+	if _, rerr := restarted.register(ctx, proto.WorkspaceRegisterParams{Root: realTemp(t)}); rerr != nil {
+		t.Errorf("a new root after the database opens again: %+v", rerr)
+	}
+}
