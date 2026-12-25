@@ -509,7 +509,10 @@ func (s *Scheduler) Event(e Event) {
 // created or modified one is read only if the path is still there and
 // the table holds nothing newer (an equal tuple or a later ctime). A
 // candidate on a path being read makes that read end in a tombstone
-// (deleted) or in another read (created or modified).
+// (deleted) or in another read (created or modified). A deleted
+// candidate the scope takes out is skipped, and a created or modified
+// one is not queued (see enqueue): the scan may have started under an
+// older scope.
 //
 // w is the scan work item the result is for, as offered, or a WorkScan
 // of the scanned directory for a scan the caller ran; err is the error
@@ -526,6 +529,13 @@ func (s *Scheduler) Scanned(w Work, res ScanResult, err error) {
 	s.modeScanned(w, res, err, now)
 	for _, c := range res.Changes {
 		if c.Kind == ChangeDeleted {
+			// A scan that started under an older scope may report a path
+			// the scope now takes out: like its delete event, it gets no
+			// tombstone, and a read in progress ends as its outcome says
+			// (issue #103).
+			if !s.inScope(c.Path, false) {
+				continue
+			}
 			if _, err := s.lstat(c.Path); gone(err) {
 				s.deleted(c.Path, true) // a read in progress ends in a tombstone
 			}
@@ -946,8 +956,9 @@ func (s *Scheduler) NextDeadline() (t time.Time, ok bool) {
 // none, and its earlier versions are kept. A read in progress finishes,
 // and no read the new scope takes out is queued after it: not the retry
 // or the read again of a read in progress, nor a candidate of a scan that
-// started under the old scope (issue #103). The caller scans what the new
-// scope brings in.
+// started under the old scope, whose deletes of such a path get no
+// tombstone either (issue #103). The caller scans what the new scope
+// brings in.
 func (s *Scheduler) SetScope(scope *Scope) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
