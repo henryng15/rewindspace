@@ -1,4 +1,5 @@
 # CI gate for every pull request and every push to main.
+# CONTRIBUTING.md copies these commands: change both together.
 # The job name `ci` is the required status check on main (AGENTS.md).
 # Steps follow T0.7 in docs/phases/phase-0-foundation.md, plus vet,
 # staticcheck and govulncheck for the bench/spikes module (issue #4), and
