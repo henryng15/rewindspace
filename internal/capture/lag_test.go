@@ -160,6 +160,25 @@ func TestSchedSlowRenameDeleteScope(t *testing.T) {
 		h.after(2 * time.Second)
 		h.wantSlow(true, "over 10 s, under the new name")
 	})
+	// Review of PR #117: a clean file renamed over one being read leaves
+	// content that is not durable, however the read ends.
+	for name, end := range map[string]Outcome{"out": 0, "torn": OutcomeChanged, "durable": OutcomeDurable} {
+		t.Run("renamed over a file being read, "+name, func(t *testing.T) {
+			h := newSched(t)
+			put(t, h.root, "b", "b")
+			h.durable("b", 1)
+			h.start("a")
+			h.w.room = 0
+			h.mv("b", "a", 1)
+			if end != 0 {
+				h.s.Complete(read("a"), Result{Outcome: end, Stat: Stat{Size: 1}, Version: 2})
+			}
+			h.after(10 * time.Second)
+			h.wantSlow(false, "10 s after the rename")
+			h.after(time.Millisecond)
+			h.wantSlow(true, "over 10 s after the rename")
+		})
+	}
 	t.Run("deleted", func(t *testing.T) {
 		h := waiting(t, "a")
 		h.ev(OpDelete, "a")
@@ -210,6 +229,21 @@ func TestSchedSlowExit(t *testing.T) {
 }
 
 func TestSchedSlowNotCounted(t *testing.T) {
+	// Review of PR #117: an ingest read is caused by no event.
+	t.Run("ingest reads", func(t *testing.T) {
+		h := newSched(t)
+		for _, p := range []string{"a", "b", "c"} {
+			h.s.Ingest(p, IngestClean, Stat{Size: 1})
+		}
+		h.want(read("a"), read("b"), read("c"))
+		h.clock.add(5 * time.Second)
+		for i, p := range []string{"a", "b", "c"} {
+			h.s.Complete(read(p), durableResult(Stat{Size: 1}, int64(i+1)))
+		}
+		if got := h.s.Stats(); got.Slow || got.LagP99 != 0 {
+			t.Errorf("Stats after slow ingest reads = %+v, want not slow and no lag", got)
+		}
+	})
 	t.Run("reconcile reads", func(t *testing.T) {
 		h := newSched(t)
 		var changes []Change
