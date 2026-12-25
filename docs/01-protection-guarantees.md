@@ -20,7 +20,7 @@ Directories are not versioned on their own. Their existence is derived from the 
 ### 1.2 What is never protected
 
 - Anything outside registered workspace roots, including `~/`.
-- Network filesystems, FUSE mounts other than test harnesses, and WSL paths under `/mnt/<drive>` (section 6).
+- Network filesystems, FUSE mounts other than test harnesses, WSL paths under `/mnt/<drive>`, and every other filesystem type that is not on the allow-list of section 6.1 (section 6.3).
 - State that is not a file: databases (except their files, if in scope), processes, environment variables, Git remotes, cloud resources.
 - File metadata other than: size, mode bits (permissions, executable flag), modification time. Ownership, xattrs and ACLs are not restored.
 
@@ -163,10 +163,17 @@ During a restore, the daemon ignores its own writes for capture purposes but rec
 
 ### 6.1 Supported at Phase 1 beta
 
-| Platform | Filesystem | Watcher | Notes |
-|---|---|---|---|
-| Linux x86_64, kernel ≥ 5.10 | ext4, btrfs, xfs | inotify | Primary target |
-| WSL2 (Linux side) | ext4 in the WSL virtual disk | inotify | Workspace must be on the Linux filesystem. Edits from Windows programs through `\\wsl.localhost\...` produce normal inotify events (spike S1) |
+This table is the **allow-list**: registration accepts a workspace only when its root is on one of these filesystem types (owner decision of 2026-12-25, [issue #48](https://github.com/henryng15/rewindspace/issues/48)). Every other type is refused (section 6.3). There is no setting that accepts another type in Phase 1.
+
+| Filesystem | Platform | Watcher | Evidence | Notes |
+|---|---|---|---|---|
+| ext4 | Linux x86_64, kernel ≥ 5.10; WSL2 (Linux side), ext4 in the WSL virtual disk | inotify | [S1](spikes/S1.md): every change on WSL ext4 reaches inotify, from WSL and from Windows through `\\wsl.localhost\...`; [devcontainer filesystems](spikes/devcontainer-filesystems.md): a bind mount of a WSL ext4 folder and a named volume both show ext4, and every change reaches inotify | Primary target. On WSL2 the workspace must be on the Linux filesystem |
+| btrfs | Linux x86_64, kernel ≥ 5.10 | inotify | Not recorded yet: kept on the list by the owner decision of issue #48; the evidence run of the rule below goes in `docs/spikes/` | |
+| xfs | Linux x86_64, kernel ≥ 5.10 | inotify | Not recorded yet: kept on the list by the owner decision of issue #48; the evidence run of the rule below goes in `docs/spikes/` | |
+
+**Evidence rule:** a filesystem type joins this table only with recorded evidence in `docs/spikes/` and the owner's approval. Evidence is a recorded run on that type of the watcher fault tests (T1.2.3), the reconcile tests (T1.2.4), the scenario subset that touches capture (Phase 1 section 8.2) and, where it applies, the power-loss suite (T1.8.2). The row of the type links its evidence. Candidates for later: overlay as a container root, zfs, f2fs, bcachefs.
+
+**Containers:** inside a container, registration checks the type that the container sees for the workspace, as anywhere else. No devcontainer setup is claimed as supported. What was observed, and what is not verified, is in [devcontainer filesystems](spikes/devcontainer-filesystems.md).
 
 ### 6.2 Watch limits
 
@@ -180,8 +187,12 @@ If the kernel reports `IN_Q_OVERFLOW`, events were lost: the daemon MUST run a f
 
 ### 6.3 Unsupported, detected and refused
 
-- WSL paths under `/mnt/c` and other drvfs mounts: inotify delivers no events there at all, neither for changes made from Windows nor for changes made from WSL, although adding the watch succeeds (spike S1, WSL 3.0.5, kernel 6.18). Registration MUST refuse with an explanation.
-- NFS, SMB, SSHFS and other network filesystems.
+Registration MUST refuse a workspace whose root is on any filesystem type that is not in section 6.1, and the refusal MUST state the reason: the copy of the class in [EXPERIENCE](design/EXPERIENCE.md#unsupported-filesystems). `rws doctor` flags the same types with the same copy.
+
+- WSL paths under `/mnt/c` and other drvfs mounts: inotify delivers no events there at all, neither for changes made from Windows nor for changes made from WSL, although adding the watch succeeds (spike S1, WSL 3.0.5, kernel 6.18). The reason says that WSL does not report changes on Windows drives.
+- NFS, SMB, SSHFS and other network filesystems: changes made on another machine produce no event here. The reason names the kind of filesystem.
+- FUSE mounts: a FUSE filesystem does not report every change. The reason says so.
+- Every other type is **untested**, for example tmpfs, overlay, zfs, vfat, exfat, 9p over virtio, virtiofs, lxfs, or a type Rewindspace does not know. There is no recorded evidence that every change there reaches the watcher, and some of them can hide another machine or a Windows drive, which the type alone does not tell. The reason names the type and says that Rewindspace has not been tested on it.
 
 ### 6.4 Later
 

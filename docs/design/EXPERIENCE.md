@@ -111,12 +111,12 @@ One row per cause. The daemon sends the cause ids in `workspace.status.reasons` 
 | Service not reachable or stopped (spec 7), extension only | Unprotected | `Background service not reachable` | `Rewindspace is not capturing changes: the background service stopped.` | `Restart`, `Show logs` |
 | Store disk full (spec 8), `store_disk_full` | Unprotected | `The disk holding the history is full` | `Rewindspace stopped capturing new changes: the disk holding its history is full. Existing history is kept.` | `Open Storage` |
 | Store deleted (spec 8), `store_deleted` | Unprotected | `The history store was deleted. Earlier history is gone` | none (state row below) | |
-| Unsupported filesystem (spec 6.3), `unsupported_fs` | Unprotected | Per class, see [unsupported filesystems](#unsupported-filesystems), for example `WSL does not report file changes on /mnt/c` | Unsupported filesystem row above | `Learn more` |
+| Unsupported filesystem (spec 6.3), `unsupported_fs` | Unprotected | Per class, see [unsupported filesystems](#unsupported-filesystems), for example `WSL does not report file changes on /mnt/c`, or for a type not tested `Rewindspace has not been tested on tmpfs at /scratch` | Unsupported filesystem row above | `Learn more` |
 | Folder not registered, extension only | Unprotected | `This folder is not protected` | Register folder row above | `Protect` |
 
 ### Unsupported filesystems
 
-One row per class that registration refuses (spec 6.3, P1-FR-02). The mount classifier (`internal/mounts`, T1.2.2) picks the class from the type of the mount that holds the folder, as `/proc/self/mounts` gives it. `{copy}` fills the Unsupported filesystem notification (`Rewindspace cannot protect {root}: {copy}`), the Timeline welcome, the `reason` of the `unsupported_filesystem` error (T1.2.13) and `rws doctor` (`Not supported: {copy}`). `{reason}` is the status reason when the folder of a registered workspace is on such a filesystem, with the mount point of the example.
+One row per class that registration refuses (spec 6.3, P1-FR-02): every type that is not ext4, btrfs or xfs (spec 6.1). The mount classifier (`internal/mounts`, T1.2.2) picks the class from the type of the mount that holds the folder, as `/proc/self/mounts` gives it. `{type}` is that type, word for word. `{copy}` fills the Unsupported filesystem notification (`Rewindspace cannot protect {root}: {copy}`), the Timeline welcome, the `reason` of the `unsupported_filesystem` error (T1.2.13) and `rws doctor` (`Not supported: {copy}`). `{reason}` is the status reason when the folder of a registered workspace is on such a filesystem, with the mount point of the example.
 
 | Class (mount types), id | `{copy}` | `{reason}` |
 |---|---|---|
@@ -126,6 +126,7 @@ One row per class that registration refuses (spec 6.3, P1-FR-02). The mount clas
 | SSHFS (`fuse.sshfs`), `sshfs` | `SSHFS does not report file changes made on the remote machine. Move the project to a local disk, for example ~/projects.` | `SSHFS does not report file changes made on the remote machine to /home/ana/remote` |
 | Other network or cluster filesystem (`ceph`, `afs`, `lustre`, `gpfs`, `beegfs`, `orangefs`, `pvfs2`, `ocfs2`, `gfs2`, `ncpfs`, `coda`, `glusterfs`, `9p` with `trans=tcp` or `trans=rdma`), `network` | `Network filesystems do not report file changes made on other machines. Move the project to a local disk, for example ~/projects.` | `Network filesystems do not report file changes made on other machines to /mnt/ceph` |
 | FUSE (`fuse`, `fuseblk`, any other `fuse.<name>`), `fuse` | `FUSE filesystems do not report every file change. Move the project to a supported filesystem, for example ~/projects.` | `FUSE filesystems do not report every file change on /home/ana/gdrive` |
+| Any other type, not tested (for example `tmpfs`, `overlay`, `zfs`, `vfat`, `exfat`, `9p` over virtio or a file descriptor without `aname=drvfs`, `virtiofs`, `lxfs`, or a type Rewindspace does not know), `untested` | `Rewindspace has not been tested on {type} and cannot promise that it sees every change there. Move the project to an ext4, btrfs or xfs folder, for example ~/projects.` | `Rewindspace has not been tested on tmpfs at /scratch` |
 
 ## State Patterns
 
