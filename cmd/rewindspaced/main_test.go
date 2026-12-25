@@ -85,6 +85,7 @@ func (e env) sock() string     { return filepath.Join(e.stateDir(), "daemon.sock
 func (e env) lock() string     { return filepath.Join(e.stateDir(), "daemon.lock") }
 func (e env) logDir() string   { return filepath.Join(e.root, "state", "rewindspace", "logs") }
 func (e env) logFile() string  { return filepath.Join(e.logDir(), "daemon.log") }
+func (e env) dataDir() string  { return filepath.Join(e.root, "data", "rewindspace") }
 
 func (e env) command() *exec.Cmd {
 	c := exec.Command(bin)
@@ -92,6 +93,11 @@ func (e env) command() *exec.Cmd {
 		"HOME="+filepath.Join(e.root, "home"),
 		"XDG_RUNTIME_DIR="+filepath.Join(e.root, "run"),
 		"XDG_STATE_HOME="+filepath.Join(e.root, "state"),
+		"XDG_DATA_HOME="+filepath.Join(e.root, "data"),
+		// A session bus that does not answer: the OS keychain fails and
+		// a new store keeps its key in $DATA_DIR/keys/master.key, so no
+		// test touches the user's real keychain.
+		"DBUS_SESSION_BUS_ADDRESS=unix:path="+filepath.Join(e.root, "no-bus"),
 		// A -race build sleeps 1 s at exit by default; a race exits 66.
 		"GORACE=atexit_sleep_ms=0 halt_on_error=1",
 	)

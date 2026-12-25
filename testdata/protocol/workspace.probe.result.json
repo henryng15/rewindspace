@@ -1,0 +1,16 @@
+{
+  "fs_type": "ext4",
+  "supported": true,
+  "reason": "Set only when supported is false; a golden file sets every field.",
+  "estimate": {
+    "files": 20000,
+    "bytes": 356515840,
+    "dirs": 1800,
+    "partial": false
+  },
+  "watches": {
+    "in_use": 14000,
+    "max": 524288,
+    "warn": false
+  }
+}

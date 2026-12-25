@@ -33,6 +33,7 @@ type server struct {
 	version string
 	started time.Time
 	log     *slog.Logger
+	reg     *registry
 
 	// shutdownReq receives the reason of the first daemon.shutdown.
 	shutdownReq chan string
@@ -42,11 +43,12 @@ type server struct {
 	wg    sync.WaitGroup // one per connection goroutine
 }
 
-func newServer(version string, log *slog.Logger) *server {
+func newServer(version string, log *slog.Logger, reg *registry) *server {
 	return &server{
 		version:     version,
 		started:     time.Now(),
 		log:         log,
+		reg:         reg,
 		shutdownReq: make(chan string, 1),
 		conns:       make(map[net.Conn]struct{}),
 	}

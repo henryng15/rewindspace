@@ -320,3 +320,22 @@ func schemaVersion(ctx context.Context, q queryer) (int, error) {
 func (m *Meta) Close() error {
 	return m.db.Close()
 }
+
+// WorkspaceInfo is the workspace row of a workspace database
+// (docs/02-architecture.md section 4.2, migration 2).
+type WorkspaceInfo struct {
+	Root           string // absolute real path of the workspace root
+	ProtectSecrets bool
+}
+
+// Workspace returns the workspace row. ok is false when there is no row or
+// its root is NULL (a schema v1 database).
+func (m *Meta) Workspace(ctx context.Context) (info WorkspaceInfo, ok bool, err error) {
+	return WorkspaceInfo{}, false, errors.New("not implemented")
+}
+
+// SetWorkspace writes root and protectSecrets into the one workspace row,
+// inserting it when there is none.
+func (m *Meta) SetWorkspace(ctx context.Context, root string, protectSecrets bool) error {
+	return errors.New("not implemented")
+}

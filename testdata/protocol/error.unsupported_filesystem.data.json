@@ -1,0 +1,5 @@
+{
+  "root": "/mnt/c/work/app",
+  "fs_type": "9p",
+  "reason": "WSL does not report file changes on Windows drives. Move the project into the Linux filesystem, for example ~/projects."
+}
