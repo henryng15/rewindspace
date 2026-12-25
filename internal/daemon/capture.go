@@ -550,8 +550,9 @@ func (c *wsCapture) read(j job) capture.Result {
 		return changed
 	}
 	start := time.Now()
+	var storeErr error
 	res, err := capture.ReadFile(c.root, w.Path, func(r io.Reader) ([32]byte, error) {
-		return c.objs.PutReader(c.ctx, r)
+		return c.put(r, &storeErr)
 	})
 	if err == nil && res.Status == capture.ReadNotRegular {
 		// A symlink is recorded as its target (P1-FR-21). Anything else
@@ -595,6 +596,13 @@ func (c *wsCapture) read(j job) capture.Result {
 	}
 	young := !w.Recheck && start.UnixNano()-res.Stat.CtimeNs < int64(capture.RecheckDelay)
 	return c.commitRead(j, store.Write{Object: &obj, Version: c.version(store.VersionContent, j.seq, res.Stat)}, res.Stat, young)
+}
+
+// put stores the content r. It sets storeErr when the store, not r, failed.
+func (c *wsCapture) put(r io.Reader, storeErr *error) ([32]byte, error) {
+	id, err := c.objs.PutReader(c.ctx, r)
+	*storeErr = err
+	return id, err
 }
 
 // setDenied keeps whether the file rel cannot be read, for its gap.

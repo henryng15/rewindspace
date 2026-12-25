@@ -258,6 +258,7 @@ Every period that was not **Protected** is stored as a **gap** with start, end a
 | VS Code crash or reload | Daemon keeps running; extension reconnects |
 | Power loss | Same as daemon kill. Only L3 versions survive. No metadata row references non-durable bytes (verified with LazyFS-style tests) |
 | Disk full (`ENOSPC`) on store | Stop new captures, keep existing data intact, status Unprotected for new changes, notify |
+| Any other failed write to the store (`EIO`, `EDQUOT`, `EROFS`, a database error) | Status Unprotected with a gap until a write succeeds. A file that changes while it is read is not a failed write |
 | Disk full on workspace during restore | Restore stops at the failing batch, journal marks it `failed`, user is told; the user resumes it when space is available or undoes it (section 4.3 step 6) |
 | Watcher overflow / limit | Section 6.2 |
 | File changes while being read (torn read) | Detect via size/mtime/ctime/inode check before and after read, and the racy timestamp rule below; retry with backoff (3 tries, a racy read counts as a try); if still changing, mark `unstable` and capture again when it settles |
