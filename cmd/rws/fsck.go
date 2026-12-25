@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -117,8 +118,9 @@ func checkWorkspace(ctx context.Context, w io.Writer, dir, id string, sid [16]by
 	defer m.Close()
 	packs := store.PackDir(dir)
 	// skipped are the records Reindex could not index: objects that cannot
-	// be restored. A torn tail of an open pack is not one, as for Fsck; a
-	// sealed pack with a bad tail also fails Verify, which Fsck reports.
+	// be restored. Bytes that hold no valid record (a *BadRegion) are left
+	// to Fsck, which reports a hole as a damaged pack and a torn tail as
+	// harmless, so neither is counted twice (issue #86).
 	var skipped []store.PackProblem
 	if reindex {
 		rep, err := store.Reindex(ctx, m, packs, sid, keys)
@@ -128,19 +130,26 @@ func checkWorkspace(ctx context.Context, w io.Writer, dir, id string, sid [16]by
 		}
 		for _, p := range rep.Skipped {
 			var region *store.BadRegion
-			if !errors.As(p.Err, &region) || !region.Tail {
+			if !errors.As(p.Err, &region) {
 				skipped = append(skipped, p)
 			}
 		}
 		fmt.Fprintf(w, "%s: reindexed (%s, %s, %s added, %d repaired, %s cleared, %d skipped)\n",
 			name, count(rep.Packs, "pack"), count(rep.Records, "record"), count(rep.Added, "row"),
-			rep.Repaired, count(rep.Cleared, "corrupt mark"), len(skipped))
+			rep.Repaired, count(rep.Cleared, "corrupt mark"), len(rep.Skipped))
 	}
 	rep, err := store.Fsck(ctx, m, packs, sid, keys, time.Now())
 	if err != nil {
 		fmt.Fprintf(w, "%s: check failed: %v\n", name, err)
 		return false
 	}
+	// Fsck checks the records of a pack without a footer as Reindex does,
+	// so a record both skipped is reported once, as Fsck's (issue #86).
+	skipped = slices.DeleteFunc(skipped, func(s store.PackProblem) bool {
+		return slices.ContainsFunc(rep.PackProblems, func(p store.PackProblem) bool {
+			return p.Seq == s.Seq && p.Err.Error() == s.Err.Error()
+		})
+	})
 	counts := count(rep.Packs, "pack") + ", " + count(rep.Records, "record") + ", " + count(rep.Objects, "object")
 	if rep.Orphans > 0 {
 		counts += fmt.Sprintf(", %s (%d bytes)", count(rep.Orphans, "orphan record"), rep.OrphanBytes)

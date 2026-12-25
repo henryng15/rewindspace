@@ -640,8 +640,10 @@ func TestReindexRepointsToIntactCopy(t *testing.T) {
 	if got := readObjectRow(t, s.meta, id); got.offset != first.offset || got.corrupt != 0 {
 		t.Fatalf("row after reindex at offset %d corrupt %d, want the intact copy at %d", got.offset, got.corrupt, first.offset)
 	}
-	if rep := runFsck(t, s); len(rep.Corrupt) != 0 || rep.Orphans != 1 {
-		t.Fatalf("Fsck after reindex: %+v, want no corrupt object and the damaged copy as an orphan", rep)
+	// The damaged copy is in the open pack, so Fsck authenticates it and
+	// reports it as damage, not as an orphan (issue #86).
+	if rep := runFsck(t, s); len(rep.Corrupt) != 0 || rep.Orphans != 0 || len(rep.PackProblems) != 1 {
+		t.Fatalf("Fsck after reindex: %+v, want no corrupt object and the damaged copy as a pack problem", rep)
 	}
 }
 

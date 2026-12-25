@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -24,8 +25,9 @@ const WorkspacesDirName = "workspaces"
 
 // PackProblem is damage Fsck or Reindex found in a pack: a packs row
 // without its file, a pack that cannot be opened, a sealed pack that
-// fails Verify, bytes that hold no valid record (a *BadRegion), or, for
-// Reindex, a record that fails authentication or its id check.
+// fails Verify, bytes that hold no valid record (a *BadRegion), or a
+// record that fails authentication or its id check (for Fsck, one that no
+// objects row references, in a pack without a footer: issue #86).
 type PackProblem struct {
 	Seq uint64
 	Err error
@@ -139,9 +141,14 @@ type packLoc struct {
 //     authenticated and decoded, checked against the row and against the
 //     keyed BLAKE3 of its plaintext, and a manifest is reassembled from
 //     its chunks. A row that fails is corrupt.
-//   - Records that no objects row points to are orphans: harmless records
-//     of failed commits, reported but not corruption. Pack files without a
-//     packs row are listed in Unindexed, also not corruption.
+//   - Every whole record of a pack without a footer (open or damaged) is
+//     authenticated and checked as Reindex checks it. One that fails and
+//     that no objects row points to is a PackProblem (issue #86); one a
+//     row points to is that row's corruption. Sealed packs are covered by
+//     Verify instead.
+//   - Other records that no objects row points to are orphans: harmless
+//     records of failed commits, reported but not corruption. Pack files
+//     without a packs row are listed in Unindexed, also not corruption.
 //   - A permission or other I/O error is not damage: Fsck returns it,
 //     wrapped, and writes nothing, so no intact object is marked corrupt.
 //
@@ -181,6 +188,9 @@ func Fsck(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys De
 	ioErr := func(seq uint64, err error) error { return fmt.Errorf("fsck: pack %d: %w", seq, err) }
 
 	records := map[packLoc]int64{} // every record found, by location, with its size
+	// bad holds the records of packs without a footer that fail
+	// verifyRecord; those no row references are damage (issue #86).
+	bad := map[packLoc]error{}
 	var checked []uint64
 	for _, seq := range slices.Sorted(maps.Keys(files)) {
 		r, err := OpenPackReader(filepath.Join(dir, files[seq]), storeID)
@@ -210,6 +220,11 @@ func Fsck(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys De
 			case err == nil:
 				rep.Records++
 				records[packLoc{seq, e.Offset}] = int64(len(e.Raw))
+				if !r.Sealed() {
+					if _, _, _, _, err := s.verifyRecord(seq, e); err != nil {
+						bad[packLoc{seq, e.Offset}] = err
+					}
+				}
 			case !errors.As(err, &region):
 				r.Close()
 				return rep, ioErr(seq, err)
@@ -263,9 +278,15 @@ func Fsck(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys De
 			return rep, fmt.Errorf("fsck: object %x: %w", o.id, err)
 		}
 	}
-	for _, size := range records {
+	for _, loc := range slices.SortedFunc(maps.Keys(records), func(a, b packLoc) int {
+		return cmp.Or(cmp.Compare(a.seq, b.seq), cmp.Compare(a.off, b.off))
+	}) {
+		if err := bad[loc]; err != nil {
+			problem(loc.seq, err)
+			continue
+		}
 		rep.Orphans++
-		rep.OrphanBytes += size
+		rep.OrphanBytes += records[loc]
 	}
 
 	tx, err := meta.db.BeginTx(ctx, nil)
@@ -439,6 +460,29 @@ func clearStaleMarks(ctx context.Context, meta *Meta, here []authRecord, rep *Re
 	return nil
 }
 
+// verifyRecord authenticates and decodes the record e of pack seq and
+// checks it: its kind must be known, a blob or chunk must hash to its id
+// and a manifest must decode. Reindex indexes only the records that pass;
+// Fsck reports an unreferenced record of a pack without a footer that
+// fails (issue #86).
+func (s *ObjectStore) verifyRecord(seq uint64, e PackEntry) (h RecordHeader, kind int64, plain []byte, entries []manifestEntry, err error) {
+	h, plain, err = s.codec.Decode(e.Raw)
+	if err != nil {
+		return h, 0, nil, nil, fmt.Errorf("pack %d: record at offset %d: %w", seq, e.Offset, err)
+	}
+	if kind, err = objectKindOf(h.Kind); err != nil {
+		return h, 0, nil, nil, err
+	}
+	if h.Kind == KindManifest {
+		if entries, err = decodeManifest(plain); err != nil {
+			return h, 0, nil, nil, fmt.Errorf("pack %d: manifest at offset %d: %w: %v", seq, e.Offset, ErrRecordMalformed, err)
+		}
+	} else if s.objectID(plain) != h.ObjectID {
+		return h, 0, nil, nil, fmt.Errorf("pack %d: record at offset %d: plaintext does not hash to its id", seq, e.Offset)
+	}
+	return h, kind, plain, entries, nil
+}
+
 // reindexPack indexes the records of pack seq in one transaction, and adds
 // to here the records whose existing row already points at them.
 func (s *ObjectStore) reindexPack(ctx context.Context, seq uint64, name string, rep *ReindexReport, here *[]authRecord) error {
@@ -453,27 +497,17 @@ func (s *ObjectStore) reindexPack(ctx context.Context, seq uint64, name string, 
 	var placed []placedRecord
 	var manifests []manifestRows
 	check := func(e PackEntry) error {
-		h, plain, err := s.codec.Decode(e.Raw)
-		if err != nil {
-			return fmt.Errorf("pack %d: record at offset %d: %w", seq, e.Offset, err)
-		}
-		kind, err := objectKindOf(h.Kind)
+		h, kind, plain, entries, err := s.verifyRecord(seq, e)
 		if err != nil {
 			return err
 		}
 		plainLen := int64(len(plain))
 		if h.Kind == KindManifest {
-			entries, err := decodeManifest(plain)
-			if err != nil {
-				return fmt.Errorf("pack %d: manifest at offset %d: %w: %v", seq, e.Offset, ErrRecordMalformed, err)
-			}
 			plainLen = 0
 			for _, me := range entries {
 				plainLen += int64(me.len)
 			}
 			manifests = append(manifests, manifestRows{id: h.ObjectID, entries: entries})
-		} else if s.objectID(plain) != h.ObjectID {
-			return fmt.Errorf("pack %d: record at offset %d: plaintext does not hash to its id", seq, e.Offset)
 		}
 		placed = append(placed, placedRecord{id: h.ObjectID, kind: kind, plainLen: plainLen, off: e.Offset,
 			storedLen: int64(h.StoredLen), size: int64(len(e.Raw))})
