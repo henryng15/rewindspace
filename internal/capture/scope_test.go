@@ -794,8 +794,9 @@ func TestProtectGitDirFalse(t *testing.T) {
 	})
 }
 
-// Spec 1.3: inside the root .git/ only rewindspace.exclude rules still
-// exclude.
+// Spec 1.3: inside the root .git/ the default directory rules do not apply.
+// rewindspace.exclude rules still do, and so do the secret patterns outside
+// the refs/, logs/ and objects/ that Git names.
 func TestUserRulesApplyInsideGitDir(t *testing.T) {
 	runChecks(t, newScope(t, gitFS, []string{"*.key", "*.pack", ".git/modules/libs/"}, false), []check{
 		file(".git/refs/heads/release.key", byUser("*.key")),

@@ -179,13 +179,16 @@ func (s *Scope) Decide(rel string, isDir bool) Decision {
 }
 
 // decideOne decides the path segs on its own, ignoring its ancestors.
-// Defaults come first, then the secret policy, then user rules.
+// A file under the root .git/ is first checked for protectGitDir and then
+// for being a Git object. Defaults come next, outside .git/ only, then the
+// secret policy, then user rules.
 func (s *Scope) decideOne(segs []string, isDir bool) Decision {
 	n := len(segs)
 	// Inside the root .git/ the default directory rules do not apply, and
 	// the secret patterns do not apply to the names that Git chooses, under
-	// the refs/, logs/ and objects/ of a Git directory (spec 1.3,
-	// provisional decision of 2026-12-25).
+	// the refs/, logs/ and objects/ of a Git directory and under the refs/
+	// and logs/ of a linked worktree (spec 1.3, owner decision of
+	// 2026-12-25 on issue #97).
 	inGit := segs[0] == ".git" && n > 1
 	gitNamed := false
 	if inGit && !isDir {
@@ -228,8 +231,9 @@ func (s *Scope) gitContentOut(segs []string) bool {
 
 // gitObject returns the rule that sends the file segs, under the root
 // .git/, to Git protection, or "" when it is versioned; named says that
-// the file is under the refs/, logs/ or objects/ of a Git directory, where
-// Git chooses the names. It walks down from
+// the file is under the refs/, logs/ or objects/ of a Git directory, or the
+// refs/ or logs/ of a linked worktree (.git/worktrees/<id>/), where Git
+// chooses the names. It walks down from
 // the root .git/ one Git directory at a time: in a Git directory, objects/
 // holds its objects, refs/ and logs/ hold no Git directory, and any other
 // entry may hold a submodule Git directory (spec 1.3), except at the root,
@@ -249,6 +253,9 @@ func (s *Scope) gitObject(segs []string) (rule string, named bool) {
 		}
 		first := b + 1
 		if b == 1 { // the root: only .git/modules/<name>/...
+			if segs[1] == "worktrees" && len(segs) > 4 && (segs[3] == "refs" || segs[3] == "logs") {
+				return "", true
+			}
 			if segs[1] != "modules" {
 				return "", false
 			}
