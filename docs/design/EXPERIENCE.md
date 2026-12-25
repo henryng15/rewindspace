@@ -74,7 +74,7 @@ Honest, short, numeric. The UI states facts the daemon can prove and nothing mor
 | **Unprotected** | error, once per cause per session | Per cause, see [status reasons](#status-reasons) | Per cause |
 | Register folder | information | `Protect this folder? About 20,000 files, 340 MiB.` | `Protect`, `Not now`, `Never` |
 | Secret files | information | `Protect secret files? They are stored encrypted on this machine only.` | `Yes`, `No` |
-| Unsupported filesystem | warning | `Rewindspace cannot protect /mnt/c/work/app: WSL does not report file changes on Windows drives. Move the project into the Linux filesystem, for example ~/projects.` | `Learn more` |
+| Unsupported filesystem | warning | `Rewindspace cannot protect {root}: {copy}`, with the copy of the refused class from [unsupported filesystems](#unsupported-filesystems), for example `Rewindspace cannot protect /mnt/c/work/app: WSL does not report file changes on Windows drives. Move the project into the Linux filesystem, for example ~/projects.` | `Learn more` |
 | Pause Protection | information | `Protection paused for app. New changes are not captured until you resume.` | `Resume` |
 | Resume Protection | information | `Protection resumed for app. Checking for changes made while paused.` | none |
 | Checkpoint while paused | information | `Protection is paused for app, so no checkpoint was created.` | `Resume` |
@@ -110,8 +110,21 @@ One row per cause. The daemon sends the cause ids in `workspace.status.reasons` 
 | Service not reachable or stopped (spec 7), extension only | Unprotected | `Background service not reachable` | `Rewindspace is not capturing changes: the background service stopped.` | `Restart`, `Show logs` |
 | Store disk full (spec 8), `store_disk_full` | Unprotected | `The disk holding the history is full` | `Rewindspace stopped capturing new changes: the disk holding its history is full. Existing history is kept.` | `Open Storage` |
 | Store deleted (spec 8), `store_deleted` | Unprotected | `The history store was deleted. Earlier history is gone` | none (state row below) | |
-| Unsupported filesystem (spec 6.3), `unsupported_fs` | Unprotected | `WSL does not report file changes on /mnt/c` | Unsupported filesystem row above | `Learn more` |
+| Unsupported filesystem (spec 6.3), `unsupported_fs` | Unprotected | Per class, see [unsupported filesystems](#unsupported-filesystems), for example `WSL does not report file changes on /mnt/c` | Unsupported filesystem row above | `Learn more` |
 | Folder not registered, extension only | Unprotected | `This folder is not protected` | Register folder row above | `Protect` |
+
+### Unsupported filesystems
+
+One row per class that registration refuses (spec 6.3, P1-FR-02). The mount classifier (`internal/mounts`, T1.2.2) picks the class from the type of the mount that holds the folder, as `/proc/self/mounts` gives it. `{copy}` fills the Unsupported filesystem notification (`Rewindspace cannot protect {root}: {copy}`), the Timeline welcome, the `reason` of the `unsupported_filesystem` error (T1.2.13) and `rws doctor` (`Not supported: {copy}`). `{reason}` is the status reason when the folder of a registered workspace is on such a filesystem, with the mount point of the example.
+
+| Class (mount types), id | `{copy}` | `{reason}` |
+|---|---|---|
+| Windows drive in WSL (`drvfs`, or `9p` with `aname=drvfs`), `drvfs` | `WSL does not report file changes on Windows drives. Move the project into the Linux filesystem, for example ~/projects.` | `WSL does not report file changes on /mnt/c` |
+| NFS (`nfs`, `nfs4`), `nfs` | `NFS does not report file changes made on other machines. Move the project to a local disk, for example ~/projects.` | `NFS does not report file changes made on other machines to /net/home` |
+| SMB or CIFS share (`cifs`, `smb3`, `smbfs`), `smb` | `SMB shares do not report file changes made on other machines. Move the project to a local disk, for example ~/projects.` | `SMB shares do not report file changes made on other machines to /mnt/nas` |
+| SSHFS (`fuse.sshfs`), `sshfs` | `SSHFS does not report file changes made on the remote machine. Move the project to a local disk, for example ~/projects.` | `SSHFS does not report file changes made on the remote machine to /home/ana/remote` |
+| Other network or cluster filesystem (`ceph`, `afs`, `lustre`, `gpfs`, `beegfs`, `orangefs`, `pvfs2`, `ocfs2`, `gfs2`, `ncpfs`, `coda`, `glusterfs`, `9p` with `trans=tcp` or `trans=rdma`), `network` | `Network filesystems do not report file changes made on other machines. Move the project to a local disk, for example ~/projects.` | `Network filesystems do not report file changes made on other machines to /mnt/ceph` |
+| FUSE (`fuse`, `fuseblk`, any other `fuse.<name>`), `fuse` | `FUSE filesystems do not report every file change. Move the project to a supported filesystem, for example ~/projects.` | `FUSE filesystems do not report every file change on /home/ana/gdrive` |
 
 ## State Patterns
 

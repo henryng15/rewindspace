@@ -4,8 +4,9 @@
 // summary and the daemon version match (T1.1.8).
 //
 // The parsers are pure functions over readers, so tests run them on fixture
-// files in testdata/. Collect reads the real files through an fs.FS rooted
-// at "/".
+// files in testdata/. The mounts parser and the filesystem classifier live
+// in internal/mounts, which registration shares (T1.2.2). Collect reads the
+// real files through an fs.FS rooted at "/".
 package doctor
 
 import (
@@ -16,7 +17,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/henryng15/rewindspace/internal/mounts"
 	"github.com/henryng15/rewindspace/internal/store"
 )
 
@@ -89,95 +90,6 @@ func unquote(v string) string {
 	return v
 }
 
-// Mount is one line of /proc/self/mounts, with octal escapes decoded.
-type Mount struct {
-	Device  string
-	Dir     string // mount point
-	Type    string
-	Options string
-}
-
-// ParseMounts parses the content of /proc/self/mounts: one mount per line,
-// "device dir type options dump pass", fields separated by spaces. The
-// kernel writes a space, tab, newline or backslash inside a field as an
-// octal escape such as \040.
-func ParseMounts(r io.Reader) ([]Mount, error) {
-	var mounts []Mount
-	sc := bufio.NewScanner(r)
-	for n := 1; sc.Scan(); n++ {
-		f := strings.Fields(sc.Text())
-		if len(f) == 0 {
-			continue
-		}
-		if len(f) < 4 {
-			return nil, fmt.Errorf("line %d: %d fields, want at least 4", n, len(f))
-		}
-		mounts = append(mounts, Mount{
-			Device:  unescapeOctal(f[0]),
-			Dir:     unescapeOctal(f[1]),
-			Type:    unescapeOctal(f[2]),
-			Options: unescapeOctal(f[3]),
-		})
-	}
-	return mounts, sc.Err()
-}
-
-// unescapeOctal decodes \NNN escapes (three octal digits) and leaves any
-// other backslash as it is.
-func unescapeOctal(s string) string {
-	if !strings.Contains(s, `\`) {
-		return s
-	}
-	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\\' && i+3 < len(s) && isOctal(s[i+1]) && isOctal(s[i+2]) && isOctal(s[i+3]) {
-			b.WriteByte((s[i+1]-'0')<<6 | (s[i+2]-'0')<<3 | (s[i+3] - '0'))
-			i += 3
-			continue
-		}
-		b.WriteByte(s[i])
-	}
-	return b.String()
-}
-
-func isOctal(c byte) bool { return c >= '0' && c <= '7' }
-
-// MountFor returns the mount that holds p, an absolute path with symlinks
-// already resolved: the deepest mount point that is p or a parent of it.
-// When one directory is mounted more than once, the later line is the mount
-// on top.
-func MountFor(mounts []Mount, p string) (Mount, bool) {
-	p = path.Clean(p)
-	best, found := Mount{}, false
-	for _, m := range mounts {
-		dir := path.Clean(m.Dir)
-		inside := dir == "/" || p == dir || strings.HasPrefix(p, dir+"/")
-		if inside && (!found || len(dir) >= len(path.Clean(best.Dir))) {
-			best, found = m, true
-		}
-	}
-	return best, found
-}
-
-// Drvfs reports whether m is a WSL mount of a Windows drive: type drvfs
-// (WSL 1), or 9p with aname=drvfs (WSL 2, spike S1). inotify delivers no
-// events there.
-func (m Mount) Drvfs() bool {
-	if m.Type == "drvfs" {
-		return true
-	}
-	if m.Type != "9p" {
-		return false
-	}
-	// WSL 2 joins the drvfs options with ';' inside one ',' option.
-	for _, opt := range strings.FieldsFunc(m.Options, func(r rune) bool { return r == ',' || r == ';' }) {
-		if opt == "aname=drvfs" {
-			return true
-		}
-	}
-	return false
-}
-
 // ParseLimit parses a /proc/sys file that holds one non-negative integer.
 func ParseLimit(r io.Reader) (int64, error) {
 	b, err := io.ReadAll(r)
@@ -202,11 +114,6 @@ type Item struct {
 	// Rewindspace cannot work with.
 	Problem bool
 }
-
-// drvfsProblem is the drvfs value; the reason and the advice follow the
-// unsupported filesystem copy in docs/design/EXPERIENCE.md.
-const drvfsProblem = "yes. Not supported: WSL does not report file changes on Windows drives. " +
-	"Move the project into the Linux filesystem, for example ~/projects."
 
 // Collect runs every check for p, an absolute path with symlinks already
 // resolved. fsys is rooted at "/". A check that cannot read its file
@@ -234,9 +141,12 @@ func Collect(fsys fs.FS, p string) []Item {
 	}
 
 	add("path", p, false)
-	mounts, err := parseFile(fsys, ParseMounts, "proc/self/mounts")
-	m, found := MountFor(mounts, p)
-	switch {
+	// The shared classifier decides, as registration does (T1.2.2). The
+	// copy of a refused class goes on the drvfs line for drvfs and on the
+	// filesystem line for every other class.
+	list, err := parseFile(fsys, mounts.Parse, "proc/self/mounts")
+	m, found := mounts.For(list, p)
+	switch c := m.Class(); {
 	case err != nil:
 		add("filesystem", unknown(err), true)
 		add("drvfs", unknown(err), true)
@@ -244,9 +154,12 @@ func Collect(fsys fs.FS, p string) []Item {
 		err = errors.New("no mount in /proc/self/mounts holds this path")
 		add("filesystem", unknown(err), true)
 		add("drvfs", unknown(err), true)
-	case m.Drvfs():
+	case c == mounts.Drvfs:
 		add("filesystem", m.Type+", mounted at "+m.Dir, false)
-		add("drvfs", drvfsProblem, true)
+		add("drvfs", "yes. Not supported: "+c.Reason(), true)
+	case c.Refused():
+		add("filesystem", m.Type+", mounted at "+m.Dir+". Not supported: "+c.Reason(), true)
+		add("drvfs", "no", false)
 	default:
 		add("filesystem", m.Type+", mounted at "+m.Dir, false)
 		add("drvfs", "no", false)
