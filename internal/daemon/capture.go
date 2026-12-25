@@ -440,8 +440,14 @@ var changed = capture.Result{Outcome: capture.OutcomeChanged}
 // version. A file whose ctime is less than capture.RecheckDelay before
 // the read started is young: the result asks for a second read (issue
 // #74). A second read stores a new version only if the content changed.
+// A path out of the scope in force is not read: the scheduler offered it
+// before a scope change took it out (issue #103), and it ends the read as
+// one whose stat changed by releasing the path.
 func (c *wsCapture) read(j job) capture.Result {
 	w := j.w
+	if c.currentScope().Decide(w.Path, false).Class != capture.InScope {
+		return changed
+	}
 	start := time.Now()
 	res, err := capture.ReadFile(c.root, w.Path, func(r io.Reader) ([32]byte, error) {
 		return c.objs.PutReader(c.ctx, r)

@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -537,5 +538,69 @@ func TestScopeRequestsMerged(t *testing.T) {
 	c.request(scope(), false)
 	if !c.full {
 		t.Error("two merged scope changes do not ask for a scan of the whole workspace")
+	}
+}
+
+// Issue #103: a read the scheduler offered before a scope change took its
+// path out, and that a worker takes after the change returned, stores
+// nothing: the reader judges the path by the scope in force. The read
+// runs here as a worker would run it.
+func TestCaptureReadAfterScopeChange(t *testing.T) {
+	for _, tc := range []struct {
+		name, rel string
+		secrets   bool
+		change    func(t *testing.T, r *registry, id, root string)
+	}{
+		{"exclude", "gen/x.txt", false, func(t *testing.T, r *registry, id, _ string) {
+			mustSet(t, r, id, "exclude", `["gen/"]`)
+		}},
+		// Spec 1.4: a re-register that turns protect_secrets off.
+		{"protectSecrets false", ".env", true, func(t *testing.T, r *registry, _, root string) {
+			register(t, r, root, false)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := testRegistry(t, rootExt4)
+			root := realTemp(t)
+			writeFile(t, filepath.Join(root, tc.rel), "before")
+			id := register(t, r, root, tc.secrets)
+			waitLatest(t, r, id, tc.rel, content("before"))
+
+			tc.change(t, r, id, root)
+			writeFile(t, filepath.Join(root, tc.rel), "after")
+			waitNotRacy(t, root, tc.rel)
+			c := captureOf(r, id)
+			res := c.read(job{w: capture.Work{Kind: capture.WorkRead, Path: tc.rel}, seq: c.seq.Add(1)})
+			if res.Outcome == capture.OutcomeDurable {
+				t.Errorf("read of %s after the change that takes it out returned: %+v, want not durable", tc.rel, res)
+			}
+			if vs := versionsOf(t, r, id, tc.rel); !slices.Equal(vs, []version{content("before")}) {
+				t.Errorf("versions of %s after the change that takes it out: %v, want the earlier one only", tc.rel, vs)
+			}
+		})
+	}
+}
+
+// waitNotRacy waits until a read of rel is no longer racy (the file's
+// mtime is past the coarse clock tick), so that a read of it after this
+// is durable unless something stops it. Nothing is stored.
+func waitNotRacy(t *testing.T, root, rel string) {
+	t.Helper()
+	discard := func(r io.Reader) ([32]byte, error) {
+		_, err := io.Copy(io.Discard, r)
+		return [32]byte{}, err
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		res, err := capture.ReadFile(root, rel, discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Status == capture.ReadDone {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("read of %s still %v after 5 s", rel, res.Status)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
