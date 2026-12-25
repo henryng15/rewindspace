@@ -632,7 +632,7 @@ func (r *registry) readRoot(ctx context.Context, dir string) (string, error) {
 		return "", err
 	}
 	if !ok {
-		return "", errors.New("workspace database has no workspace row or no root")
+		return "", errors.New("workspace database has no workspace row, or its root is not an absolute clean path")
 	}
 	return info.Root, nil
 }
