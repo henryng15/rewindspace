@@ -638,6 +638,12 @@ var gitFS = func() fstest.MapFS {
 		"vendor/lib/.git/refs/heads/main",
 		"sub/.git/modules/m/HEAD", "sub/.git/modules/m/objects/pack/p.idx", "sub/.git/modules/m/refs/heads/main",
 		"git/objects/pack/p.pack", ".gitignore",
+		// A submodule checked out at node_modules/foo, and refs whose
+		// names match default and secret rules (spec 1.3).
+		".git/modules/node_modules/foo/HEAD", ".git/modules/node_modules/foo/objects/ab/cdef",
+		".git/modules/node_modules/foo/refs/heads/main",
+		".git/refs/heads/release.key", ".git/refs/heads/id_rsa-rotation", ".git/refs/heads/fix/node_modules/x",
+		"vendor/lib/.git/refs/heads/release.key",
 	} {
 		m[f] = &fstest.MapFile{}
 	}
@@ -724,6 +730,18 @@ func TestGitObjects(t *testing.T) {
 			file(".git/modules/missing/objects/ab/cdef", in()),
 			file(".git/other/r/objects/ab/cdef", in()),
 		}},
+		{"default and secret rules do not apply inside .git/", []check{
+			file(".git/modules/node_modules/foo/objects/ab/cdef", subObjects()),
+			file(".git/modules/node_modules/foo/HEAD", in()),
+			dir(".git/modules/node_modules", in()),
+			dir(".git/modules/node_modules/foo", in()),
+			file(".git/refs/heads/release.key", in()),
+			file(".git/refs/heads/id_rsa-rotation", in()),
+			file(".git/refs/heads/fix/node_modules/x", in()),
+			dir(".git/refs/heads/fix/node_modules", in()),
+			// A nested repository follows the normal rules.
+			file("vendor/lib/.git/refs/heads/release.key", bySecret("*.key")),
+		}},
 		{"nested repositories outside .git/ stay in scope", []check{
 			file("vendor/lib/.git/objects/ab/cdef", in()),
 			file("vendor/lib/.git/objects/pack/p.pack", in()),
@@ -762,5 +780,15 @@ func TestProtectGitDirFalse(t *testing.T) {
 		file("vendor/lib/.git/HEAD", in()),
 		file("vendor/lib/.git/objects/ab/cdef", in()),
 		file(".gitignore", in()),
+	})
+}
+
+// Spec 1.3: inside the root .git/ only rewindspace.exclude rules still
+// exclude.
+func TestUserRulesApplyInsideGitDir(t *testing.T) {
+	runChecks(t, newScope(t, gitFS, []string{"*.key", ".git/modules/libs/"}, false), []check{
+		file(".git/refs/heads/release.key", byUser("*.key")),
+		file(".git/modules/libs/foo/objects/ab/cdef", byUser(".git/modules/libs/")),
+		file(".git/objects/pack/pack-1.pack", gitObjects()),
 	})
 }

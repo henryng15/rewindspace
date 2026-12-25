@@ -755,3 +755,34 @@ func TestWatcherKeepsGitDirWithoutProtectGitDir(t *testing.T) {
 	writeFile(t, filepath.Join(root, ".git/HEAD"))
 	next(t, w, is(OpCloseWrite, ".git/HEAD"))
 }
+
+// Review of PR #96, finding 1: with protectGitDir false a folder of the
+// root .git/ that cannot be watched is not listed as unwatched, since it
+// is out of scope; the rest of .git/ is still watched.
+func TestWatcherGitDirUnwatchedNotListed(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root watches a mode 000 directory")
+	}
+	root := t.TempDir()
+	mkdirs(t, root, ".git/objects/ab", ".git/refs/heads", "locked")
+	for _, d := range []string{".git/objects/ab", "locked"} {
+		p := filepath.Join(root, d)
+		if err := os.Chmod(p, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(p, 0o755) })
+	}
+	scope, err := NewScope(os.DirFS(root), nil, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := newWatcher(root, scope, unix.InotifyAddWatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { w.Close() })
+	equal(t, "unwatched", w.UnwatchedDirs(), []string{"locked"})
+	if !slices.Contains(w.watchedDirs(), ".git/refs/heads") {
+		t.Errorf("watched = %q, want .git/refs/heads among them", w.watchedDirs())
+	}
+}

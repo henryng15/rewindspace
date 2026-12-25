@@ -120,7 +120,7 @@ func LinkGitObject(root, rel, gitlinks string) (LinkStatus, error) {
 	case err != nil:
 		return 0, fmt.Errorf("link %s: %w", rel, err)
 	}
-	if err := syncDir(dir); err != nil {
+	if err := dirSync(dir); err != nil {
 		// Without the sync the link may not survive a crash. Removing it
 		// makes the next call link and sync again, rather than keep it.
 		_ = os.Remove(dst)
@@ -191,6 +191,10 @@ func syncDir(dir string) error {
 	return nil
 }
 
-// linkat is unix.Linkat; a test replaces it to simulate another
-// filesystem.
-var linkat = unix.Linkat
+// linkat is unix.Linkat and dirSync is syncDir, the calls of
+// LinkGitObject that tests replace to simulate another filesystem, a race
+// or a failed sync.
+var (
+	linkat  = unix.Linkat
+	dirSync = syncDir
+)

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -301,5 +302,37 @@ func TestLinkGitObjectRealRepository(t *testing.T) {
 	}
 	if gone == 0 {
 		t.Errorf("git gc deleted none of the %d linked objects; the test proves nothing", len(linked))
+	}
+}
+
+// Review of PR #96, finding 2: a link found in place may come from a call
+// that died before its sync, so the idempotent path syncs too.
+func TestLinkGitObjectSyncsExistingLink(t *testing.T) {
+	root, gitlinks := t.TempDir(), filepath.Join(t.TempDir(), "gitlinks")
+	const rel = ".git/objects/pack/pack-1.pack"
+	gitObject(t, root, rel, []byte("PACK"))
+	link(t, root, rel, gitlinks)
+	var synced []string
+	old := dirSync
+	dirSync = func(dir string) error { synced = append(synced, dir); return old(dir) }
+	t.Cleanup(func() { dirSync = old })
+	if st := link(t, root, rel, gitlinks); st != LinkDone {
+		t.Fatalf("second LinkGitObject = %v, want LinkDone", st)
+	}
+	want := filepath.Join(gitlinks, ".git/objects/pack")
+	if !slices.Contains(synced, want) {
+		t.Errorf("an existing link returned LinkDone after syncing %q, want %s synced", synced, want)
+	}
+}
+
+// Review of PR #96, nit: an error never comes with LinkDone, so a caller
+// that reads the status first cannot take it for done.
+func TestLinkGitObjectErrorIsNotDone(t *testing.T) {
+	st, err := LinkGitObject(filepath.Join(t.TempDir(), "missing"), ".git/objects/ab/cd", t.TempDir())
+	if err == nil {
+		t.Fatal("LinkGitObject on a missing root returned no error")
+	}
+	if st == LinkDone || LinkStatus(0) == LinkDone {
+		t.Errorf("error status = %v, zero status = %v; neither may be done", st, LinkStatus(0))
 	}
 }

@@ -897,3 +897,37 @@ func unwatchedLoopChild(t *testing.T, root string) {
 	put(t, root, "b/y/live", "x")
 	next(t, w, is(OpCloseWrite, "b/y/live"))
 }
+
+// Review of PR #96, finding 1 (spec 1.5 and 2.2): with protectGitDir
+// false the root .git/ is out of scope, so a scan does not enter it and
+// an unreadable folder in it is not reported as unreadable.
+func TestScanSkipsGitDirWithoutProtectGitDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a mode 000 directory")
+	}
+	root := t.TempDir()
+	put(t, root, ".git/HEAD", "ref: refs/heads/main")
+	put(t, root, ".git/objects/ab/cdef", "x")
+	put(t, root, "src/main.go", "package main")
+	locked := filepath.Join(root, ".git/objects/ab")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+
+	on := scanOK(t, root, scopeFor(t, root), ".", nil)
+	if !slices.Equal(on.Unreadable, []string{".git/objects/ab"}) {
+		t.Fatalf("protectGitDir true: unreadable = %q, want [.git/objects/ab]", on.Unreadable)
+	}
+	off, err := NewScope(os.DirFS(root), nil, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{".", ".git", ".git/objects", ".git/objects/ab"} {
+		res := scanOK(t, root, off, dir, nil)
+		if len(res.Unreadable) != 0 {
+			t.Errorf("Scan(%q) with protectGitDir false: unreadable = %q, want none", dir, res.Unreadable)
+		}
+	}
+	wantState(t, scanOK(t, root, off, ".", nil), "src/main.go")
+}
