@@ -75,6 +75,11 @@ func (l *linker) add(rel string) {
 	l.mu.Lock()
 	l.pending[rel] = true
 	l.mu.Unlock()
+	l.signal()
+}
+
+// signal wakes run, which has something pending.
+func (l *linker) signal() {
 	select {
 	case l.wake <- struct{}{}:
 	default:
@@ -85,9 +90,12 @@ func (l *linker) add(rel string) {
 // (walking): at start, after a rescan and after an overflow.
 func (l *linker) walk() {
 	l.mu.Lock()
+	// Counted and queued at once: run must not take the count without
+	// the walk.
 	l.asked++
+	l.pending[".git"] = true
 	l.mu.Unlock()
-	l.add(".git")
+	l.signal()
 }
 
 // walking reports whether a walk asked for is not done. A walk is done
