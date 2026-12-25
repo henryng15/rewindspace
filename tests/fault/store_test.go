@@ -670,3 +670,92 @@ func TestPutSyncsPackBeforeCommit(t *testing.T) {
 		}
 	})
 }
+
+// Issue #42 item 1: when the sync of the parent after the pack directory
+// was created fails, the next Put syncs that parent again before it
+// creates a pack there, though the directory now exists. An open store
+// syncs it once: its later packs add no parent sync, and a store opened
+// again syncs it once more.
+func TestPackDirParentSyncedAfterFailure(t *testing.T) {
+	old := store.MaxPackSize
+	t.Cleanup(func() { store.MaxPackSize = old; failpoint.Reset() })
+	store.MaxPackSize = packSize
+	ctx := t.Context()
+	const fp = "pack-mkdir-syncdir"
+
+	// The last parent sync of the first Put into a new store follows the
+	// creation of the pack directory itself.
+	dry := t.TempDir()
+	setup(t, dry, wPut)
+	failpoint.Reset()
+	meta, s, err := open(ctx, dry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, content(0)); err != nil {
+		t.Fatal(err)
+	}
+	last := failpoint.Hits()[fp]
+	s.Close()
+	meta.Close()
+	if last == 0 {
+		t.Fatalf("the first Put called %s 0 times", fp)
+	}
+
+	dir := t.TempDir()
+	setup(t, dir, wPut)
+	meta, s, err = open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := failpoint.Set(fp, failpoint.Error, last); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, content(0)); !errors.Is(err, failpoint.ErrInjected) {
+		t.Fatalf("Put with a failed parent sync: %v, want the injected failure", err)
+	}
+	if fi, err := os.Stat(packsDir(dir)); err != nil || !fi.IsDir() {
+		t.Fatalf("pack directory after the failed parent sync: %v", err)
+	}
+	failpoint.Reset()
+	if _, err := s.Put(ctx, content(0)); err != nil {
+		t.Fatalf("Put after the failed parent sync: %v", err)
+	}
+	if n := failpoint.Hits()[fp]; n != 1 {
+		t.Fatalf("the next Put synced the parent of the existing pack directory %d times, want 1", n)
+	}
+
+	failpoint.Reset()
+	for i := 1; i < putItems; i++ {
+		if _, err := s.Put(ctx, content(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := failpoint.Hits()["pack-create-syncdir"]; n < 2 {
+		t.Fatalf("%d packs created, want at least 2", n)
+	}
+	if n := failpoint.Hits()[fp]; n != 0 {
+		t.Fatalf("later packs of the same open synced the parent %d times, want 0", n)
+	}
+	s.Close()
+	meta.Close()
+
+	meta, s, err = open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer meta.Close()
+	defer s.Close()
+	failpoint.Reset()
+	for i := 100; i < 100+moreItems*3; i++ {
+		if _, err := s.Put(ctx, content(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := failpoint.Hits()["pack-create-syncdir"]; n < 2 {
+		t.Fatalf("%d packs created after the reopen, want at least 2", n)
+	}
+	if n := failpoint.Hits()[fp]; n != 1 {
+		t.Fatalf("a store opened again synced the parent of its pack directory %d times, want 1", n)
+	}
+}
