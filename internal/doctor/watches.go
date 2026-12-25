@@ -134,8 +134,9 @@ func Watches(fsys fs.FS, p string, uid, daemonPID int) Item {
 	switch {
 	case err != nil || !found:
 		v = fmt.Sprintf("%d in use of %d (%d%%); workspace not counted (filesystem unknown)", inUse, limit, pct(total))
-	case m.Class() != mounts.Supported:
-		v = fmt.Sprintf("%d in use of %d (%d%%); workspace not counted (unsupported filesystem)", inUse, limit, pct(total))
+	case m.Class().Refused():
+		// Exactly when the filesystem or drvfs line of Collect is a problem.
+		v = fmt.Sprintf("%d in use of %d (%d%%); workspace not counted (unsupported filesystem: %v)", inUse, limit, pct(total), m.Class())
 	default:
 		dirs, capped, err := workspaceDirs(fsys, p)
 		if err != nil {

@@ -114,16 +114,16 @@ func (m Mount) option(opt string) bool {
 }
 
 // Class is what the protection guarantees say about the filesystem of a
-// mount. Its String is the id of its copy in docs/design/EXPERIENCE.md
-// (section "Unsupported filesystems").
+// mount. Only Supported is accepted (spec 6.1, issue #48); every other
+// class is refused. Its String is the id of its copy in
+// docs/design/EXPERIENCE.md (section "Unsupported filesystems").
 type Class int
 
 const (
-	// Unlisted is a type that spec section 6.1 does not support and
-	// section 6.3 does not name, for example tmpfs, overlay, virtiofs or
-	// 9p over virtio. It is not refused until issue #48 settles it
-	// (before T1.2.13).
-	Unlisted  Class = iota
+	// Untested is every type that spec section 6.1 does not list and that
+	// has no class of its own, for example tmpfs, overlay, zfs, vfat,
+	// virtiofs, lxfs, 9p over virtio or an unknown type (spec 6.3).
+	Untested  Class = iota
 	Supported       // ext4, btrfs, xfs (spec 6.1)
 	Drvfs           // a Windows drive in WSL (spec 6.3)
 	NFS             // spec 6.3
@@ -173,16 +173,16 @@ func (m Mount) Class() Class {
 		return Drvfs
 	case m.Type == "9p" && (m.option("trans=tcp") || m.option("trans=rdma")):
 		// A 9p server reached over the network. 9p over virtio or a file
-		// descriptor (WSL) stays unlisted until issue #48 settles it.
+		// descriptor (WSL) without aname=drvfs is untested.
 		return Network
 	case strings.HasPrefix(m.Type, "fuse.") && len(m.Type) > len("fuse."):
 		return FUSE
 	}
-	return Unlisted
+	return Untested
 }
 
 var ids = [...]string{
-	Unlisted:  "unlisted",
+	Untested:  "untested",
 	Supported: "supported",
 	Drvfs:     "drvfs",
 	NFS:       "nfs",
@@ -200,15 +200,17 @@ func (c Class) String() string {
 	return ids[c]
 }
 
-// Refused reports whether registration refuses a workspace on c (spec
-// 6.3, P1-FR-02).
-func (c Class) Refused() bool { return reasons[c] != "" }
+// Refused reports whether c is not supported, so registration refuses a
+// workspace on it and rws doctor flags it (spec 6.3, P1-FR-02).
+func (c Class) Refused() bool { return c != Supported }
 
 const local = " Move the project to a local disk, for example ~/projects."
 
 // reasons holds the copy of every refused class, word for word as in
-// docs/design/EXPERIENCE.md.
+// docs/design/EXPERIENCE.md. Reason fills in {type}.
 var reasons = map[Class]string{
+	Untested: "Rewindspace has not been tested on {type} and cannot promise that it sees every change there. " +
+		"Move the project to an ext4, btrfs or xfs folder, for example ~/projects.",
 	Drvfs:   "WSL does not report file changes on Windows drives. Move the project into the Linux filesystem, for example ~/projects.",
 	NFS:     "NFS does not report file changes made on other machines." + local,
 	SMB:     "SMB shares do not report file changes made on other machines." + local,
@@ -217,6 +219,9 @@ var reasons = map[Class]string{
 	FUSE:    "FUSE filesystems do not report every file change. Move the project to a supported filesystem, for example ~/projects.",
 }
 
-// Reason returns the copy that says why c is refused and what to do, or
-// "" when c is not refused.
-func (c Class) Reason() string { return reasons[c] }
+// Reason returns the copy that says why registration refuses m and what
+// to do: the copy of its class, with the type of m in the untested copy.
+// It is "" when m is supported.
+func (m Mount) Reason() string {
+	return strings.ReplaceAll(reasons[m.Class()], "{type}", m.Type)
+}

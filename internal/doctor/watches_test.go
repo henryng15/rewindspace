@@ -231,13 +231,14 @@ func smallProc(t *testing.T, root string) {
 	writeLimit(t, root, 100)
 }
 
-// PR 51 review, blocking 1: a path on a filesystem that registration
-// refuses (drvfs) or does not list (tmpfs) is not walked, so rws doctor
-// answers at once on /mnt/c; the in-use count is still reported.
+// PR 51 review, blocking 1, and issue #48: a path on a filesystem that
+// registration refuses (drvfs, or tmpfs, which is not tested) is not
+// walked, so rws doctor answers at once on /mnt/c; the in-use count is
+// still reported, and the message names the refused class.
 func TestWatchesSkipsUnsupportedFilesystem(t *testing.T) {
 	for _, tc := range []struct{ name, mount, path string }{
 		{"drvfs", `C:\134 /mnt/c 9p rw,noatime,aname=drvfs;path=C:\134 0 0`, "/mnt/c/proj"},
-		{"tmpfs", "tmpfs /scratch tmpfs rw 0 0", "/scratch/proj"},
+		{"untested", "tmpfs /scratch tmpfs rw 0 0", "/scratch/proj"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -249,7 +250,7 @@ func TestWatchesSkipsUnsupportedFilesystem(t *testing.T) {
 			}
 			cfs := &countingFS{FS: os.DirFS(root), prefix: sub}
 			got := Watches(cfs, tc.path, 1000, 0)
-			want := Item{Name: "inotify_watches", Value: "2 in use of 100 (2%); workspace not counted (unsupported filesystem)"}
+			want := Item{Name: "inotify_watches", Value: "2 in use of 100 (2%); workspace not counted (unsupported filesystem: " + tc.name + ")"}
 			if got != want {
 				t.Errorf("Watches = %+v, want %+v", got, want)
 			}
