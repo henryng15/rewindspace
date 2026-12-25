@@ -64,7 +64,7 @@ Every restorable version and every time range carries a level. The UI MUST show 
 | Level | Name | Condition | Promise |
 |---|---|---|---|
 | **L3** | **Durable** | Version content and metadata committed to stable storage (section 3) | Restorable byte-for-byte, verified by hash |
-| **L2** | **Barrier** | Applies to the moment just before an integrated action (Phase 2), when its barrier completed | The workspace state at that moment is fully L3 for every in-scope file the daemon knew about |
+| **L2** | **Barrier** | Applies to the moment just before an integrated action (Phase 2), when its barrier returned `barrier_ok = true` | The workspace state at that moment is fully L3 for every in-scope file the daemon knew about |
 | **L1** | **Best-effort** | Changes from non-integrated sources (user terminal, other apps, unintegrated agents) | The latest version that the daemon captured before a deletion or overwrite is L3. Intermediate versions may be missed |
 | **L0** | **Unprotected** | Out of scope, excluded, over size, budget exhausted, daemon not running, workspace paused, unsupported filesystem | Nothing |
 
@@ -91,11 +91,13 @@ A barrier is a synchronous call `checkpoint.barrier(workspace, timeout)`:
 3. Capture every changed in-scope file found in steps 1-2.
 4. Make all of it durable (section 3).
 5. Return a checkpoint id with `barrier_ok = true` only if steps 1-4 completed for every path they cover. Otherwise return it with `barrier_ok = false` and `gaps`, one entry `{path, reason}` per folder or file that is not covered:
-   - `timeout`: the timeout ended before steps 1-4 completed (`path` is the workspace root).
-   - `permission_denied`: an in-scope folder or file cannot be read (`EACCES` or `EPERM`), found by this barrier or by the last scan of that folder. This holds for as long as the folder stays in scope and unreadable: it is never silently skipped.
+   - `timeout`: the timeout ended before steps 1-4 completed (no `path`: it covers the whole workspace).
+   - `permission_denied`: an in-scope folder or file cannot be read (`EACCES` or `EPERM`), found by this barrier, by the last scan of that folder or by the last content read of that file. A file whose content read failed this way stays pending, never `clean`, until a read of it succeeds or it is deleted or leaves scope; step 3 of every barrier reads it again. This holds for as long as the folder or file stays in scope and unreadable: it is never silently skipped.
    - `scan_failed`: the step 2 scan of a folder in scan mode or of an unwatched subtree failed or did not complete, for any other reason.
 
-A folder that the user excludes by a rule (section 1.3) is out of scope: the barrier judges the rest of the workspace, and the status lists the folder as excluded and not protected (section 7). Excluding an unreadable folder is how the user accepts that it is not protected.
+   Paths in `gaps` are relative to the workspace root. The barrier's own scans and reads are taken ahead of queued work and are not held back by the backpressure bounds (section 5); only the timeout limits them.
+
+A folder that the user excludes by a rule (`rewindspace.exclude`, P1-FR-03, or `protectGitDir = false` for `.git/` content, section 1.5) is out of scope: the barrier judges the rest of the workspace, the status counts such folders as excluded and not protected, and the Protection Report Coverage section lists them (section 7). Excluding an unreadable folder is how the user accepts that it is not protected.
 
 **What a barrier guarantees:** every in-scope change that happened before step 1 started, and that is visible to a stat scan of the dirty set, unwatched subtrees and folders in scan mode, is L3 when the call returns with `barrier_ok = true`. It does **not** guarantee changes to a file that was written without any OS notification and without being in the dirty set, an unwatched subtree or a folder in scan mode. On supported filesystems with healthy watches, this does not happen.
 
@@ -216,7 +218,7 @@ The extension MUST show one of these states, computed by the daemon:
 | **Paused** | User paused protection (see below) |
 | **Unprotected** | Daemon down, unsupported filesystem, or budget exhausted |
 
-Folders that the user excluded by a rule are listed in the status as excluded and not protected, without changing the state (section 2.2).
+The status counts the folders that the user excluded by a rule as excluded and not protected, without changing the state, and the Protection Report lists them (section 2.2).
 
 Every period that was not **Protected** is stored as a **gap** with start, end and reason, and gaps are shown on the Timeline.
 

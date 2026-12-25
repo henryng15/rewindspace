@@ -27,7 +27,7 @@ Checked against the official hooks reference on 2026-12-23 ([code.claude.com/doc
 | Bash `PostToolUse` may include `tool_response.bashEditDiff` (`changedFiles`, `createdFiles`, `deletedFiles`, `shared`, `skipped`), best effort, public beta, excludes Git-ignored files | Attribution **hint**, never the source of truth |
 | `PostToolBatch` fires once after parallel tool calls resolve | Close a batch of overlapping tool calls |
 | `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `Stop`, `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact` | Session and turn boundaries |
-| PreToolUse decisions via `hookSpecificOutput.permissionDecision` (`allow` / `deny` / `ask` / `defer`) and `permissionDecisionReason`; exit code 2 blocks | Optional blocking on barrier timeout and on blast-radius policy |
+| PreToolUse decisions via `hookSpecificOutput.permissionDecision` (`allow` / `deny` / `ask` / `defer`) and `permissionDecisionReason`; exit code 2 blocks | Optional blocking on a failed barrier (`barrier_ok = false`, spec 2.2) and on blast-radius policy |
 | Default command hook timeout 600 s; a timed-out PreToolUse hook does **not** block unless `onFailure: "block"` | Our hook enforces its own short timeout and is fail-open by default |
 | `async: true` hooks do not block and cannot change the result | Use for PostToolUse ingestion |
 | `SessionEnd` hooks share a 1.5 s budget | Session end handler must be tiny |
@@ -56,7 +56,7 @@ Out of scope: MCP server (Phase 3), drafts and sandbox (Phase 4), Copilot or Cur
 | P2-FR-03 | MUST | **Fail-open:** if the daemon is down, the payload is invalid or the budget is exceeded, the hook exits 0 with no decision and the event is spooled to a local file for later ingestion | Kill-daemon test |
 | P2-FR-04 | MUST | Fast exit for sessions whose `cwd` is not inside a registered workspace | Test: < 15 ms p95 |
 | P2-FR-05 | MUST | **Barrier** on `PreToolUse` for `Bash`, `PowerShell`, `Edit`, `Write`, `NotebookEdit` and file-writing MCP tools listed in settings; not for `Read`, `Grep`, `Glob`, `WebFetch`, `WebSearch` | Unit test on matcher; integration test |
-| P2-FR-06 | MUST | Barrier timeout policy `proceed` (default) or `block`, as spec section 2.2; `proceed` records a gap on the tool call | Test with a slow barrier failpoint |
+| P2-FR-06 | MUST | Barrier failure policy `proceed` (default) or `block` (setting `rewindspace.barrier.onTimeout`), as spec section 2.2, for every `barrier_ok = false` whatever its reason; `proceed` records the barrier's gaps on the tool call | Tests for each reason: a slow barrier failpoint (`timeout`), a mode-000 folder (`permission_denied`), a failing scan (`scan_failed`); `block` returns the stop reason |
 | P2-FR-07 | MUST | Trace model: session → turn (`prompt_id`) → tool call (`tool_use_id`) → effects; subagents as child nodes (`agent_id`) | Unit tests on trace builder with recorded sessions |
 | P2-FR-08 | MUST | Pre/post pairing by `tool_use_id`; unpaired pre events closed as `unknown_end` after session end or 10 min | Test |
 | P2-FR-09 | MUST | Attribution of every fs version during agent activity with actor and confidence (section 5.4) | Scenario suite accuracy targets |
@@ -261,7 +261,7 @@ Copilot agent mode and Cursor: terminal commands that run in VS Code terminals a
 | T2.2.1 | `rws hook claude` with budget, fail-open, spool, cwd fast-path | `cmd/rws` | P2-FR-02..04, P2-NFR-01 |
 | T2.2.2 | Installer with preview, merge, backup, uninstall | daemon + extension | P2-FR-01 |
 | T2.3.1 | Trace builder (sessions, turns, tool calls, subagents, pairing, batch close) | `internal/trace/builder.go` | Unit tests |
-| T2.3.2 | Barrier wiring and timeout policy | daemon | P2-FR-05, 06 |
+| T2.3.2 | Barrier wiring and failure policy | daemon | P2-FR-05, 06 |
 | T2.4.1 | Attribution engine with evidence bits | `internal/trace/attr.go` | Unit tests per rule |
 | T2.4.2 | Labelled scenario suite (section 7.2) and accuracy report generator | `tests/scenarios/attribution/` | Report produced |
 | T2.5.1 | Step-level undo plans | `internal/restore` | Scenario tests |
