@@ -34,6 +34,7 @@ func TestEvaluateCauses(t *testing.T) {
 	}{
 		{"unwatched_dirs", statusInput{unwatched: dirs}, proto.StateDegraded, 2},
 		{"backpressure", statusInput{scanMode: dirs}, proto.StateDegraded, 2},
+		{"capture_slow", statusInput{captureSlow: true}, proto.StateDegraded, 0},
 		{"user_excluded", statusInput{excludedFolders: 2}, proto.StateProtected, 2},
 		{"quota_near", statusInput{storeBytes: 90, quotaBytes: 100}, proto.StateDegraded, 0},
 		{"scrub_corrupt", statusInput{corrupt: 3}, proto.StateDegraded, 3},
@@ -202,6 +203,54 @@ func TestStatusProtectedAndGaps(t *testing.T) {
 	r3 := restart(t, r2)
 	if gaps := gapsOf(t, r3, id); !hasGap(gaps, "daemon_down", "", false) {
 		t.Errorf("gaps after a crash = %+v, want a daemon_down gap", gaps)
+	}
+}
+
+// Three reads that take over 1 s make capture run behind (issue #106):
+// the workspace is Degraded, with a gap.
+func TestStatusCaptureSlow(t *testing.T) {
+	fastStatus(t)
+	r := testRegistry(t, rootExt4)
+	r.failPut = func(rel string) error {
+		if strings.HasPrefix(rel, "slow") {
+			time.Sleep(1100 * time.Millisecond)
+		}
+		return nil
+	}
+	root := realTemp(t)
+	id := register(t, r, root, false)
+	waitStatus(t, r, id, inState(proto.StateProtected))
+	for _, name := range []string{"slow1", "slow2", "slow3"} {
+		writeFile(t, filepath.Join(root, name), name)
+	}
+	res := waitStatus(t, r, id, inState(proto.StateDegraded))
+	if got := causes(res); !slices.Equal(got, []string{"capture_slow"}) {
+		t.Errorf("causes = %q, want capture_slow", got)
+	}
+	if gaps := gapsOf(t, r, id); !hasGap(gaps, "capture_slow", "", true) {
+		t.Errorf("gaps = %+v, want an open capture_slow gap", gaps)
+	}
+}
+
+// A refused read is reported as such, so the file adds no lag sample.
+func TestReadDeniedResult(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	r := testRegistry(t, rootExt4)
+	root := realTemp(t)
+	id := register(t, r, root, false)
+	p := filepath.Join(root, "secret")
+	writeFile(t, p, "x")
+	if err := os.Chmod(p, 0); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	c := r.captures[id]
+	r.mu.Unlock()
+	res := c.read(job{w: capture.Work{Kind: capture.WorkRead, Path: "secret"}})
+	if res.Outcome != capture.OutcomeChanged || !res.Denied {
+		t.Errorf("read of an unreadable file = %+v, want OutcomeChanged, denied", res)
 	}
 }
 

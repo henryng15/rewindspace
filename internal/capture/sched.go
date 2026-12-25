@@ -151,6 +151,9 @@ type Result struct {
 	Recheck bool
 	// DiskFull, with OutcomeStoreFailed, says the store's disk is full.
 	DiskFull bool
+	// Denied, with OutcomeChanged, says the read was refused: the file
+	// is unreadable and adds no lag sample (Stats.Slow).
+	Denied bool
 }
 
 // RecheckDelay is N of the young-file second read (issue #74 option (b),
@@ -1790,6 +1793,8 @@ type Stats struct {
 	// scan, nor second reads) that ended in the last minute; 0 when there
 	// are none.
 	LagP99 time.Duration
+	// Slow says capture is running behind (`capture_slow`, spec 7).
+	Slow bool
 }
 
 // Stats returns a snapshot of the scheduler.

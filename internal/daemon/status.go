@@ -50,6 +50,7 @@ const (
 	causeUnsupportedSubtree  = "unsupported_subtree"
 	causeUnwatchedDirs       = "unwatched_dirs"
 	causeBackpressure        = "backpressure"
+	causeCaptureSlow         = "capture_slow"
 	causeQuotaNear           = "quota_near"
 	causeMemoryCeiling       = "memory_ceiling"
 	causeUserExcluded        = "user_excluded"
@@ -97,6 +98,7 @@ type statusInput struct {
 	catchingUp bool  // a reconcile scan is in progress
 
 	unwatched, scanMode []string // folders without a watch, and in scan mode
+	captureSlow         bool     // capture is running behind
 	excludedFolders     int64    // folders excluded by a user rule
 
 	storeBytes, quotaBytes int64
