@@ -412,3 +412,47 @@ func TestReindexKeepsMarkOfManifestWithDamagedChunk(t *testing.T) {
 		t.Fatalf("after reindex: chunk marked %v, manifest marked %v; want both still marked", got[chunk], got[manifest])
 	}
 }
+
+// PR #41 review, blocking 1: a row that points at an intact record but
+// carries a wrong kind or length fails Get, and Fsck marks it. Reindex
+// must not just clear that mark: it repairs the row from the record it
+// authenticated, so Get reads the object back and the mark is honest.
+func TestReindexRepairsRowOfAuthenticatedRecord(t *testing.T) {
+	for _, tc := range []struct{ name, set string }{
+		{"plain_len", `plain_len = plain_len + 1`},
+		{"stored_len", `stored_len = stored_len + 1`},
+		{"kind", `kind = 2`}, // a chunk, while the record is a blob
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openObjStore(t, t.TempDir(), testKeys(1))
+			content := detBytes(11, 3000)
+			id := mustPut(t, s, content)
+			want := readObjectRow(t, s.meta, id)
+			if _, err := s.meta.db.ExecContext(t.Context(), `UPDATE objects SET `+tc.set+` WHERE id = ?`, id[:]); err != nil {
+				t.Fatal(err)
+			}
+			runFsck(t, s)
+			if !markedCorrupt(t, s.meta)[id] {
+				t.Fatal("Fsck did not mark the row")
+			}
+
+			runReindex(t, s)
+			got := readObjectRow(t, s.meta, id)
+			if got != want {
+				t.Fatalf("row after reindex %+v, want it repaired to %+v", got, want)
+			}
+			mustGet(t, s, id, content)
+		})
+	}
+}
+
+// PR #41 review, nit 1: a damaged pack whose packs row is missing marks
+// only the objects in the hole, not every object that points into it.
+func TestObjectOpenDamagedPackWithoutRowMarksOnlyHole(t *testing.T) {
+	s, ids, contents, damaged := holeStore(t)
+	if _, err := s.meta.db.ExecContext(t.Context(), `DELETE FROM packs WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	o := reopen(t, s)
+	checkDamaged(t, s, o, ids, contents, damaged)
+}

@@ -43,6 +43,17 @@ const (
 	// wHole reopens a store whose open pack has a hole in the middle
 	// (the store sets it aside as damaged), then puts more.
 	wHole = "hole"
+	// wHeader reopens a store whose open pack holds only part of its
+	// header, as a crash in CreatePack leaves it (recovery rewrites it),
+	// then puts more.
+	wHeader = "header"
+	// wSeal reopens a store whose seal stopped before its rename (a
+	// crash of wPut at pack-seal-link; the open pack is read-only, and
+	// recovery finishes the rename), then puts more.
+	wSeal = "seal"
+	// wReindex runs Reindex on a store of base items whose objects rows
+	// were deleted, then puts more.
+	wReindex = "reindex"
 )
 
 // fpCase is a failpoint, the workload that reaches it and the hits its
@@ -79,6 +90,16 @@ var failpoints = []fpCase{
 	{"pack-damage-rename", wHole, []int{1}},
 	{"pack-damage-syncdir", wHole, []int{1}},
 	{"object-open-commit", wHole, []int{1}},
+	{"pack-mkdir", wPut, []int{1, 2}},
+	{"pack-mkdir-syncdir", wPut, []int{1, 2}},
+	{"pack-recover-header", wHeader, []int{1}},
+	{"pack-recover-header-sync", wHeader, []int{1}},
+	{"pack-finish-seal-rename", wSeal, []int{1}},
+	{"pack-finish-seal-unlink", wSeal, []int{1}},
+	{"pack-finish-seal-syncdir", wSeal, []int{1}},
+	{"reindex-sync", wReindex, []int{1}},
+	{"reindex-commit", wReindex, []int{1}},
+	{"reindex-clear-commit", wReindex, []int{1}},
 }
 
 var (
@@ -162,12 +183,14 @@ func count(t *testing.T, db *sql.DB, q string, args ...any) int {
 // prepared is what setup did to a store before its workload ran.
 type prepared struct {
 	base    map[int][32]byte // base items stored, by item
+	acked   map[int][32]byte // wSeal: items the crashed wPut acknowledged
 	damaged []byte           // wHole: the pack bytes after the damage
 }
 
 // setup prepares dir for workload w: a paths row for the versions of
-// wPut; for wTail and wHole a pack of base items, then the damage. It
-// runs with every failpoint disarmed.
+// wPut; for wTail, wHole and wReindex a pack of base items, then the
+// damage; for wHeader a cut header; for wSeal a crashed wPut. It runs
+// with every failpoint disarmed.
 func setup(t *testing.T, dir, w string) prepared {
 	t.Helper()
 	ctx := t.Context()
@@ -181,7 +204,24 @@ func setup(t *testing.T, dir, w string) prepared {
 		t.Fatal(err)
 	}
 	p := prepared{base: map[int][32]byte{}}
-	if w == wPut {
+	switch w {
+	case wPut:
+		return p
+	case wHeader: // 10 of the 29 header bytes (docs/02-architecture.md 4.1.1)
+		if err := os.MkdirAll(packsDir(dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		hdr := append([]byte("RWSP\x01"), storeID[:5]...)
+		if err := os.WriteFile(filepath.Join(packsDir(dir), store.PackFileName(1, false)), hdr, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	case wSeal:
+		p.acked = acks(t, crash(t, dir, wPut, "pack-seal-link", 1))
+		fi, err := os.Stat(filepath.Join(packsDir(dir), store.PackFileName(1, false)))
+		if err != nil || fi.Mode().Perm()&0o200 != 0 {
+			t.Fatalf("after a crash at pack-seal-link: %v, want a read-only open pack 1", err)
+		}
 		return p
 	}
 	store.MaxPackSize = 64 << 20 // every base item in pack 1
@@ -234,8 +274,23 @@ func setup(t *testing.T, dir, w string) prepared {
 		if p.damaged, err = os.ReadFile(path); err != nil {
 			t.Fatal(err)
 		}
+	case wReindex:
+		if _, err := db.Exec(`DELETE FROM objects`); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return p
+}
+
+// reindex runs store.Reindex on dir.
+func reindex(ctx context.Context, dir string) error {
+	meta, err := store.OpenMeta(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer meta.Close()
+	_, err = store.Reindex(ctx, meta, packsDir(dir), storeID, keys)
+	return err
 }
 
 // workload runs workload w on dir and reports each step: "ack <item>
@@ -243,6 +298,12 @@ func setup(t *testing.T, dir, w string) prepared {
 // "open-failed <error>" and "done".
 func workload(ctx context.Context, dir, w string, report func(string)) {
 	store.MaxPackSize = packSize
+	if w == wReindex {
+		if err := reindex(ctx, dir); err != nil {
+			report("open-failed reindex: " + err.Error())
+			return
+		}
+	}
 	meta, s, err := open(ctx, dir)
 	if err != nil {
 		report("open-failed " + err.Error())
@@ -309,11 +370,20 @@ func check(t *testing.T, dir, w string, p prepared, acked map[int][32]byte) {
 	t.Helper()
 	ctx := t.Context()
 	store.MaxPackSize = packSize
+	if w == wReindex {
+		// After a fault, the user runs reindex again.
+		if err := reindex(ctx, dir); err != nil {
+			t.Fatalf("reindex after the fault: %v", err)
+		}
+	}
 	meta, s, err := open(ctx, dir)
 	if err != nil {
 		t.Fatalf("reopen after the fault: %v", err)
 	}
 	defer meta.Close()
+	for i, id := range p.acked {
+		acked[i] = id
+	}
 	for i, id := range acked {
 		got, err := s.Get(ctx, id)
 		if err != nil || !bytes.Equal(got, content(i)) {
@@ -358,7 +428,7 @@ func check(t *testing.T, dir, w string, p prepared, acked map[int][32]byte) {
 		}
 	}
 	for i, id := range acked {
-		if w == wPut && i%2 == 1 && versions[int64(i)] != id {
+		if i < putItems && i%2 == 1 && versions[int64(i)] != id {
 			t.Errorf("acknowledged version %d has no versions row with its object", i)
 		}
 	}
@@ -505,7 +575,7 @@ func TestFailpointTableIsComplete(t *testing.T) {
 	old := store.MaxPackSize
 	t.Cleanup(func() { store.MaxPackSize = old; failpoint.Reset() })
 	reached := map[string]bool{}
-	for _, w := range []string{wPut, wTail, wHole} {
+	for _, w := range []string{wPut, wTail, wHole, wHeader, wSeal, wReindex} {
 		dir := t.TempDir()
 		setup(t, dir, w)
 		failpoint.Reset()
