@@ -221,13 +221,17 @@ func mkdirAllSync(dir string) error {
 			return err
 		}
 	}
-	if err := os.Mkdir(dir, 0o700); err != nil {
+	err := failpoint.Inject("pack-mkdir")
+	if err == nil {
+		err = os.Mkdir(dir, 0o700)
+	}
+	if err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			return nil
 		}
 		return fmt.Errorf("create pack directory: %w", err)
 	}
-	return syncDir(parent)
+	return syncDirAt(parent, "pack-mkdir-syncdir")
 }
 
 // PackWriter appends records to one pack. It is not safe for concurrent
@@ -358,10 +362,14 @@ func recoverPack(f *os.File, path string, storeID [16]byte, seq uint64) (*PackWr
 		if !bytes.Equal(got, want[:size]) {
 			return nil, fmt.Errorf("%w: %d-byte file is not a header of this pack", ErrPackHeader, size)
 		}
-		if _, err := f.WriteAt(want, 0); err != nil {
+		err := failpoint.Inject("pack-recover-header")
+		if err == nil {
+			_, err = f.WriteAt(want, 0)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("rewrite pack header: %w", err)
 		}
-		if err := f.Sync(); err != nil {
+		if err := syncFile(f, "pack-recover-header-sync"); err != nil {
 			return nil, fmt.Errorf("sync pack: %w", err)
 		}
 		size = PackHeaderSize
@@ -448,16 +456,6 @@ func refuseSealed(sealedPath string) error {
 	}
 }
 
-// renameNoReplace moves old to new, failing with an error matching
-// fs.ErrExist if new exists: link, then unlink. A crash between the two
-// leaves both names on one file, which finishSeal resolves.
-func renameNoReplace(old, new string) error {
-	if err := os.Link(old, new); err != nil {
-		return err
-	}
-	return os.Remove(old)
-}
-
 func isRecordError(err error) bool {
 	for _, e := range []error{ErrRecordTruncated, ErrRecordMagic, ErrRecordVersion, ErrRecordMalformed} {
 		if errors.Is(err, e) {
@@ -482,7 +480,7 @@ func finishSeal(path string, storeID [16]byte, seq uint64) (*PackWriter, error) 
 	if err := finishRename(path, sealedPath); err != nil {
 		return nil, err
 	}
-	if err := syncDir(filepath.Dir(path)); err != nil {
+	if err := syncDirAt(filepath.Dir(path), "pack-finish-seal-syncdir"); err != nil {
 		return nil, err
 	}
 	return &PackWriter{path: sealedPath, seq: seq, size: r.size, count: r.count, sealed: true}, nil
@@ -492,15 +490,27 @@ func finishSeal(path string, storeID [16]byte, seq uint64) (*PackWriter, error) 
 // is already the same file, a seal died between link and unlink and only
 // the open name is removed; any other file there is never replaced.
 func finishRename(path, sealedPath string) error {
+	linked := false
 	if sfi, err := os.Lstat(sealedPath); err == nil {
-		if ofi, err := os.Lstat(path); err == nil && os.SameFile(sfi, ofi) {
-			if err := os.Remove(path); err != nil {
-				return fmt.Errorf("finish pack seal: %w", err)
-			}
-			return nil
+		ofi, err := os.Lstat(path)
+		linked = err == nil && os.SameFile(sfi, ofi)
+	}
+	if !linked {
+		// Link, then unlink: a rename that never replaces sealedPath
+		// (link fails with fs.ErrExist if it exists).
+		err := failpoint.Inject("pack-finish-seal-rename")
+		if err == nil {
+			err = os.Link(path, sealedPath)
+		}
+		if err != nil {
+			return fmt.Errorf("finish pack seal: %w", err)
 		}
 	}
-	if err := renameNoReplace(path, sealedPath); err != nil {
+	err := failpoint.Inject("pack-finish-seal-unlink")
+	if err == nil {
+		err = os.Remove(path)
+	}
+	if err != nil {
 		return fmt.Errorf("finish pack seal: %w", err)
 	}
 	return nil
