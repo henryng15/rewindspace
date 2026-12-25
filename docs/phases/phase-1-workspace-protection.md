@@ -210,7 +210,7 @@ stateDiagram-v2
 
 ### 5.3 Initial ingest
 
-1. **Walk** the tree with a parallel walker (bounded to 2 threads by default on REF-WSL), applying excludes; record `(size, mtime, ctime, inode)` per file. The walk starts after the watcher (T1.2.3) has watched every in-scope directory in `NewWatcher`, so changes during ingest are not missed (see the watcher contract in section 5.4).
+1. **Walk** the tree with a parallel walker (bounded to 2 threads by default on REF-WSL), applying excludes; record `(mode, size, mtime_ns, ctime_ns, inode)` per file. The walk starts after the watcher (T1.2.3) has watched every in-scope directory in `NewWatcher`, so changes during ingest are not missed (see the watcher contract in section 5.4).
 2. **Classify** with Git when the root is a repository: one `git status --porcelain=v2 -z --ignored=matching --untracked-files=all` call.
 3. **Queue** files by priority:
    1. untracked and ignored (in-scope) files: Git cannot recover them;
@@ -251,6 +251,15 @@ Atomic-save editors (write temp, rename over target) show up as `IN_MOVED_TO` on
 - On `IN_Q_OVERFLOW` the watcher first walks the workspace again, so the registry matches the disk (new directories watched, vanished ones dropped, directories without a watch tried again), then delivers `overflow`: the gap signal of this workspace for the status engine (T1.2.12) and its reconcile scan (T1.2.4).
 - No watcher interface yet: architecture section 7 puts the watcher behind an interface, but inotify is the only implementation in Phase 1. The interface comes with the second watcher (macOS FSEvents, spec 6.4).
 - Fault tests: a real `ENOSPC` from the kernel in a user namespace whose own limit (`/proc/sys/user/max_inotify_watches`) is lowered, skipped where unprivileged user namespaces are refused, plus an injected add-watch budget; a real `IN_Q_OVERFLOW` from flooding one of two workspaces whose events are not read.
+
+**Reconcile scanner contract** (T1.2.4, `internal/capture/scan.go`):
+
+- `capture.Scan(root, scope, dir, known)` stats every in-scope file and symlink at or below `dir` (`.` for the whole workspace) and compares each with `known`, the last known state given by the caller (the Path State Table of T1.2.5). The tuple is `(mode, size, mtime_ns, ctime_ns, inode)`, compared field by field. It returns the change candidates for the scheduler (created, modified, deleted, sorted by path), the new state of the subtree and the directories it could not read. It reads no content and stores nothing.
+- A content change that keeps the size and sets the mtime back still changes `ctime`, and an atomic save gets a new inode, so both are modified candidates. Renames are not paired: a scan sees the old path deleted and the new one created, and dedup keeps the content from being stored again.
+- Links are never followed: directories are opened with `openat` and `O_NOFOLLOW`, also the ancestors of `dir`, so a subtree whose ancestor became a link has nothing on disk. Excluded directories are not entered, and a known path that the scope now excludes is neither changed nor deleted. A directory that cannot be read (`EACCES`) is listed and its known paths are kept, never deleted. A missing root is an error, not the deletion of every file.
+- Run alongside writes, a scan sees each directory at some moment during the scan; later changes come as watcher events or with the next scan.
+- `Event.ScanDir` says which scan an event calls for: the whole workspace after `overflow`, the directory itself after a directory create or moved-to. A directory delete (the 200 ms grace scan above) and a directory moved-from without its pair also end in a subtree scan of that directory, but the scheduler (T1.2.6) starts it after the delay or the failed pairing. The daemon wiring (gap, status, scheduler) comes with T1.2.6 and T1.2.12. The subtree scan is the one the periodic scan of unwatched directories would run ([issue #52](https://github.com/henryng15/rewindspace/issues/52)).
+- `versions` rows store `size`, `mode` and `mtime_ns` but not `ctime_ns` or `inode`, so a state rebuilt from SQLite on start (architecture section 3.1) has no complete tuple and every file would be a modified candidate. Whether T1.2.5 persists them is open ([issue #54](https://github.com/henryng15/rewindspace/issues/54)).
 
 ### 5.5 Write path and group commit
 
@@ -635,3 +644,4 @@ See [engineering standards](../03-engineering-standards.md#2-testing-strategy). 
 - Exact default per-file size limit: 32 MiB vs 64 MiB (decide from C-BINARY results).
 - Whether to include `dist/` and `build/` by default (decide from dogfooding data on store size).
 - Whether editor-buffer (unsaved) content should be captured (probably not; VS Code hot exit covers it).
+- Reconcile baseline after a restart and changes within one timestamp tick (T1.2.4, T1.2.5): [issue #54](https://github.com/henryng15/rewindspace/issues/54).

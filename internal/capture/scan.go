@@ -1,0 +1,341 @@
+// This file holds the reconcile scanner (T1.2.4, phase 1 sections 5.3 and
+// 5.4, architecture section 3.1): a stat scan of the whole workspace or of
+// one subtree that compares what is on disk with the last known state and
+// returns typed change candidates for the scheduler (T1.2.6).
+
+package capture
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"slices"
+	"strings"
+
+	"golang.org/x/sys/unix"
+)
+
+// Stat is the stat tuple the scanner compares for a file or symlink:
+// architecture section 3.1 names (size, mtime_ns, ctime_ns, inode), and
+// Mode adds the file type and permission bits, which versions store.
+// Two tuples are the same state only when every field is equal.
+type Stat struct {
+	// Mode is st_mode as lstat returns it: file type and permission bits.
+	Mode    uint32
+	Size    int64
+	MtimeNs int64
+	CtimeNs int64
+	Inode   uint64
+}
+
+// ChangeKind is the kind of a Change.
+type ChangeKind uint8
+
+const (
+	// ChangeCreated is an in-scope path on disk that the known state
+	// does not have.
+	ChangeCreated ChangeKind = iota + 1
+	// ChangeModified is a known path whose stat tuple differs on disk.
+	ChangeModified
+	// ChangeDeleted is a known in-scope path that is no longer on disk.
+	ChangeDeleted
+)
+
+// String returns a stable id for the kind.
+func (k ChangeKind) String() string {
+	switch k {
+	case ChangeCreated:
+		return "created"
+	case ChangeModified:
+		return "modified"
+	case ChangeDeleted:
+		return "deleted"
+	}
+	return fmt.Sprintf("change(%d)", int(k))
+}
+
+// Change is one change candidate.
+type Change struct {
+	Kind ChangeKind
+	Path string
+	// Stat is the tuple on disk; zero for ChangeDeleted.
+	Stat Stat
+}
+
+// ScanResult is what one scan found.
+type ScanResult struct {
+	// Changes are the candidates, sorted by Path, one per path.
+	Changes []Change
+	// State is the new known state of the scanned subtree: every
+	// in-scope file and symlink found at or below the scanned directory,
+	// plus the known paths below an Unreadable directory, which keep
+	// their known tuple.
+	State map[string]Stat
+	// Unreadable lists, sorted, the directories that could not be opened
+	// or whose entries could not be stat'ed (EACCES, EPERM). Known paths
+	// below them are neither deleted nor changed: the scan cannot tell.
+	Unreadable []string
+}
+
+// Scan compares the in-scope files and symlinks at or below dir with
+// known, the last known state, and returns the change candidates.
+//
+// root is the workspace root (an absolute path); dir is a slash-separated
+// path relative to it, "." for a full scan. known maps paths relative to
+// root to their last tuple; only its paths at or below dir count, and
+// Scan does not change it. A path is created when it is on disk and not
+// in known, modified when its tuple differs (any field) and deleted when
+// it is in known, in scope (scope.Decide) and not on disk. A known path
+// that scope now excludes is neither: it is left out of the result.
+// Renames are not paired: a renamed file is the deletion of its old path
+// and the creation of its new one, and the reader's dedup keeps its
+// content from being stored again.
+//
+// Directories are descended with openat and O_NOFOLLOW, so no link is
+// ever followed, also not when an ancestor of dir was replaced by a link
+// (then nothing at or below dir is on disk). A dir that is a file or a
+// link is scanned as that one entry. Directories that scope excludes are
+// not entered; other file types (FIFOs, sockets, devices) are not files
+// in scope. An entry or directory that vanishes or is replaced while the
+// scan runs (between openat, getdents and fstatat) counts as absent. The
+// root must be a directory that can be opened and listed: a missing root
+// is an error, never the deletion of every known file.
+//
+// Scan holds no state between calls and changes nothing on disk. Run
+// alongside writes, it sees each directory and each entry at some moment
+// during the scan, so the result may mix states from different moments;
+// every candidate is still a path that was in that state, and the
+// changes made after a directory was read come as watcher events or the
+// next scan.
+func Scan(root string, scope *Scope, dir string, known map[string]Stat) (ScanResult, error) {
+	if !fs.ValidPath(dir) {
+		return ScanResult{}, fmt.Errorf("capture: scan %s: invalid path %q", root, dir)
+	}
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return ScanResult{}, fmt.Errorf("capture: scan %s: %w", root, err)
+	}
+	rootDir := os.NewFile(uintptr(fd), root)
+	defer rootDir.Close()
+
+	w := &scanner{scope: scope, state: map[string]Stat{}}
+	if err := w.start(rootDir, dir); err != nil {
+		return ScanResult{}, fmt.Errorf("capture: scan %s: %w", root, err)
+	}
+	return w.result(dir, known), nil
+}
+
+// scanner holds what one Scan found on disk.
+type scanner struct {
+	scope      *Scope
+	state      map[string]Stat
+	unreadable []string
+}
+
+// gone reports whether err says that an entry vanished or was replaced
+// (by a file or a link) between two steps of the scan.
+func gone(err error) bool {
+	return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP)
+}
+
+// denied reports whether err is a permission error.
+func denied(err error) bool {
+	return errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM)
+}
+
+// start walks dir: the root itself, or the ancestors of dir one openat at
+// a time and then dir as an entry of its parent.
+func (w *scanner) start(rootDir *os.File, dir string) error {
+	if dir == "." {
+		return w.walk(rootDir, ".")
+	}
+	segs := strings.Split(dir, "/")
+	parent := rootDir
+	for i := range len(segs) - 1 {
+		rel := strings.Join(segs[:i+1], "/")
+		if w.scope.decideOne(segs[:i+1], true).Class != InScope {
+			return nil
+		}
+		next, err := w.open(parent, segs[i], rel)
+		if parent != rootDir {
+			parent.Close()
+		}
+		if next == nil || err != nil {
+			return err
+		}
+		parent = next
+	}
+	if parent != rootDir {
+		defer parent.Close()
+	}
+	parentRel := "."
+	if len(segs) > 1 {
+		parentRel = strings.Join(segs[:len(segs)-1], "/")
+	}
+	err := w.visit(parent, parentRel, segs[len(segs)-1])
+	if errors.Is(err, errDenied) {
+		w.unreadable = append(w.unreadable, parentRel)
+		return nil
+	}
+	return err
+}
+
+// open opens the directory name in parent without following a link. It
+// returns nil and no error when the directory is gone or not readable;
+// the latter is recorded.
+func (w *scanner) open(parent *os.File, name, rel string) (*os.File, error) {
+	scanHook("open", rel)
+	fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	switch {
+	case err == nil:
+		return os.NewFile(uintptr(fd), rel), nil
+	case gone(err):
+		return nil, nil
+	case denied(err):
+		w.unreadable = append(w.unreadable, rel)
+		return nil, nil
+	}
+	return nil, fmt.Errorf("open %s: %w", rel, err)
+}
+
+// walk records every entry of the open directory d, whose path is rel.
+func (w *scanner) walk(d *os.File, rel string) error {
+	scanHook("list", rel)
+	names, err := d.Readdirnames(-1)
+	if err != nil {
+		// A directory removed after it was opened fails getdents with
+		// ENOENT: it counts as absent, like one gone before openat. Only
+		// the root, which must exist, is an error.
+		if gone(err) && rel != "." {
+			return nil
+		}
+		return fmt.Errorf("list %s: %w", rel, err)
+	}
+	for _, name := range names {
+		if err := w.visit(d, rel, name); err != nil {
+			if errors.Is(err, errDenied) {
+				w.unreadable = append(w.unreadable, rel)
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// scanHook is called with the step ("open", "list" or "stat") and the
+// path just before each system call of the walk. Tests replace it to
+// change the tree at that exact point.
+var scanHook = func(step, rel string) {}
+
+// errDenied says that an entry of a directory could not be stat'ed: the
+// directory is unreadable as a whole.
+var errDenied = errors.New("permission denied")
+
+// visit records the entry name of the open directory parent (path
+// parentRel): a file or symlink in scope goes to the state, a directory
+// in scope is walked.
+func (w *scanner) visit(parent *os.File, parentRel, name string) error {
+	rel := name
+	if parentRel != "." {
+		rel = parentRel + "/" + name
+	}
+	var st unix.Stat_t
+	scanHook("stat", rel)
+	if err := unix.Fstatat(int(parent.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		switch {
+		case gone(err):
+			return nil
+		case denied(err):
+			return errDenied
+		}
+		return fmt.Errorf("stat %s: %w", rel, err)
+	}
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFREG, unix.S_IFLNK:
+		if w.scope.decideOne(strings.Split(rel, "/"), false).Class == InScope {
+			w.state[rel] = statOf(&st)
+		}
+	case unix.S_IFDIR:
+		if w.scope.decideOne(strings.Split(rel, "/"), true).Class != InScope {
+			return nil
+		}
+		d, err := w.open(parent, name, rel)
+		if d == nil || err != nil {
+			return err
+		}
+		defer d.Close()
+		return w.walk(d, rel)
+	}
+	return nil
+}
+
+// statOf converts an lstat result to the tuple.
+func statOf(st *unix.Stat_t) Stat {
+	return Stat{
+		Mode:    st.Mode,
+		Size:    st.Size,
+		MtimeNs: st.Mtim.Nano(),
+		CtimeNs: st.Ctim.Nano(),
+		Inode:   st.Ino,
+	}
+}
+
+// inSubtree reports whether rel is dir or below it.
+func inSubtree(rel, dir string) bool {
+	return dir == "." || rel == dir || strings.HasPrefix(rel, dir+"/")
+}
+
+// result compares what the scan found with known.
+func (w *scanner) result(dir string, known map[string]Stat) ScanResult {
+	slices.Sort(w.unreadable)
+	w.unreadable = slices.Compact(w.unreadable)
+	res := ScanResult{State: w.state, Unreadable: w.unreadable}
+	for p, st := range w.state {
+		old, ok := known[p]
+		switch {
+		case !ok:
+			res.Changes = append(res.Changes, Change{Kind: ChangeCreated, Path: p, Stat: st})
+		case old != st:
+			res.Changes = append(res.Changes, Change{Kind: ChangeModified, Path: p, Stat: st})
+		}
+	}
+	for p, st := range known {
+		if !inSubtree(p, dir) {
+			continue
+		}
+		if _, ok := w.state[p]; ok {
+			continue
+		}
+		if w.scope.Decide(p, false).Class != InScope {
+			continue
+		}
+		if slices.ContainsFunc(w.unreadable, func(u string) bool { return inSubtree(p, u) }) {
+			w.state[p] = st
+			continue
+		}
+		res.Changes = append(res.Changes, Change{Kind: ChangeDeleted, Path: p})
+	}
+	slices.SortFunc(res.Changes, func(a, b Change) int { return strings.Compare(a.Path, b.Path) })
+	return res
+}
+
+// ScanDir says which reconcile scan an event of the watcher calls for
+// (section 5.4): the whole workspace (".") after OpOverflow, events having
+// been lost, and the directory itself after a directory OpCreate or
+// OpMovedTo, since files may have been made in it before its watch
+// existed. Other events call for no scan here. A directory OpDelete (the
+// 200 ms grace scan of section 5.4) and a directory OpMovedFrom without
+// its pair also end in a subtree scan of that directory, which reports
+// its known files deleted, but only after a delay or a pairing that is
+// the scheduler's (T1.2.6), so the scheduler starts those scans.
+func (e Event) ScanDir() (string, bool) {
+	switch {
+	case e.Op == OpOverflow:
+		return ".", true
+	case e.Dir && (e.Op == OpCreate || e.Op == OpMovedTo):
+		return e.Path, true
+	}
+	return "", false
+}
