@@ -112,7 +112,7 @@ func parseSetting(key string, value json.RawMessage) (change, error) {
 			}
 			rules = append(rules, s)
 		}
-		if _, err := capture.NewScope(nil, rules, false); err != nil {
+		if _, err := capture.NewScope(nil, rules, false, true); err != nil {
 			return change{}, fmt.Errorf("settings.set exclude: %w", err)
 		}
 		return change{apply: func(st *wsState) { st.settings.Exclude = rules }}, nil
@@ -155,7 +155,7 @@ func (r *registry) setSetting(ctx context.Context, p proto.SettingsSetParams) (p
 	next := *cur
 	next.settings.Exclude = slices.Clone(cur.settings.Exclude)
 	c.apply(&next)
-	if next.scope, err = capture.NewScope(os.DirFS(next.root), next.settings.Exclude, next.protectSecrets); err != nil {
+	if next.scope, err = capture.NewScope(os.DirFS(next.root), next.settings.Exclude, next.protectSecrets, next.settings.ProtectGitDir); err != nil {
 		return none, internalError(err)
 	}
 
@@ -269,7 +269,7 @@ func (r *registry) stateLocked(ctx context.Context, id string) (*wsState, *rpcEr
 	if !ok {
 		return nil, r.settingFailed(errors.New("workspace database has no root"))
 	}
-	scope, err := capture.NewScope(os.DirFS(root), s.Exclude, info.ProtectSecrets)
+	scope, err := capture.NewScope(os.DirFS(root), s.Exclude, info.ProtectSecrets, s.ProtectGitDir)
 	if err != nil {
 		return nil, r.settingFailed(err)
 	}

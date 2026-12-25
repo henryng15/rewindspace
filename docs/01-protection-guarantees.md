@@ -39,9 +39,16 @@ Regenerable directories are excluded by default because they are large and can b
 
 Not excluded by default: `dist/`, `build/`, `out/`, `data/`. They may contain hand-made content; the user can exclude them.
 
+Inside the workspace root `.git/` (provisional decision of 2026-12-25; the owner can override it):
+
+- **Default directory rows:** the directory rows of this table do not apply anywhere in the root `.git/`, submodule Git directories included. A submodule checked out at `node_modules/foo` keeps its Git directory `.git/modules/node_modules/foo/` under Git protection.
+- **Secret patterns** (section 1.4): they do not apply under the `refs/`, `logs/` and `objects/` of a Git directory (the root `.git/` or a submodule Git directory), because Git chooses those names from branch and tag names and hashes. A branch named `release.key` keeps its ref versioned. Everywhere else in `.git/` (`config`, `hooks/`, `info/` and any other file) they apply as in the rest of the workspace, so `.git/hooks/id_rsa` is a secret file.
+- **`rewindspace.exclude` rules** apply as elsewhere, with one exception: a Git object file stays under Git protection whatever file pattern matches it (`*.pack` does not exclude `.git/objects/pack/x.pack`). Only a folder rule that matches a folder above it, such as `.git/objects/`, excludes it.
+- The `.git/` of a nested repository outside the root `.git/` is not Git protection's and follows the normal rules.
+
 ### 1.4 Secret files
 
-Files matching secret patterns (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `*.p12`, `credentials*.json`, `.npmrc`, `.pypirc`) are **excluded until the user decides**.
+Files matching secret patterns (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `*.p12`, `credentials*.json`, `.npmrc`, `.pypirc`) are **excluded until the user decides**, except under the `refs/`, `logs/` and `objects/` of a Git directory in the workspace root `.git/` (section 1.3).
 
 - On first registration, the extension MUST ask once: "Protect secret files? They are stored encrypted on this machine only."
 - If the user does not answer, they stay excluded and the status shows "secret files not protected".

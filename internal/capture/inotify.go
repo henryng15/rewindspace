@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -235,9 +236,19 @@ func newWatcher(root string, scope *Scope, add addWatchFunc) (*Watcher, error) {
 func (w *Watcher) Events() <-chan Event { return w.events }
 
 // UnwatchedDirs lists the directories that have no live watch, sorted,
-// as paths relative to the root ("." for the root itself).
+// as paths relative to the root ("." for the root itself). The root .git/
+// and its folders are left out while protectGitDir is false: they are
+// watched only for git_op, and are out of scope (spec 1.5 and 2.2).
 func (w *Watcher) UnwatchedDirs() []string {
-	return w.dirs(func(n *dirNode) bool { return n.wd < 0 })
+	return w.dirs(func(n *dirNode, rel string) bool {
+		return n.wd < 0 && !w.scope.gitContentOut(strings.Split(rel, "/"))
+	})
+}
+
+// anyUnwatched reports whether a directory has no live watch, including
+// those that UnwatchedDirs leaves out.
+func (w *Watcher) anyUnwatched() bool {
+	return len(w.dirs(func(n *dirNode, _ string) bool { return n.wd < 0 })) > 0
 }
 
 // RetryWatches tries again to watch the directories that have no live
@@ -283,16 +294,16 @@ func (w *Watcher) RetryWatches() {
 
 // watchedDirs lists the directories that have a live watch, sorted.
 func (w *Watcher) watchedDirs() []string {
-	return w.dirs(func(n *dirNode) bool { return n.wd >= 0 })
+	return w.dirs(func(n *dirNode, _ string) bool { return n.wd >= 0 })
 }
 
-func (w *Watcher) dirs(keep func(*dirNode) bool) []string {
+func (w *Watcher) dirs(keep func(n *dirNode, rel string) bool) []string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	var out []string
 	var visit func(n *dirNode, rel string)
 	visit = func(n *dirNode, rel string) {
-		if keep(n) {
+		if keep(n, rel) {
 			out = append(out, rel)
 		}
 		for name, c := range n.children {

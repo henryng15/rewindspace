@@ -271,7 +271,7 @@ func workspaceDirs(fsys fs.FS, p string) (dirs []Watch, capped bool, err error) 
 	if err != nil {
 		return nil, false, err
 	}
-	scope, err := capture.NewScope(ws, nil, false)
+	scope, err := capture.NewScope(ws, nil, false, true)
 	if err != nil {
 		return nil, false, err
 	}

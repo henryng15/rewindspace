@@ -53,7 +53,7 @@ func diskStat(t *testing.T, root, rel string) Stat {
 
 func scopeFor(t *testing.T, root string, exclude ...string) *Scope {
 	t.Helper()
-	s, err := NewScope(os.DirFS(root), exclude, false)
+	s, err := NewScope(os.DirFS(root), exclude, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -896,4 +896,95 @@ func unwatchedLoopChild(t *testing.T, root string) {
 	}
 	put(t, root, "b/y/live", "x")
 	next(t, w, is(OpCloseWrite, "b/y/live"))
+}
+
+// Review of PR #96, finding 1 (spec 1.5 and 2.2): with protectGitDir
+// false the root .git/ is out of scope, so a scan does not enter it and
+// an unreadable folder in it is not reported as unreadable.
+func TestScanSkipsGitDirWithoutProtectGitDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a mode 000 directory")
+	}
+	root := t.TempDir()
+	put(t, root, ".git/HEAD", "ref: refs/heads/main")
+	put(t, root, ".git/objects/ab/cdef", "x")
+	put(t, root, "src/main.go", "package main")
+	locked := filepath.Join(root, ".git/objects/ab")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+
+	on := scanOK(t, root, scopeFor(t, root), ".", nil)
+	if !slices.Equal(on.Unreadable, []string{".git/objects/ab"}) {
+		t.Fatalf("protectGitDir true: unreadable = %q, want [.git/objects/ab]", on.Unreadable)
+	}
+	off, err := NewScope(os.DirFS(root), nil, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{".", ".git", ".git/objects", ".git/objects/ab"} {
+		res := scanOK(t, root, off, dir, nil)
+		if len(res.Unreadable) != 0 {
+			t.Errorf("Scan(%q) with protectGitDir false: unreadable = %q, want none", dir, res.Unreadable)
+		}
+	}
+	wantState(t, scanOK(t, root, off, ".", nil), "src/main.go")
+}
+
+// Review 2 of PR #96, finding 2: a .git that is a file (a gitfile pointer
+// of a linked worktree or an absorbed submodule) stays in scope with
+// protectGitDir false, so a subtree scan of .git must not report it as
+// deleted.
+func TestScanGitFileWithoutProtectGitDir(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, ".git", "gitdir: ../main/.git/worktrees/ws")
+	put(t, root, "src/main.go", "package main")
+	off, err := NewScope(os.DirFS(root), nil, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := scanOK(t, root, off, ".", nil)
+	wantState(t, full, ".git", "src/main.go")
+	res := scanOK(t, root, off, ".git", full.State)
+	if len(res.Changes) != 0 {
+		t.Errorf("Scan(.git) of a gitfile with protectGitDir false: changes %+v, want none", res.Changes)
+	}
+	wantState(t, res, ".git")
+}
+
+// Review 2 of PR #96, finding 1: with protectGitDir false a .git/ folder
+// that could not be watched is left out of UnwatchedDirs, but the loop
+// still retries its watch, so git_op stays detectable there.
+func TestUnwatchedLoopRetriesGitDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root watches a mode 000 directory")
+	}
+	root := filepath.Join(t.TempDir(), "ws")
+	mkdirs(t, root, ".git/objects/ab", ".git/refs/heads")
+	locked := filepath.Join(root, ".git/objects/ab")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+	scope, err := NewScope(os.DirFS(root), nil, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := newWatcher(root, scope, unix.InotifyAddWatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { w.Close() })
+	if slices.Contains(w.watchedDirs(), ".git/objects/ab") {
+		t.Fatal(".git/objects/ab is watched at mode 000")
+	}
+	if err := os.Chmod(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	NewUnwatchedLoop(w, schedOn(t, root).s).Tick()
+	if !slices.Contains(w.watchedDirs(), ".git/objects/ab") {
+		t.Errorf("after a pass of the loop, watched = %q, want .git/objects/ab among them", w.watchedDirs())
+	}
+	equal(t, "unwatched", w.UnwatchedDirs(), nil)
 }
