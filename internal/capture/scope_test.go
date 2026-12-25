@@ -644,6 +644,9 @@ var gitFS = func() fstest.MapFS {
 		".git/modules/node_modules/foo/refs/heads/main",
 		".git/refs/heads/release.key", ".git/refs/heads/id_rsa-rotation", ".git/refs/heads/fix/node_modules/x",
 		"vendor/lib/.git/refs/heads/release.key",
+		// Files that Git does not name: secret patterns apply to them.
+		".git/hooks/id_rsa", ".git/info/deploy.pem", ".git/modules/a/hooks/id_rsa",
+		".git/modules/a/logs/refs/heads/release.key",
 	} {
 		m[f] = &fstest.MapFile{}
 	}
@@ -730,7 +733,15 @@ func TestGitObjects(t *testing.T) {
 			file(".git/modules/missing/objects/ab/cdef", in()),
 			file(".git/other/r/objects/ab/cdef", in()),
 		}},
-		{"default and secret rules do not apply inside .git/", []check{
+		{"secret patterns apply in .git/ outside refs/, logs/ and objects/", []check{
+			file(".git/hooks/id_rsa", bySecret("id_rsa*")),
+			file(".git/info/deploy.pem", bySecret("*.pem")),
+			file(".git/modules/a/hooks/id_rsa", bySecret("id_rsa*")),
+			file(".git/modules/a/refs/heads/release.key", in()),
+			file(".git/modules/a/logs/refs/heads/release.key", in()),
+			file(".git/logs/refs/heads/release.key", in()),
+		}},
+		{"default rules do not apply inside .git/, secret patterns not under refs/", []check{
 			file(".git/modules/node_modules/foo/objects/ab/cdef", subObjects()),
 			file(".git/modules/node_modules/foo/HEAD", in()),
 			dir(".git/modules/node_modules", in()),
@@ -786,9 +797,15 @@ func TestProtectGitDirFalse(t *testing.T) {
 // Spec 1.3: inside the root .git/ only rewindspace.exclude rules still
 // exclude.
 func TestUserRulesApplyInsideGitDir(t *testing.T) {
-	runChecks(t, newScope(t, gitFS, []string{"*.key", ".git/modules/libs/"}, false), []check{
+	runChecks(t, newScope(t, gitFS, []string{"*.key", "*.pack", ".git/modules/libs/"}, false), []check{
 		file(".git/refs/heads/release.key", byUser("*.key")),
 		file(".git/modules/libs/foo/objects/ab/cdef", byUser(".git/modules/libs/")),
+		// A file pattern does not take an object file from Git protection.
 		file(".git/objects/pack/pack-1.pack", gitObjects()),
+	})
+	// With secret files protected, a secret file in .git/ is in scope and
+	// still marked secret.
+	runChecks(t, newScope(t, gitFS, nil, true), []check{
+		file(".git/hooks/id_rsa", Decision{Rule: "id_rsa*", Secret: true}),
 	})
 }

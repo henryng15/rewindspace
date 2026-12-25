@@ -931,3 +931,60 @@ func TestScanSkipsGitDirWithoutProtectGitDir(t *testing.T) {
 	}
 	wantState(t, scanOK(t, root, off, ".", nil), "src/main.go")
 }
+
+// Review 2 of PR #96, finding 2: a .git that is a file (a gitfile pointer
+// of a linked worktree or an absorbed submodule) stays in scope with
+// protectGitDir false, so a subtree scan of .git must not report it as
+// deleted.
+func TestScanGitFileWithoutProtectGitDir(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, ".git", "gitdir: ../main/.git/worktrees/ws")
+	put(t, root, "src/main.go", "package main")
+	off, err := NewScope(os.DirFS(root), nil, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := scanOK(t, root, off, ".", nil)
+	wantState(t, full, ".git", "src/main.go")
+	res := scanOK(t, root, off, ".git", full.State)
+	if len(res.Changes) != 0 {
+		t.Errorf("Scan(.git) of a gitfile with protectGitDir false: changes %+v, want none", res.Changes)
+	}
+	wantState(t, res, ".git")
+}
+
+// Review 2 of PR #96, finding 1: with protectGitDir false a .git/ folder
+// that could not be watched is left out of UnwatchedDirs, but the loop
+// still retries its watch, so git_op stays detectable there.
+func TestUnwatchedLoopRetriesGitDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root watches a mode 000 directory")
+	}
+	root := filepath.Join(t.TempDir(), "ws")
+	mkdirs(t, root, ".git/objects/ab", ".git/refs/heads")
+	locked := filepath.Join(root, ".git/objects/ab")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+	scope, err := NewScope(os.DirFS(root), nil, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := newWatcher(root, scope, unix.InotifyAddWatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { w.Close() })
+	if slices.Contains(w.watchedDirs(), ".git/objects/ab") {
+		t.Fatal(".git/objects/ab is watched at mode 000")
+	}
+	if err := os.Chmod(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	NewUnwatchedLoop(w, schedOn(t, root).s).Tick()
+	if !slices.Contains(w.watchedDirs(), ".git/objects/ab") {
+		t.Errorf("after a pass of the loop, watched = %q, want .git/objects/ab among them", w.watchedDirs())
+	}
+	equal(t, "unwatched", w.UnwatchedDirs(), nil)
+}
