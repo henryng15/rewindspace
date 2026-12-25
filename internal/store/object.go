@@ -428,8 +428,8 @@ var errStoreClosed = errors.New("object store: closed")
 //
 // Put holds the whole content in memory, as Get returns it, so it is for
 // small content only; the per-file size limit (P1-FR-05) is configurable
-// up to 1 GiB, so it does not bound memory to the chunk size. Large files go through the streaming
-// PutReader and GetWriter (T1.2.7, issue #34).
+// up to 1 GiB, so it does not bound memory to the chunk size. Large files
+// go through the streaming PutReader and GetWriter (T1.2.7, issue #34).
 func (s *ObjectStore) Put(ctx context.Context, content []byte) ([32]byte, error) {
 	id := s.objectID(content)
 	s.mu.Lock()
@@ -444,10 +444,138 @@ func (s *ObjectStore) Put(ctx context.Context, content []byte) ([32]byte, error)
 	return id, nil
 }
 
-// PutReader stores the content r yields, as Put stores it (T1.2.7,
-// issue #34). Not implemented yet.
+// PutReader stores the content that r yields until io.EOF, as Put stores
+// it: the same object id, the same records and the same rows (T1.2.7,
+// issue #34). It chunks the content as it reads (FastCDC, chunk.go) and
+// appends each new chunk record before it reads on, so it holds at most
+// one chunk of content, and its record, at a time, whatever the size.
+//
+// It reads, hashes, chunks and encodes outside the store lock, and takes
+// the lock only to look ids up, to append records and to commit, so a
+// large capture does not stall other writes or group commit (issue #39).
+// Like Put, it commits once, at the end: the records are synced, then one
+// transaction inserts every row. An error from r, which PutReader returns
+// wrapped, or any other error before that leaves no objects row: the
+// records appended so far stay unreferenced, as after a failed Put.
+//
+// Put looks the whole content up before it writes anything; PutReader
+// knows the id only at the end, so it looks each chunk up as it goes. A
+// chunk that is stored already is not written again, so content stored
+// already costs no new record, as with Put.
 func (s *ObjectStore) PutReader(ctx context.Context, r io.Reader) ([32]byte, error) {
-	return [32]byte{}, errors.New("object store: PutReader not implemented")
+	whole := s.idHash.Clone()
+	// One byte more than a chunk: FastCDC cuts within chunkMax bytes, and
+	// the byte after them, or io.EOF, tells a one-chunk content from the
+	// first chunk of a longer one.
+	buf := make([]byte, 0, chunkMax+1)
+	eof := false
+	var b batch
+	var entries []manifestEntry
+	var total int64
+	seen := map[[32]byte]bool{}
+	for {
+		for !eof && len(buf) < cap(buf) {
+			n, err := r.Read(buf[len(buf):cap(buf)])
+			buf = buf[:len(buf)+n]
+			switch {
+			case err == io.EOF:
+				eof = true
+			case err != nil:
+				return [32]byte{}, fmt.Errorf("object store: read content: %w", err)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return [32]byte{}, err
+		}
+		if entries == nil && eof && (len(buf) < chunkThreshold || fastcdcCut(buf) == len(buf)) {
+			// The whole content is one blob, as Put stores it.
+			whole.Write(buf)
+			id := sumID(whole)
+			if err := s.stageStreamed(ctx, &b, newRecord{id: id, kind: KindBlob, plain: buf}); err != nil {
+				return [32]byte{}, err
+			}
+			return id, s.commitStreamed(ctx, &b)
+		}
+		if len(buf) == 0 {
+			break
+		}
+		c := buf[:fastcdcCut(buf)]
+		whole.Write(c)
+		cid := s.objectID(c)
+		entries = append(entries, manifestEntry{id: cid, len: len(c)})
+		total += int64(len(c))
+		if !seen[cid] {
+			seen[cid] = true
+			if err := s.stageStreamed(ctx, &b, newRecord{id: cid, kind: KindChunk, plain: c}); err != nil {
+				return [32]byte{}, err
+			}
+		}
+		buf = buf[:copy(buf, buf[len(c):])]
+	}
+	id := sumID(whole)
+	placed := len(b.placed)
+	if err := s.stageStreamed(ctx, &b, newRecord{id: id, kind: KindManifest, plain: encodeManifest(entries), objLen: total}); err != nil {
+		return [32]byte{}, err
+	}
+	if len(b.placed) > placed {
+		b.manifests = append(b.manifests, manifestRows{id: id, entries: entries})
+	}
+	return id, s.commitStreamed(ctx, &b)
+}
+
+// sumID is the id that h, a clone of s.idHash, has hashed.
+func sumID(h *blake3.Hasher) [32]byte {
+	var id [32]byte
+	h.Sum(id[:0])
+	return id
+}
+
+// stageStreamed adds r to b, as stage does, unless the objects table or b
+// already has its id: a row marked corrupt does not count, and the new
+// record replaces it. It takes s.mu to look the id up and to append, and
+// encodes r outside it. Between the two another writer may store the same
+// id; the record appended here then stays unreferenced, as after a bloom
+// filter miss (insert).
+func (s *ObjectStore) stageStreamed(ctx context.Context, b *batch, r newRecord) error {
+	if b.ids[r.id] {
+		return nil
+	}
+	s.mu.Lock()
+	known, corrupt, err := false, false, errStoreClosed
+	if !s.closed {
+		known, corrupt, err = s.lookup(ctx, r.id)
+	}
+	s.mu.Unlock()
+	if err != nil || known && !corrupt {
+		return err
+	}
+	r.replace = corrupt
+	e, err := s.encode(r)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errStoreClosed
+	}
+	p, err := s.appendEncoded(ctx, e)
+	if err != nil {
+		return err
+	}
+	if b.ids == nil {
+		b.ids = map[[32]byte]bool{}
+	}
+	b.ids[p.id] = true
+	b.placed = append(b.placed, p)
+	return nil
+}
+
+// commitStreamed commits b, taking s.mu.
+func (s *ObjectStore) commitStreamed(ctx context.Context, b *batch) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.commit(ctx, b)
 }
 
 // batch holds what commits together: the records appended for one or
@@ -589,30 +717,58 @@ type placedRecord struct {
 func (s *ObjectStore) place(ctx context.Context, recs []newRecord) ([]placedRecord, error) {
 	placed := make([]placedRecord, 0, len(recs))
 	for _, r := range recs {
-		kind, err := objectKindOf(r.kind)
+		e, err := s.encode(r)
 		if err != nil {
 			return nil, err
 		}
-		plainLen := int64(len(r.plain))
-		if r.kind == KindManifest {
-			plainLen = r.objLen
-		}
-		rec, err := s.codec.Encode(r.kind, r.id, r.plain)
+		p, err := s.appendEncoded(ctx, e)
 		if err != nil {
 			return nil, err
 		}
-		h, err := ParseRecordHeader(rec)
-		if err != nil {
-			return nil, err
-		}
-		w, off, err := s.append(ctx, rec)
-		if err != nil {
-			return nil, err
-		}
-		placed = append(placed, placedRecord{id: r.id, kind: kind, plainLen: plainLen, w: w, off: off,
-			storedLen: int64(h.StoredLen), size: int64(len(rec)), replace: r.replace})
+		placed = append(placed, p)
 	}
 	return placed, nil
+}
+
+// encodedRecord is a record for appendEncoded: its bytes and its row's
+// fields, without a pack location yet.
+type encodedRecord struct {
+	rec []byte
+	p   placedRecord
+}
+
+// encode encodes r. It needs no lock.
+func (s *ObjectStore) encode(r newRecord) (encodedRecord, error) {
+	kind, err := objectKindOf(r.kind)
+	if err != nil {
+		return encodedRecord{}, err
+	}
+	plainLen := int64(len(r.plain))
+	if r.kind == KindManifest {
+		plainLen = r.objLen
+	}
+	rec, err := s.codec.Encode(r.kind, r.id, r.plain)
+	if err != nil {
+		return encodedRecord{}, err
+	}
+	h, err := ParseRecordHeader(rec)
+	if err != nil {
+		return encodedRecord{}, err
+	}
+	return encodedRecord{rec: rec, p: placedRecord{id: r.id, kind: kind, plainLen: plainLen,
+		storedLen: int64(h.StoredLen), size: int64(len(rec)), replace: r.replace}}, nil
+}
+
+// appendEncoded appends e to the open pack, without syncing, and returns
+// it placed. The caller holds s.mu.
+func (s *ObjectStore) appendEncoded(ctx context.Context, e encodedRecord) (placedRecord, error) {
+	w, off, err := s.append(ctx, e.rec)
+	if err != nil {
+		return placedRecord{}, err
+	}
+	p := e.p
+	p.w, p.off = w, off
+	return p, nil
 }
 
 // lookup reports whether the objects table has id and whether that row is
@@ -842,27 +998,94 @@ func insertVersion(ctx context.Context, tx *sql.Tx, bv *batchVersion, obj any) e
 // id with no row is ErrObjectNotFound: a manifest whose chunk has no row
 // is ErrObjectCorrupt and does not match it.
 func (s *ObjectStore) Get(ctx context.Context, id [32]byte) ([]byte, error) {
-	return s.get(ctx, id, false)
+	return s.get(ctx, id)
 }
 
-// GetWriter writes the content of object id to w, as Get returns it
-// (T1.2.7, issue #34). Not implemented yet.
+// GetWriter writes the content of object id to w, checked as Get checks
+// it, without holding it whole (T1.2.7, issue #34): a blob is written
+// once it is checked, a manifest chunk by chunk, each chunk once it is
+// read and checked, and the whole content is checked against id after the
+// last chunk. It returns the errors of Get, and an error of w as w
+// returned it. After an error the bytes already written are not the
+// object: a later chunk may be damaged, or the whole content may not hash
+// to id, so the caller discards them.
 func (s *ObjectStore) GetWriter(ctx context.Context, id [32]byte, w io.Writer) error {
-	return errors.New("object store: GetWriter not implemented")
+	return s.each(ctx, id, func(p []byte) error {
+		_, err := w.Write(p)
+		return err
+	})
 }
 
-// get is Get. A chunk of a manifest (inManifest) must be a blob or chunk
-// object: FastCDC never cuts a chunk equal to content it cuts into more
-// than one chunk (chunk.go), so a manifest there is corruption.
-func (s *ObjectStore) get(ctx context.Context, id [32]byte, inManifest bool) ([]byte, error) {
-	kind, plainLen, plain, err := s.getRecord(ctx, id, inManifest)
+// get is Get.
+func (s *ObjectStore) get(ctx context.Context, id [32]byte) ([]byte, error) {
+	var out []byte
+	err := s.each(ctx, id, func(p []byte) error {
+		if out == nil {
+			out = p // a blob, or the first chunk; each hands over fresh bytes
+		} else {
+			out = append(out, p...)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if kind == KindManifest {
-		return s.getManifest(ctx, id, plainLen, plain)
+	return out, nil
+}
+
+// each passes the content of object id to emit, as Get checks it: a blob
+// in one call, a manifest one chunk at a time, each chunk once it is read
+// and checked. The whole content is checked against id after the last
+// chunk, so an error may come after emit took bytes that are not the
+// object. Each call of emit gets bytes of its own. A chunk of a manifest
+// must be a blob or chunk object: FastCDC never cuts a chunk equal to
+// content it cuts into more than one chunk (chunk.go), so a manifest
+// there is corruption.
+func (s *ObjectStore) each(ctx context.Context, id [32]byte, emit func([]byte) error) error {
+	kind, plainLen, plain, err := s.getRecord(ctx, id, false)
+	if err != nil {
+		return err
 	}
-	return plain, nil
+	if kind != KindManifest {
+		return emit(plain)
+	}
+	corrupt := func(format string, args ...any) error {
+		return fmt.Errorf("%w: object %x: %s", ErrObjectCorrupt, id, fmt.Sprintf(format, args...))
+	}
+	entries, err := decodeManifest(plain)
+	if err != nil {
+		return corrupt("%v", err)
+	}
+	var total int64
+	for _, e := range entries {
+		total += int64(e.len)
+	}
+	if total != plainLen {
+		return corrupt("manifest chunks hold %d bytes, objects row says %d", total, plainLen)
+	}
+	whole := s.idHash.Clone()
+	for i, e := range entries {
+		_, _, c, err := s.getRecord(ctx, e.id, true)
+		if errors.Is(err, ErrObjectNotFound) {
+			// A known id with a missing chunk is damaged, not unknown: it
+			// must not match ErrObjectNotFound.
+			return corrupt("chunk %d: %v", i, err)
+		}
+		if err != nil {
+			return fmt.Errorf("%w: object %x: chunk %d: %w", ErrObjectCorrupt, id, i, err)
+		}
+		if len(c) != e.len {
+			return corrupt("chunk %d has %d bytes, manifest says %d", i, len(c), e.len)
+		}
+		whole.Write(c)
+		if err := emit(c); err != nil {
+			return err
+		}
+	}
+	if sumID(whole) != id {
+		return corrupt("reassembled content does not hash to the id")
+	}
+	return nil
 }
 
 // getRecord reads and checks the record that id's objects row points to,

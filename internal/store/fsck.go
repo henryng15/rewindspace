@@ -254,7 +254,7 @@ func Fsck(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys De
 	for i, o := range objs {
 		rep.Objects++
 		delete(records, o.loc)
-		_, err := s.get(ctx, o.id, false)
+		_, err := s.get(ctx, o.id)
 		switch {
 		case damaged(err):
 			corrupt[i] = true
