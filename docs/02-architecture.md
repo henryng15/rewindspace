@@ -345,6 +345,7 @@ rewindspace/
     proto/                      # IPC types (Phase 0)
     daemon/                     # lock, socket, JSON-RPC server (Phase 0)
     doctor/                     # environment checks (Phase 0)
+    mounts/                     # /proc/self/mounts parser, filesystem classifier (Phase 1)
     store/                      # packs, objects, metadata, GC, scrub (Phase 1)
     capture/                    # watcher, scanner, ingest pipeline (Phase 1)
     restore/                    # plan, conflict, journal (Phase 1)

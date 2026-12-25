@@ -565,13 +565,24 @@ func TestGlobstarCost(t *testing.T) {
 		file(deep+"b", byUser(rule)),
 		dir(deep+"a", in()),
 	}
-	done := make(chan struct{})
+	// The goroutine only decides and sends the results back; the test
+	// goroutine compares them, so nothing reports after t.Fatal (issue #45).
+	// The channel is buffered, so a slow goroutine never blocks on it.
+	results := make(chan []Decision, 1)
 	go func() {
-		defer close(done)
-		runChecks(t, s, checks)
+		got := make([]Decision, len(checks))
+		for i, c := range checks {
+			got[i] = s.Decide(c.rel, c.isDir)
+		}
+		results <- got
 	}()
 	select {
-	case <-done:
+	case got := <-results:
+		for i, c := range checks {
+			if got[i] != c.want {
+				t.Errorf("Decide(%q, dir=%v) = %+v, want %+v", c.rel, c.isDir, got[i], c.want)
+			}
+		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Decide on a depth-128 path with 6 globstars did not finish in 10 s")
 	}
