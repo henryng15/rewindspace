@@ -39,6 +39,7 @@ Decision: no doc says that devcontainers are supported. Two layouts were **obser
 
 ## Not verified
 
+- The two ext4 setups above as real devcontainers: the probe recorded the filesystem type and the inotify events only, not registering a workspace or capturing changes.
 - A devcontainer on a native Linux Docker host.
 - Docker Desktop on macOS (virtiofs or grpcfuse).
 - Rootless Docker or Podman.
