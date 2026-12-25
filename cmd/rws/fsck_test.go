@@ -262,7 +262,7 @@ func TestFsckRefusedWhileDaemonRuns(t *testing.T) {
 	d := startDaemon(t, e)
 	for _, args := range [][]string{{"fsck"}, {"fsck", "--reindex"}} {
 		r := rws(t, e, "", args...)
-		want := "rws: the daemon is running (pid " + strconv.Itoa(d.cmd.Process.Pid) + ")"
+		want := "rws: the store is in use by pid " + strconv.Itoa(d.cmd.Process.Pid) + " "
 		if r.code != 1 || r.stdout != "" || !strings.HasPrefix(r.stderr, want) {
 			t.Errorf("rws %v while the daemon runs: %+v, want exit 1 and %q", args, r, want)
 		}
@@ -376,7 +376,145 @@ func TestFsckReportsCorruptObject(t *testing.T) {
 	}
 	t.Logf("rws fsck:\n%s", r.stdout)
 	wantLine(t, "rws fsck", r, "workspace "+id+" ")
-	if !strings.Contains(r.stdout, "1 stored copy failed verification") || !strings.Contains(r.stdout, "  object ") {
+	if !strings.Contains(r.stdout, "1 stored copy failed verification") || !strings.Contains(r.stdout, "\n  object") {
 		t.Errorf("rws fsck: %q, want the corrupt object named", r.stdout)
+	}
+	noDoubledPrefix(t, r)
+}
+
+// noDoubledPrefix fails when a detail line names its pack or object twice,
+// as "pack 1: pack 1: ..." does (PR #85 review).
+func noDoubledPrefix(t *testing.T, r result) {
+	t.Helper()
+	pack := regexp.MustCompile(`pack (\d+):? pack (\d+)`)
+	object := regexp.MustCompile(`object ([0-9a-f]{64})\b.*\bobject ([0-9a-f]{64})\b`)
+	for l := range strings.SplitSeq(r.stdout, "\n") {
+		if m := pack.FindStringSubmatch(l); m != nil && m[1] == m[2] {
+			t.Errorf("line names its pack twice: %q", l)
+		}
+		if m := object.FindStringSubmatch(l); m != nil && m[1] == m[2] {
+			t.Errorf("line names its object twice: %q", l)
+		}
+	}
+}
+
+// flipLastByte flips the last byte of the open pack of workspace id: the
+// tag of its last record.
+func flipLastByte(t *testing.T, e env, id string) {
+	t.Helper()
+	pack := filepath.Join(e.wsDir(id), "packs", "00", store.PackFileName(1, false))
+	b, err := os.ReadFile(pack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[len(b)-1] ^= 0xff
+	if err := os.WriteFile(pack, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// PR #85 review, blocking 1: with the objects rows lost, a record that
+// fails authentication is an object reindex cannot restore. It fails the
+// run, and the output names the pack and the offset. (The pack is the open
+// one: a sealed pack with a bad record also fails Verify, which Fsck
+// reports already.)
+func TestFsckReindexReportsSkippedRecord(t *testing.T) {
+	e := newEnv(t)
+	id := registered(t, e, 1)[0]
+	putObjects(t, e, id, 2)
+	execSQL(t, e, id, `DELETE FROM objects`)
+	flipLastByte(t, e, id)
+
+	r := rws(t, e, "", "fsck", "--reindex")
+	t.Logf("rws fsck --reindex:\n%s", r.stdout)
+	if r.code != 1 || strings.Contains(r.stdout, ": clean") {
+		t.Errorf("rws fsck --reindex with a damaged record: %+v, want exit 1 and no clean line", r)
+	}
+	if !regexp.MustCompile(`(?m)^  pack 1: .*offset \d+`).MatchString(r.stdout) {
+		t.Errorf("rws fsck --reindex: %q, want a line that names pack 1 and the offset", r.stdout)
+	}
+	noDoubledPrefix(t, r)
+}
+
+// A torn tail of an open pack is what a crash during an append leaves. It
+// is not damage, with or without --reindex.
+func TestFsckTornTailIsClean(t *testing.T) {
+	e := newEnv(t)
+	id := registered(t, e, 1)[0]
+	want := putObjects(t, e, id, 2)
+	pack := filepath.Join(e.wsDir(id), "packs", "00", store.PackFileName(1, false))
+	f, err := os.OpenFile(pack, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(make([]byte, 7)); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	for _, args := range [][]string{{"fsck"}, {"fsck", "--reindex"}} {
+		r := rws(t, e, "", args...)
+		if r.code != 0 || !strings.Contains(r.stdout, ": clean") || !strings.Contains(r.stdout, "1 torn tail") {
+			t.Errorf("rws %v with a torn tail: %+v, want exit 0, clean and 1 torn tail", args, r)
+		}
+	}
+	if got := objectIDs(t, e, id); !slices.Equal(got, want) {
+		t.Errorf("objects: %v, want %v", got, want)
+	}
+}
+
+// A pack whose file is gone is reported as a damaged pack, with its own
+// line.
+func TestFsckReportsDamagedPack(t *testing.T) {
+	e := newEnv(t)
+	id := registered(t, e, 1)[0]
+	putObjects(t, e, id, 1)
+	if err := os.Remove(filepath.Join(e.wsDir(id), "packs", "00", store.PackFileName(1, false))); err != nil {
+		t.Fatal(err)
+	}
+	r := rws(t, e, "", "fsck")
+	t.Logf("rws fsck:\n%s", r.stdout)
+	if r.code != 1 || !strings.Contains(r.stdout, "1 damaged pack") {
+		t.Errorf("rws fsck without the pack file: %+v, want exit 1 and 1 damaged pack", r)
+	}
+	if !regexp.MustCompile(`(?m)^  pack 1\b`).MatchString(r.stdout) {
+		t.Errorf("rws fsck: %q, want a line for pack 1", r.stdout)
+	}
+	noDoubledPrefix(t, r)
+}
+
+// Entries of workspaces/ that are not workspaces are skipped silently, and
+// a workspace directory without its database is reported and skipped.
+func TestFsckSkipsNonWorkspaces(t *testing.T) {
+	e := newEnv(t)
+	id := registered(t, e, 1)[0]
+	ws := filepath.Join(e.dataDir(), "workspaces")
+	empty := "0123456789abcdef0123456789abcdef"
+	for _, d := range []string{".new-" + empty, "not-a-workspace", strings.ToUpper(empty), empty} {
+		if err := os.Mkdir(filepath.Join(ws, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := rws(t, e, "", "fsck")
+	if r.code != 0 {
+		t.Errorf("rws fsck: %+v, want exit 0", r)
+	}
+	lines := strings.Split(strings.TrimSuffix(r.stdout, "\n"), "\n")
+	if len(lines) != 3 || lines[0] != "store "+storeID(t, e) ||
+		!slices.Contains(lines, "workspace "+empty+": no database, skipped") {
+		t.Errorf("rws fsck: %q, want the store, the workspace without a database and workspace %s, nothing else", r.stdout, id)
+	}
+	wantLine(t, "rws fsck", r, "workspace "+id+" ")
+}
+
+// The schema hint "open the store with the daemon first" is not given for
+// a database the daemon never opens (PR #85 review).
+func TestFsckUnreadableHasNoDaemonHint(t *testing.T) {
+	e := newEnv(t)
+	id := registered(t, e, 1)[0]
+	if err := os.Truncate(filepath.Join(e.wsDir(id), store.MetaFileName), 0); err != nil {
+		t.Fatal(err)
+	}
+	if r := rws(t, e, "", "fsck"); r.code != 1 || strings.Contains(r.stdout, "daemon first") {
+		t.Errorf("rws fsck: %+v, want exit 1 and no daemon hint", r)
 	}
 }
