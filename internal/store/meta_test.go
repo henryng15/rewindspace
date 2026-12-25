@@ -695,8 +695,8 @@ func TestOpenMetaRelativeDir(t *testing.T) {
 			}
 			mustClose(t, m)
 			db := rawOpen(t, filepath.Join(cwd, dir, MetaFileName))
-			if rows := migrationRows(t, db); len(rows) != 1 || rows[0].version != 1 {
-				t.Errorf("schema_migrations = %+v, want version 1", rows)
+			if rows := migrationRows(t, db); len(rows) != SchemaVersion || rows[len(rows)-1].version != SchemaVersion {
+				t.Errorf("schema_migrations = %+v, want versions 1 to %d", rows, SchemaVersion)
 			}
 			// Nothing was created anywhere else under the working directory.
 			var got []string
