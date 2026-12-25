@@ -847,3 +847,175 @@ func TestSchedScanDeletedBehindLink(t *testing.T) {
 	h.s.Scanned(ScanResult{Changes: []Change{{Kind: ChangeDeleted, Path: "d/a.txt"}}})
 	h.want(Work{Kind: WorkTombstone, Path: "d/a.txt", Version: 3, Reconcile: true})
 }
+
+// TestSchedScanMeetsRead is the regression test of the PR 57 review,
+// blocking finding: a change or delete that a scan finds on a path being
+// read must not be dropped, nor an event during a read in a folder in
+// scan mode. The read in progress may have taken its last stat before
+// the change, so the path is read again, or gets its tombstone.
+func TestSchedScanMeetsRead(t *testing.T) {
+	t.Run("modified, event lost in an overflow", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "a.txt", "v1")
+		h.durable("a.txt", 1)
+		put(t, h.root, "a.txt", "v2 longer")
+		h.ev(OpModify, "a.txt")
+		h.after(150 * time.Millisecond)
+		h.want(read("a.txt"))
+		readStat := diskStat(t, h.root, "a.txt")
+		put(t, h.root, "a.txt", "v3 longer still") // its event is lost
+		h.s.Event(Event{Op: OpOverflow})
+		h.want(scanOf("."))
+		res, err := Scan(h.root, scopeFor(t, h.root), ".", h.tab)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.s.Scanned(res)
+		h.s.Complete(read("a.txt"), durableResult(readStat, 2))
+		h.after(150 * time.Millisecond)
+		h.want(read("a.txt"))
+	})
+	t.Run("deleted in an overflow", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "d/a.txt", "v1")
+		h.durable("d/a.txt", 1)
+		h.ev(OpModify, "d/a.txt")
+		h.after(150 * time.Millisecond)
+		h.want(read("d/a.txt"))
+		readStat := diskStat(t, h.root, "d/a.txt")
+		if err := os.Remove(filepath.Join(h.root, "d/a.txt")); err != nil {
+			t.Fatal(err)
+		}
+		h.s.Event(Event{Op: OpOverflow})
+		h.want(scanOf("."))
+		res, err := Scan(h.root, scopeFor(t, h.root), ".", h.tab)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.s.Scanned(res)
+		h.s.Complete(read("d/a.txt"), durableResult(readStat, 2))
+		h.want(tomb("d/a.txt", 2))
+		if _, ok := h.tab.Lookup("d/a.txt"); ok {
+			t.Error("deleted path still in the table")
+		}
+	})
+	t.Run("event in a folder in scan mode", func(t *testing.T) {
+		h := newSched(t)
+		h.s.lowPaths, h.s.highPaths = 1, 3
+		put(t, h.root, "hot/a", "v1")
+		h.ev(OpModify, "hot/a")
+		h.after(150 * time.Millisecond)
+		h.want(read("hot/a"))
+		readStat := diskStat(t, h.root, "hot/a")
+		h.w.room = 0
+		for i := range 4 {
+			h.ev(OpModify, fmt.Sprintf("hot/f%d", i))
+		}
+		if got := h.s.BackpressureDirs(); !slices.Equal(got, []string{"hot"}) {
+			t.Fatalf("BackpressureDirs = %q, want [hot]", got)
+		}
+		put(t, h.root, "hot/a", "v2 longer")
+		h.ev(OpModify, "hot/a")
+		h.w.room = -1
+		h.s.Advance()
+		h.want(scanOf("hot"))
+		res, err := Scan(h.root, scopeFor(t, h.root), "hot", h.tab)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.s.Scanned(res)
+		h.s.Complete(read("hot/a"), durableResult(readStat, 1))
+		h.after(150 * time.Millisecond)
+		h.want(read("hot/a"))
+	})
+}
+
+// TestSchedRefusedRetry is the regression test of PR 57 review
+// should-fix 1: work the worker refused comes back without a new event,
+// through NextDeadline.
+func TestSchedRefusedRetry(t *testing.T) {
+	h := newSched(t)
+	h.durable("a.txt", 1)
+	h.w.room = 0
+	h.ev(OpDelete, "a.txt")
+	h.want()
+	d, ok := h.s.NextDeadline()
+	if !ok {
+		t.Fatal("NextDeadline sets no deadline while refused work waits")
+	}
+	h.w.room = -1
+	h.after(d.Sub(h.clock.now()))
+	h.want(tomb("a.txt", 1))
+	if d, ok := h.s.NextDeadline(); ok {
+		t.Errorf("NextDeadline = %v after the work was taken, want none", d)
+	}
+}
+
+// TestSchedDirMoveReadExcluded is the regression test of PR 57 review
+// should-fix 2: a file being read when its directory is renamed is read
+// again at its new path only if the scope allows that path.
+func TestSchedDirMoveReadExcluded(t *testing.T) {
+	h := newSched(t, "dst/keep.log")
+	put(t, h.root, "src/keep.log", "k")
+	h.ev(OpModify, "src/keep.log")
+	h.after(150 * time.Millisecond)
+	h.want(read("src/keep.log"))
+	if err := os.Rename(filepath.Join(h.root, "src"), filepath.Join(h.root, "dst")); err != nil {
+		t.Fatal(err)
+	}
+	h.move(OpMovedFrom, "src", true, 3)
+	h.move(OpMovedTo, "dst", true, 3)
+	h.want(scanOf("dst"))
+	h.after(150 * time.Millisecond)
+	h.want()
+	if _, ok := h.tab.Lookup("dst/keep.log"); ok {
+		t.Error("excluded path in the table")
+	}
+}
+
+// TestSchedRenameThenDelete is the regression test of PR 57 review
+// should-fix 3: a tombstone of a renamed path that comes before the
+// rename is committed points at the rename's version, not at the row of
+// the old path.
+func TestSchedRenameThenDelete(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "a.txt", "content")
+	h.durable("a.txt", 7)
+	if err := os.Rename(filepath.Join(h.root, "a.txt"), filepath.Join(h.root, "b.txt")); err != nil {
+		t.Fatal(err)
+	}
+	h.move(OpMovedFrom, "a.txt", false, 5)
+	h.move(OpMovedTo, "b.txt", false, 5)
+	h.want(renamed("a.txt", "b.txt", 7))
+	if err := os.Remove(filepath.Join(h.root, "b.txt")); err != nil {
+		t.Fatal(err)
+	}
+	h.ev(OpDelete, "b.txt")
+	h.want()
+	h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
+	h.want(tomb("b.txt", 8))
+}
+
+// TestSchedAtomicSaveTempRead is the regression test of PR 57 review
+// nit 3: the temp file of an atomic save that is being read when it is
+// renamed over the target gets no missed marker; the target is read.
+func TestSchedAtomicSaveTempRead(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "f.txt", "old")
+	h.durable("f.txt", 3)
+	put(t, h.root, "f.txt.tmp", "new")
+	h.ev(OpCreate, "f.txt.tmp")
+	h.ev(OpCloseWrite, "f.txt.tmp")
+	h.after(50 * time.Millisecond)
+	h.want(read("f.txt.tmp"))
+	if err := os.Rename(filepath.Join(h.root, "f.txt.tmp"), filepath.Join(h.root, "f.txt")); err != nil {
+		t.Fatal(err)
+	}
+	h.move(OpMovedFrom, "f.txt.tmp", false, 4)
+	h.move(OpMovedTo, "f.txt", false, 4)
+	h.want()
+	h.s.Complete(read("f.txt.tmp"), Result{Outcome: OutcomeVanished})
+	h.want()
+	h.after(150 * time.Millisecond)
+	h.want(read("f.txt"))
+}
