@@ -794,8 +794,9 @@ func TestProtectGitDirFalse(t *testing.T) {
 	})
 }
 
-// Spec 1.3: inside the root .git/ only rewindspace.exclude rules still
-// exclude.
+// Spec 1.3: inside the root .git/ the default directory rules do not apply.
+// rewindspace.exclude rules still do, and so do the secret patterns outside
+// the refs/, logs/ and objects/ that Git names.
 func TestUserRulesApplyInsideGitDir(t *testing.T) {
 	runChecks(t, newScope(t, gitFS, []string{"*.key", "*.pack", ".git/modules/libs/"}, false), []check{
 		file(".git/refs/heads/release.key", byUser("*.key")),
@@ -807,5 +808,29 @@ func TestUserRulesApplyInsideGitDir(t *testing.T) {
 	// still marked secret.
 	runChecks(t, newScope(t, gitFS, nil, true), []check{
 		file(".git/hooks/id_rsa", Decision{Rule: "id_rsa*", Secret: true}),
+	})
+}
+
+// Spec 1.3 (owner decision on issue #97): the secret patterns do not apply
+// under the refs/ and logs/ of a linked worktree's Git directory. Its other
+// files keep the rule.
+func TestLinkedWorktreeRefsAreNotSecret(t *testing.T) {
+	runChecks(t, newScope(t, nil, nil, false), []check{
+		file(".git/worktrees/wt/refs/worktree/release.key", in()),
+		file(".git/worktrees/wt/refs/bisect/id_rsa-rotation", in()),
+		file(".git/worktrees/wt/logs/refs/worktree/release.key", in()),
+		file(".git/worktrees/wt/id_rsa", bySecret("id_rsa*")),
+		file(".git/worktrees/wt/info/deploy.pem", bySecret("*.pem")),
+		file(".git/worktrees/wt/.env", bySecret(".env")),
+		// No refs/ or logs/ of a worktree: here they are the <id> itself.
+		file(".git/worktrees/refs/release.key", bySecret("*.key")),
+		file(".git/worktrees/logs/release.key", bySecret("*.key")),
+		// The decision does not cover a submodule's linked worktrees.
+		file(".git/modules/a/worktrees/wt/refs/worktree/release.key", bySecret("*.key")),
+		// A nested repository follows the normal rules.
+		file("vendor/lib/.git/worktrees/wt/refs/worktree/release.key", bySecret("*.key")),
+	})
+	runChecks(t, newScope(t, nil, []string{"*.key"}, false), []check{
+		file(".git/worktrees/wt/refs/worktree/release.key", byUser("*.key")),
 	})
 }
