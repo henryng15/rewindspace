@@ -103,6 +103,16 @@ func (m Mount) Drvfs() bool {
 	return false
 }
 
+// option reports whether opt is one of the comma-separated options of m.
+func (m Mount) option(opt string) bool {
+	for _, o := range strings.Split(m.Options, ",") {
+		if o == opt {
+			return true
+		}
+	}
+	return false
+}
+
 // Class is what the protection guarantees say about the filesystem of a
 // mount. Its String is the id of its copy in docs/design/EXPERIENCE.md
 // (section "Unsupported filesystems").
@@ -110,8 +120,9 @@ type Class int
 
 const (
 	// Unlisted is a type that spec section 6.1 does not support and
-	// section 6.3 does not refuse, for example tmpfs or overlay. It is
-	// not refused until the owner settles it (before T1.2.13).
+	// section 6.3 does not name, for example tmpfs, overlay, virtiofs or
+	// 9p over virtio. It is not refused until issue #48 settles it
+	// (before T1.2.13).
 	Unlisted  Class = iota
 	Supported       // ext4, btrfs, xfs (spec 6.1)
 	Drvfs           // a Windows drive in WSL (spec 6.3)
@@ -122,9 +133,9 @@ const (
 	FUSE            // FUSE other than SSHFS (spec 1.2, P1-FR-02)
 )
 
-// types maps the mount types that have a fixed class. 9p with
-// aname=drvfs and fuse.<name> need more than a lookup and are handled in
-// Class.
+// types maps the mount types that have a fixed class. 9p (drvfs or a
+// remote server) and fuse.<name> need more than a lookup and are handled
+// in Class.
 var types = map[string]Class{
 	"ext4":       Supported,
 	"btrfs":      Supported,
@@ -139,6 +150,15 @@ var types = map[string]Class{
 	"ceph":       Network,
 	"afs":        Network,
 	"lustre":     Network,
+	"gpfs":       Network,
+	"beegfs":     Network,
+	"orangefs":   Network,
+	"pvfs2":      Network,
+	"ocfs2":      Network, // cluster filesystems on shared storage: other
+	"gfs2":       Network, // nodes write without an inotify event here
+	"ncpfs":      Network,
+	"coda":       Network,
+	"glusterfs":  Network,
 	"fuse":       FUSE,
 	"fuseblk":    FUSE,
 }
@@ -151,6 +171,10 @@ func (m Mount) Class() Class {
 	switch {
 	case m.Drvfs():
 		return Drvfs
+	case m.Type == "9p" && (m.option("trans=tcp") || m.option("trans=rdma")):
+		// A 9p server reached over the network. 9p over virtio or a file
+		// descriptor (WSL) stays unlisted until issue #48 settles it.
+		return Network
 	case strings.HasPrefix(m.Type, "fuse.") && len(m.Type) > len("fuse."):
 		return FUSE
 	}
@@ -190,7 +214,7 @@ var reasons = map[Class]string{
 	SMB:     "SMB shares do not report file changes made on other machines." + local,
 	SSHFS:   "SSHFS does not report file changes made on the remote machine." + local,
 	Network: "Network filesystems do not report file changes made on other machines." + local,
-	FUSE:    "FUSE filesystems do not report every file change." + local,
+	FUSE:    "FUSE filesystems do not report every file change. Move the project to a supported filesystem, for example ~/projects.",
 }
 
 // Reason returns the copy that says why c is refused and what to do, or

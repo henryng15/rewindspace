@@ -123,8 +123,8 @@ One row per class that registration refuses (spec 6.3, P1-FR-02). The mount clas
 | NFS (`nfs`, `nfs4`), `nfs` | `NFS does not report file changes made on other machines. Move the project to a local disk, for example ~/projects.` | `NFS does not report file changes made on other machines to /net/home` |
 | SMB or CIFS share (`cifs`, `smb3`, `smbfs`), `smb` | `SMB shares do not report file changes made on other machines. Move the project to a local disk, for example ~/projects.` | `SMB shares do not report file changes made on other machines to /mnt/nas` |
 | SSHFS (`fuse.sshfs`), `sshfs` | `SSHFS does not report file changes made on the remote machine. Move the project to a local disk, for example ~/projects.` | `SSHFS does not report file changes made on the remote machine to /home/ana/remote` |
-| Other network filesystem (`ceph`, `afs`, `lustre`), `network` | `Network filesystems do not report file changes made on other machines. Move the project to a local disk, for example ~/projects.` | `Network filesystems do not report file changes made on other machines to /mnt/ceph` |
-| FUSE (`fuse`, `fuseblk`, any other `fuse.<name>`), `fuse` | `FUSE filesystems do not report every file change. Move the project to a local disk, for example ~/projects.` | `FUSE filesystems do not report every file change on /home/ana/gdrive` |
+| Other network or cluster filesystem (`ceph`, `afs`, `lustre`, `gpfs`, `beegfs`, `orangefs`, `pvfs2`, `ocfs2`, `gfs2`, `ncpfs`, `coda`, `glusterfs`, `9p` with `trans=tcp` or `trans=rdma`), `network` | `Network filesystems do not report file changes made on other machines. Move the project to a local disk, for example ~/projects.` | `Network filesystems do not report file changes made on other machines to /mnt/ceph` |
+| FUSE (`fuse`, `fuseblk`, any other `fuse.<name>`), `fuse` | `FUSE filesystems do not report every file change. Move the project to a supported filesystem, for example ~/projects.` | `FUSE filesystems do not report every file change on /home/ana/gdrive` |
 
 ## State Patterns
 
