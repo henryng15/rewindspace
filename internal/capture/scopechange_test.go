@@ -187,3 +187,46 @@ func TestSchedScopeChangeScannedDeleted(t *testing.T) {
 		}
 	}
 }
+
+// Review of PR #104, nit 1: an ingest path the walk found under the old
+// scope, and the target of a rename not stored, are not read after the
+// scope took them out: enqueue judges them by the scheduler's scope
+// (issue #103).
+func TestSchedScopeChangeIngest(t *testing.T) {
+	for _, c := range scopeChanges() {
+		t.Run(c.name, func(t *testing.T) {
+			h := newSched(t)
+			h.s.SetScope(c.before(t, h.root))
+			put(t, h.root, c.path, "before")
+			st := diskStat(t, h.root, c.path)
+			h.s.SetScope(c.next(t, h.root))
+			h.s.Ingest(c.path, IngestUntracked, st)
+			h.after(settleDelay)
+			h.want()
+			h.wantGone(c.path)
+		})
+	}
+}
+
+func TestSchedScopeChangeRenameLost(t *testing.T) {
+	for _, c := range scopeChanges() {
+		t.Run(c.name, func(t *testing.T) {
+			h := newSched(t)
+			h.s.SetScope(c.before(t, h.root))
+			put(t, h.root, "src.txt", "before")
+			h.durable("src.txt", 7)
+			if err := os.MkdirAll(filepath.Dir(filepath.Join(h.root, c.path)), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			h.mv("src.txt", c.path, 5)
+			h.want(renamed("src.txt", c.path, 7))
+			h.s.SetScope(c.next(t, h.root))
+			h.s.Complete(renamed("src.txt", c.path, 7), Result{Outcome: OutcomeChanged})
+			h.want(tomb("src.txt", 7))
+			h.after(settleDelay)
+			h.after(quietDelay)
+			h.want()
+			h.wantGone(c.path)
+		})
+	}
+}
