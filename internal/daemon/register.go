@@ -62,7 +62,7 @@ type registry struct {
 	loaded bool              // the store was opened: .new-* removed, roots read
 	roots  map[string]string // workspace root -> workspace id
 	// unreadable holds the ids of workspaces whose database exists but
-	// does not open. Their roots are unknown, so no new root registers
+	// cannot be read or gives no root. Their roots are unknown, so no new root registers
 	// while one is left (docs/02-architecture.md section 4, Lookup).
 	unreadable []string
 }
@@ -178,7 +178,7 @@ func (r *registry) register(ctx context.Context, p proto.WorkspaceRegisterParams
 	}
 	if len(r.unreadable) > 0 {
 		// One of them may hold this root: a new id would be a second one.
-		r.log.Warn("registration refused: a workspace database does not open", "root", root, "unreadable", r.unreadable)
+		r.log.Warn("registration refused: a workspace database cannot be read or gives no root", "root", root, "unreadable", r.unreadable)
 		return none, &rpcError{Code: proto.CodeStoreDamaged, Message: "store_damaged", Data: proto.StoreDamagedData{Reason: proto.WorkspaceUnreadable}}
 	}
 	id, err := r.createWorkspace(ctx, root, p.ProtectSecrets)
@@ -540,9 +540,9 @@ func (r *registry) initStore() error {
 }
 
 // load removes the workspaces/.new-* entries and reads the root of every
-// workspace database into the map. A database that exists but does not
-// open goes to unreadable; other entries it cannot use are skipped with a
-// log line. Nothing is changed in either.
+// workspace database into the map. A database that exists but cannot be
+// read or gives no root goes to unreadable; other entries it cannot use
+// are skipped with a log line. Nothing is changed in either.
 func (r *registry) load(ctx context.Context) error {
 	dir := filepath.Join(r.dataDir, workspacesDir)
 	entries, err := os.ReadDir(dir)
@@ -568,7 +568,7 @@ func (r *registry) load(ctx context.Context) error {
 		}
 		root, err := r.readRoot(ctx, p)
 		if err != nil {
-			r.log.Error("workspace database does not open: new roots are refused until it does", "dir", p, "err", err)
+			r.log.Error("workspace database cannot be read: new roots are refused until it can", "dir", p, "err", err)
 			unreadable = append(unreadable, name)
 			continue
 		}
@@ -613,28 +613,26 @@ func (r *registry) retryUnreadable(ctx context.Context) {
 	r.unreadable = still
 }
 
-// readRoot returns the root stored in the workspace database in dir. It
-// returns "" and no error for a workspace to skip: one without a database
-// or with a NULL root (schema v1). A database that exists but does not
-// open, or whose row cannot be read, is an error.
+// readRoot returns the root stored in the workspace database in dir,
+// reading it without creating or migrating anything (issue #82). It
+// returns "" and no error for a workspace without a database, which is
+// skipped. Every other database that gives no root is an error: one that
+// does not open, is empty, has a schema older than v2 or newer than this
+// binary, or has no workspace row or a root that is not an absolute clean
+// path (store.ReadWorkspace). Registration writes the
+// row before the workspace directory gets its name, so such a database is
+// damaged, not new.
 func (r *registry) readRoot(ctx context.Context, dir string) (string, error) {
-	if _, err := os.Stat(filepath.Join(dir, store.MetaFileName)); errors.Is(err, fs.ErrNotExist) {
+	info, ok, err := store.ReadWorkspace(ctx, dir)
+	if errors.Is(err, fs.ErrNotExist) {
 		r.log.Warn("skipping a workspace without a database", "dir", dir)
 		return "", nil
-	} else if err != nil {
-		return "", err
 	}
-	m, err := store.OpenMeta(ctx, dir)
-	if err != nil {
-		return "", err
-	}
-	defer m.Close()
-	info, ok, err := m.Workspace(ctx)
 	if err != nil {
 		return "", err
 	}
 	if !ok {
-		r.log.Warn("skipping a workspace with no root (schema v1)", "dir", dir)
+		return "", errors.New("workspace database has no workspace row or no root")
 	}
 	return info.Root, nil
 }

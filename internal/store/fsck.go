@@ -604,7 +604,7 @@ type Integrity struct {
 // fs.ErrNotExist.
 func ReadIntegrity(ctx context.Context, dir string) (Integrity, error) {
 	var in Integrity
-	m, err := openMetaReadOnly(ctx, dir)
+	m, err := openMetaReadOnly(ctx, dir, SchemaVersion)
 	if err != nil {
 		return in, err
 	}

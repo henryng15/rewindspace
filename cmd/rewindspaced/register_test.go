@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -560,5 +561,99 @@ func TestRegisterUnreadableWorkspaceDB(t *testing.T) {
 	}
 	if dirs := workspaceDirs(t, e); len(dirs) != 2 {
 		t.Errorf("workspaces: %v, want the two registered roots only", dirs)
+	}
+}
+
+// sqlExec runs statements on a workspace database past the store, to
+// damage it the way a bug or a crash elsewhere could.
+func sqlExec(t *testing.T, db string, stmts ...string) {
+	t.Helper()
+	conn, err := sql.Open("sqlite", db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, q := range stmts {
+		if _, err := conn.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+}
+
+// Issue #82: a workspace database that gives no root is unreadable, like
+// one that does not open. Start writes nothing into it, its root and new
+// roots get store_damaged (workspace_unreadable), and a registered root
+// keeps its id.
+func TestRegisterWorkspaceDBWithoutRoot(t *testing.T) {
+	v1, err := os.ReadFile("../../internal/store/testdata/meta_v1.sqlite3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		damage func(t *testing.T, db string)
+	}{
+		{"empty file", func(t *testing.T, db string) {
+			if err := os.Truncate(db, 0); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"no workspace row", func(t *testing.T, db string) {
+			sqlExec(t, db, `DELETE FROM workspace`)
+		}},
+		{"NULL root", func(t *testing.T, db string) {
+			sqlExec(t, db, `UPDATE workspace SET root = NULL`)
+		}},
+		{"empty root", func(t *testing.T, db string) {
+			sqlExec(t, db, `UPDATE workspace SET root = ''`)
+		}},
+		{"relative root", func(t *testing.T, db string) {
+			sqlExec(t, db, `UPDATE workspace SET root = 'app'`)
+		}},
+		{"root not clean", func(t *testing.T, db string) {
+			sqlExec(t, db, `UPDATE workspace SET root = root || '/'`)
+		}},
+		{"schema v1 database", func(t *testing.T, db string) {
+			if err := os.WriteFile(db, v1, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, other := workspace(t), workspace(t)
+			e := newEnv(t)
+			p := start(t, e)
+			c := dial(t, e)
+			id := registerID(t, c, root, false)
+			otherID := registerID(t, c, other, false)
+			stop(t, e, p)
+
+			db := filepath.Join(e.dataDir(), "workspaces", id, store.MetaFileName)
+			tc.damage(t, db)
+			damaged, err := os.ReadFile(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unchanged := func(when string) {
+				t.Helper()
+				now, err := os.ReadFile(db)
+				if err != nil || string(now) != string(damaged) {
+					t.Errorf("%s: the damaged database changed from %d to %d bytes (%v)", when, len(damaged), len(now), err)
+				}
+			}
+
+			start(t, e)
+			unchanged("after start")
+			c = dial(t, e)
+			wantStoreDamaged(t, register(t, c, root, false), proto.WorkspaceUnreadable)
+			wantStoreDamaged(t, register(t, c, workspace(t), false), proto.WorkspaceUnreadable)
+			if got := registerID(t, c, other, false); got != otherID {
+				t.Errorf("registered root with a readable database: id %s, want %s", got, otherID)
+			}
+			unchanged("after the registrations")
+			if dirs := workspaceDirs(t, e); len(dirs) != 2 {
+				t.Errorf("workspaces: %v, want the two registered roots only", dirs)
+			}
+		})
 	}
 }

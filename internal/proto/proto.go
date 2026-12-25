@@ -48,8 +48,8 @@ const (
 const (
 	StoreTOMLMissing = "store_toml_missing"
 	StoreTOMLInvalid = "store_toml_invalid"
-	// WorkspaceUnreadable: a workspace database exists but does not open,
-	// and the root is not registered.
+	// WorkspaceUnreadable: a workspace database exists but cannot be read
+	// or gives no root, and the root is not registered.
 	WorkspaceUnreadable = "workspace_unreadable"
 )
 
