@@ -606,22 +606,43 @@ func TestSchedScanModeRefused(t *testing.T) {
 	h.wantModeDirs("hot")
 }
 
-// TestSchedScanModeLost: a scan with no result 60 s after it was offered
-// is offered again. A late result of the first one still counts, since
-// it was offered after the folder lost its reads.
-func TestSchedScanModeLost(t *testing.T) {
+// TestSchedScanModeSlow is the regression test of issue #62 item 1: the
+// scan of a folder in scan mode is offered again only after the one out
+// reported, however long it takes, so the folder is walked once at a
+// time. Its late result still counts.
+func TestSchedScanModeSlow(t *testing.T) {
 	h := scanningHot(t)
-	h.wantDeadline(scanTimeout)
-	h.after(scanTimeout - time.Millisecond)
-	h.want()
-	h.after(time.Millisecond)
-	h.want(modeScan("hot", 2))
+	if d, ok := h.s.NextDeadline(); ok {
+		t.Errorf("NextDeadline while the scan runs = now + %v, want none", d.Sub(h.clock.now()))
+	}
+	for range 4 {
+		h.after(time.Minute)
+		h.want()
+	}
 	h.wantModeDirs("hot")
 	h.s.Scanned(modeScan("hot", 1), ScanResult{}, nil)
 	h.wantModeDirs()
-	if d, ok := h.s.NextDeadline(); ok {
-		t.Errorf("NextDeadline after the scan succeeded = now + %v, want none", d.Sub(h.clock.now()))
+	h.after(time.Hour)
+	h.want()
+}
+
+// TestSchedScanModeSlowChosenAgain: a folder chosen again while its scan
+// runs gets its next scan once that scan reported, not at once beside it.
+func TestSchedScanModeSlowChosenAgain(t *testing.T) {
+	h := scanningHot(t)
+	h.w.room = 0
+	for i := range 5 {
+		h.ev(OpModify, fmt.Sprintf("hot/g%d", i))
 	}
+	h.w.room = -1
+	h.s.Advance()
+	h.after(time.Hour)
+	h.want()
+	h.s.Scanned(modeScan("hot", 1), ScanResult{}, nil)
+	h.want(modeScan("hot", 2))
+	h.wantModeDirs("hot")
+	h.s.Scanned(modeScan("hot", 2), ScanResult{}, nil)
+	h.wantModeDirs()
 }
 
 // TestSchedScanModeEventsKept: once the scan of a folder is offered, its
@@ -695,7 +716,7 @@ func TestSchedScanModeQueueDrained(t *testing.T) {
 		h.s.Complete(read(p), durableResult(Stat{}, int64(i+1)))
 	}
 	h.wantModeDirs("hot")
-	h.after(scanTimeout - time.Millisecond)
+	h.after(time.Hour)
 	h.want()
 	h.wantModeDirs("hot")
 }
@@ -716,6 +737,164 @@ func TestSchedScanModeClose(t *testing.T) {
 	if _, ok := h.s.NextDeadline(); ok {
 		t.Error("NextDeadline after Close is set")
 	}
+}
+
+// TestSchedCloseNotes is the regression test of issue #62 item 2: Close
+// stops reads and scans but not the tombstones, renames and missed
+// markers, which read nothing: those queued at Close, those a Complete
+// makes after it and those of a rename half still waiting for its pair
+// are offered, so the write path stores them before the daemon exits.
+// NextDeadline asks for Advance while any of them waits.
+func TestSchedCloseNotes(t *testing.T) {
+	t.Run("queued", func(t *testing.T) {
+		h := newSched(t)
+		h.durable("a.txt", 1)
+		h.w.room = 0
+		h.ev(OpModify, "a.txt")
+		h.ev(OpDelete, "a.txt")
+		if got := h.s.Close(); len(got) != 0 {
+			t.Errorf("Close = %q, want none", got)
+		}
+		h.wantDeadline(retryDelay)
+		h.w.room = -1
+		h.after(retryDelay)
+		h.want(missed("a.txt", t0), tomb("a.txt", 1))
+		if _, ok := h.s.NextDeadline(); ok {
+			t.Error("NextDeadline after every note went out is set")
+		}
+	})
+	t.Run("complete after close", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "a.txt", "a")
+		h.durable("a.txt", 1)
+		h.ev(OpModify, "a.txt")
+		h.after(150 * time.Millisecond)
+		h.want(read("a.txt"))
+		readStat := diskStat(t, h.root, "a.txt")
+		h.clock.add(time.Second)
+		at := h.clock.now()
+		h.ev(OpModify, "a.txt")
+		h.rm("a.txt")
+		h.s.Close()
+		h.want()
+		h.s.Complete(read("a.txt"), durableResult(readStat, 2))
+		h.want(missed("a.txt", at), tomb("a.txt", 2))
+	})
+	t.Run("rename after close", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "a", "a")
+		h.durable("a", 1)
+		h.mv("a", "b", 1)
+		h.want(renamed("a", "b", 1))
+		h.rm("b")
+		h.want()
+		h.s.Close()
+		h.s.Complete(renamed("a", "b", 1), durableResult(Stat{}, 2))
+		h.want(tomb("b", 2))
+	})
+	t.Run("half at close", func(t *testing.T) {
+		h := newSched(t)
+		h.durable("a.txt", 1)
+		h.ev(OpModify, "a.txt")
+		h.move(OpMovedFrom, "a.txt", false, 1)
+		h.want()
+		h.s.Close()
+		h.want(missed("a.txt", t0), tomb("a.txt", 1))
+		h.after(time.Hour)
+		h.want()
+	})
+}
+
+// TestSchedScanFailed is the regression test of issue #62 item 3: a scan
+// that is not a scan-mode scan (after an overflow, a directory create, a
+// directory delete or a directory move) and fails puts its folder in
+// scan mode, so its gap stays open, and the scan is retried after 1 s,
+// doubling, until one succeeds. Events there still queue reads.
+func TestSchedScanFailed(t *testing.T) {
+	for _, tc := range []struct {
+		name, dir string
+		start     func(h *sched)
+	}{
+		{"overflow", ".", func(h *sched) { h.s.Event(Event{Op: OpOverflow}) }},
+		{"dir create", "d", func(h *sched) { h.move(OpCreate, "d", true, 0) }},
+		{"dir delete", "gone", func(h *sched) {
+			h.move(OpDelete, "gone", true, 0)
+			h.after(deleteGrace)
+		}},
+		{"dir move", "to", func(h *sched) {
+			h.move(OpMovedFrom, "from", true, 1)
+			h.move(OpMovedTo, "to", true, 1)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSched(t)
+			tc.start(h)
+			h.want(scanOf(tc.dir))
+			h.s.Scanned(scanOf(tc.dir), ScanResult{}, errScan)
+			h.wantModeDirs(tc.dir)
+			h.wantDeadline(time.Second)
+			x := path.Join(tc.dir, "x")
+			h.ev(OpModify, x)
+			h.after(150 * time.Millisecond)
+			h.want(read(x))
+			h.after(850 * time.Millisecond)
+			h.want(modeScan(tc.dir, 1))
+			h.s.Scanned(modeScan(tc.dir, 1), ScanResult{}, errScan)
+			h.after(2*time.Second - time.Millisecond)
+			h.want()
+			h.after(time.Millisecond)
+			h.want(modeScan(tc.dir, 2))
+			h.wantModeDirs(tc.dir)
+			h.s.Scanned(modeScan(tc.dir, 2), ScanResult{}, nil)
+			h.wantModeDirs()
+		})
+	}
+}
+
+// TestSchedScanFailedPartial: a scan that is not a scan-mode scan and
+// could not read a directory below its folder puts that directory in scan
+// mode; one that could not read the folder itself, or a directory above
+// it, failed as a whole.
+func TestSchedScanFailedPartial(t *testing.T) {
+	t.Run("below", func(t *testing.T) {
+		h := newSched(t)
+		h.s.Event(Event{Op: OpOverflow})
+		h.want(scanOf("."))
+		h.s.Scanned(scanOf("."), ScanResult{Unreadable: []string{"a/locked"}}, nil)
+		h.wantModeDirs("a/locked")
+		h.after(time.Second)
+		h.want(modeScan("a/locked", 1))
+		h.s.Scanned(modeScan("a/locked", 1), ScanResult{}, nil)
+		h.wantModeDirs()
+	})
+	for _, u := range []string{"d", "."} {
+		t.Run("at "+u, func(t *testing.T) {
+			h := newSched(t)
+			h.move(OpCreate, "d", true, 0)
+			h.want(scanOf("d"))
+			h.s.Scanned(scanOf("d"), ScanResult{Unreadable: []string{u}}, nil)
+			h.wantModeDirs("d")
+			h.after(time.Second)
+			h.want(modeScan("d", 1))
+		})
+	}
+}
+
+// TestSchedScanFailedInScanMode: a scan that misses the changes of a
+// folder already in scan mode (here an overflow scan that could not read
+// it) makes the scans of the folder offered so far count no more: they
+// may have walked before the changes the overflow lost.
+func TestSchedScanFailedInScanMode(t *testing.T) {
+	h := scanningHot(t)
+	h.s.Event(Event{Op: OpOverflow})
+	h.want(scanOf("."))
+	h.s.Scanned(scanOf("."), ScanResult{Unreadable: []string{"hot"}}, nil)
+	h.s.Scanned(modeScan("hot", 1), ScanResult{}, nil)
+	h.wantModeDirs("hot")
+	h.after(time.Second)
+	h.want(modeScan("hot", 2))
+	h.s.Scanned(modeScan("hot", 2), ScanResult{}, nil)
+	h.wantModeDirs()
 }
 
 // TestSchedRename: IN_MOVED_FROM and IN_MOVED_TO with the same cookie
@@ -1397,9 +1576,9 @@ type modelStore struct {
 	scans   []*modelScan
 	// renamed and tombstoned count the items checked.
 	renamed, tombstoned int
-	// scanned counts the scans by how they ended: succeeded, failed,
-	// partial and lost.
-	scanned [4]int
+	// scanned counts the scans by how they ended: succeeded, failed and
+	// partial.
+	scanned [3]int
 }
 
 // modelScan is a scan offered to the model worker. A scan walks the
@@ -1485,12 +1664,13 @@ func (m *modelStore) completeRename(s *Scheduler, i int) {
 	s.Complete(w, durableResult(Stat{}, m.next))
 }
 
-// Scan outcomes of TestSchedScanModeModel.
+// Scan outcomes of TestSchedScanModeModel. A scan the worker took is
+// always reported (the Scanned contract); one still running at the end
+// is the slow case.
 const (
 	scanSucceeds = iota
 	scanFails
 	scanPartial
-	scanLost
 )
 
 // walkScan runs the walk of the i-th pending scan, if it has not run.
@@ -1561,17 +1741,18 @@ func TestSchedRenameModel(t *testing.T) {
 }
 
 // TestSchedScanModeModel is TestSchedRenameModel with bounds of a few
-// paths, so the root folder or sub switches to scan mode, and scans that
-// walk early and report late, and succeed, fail, are partial or are
-// lost. The worker may not finish its
-// scans before the end. Then every file must be as the model says or lie
-// in a folder still in scan mode: a change dropped in scan mode is never
-// lost without a gap still open.
+// paths, so the root folder or sub switches to scan mode, overflows (a
+// change whose events are lost, then IN_Q_OVERFLOW), and scans that walk
+// early and report late, and succeed, fail or are partial. The worker may
+// not finish its scans before the end. Then every file must be as the
+// model says or lie in a folder still in scan mode or under a scan still
+// running: a change dropped in scan mode or missed by a failed scan is
+// never lost without a gap still open (issue #62 item 3).
 func TestSchedScanModeModel(t *testing.T) {
 	base := t.TempDir()
 	paths := []string{"a", "b", "sub/c", "sub/d"}
 	var sequences int
-	var scanned [4]int
+	var scanned [3]int
 	for range 10 {
 		if t.Failed() {
 			break // one shrunk failure is enough
@@ -1584,12 +1765,16 @@ func TestSchedScanModeModel(t *testing.T) {
 			}
 		})
 	}
-	t.Logf("%d sequences; scans: %d succeeded, %d failed, %d partial, %d lost",
-		sequences, scanned[scanSucceeds], scanned[scanFails], scanned[scanPartial], scanned[scanLost])
+	t.Logf("%d sequences; scans: %d succeeded, %d failed, %d partial",
+		sequences, scanned[scanSucceeds], scanned[scanFails], scanned[scanPartial])
 }
 
 // modelSequence runs one random sequence of TestSchedRenameModel, or of
-// TestSchedScanModeModel with scans.
+// TestSchedScanModeModel with scans. A quarter of the sequences call
+// Close before the end (issue #62 item 2): the reads and renames out then
+// complete after it, and every deleted file must still get its
+// tombstone; a file on disk is left to the reconcile scan of the next
+// start.
 func modelSequence(rt *rapid.T, base string, paths []string, scans bool) *modelStore {
 	{
 		root, err := os.MkdirTemp(base, "ws")
@@ -1621,14 +1806,18 @@ func modelSequence(rt *rapid.T, base string, paths []string, scans bool) *modelS
 		}
 		var writes int
 		var cookie uint32
-		write := func(p string) {
+		// silent writes p with no event; it reports whether p existed.
+		silent := func(p string) bool {
 			writes++
 			existed := exists(p)
 			content := fmt.Sprintf("w%d%s", writes, strings.Repeat("x", writes%5))
 			if err := os.WriteFile(filepath.Join(root, p), []byte(content), 0o600); err != nil {
 				rt.Fatal(err)
 			}
-			if !existed {
+			return existed
+		}
+		write := func(p string) {
+			if !silent(p) {
 				s.Event(Event{Op: OpCreate, Path: p})
 			}
 			s.Event(Event{Op: OpModify, Path: p})
@@ -1648,7 +1837,7 @@ func modelSequence(rt *rapid.T, base string, paths []string, scans bool) *modelS
 			p := rapid.SampledFrom(paths).Draw(rt, "path")
 			ops := 9
 			if scans {
-				ops = 12
+				ops = 13
 			}
 			switch op := rapid.IntRange(0, ops).Draw(rt, "op"); {
 			case op <= 1:
@@ -1684,15 +1873,36 @@ func modelSequence(rt *rapid.T, base string, paths []string, scans bool) *modelS
 			case op == 10: // end a scan
 				if len(m.scans) > 0 {
 					i := rapid.IntRange(0, len(m.scans)-1).Draw(rt, "scan")
-					m.completeScan(rt, s, scope, tab, i, rapid.IntRange(scanSucceeds, scanLost).Draw(rt, "outcome"))
+					m.completeScan(rt, s, scope, tab, i, rapid.IntRange(scanSucceeds, scanPartial).Draw(rt, "outcome"))
 				}
 			case op == 11: // a scan walks now and reports later
 				if len(m.scans) > 0 {
 					m.walkScan(scope, tab, rapid.IntRange(0, len(m.scans)-1).Draw(rt, "walk"))
 				}
-			default: // past the backoff or the scan timeout
+			case op == 12: // past the backoff, or a slow scan
 				clock.add(time.Duration(rapid.IntRange(1, 61).Draw(rt, "s")) * time.Second)
 				s.Advance()
+			default: // an overflow: a write or rm whose events are lost
+				if rapid.Bool().Draw(rt, "silent rm") {
+					if exists(p) {
+						if err := os.Remove(filepath.Join(root, p)); err != nil {
+							rt.Fatal(err)
+						}
+					}
+				} else {
+					silent(p)
+				}
+				s.Event(Event{Op: OpOverflow})
+			}
+		}
+		closed := rapid.IntRange(0, 3).Draw(rt, "close") == 0
+		var open []string
+		if closed {
+			// The gaps that stay open: the folders in scan mode and
+			// the scans still running, whose results Close ignores.
+			open = s.Close()
+			for _, sc := range m.scans {
+				open = append(open, sc.w.Path)
 			}
 		}
 		for i := range 200 {
@@ -1703,25 +1913,29 @@ func modelSequence(rt *rapid.T, base string, paths []string, scans bool) *modelS
 				m.completeRename(s, 0)
 			}
 			for range len(m.scans) { // not the scans these offer
-				outcome := scanSucceeds
-				if !finish {
-					outcome = scanLost
+				if !finish && !closed {
+					break // slow scans: they never report
 				}
-				m.completeScan(rt, s, scope, tab, 0, outcome)
+				m.completeScan(rt, s, scope, tab, 0, scanSucceeds)
 			}
 			clock.add(3 * time.Second)
 			s.Advance()
 			_, ok := s.NextDeadline()
-			if len(m.reads) == 0 && len(m.renames) == 0 && (!ok || !finish && i >= 25) {
+			if len(m.reads) == 0 && len(m.renames) == 0 && (!finish || len(m.scans) == 0) && (!ok || !finish && i >= 25) {
 				break
 			}
 		}
-		if len(m.reads) > 0 || len(m.renames) > 0 {
-			rt.Fatalf("work never settled: %d reads, %d renames", len(m.reads), len(m.renames))
+		if len(m.reads) > 0 || len(m.renames) > 0 || finish && len(m.scans) > 0 {
+			rt.Fatalf("work never settled: %d reads, %d renames, %d scans", len(m.reads), len(m.renames), len(m.scans))
 		}
-		open := s.BackpressureDirs()
-		if finish && len(open) > 0 {
-			rt.Fatalf("folders still in scan mode after every scan succeeded: %q", open)
+		if !closed {
+			open = s.BackpressureDirs()
+			if finish && len(open) > 0 {
+				rt.Fatalf("folders still in scan mode after every scan succeeded: %q", open)
+			}
+			for _, sc := range m.scans {
+				open = append(open, sc.w.Path)
+			}
 		}
 		for _, p := range paths {
 			if slices.ContainsFunc(open, func(d string) bool { return inSubtree(p, d) }) {
@@ -1734,6 +1948,9 @@ func modelSequence(rt *rapid.T, base string, paths []string, scans bool) *modelS
 					rt.Fatalf("%s is deleted: table %+v (%v), last version %d", p, e, ok, m.latest[p])
 				}
 				continue
+			}
+			if closed {
+				continue // left to the reconcile scan of the next start
 			}
 			v := m.latest[p]
 			if !ok || e.State != PathClean || e.Version != v || m.content[v] != string(b) {
