@@ -120,7 +120,7 @@ $DATA_DIR/                      # 0700
   workspaces/.new-<workspace_id>/ # a registration in progress; removed at daemon start
 ```
 
-**Git links** (`internal/capture/gitlinks.go`, T1.2.14, spec section 1.5): `gitlinks/<rel>` is a hard link to the Git object file at the workspace path `<rel>`, for example `gitlinks/.git/objects/pack/pack-<hash>.pack`. Its directories are created with mode `0700`.
+**Git links** (`internal/capture/gitlinks.go`, T1.2.14, spec section 1.5): `gitlinks/<rel>` is a hard link to the Git object file at the workspace path `<rel>`, for example `gitlinks/.git/objects/pack/pack-<hash>.pack`. Its directories are created with mode `0700`. The links keep the object's own mode. The daemon makes them (T1.2.19, Phase 1 section 5.4), and `store_bytes` counts a linked file only once no name of it is left outside `gitlinks/`.
 
 - **Making a link:** the object is opened below the workspace root with `openat2` (`O_PATH`, `RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS`), so no link is followed and only a regular file is linked. It is linked from that descriptor (`linkat` of `/proc/self/fd/<fd>` with `AT_SYMLINK_FOLLOW`), then the directory of the link is `fsync`ed.
 - **Same path, new file:** most object names are content hashes, so a link that already points to the same file is kept, and its directory is `fsync`ed again, since the call that made it may have died before its sync. Git rewrites the commit-graph files and `multi-pack-index` through a new file and a rename; the newer file then replaces the link, through a temporary name and a rename, so the link always holds the latest file at that path.
