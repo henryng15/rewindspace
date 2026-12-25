@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -22,6 +23,62 @@ const (
 	// connection is closed.
 	maxLineBytes = 1 << 20
 )
+
+// notifyTimeout bounds the write of a notification: a client that does
+// not read it loses its connection.
+const notifyTimeout = time.Second
+
+// notifyQueue is how many notifications wait for one client before its
+// connection is closed.
+const notifyQueue = 256
+
+// client is one connection. mu orders the writes of replies and
+// notifications; greeted, under server.mu, says daemon.hello succeeded.
+// Notifications wait in notes for the connection's writer, so their
+// sender, which holds the registry's lock, never waits for a client.
+type client struct {
+	mu      sync.Mutex
+	c       net.Conn
+	greeted bool
+	notes   chan []byte
+	done    chan struct{} // closed when the connection ends
+}
+
+func newClient(c net.Conn) *client {
+	return &client{c: c, notes: make(chan []byte, notifyQueue), done: make(chan struct{})}
+}
+
+// writeNotes writes the queued notifications until the connection ends.
+func (s *server) writeNotes(cl *client) {
+	defer s.wg.Done()
+	for {
+		select {
+		case <-cl.done:
+			return
+		case line := <-cl.notes:
+			if err := cl.write(line, notifyTimeout); err != nil {
+				s.log.Debug("notification not sent, closing the connection", "err", err)
+				cl.c.Close()
+				return
+			}
+		}
+	}
+}
+
+// write sends line, waiting at most timeout for it when that is not 0.
+func (cl *client) write(line []byte, timeout time.Duration) error {
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+	if err := cl.c.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	_, err := cl.c.Write(append(slices.Clip(line), '\n'))
+	return err
+}
 
 // shutdownGrace is how long in-flight requests may run after a shutdown
 // before their connections are closed. A var so tests can shorten it.
@@ -39,18 +96,45 @@ type server struct {
 	shutdownReq chan string
 
 	mu    sync.Mutex
-	conns map[net.Conn]struct{}
+	conns map[net.Conn]*client
 	wg    sync.WaitGroup // one per connection goroutine
 }
 
 func newServer(version string, log *slog.Logger, reg *registry) *server {
-	return &server{
+	s := &server{
 		version:     version,
 		started:     time.Now(),
 		log:         log,
 		reg:         reg,
 		shutdownReq: make(chan string, 1),
-		conns:       make(map[net.Conn]struct{}),
+		conns:       make(map[net.Conn]*client),
+	}
+	if reg != nil {
+		notify := s.notifyStatus
+		reg.notify.Store(&notify)
+	}
+	return s
+}
+
+// notifyStatus sends status.changed to every client that said hello.
+func (s *server) notifyStatus(p proto.StatusChangedParams) {
+	// The params are plain structs; encoding them cannot fail.
+	line, _ := json.Marshal(notification{JSONRPC: "2.0", Method: proto.NotifyStatusChanged, Params: p})
+	s.mu.Lock()
+	var to []*client
+	for _, cl := range s.conns {
+		if cl.greeted {
+			to = append(to, cl)
+		}
+	}
+	s.mu.Unlock()
+	for _, cl := range to {
+		select {
+		case cl.notes <- line:
+		default:
+			s.log.Debug("client does not read notifications, closing the connection")
+			cl.c.Close()
+		}
 	}
 }
 
@@ -117,7 +201,7 @@ func (s *server) acceptLoop(ln *net.UnixListener) {
 		}
 		backoff = 0
 		s.mu.Lock()
-		s.conns[c] = struct{}{}
+		s.conns[c] = newClient(c)
 		s.wg.Add(1)
 		s.mu.Unlock()
 		go s.serveConn(c)
@@ -125,7 +209,17 @@ func (s *server) acceptLoop(ln *net.UnixListener) {
 }
 
 func (s *server) serveConn(c net.Conn) {
+	s.mu.Lock()
+	cl := s.conns[c]
+	if cl == nil { // a connection served without acceptLoop, in tests
+		cl = newClient(c)
+		s.conns[c] = cl
+	}
+	s.mu.Unlock()
 	defer s.wg.Done()
+	defer close(cl.done)
+	s.wg.Add(1)
+	go s.writeNotes(cl)
 	defer func() {
 		s.mu.Lock()
 		delete(s.conns, c)
@@ -141,20 +235,24 @@ func (s *server) serveConn(c net.Conn) {
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		reply := s.handle(line)
-		if reply == nil {
-			continue
+		reply, hello := s.respond(line)
+		if reply != nil {
+			if err := cl.write(reply, 0); err != nil {
+				s.log.Debug("write failed", "err", err)
+				return
+			}
 		}
-		if _, err := c.Write(append(reply, '\n')); err != nil {
-			s.log.Debug("write failed", "err", err)
-			return
+		if hello { // after the reply, so no notification comes before it
+			s.mu.Lock()
+			cl.greeted = true
+			s.mu.Unlock()
 		}
 	}
 	if errors.Is(sc.Err(), bufio.ErrTooLong) {
 		s.log.Warn("request line too long, closing connection", "max_bytes", maxLineBytes)
 		reply := errorReply(nil, proto.CodeInvalidRequest,
 			fmt.Sprintf("Invalid Request: line longer than %d bytes", maxLineBytes), nil)
-		c.Write(append(reply, '\n'))
+		cl.write(reply, 0)
 	}
 }
 
@@ -163,6 +261,12 @@ type request struct {
 	ID      json.RawMessage `json:"id"` // nil when absent: a notification
 	Method  string          `json:"method"`
 	Params  json.RawMessage `json:"params"`
+}
+
+type notification struct {
+	JSONRPC string `json:"jsonrpc"`
+	Method  string `json:"method"`
+	Params  any    `json:"params"`
 }
 
 type rpcError struct {
@@ -185,33 +289,41 @@ func errorReply(id json.RawMessage, code int, msg string, data any) []byte {
 
 // handle answers one request line. It returns nil for a notification.
 func (s *server) handle(line []byte) []byte {
+	reply, _ := s.respond(line)
+	return reply
+}
+
+// respond handles one request line: it returns the reply, nil for a
+// notification, and whether it was a daemon.hello that succeeded.
+func (s *server) respond(line []byte) (reply []byte, hello bool) {
 	if !json.Valid(line) {
-		return errorReply(nil, proto.CodeParseError, "Parse error", nil)
+		return errorReply(nil, proto.CodeParseError, "Parse error", nil), false
 	}
 	var req request
 	if err := json.Unmarshal(line, &req); err != nil {
 		// Valid JSON of the wrong shape: a batch, a scalar, a field of the
 		// wrong type.
-		return errorReply(nil, proto.CodeInvalidRequest, "Invalid Request", nil)
+		return errorReply(nil, proto.CodeInvalidRequest, "Invalid Request", nil), false
 	}
 	if !validID(req.ID) {
-		return errorReply(nil, proto.CodeInvalidRequest, "Invalid Request: id must be a string, a number or null", nil)
+		return errorReply(nil, proto.CodeInvalidRequest, "Invalid Request: id must be a string, a number or null", nil), false
 	}
 	if req.JSONRPC != "2.0" || req.Method == "" {
-		return errorReply(req.ID, proto.CodeInvalidRequest, `Invalid Request: need "jsonrpc":"2.0" and a method`, nil)
+		return errorReply(req.ID, proto.CodeInvalidRequest, `Invalid Request: need "jsonrpc":"2.0" and a method`, nil), false
 	}
 
 	result, rerr := s.dispatch(req.Method, req.Params)
+	hello = req.Method == proto.MethodHello && rerr == nil
 	if req.ID == nil {
-		return nil
+		return nil, hello
 	}
 	if rerr != nil {
 		b, _ := json.Marshal(response{JSONRPC: "2.0", ID: req.ID, Error: rerr})
-		return b
+		return b, false
 	}
 	// The result types are plain structs; encoding them cannot fail.
 	b, _ := json.Marshal(response{JSONRPC: "2.0", ID: req.ID, Result: result})
-	return b
+	return b, hello
 }
 
 // validID accepts an absent id and the JSON-RPC id types.
@@ -297,6 +409,17 @@ func (s *server) dispatch(method string, params json.RawMessage) (any, *rpcError
 			return nil, err
 		}
 		res, rerr := s.reg.setSetting(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
+
+	case proto.MethodWorkspaceStatus:
+		var p proto.WorkspaceStatusParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.status(context.Background(), p)
 		if rerr != nil {
 			return nil, rerr
 		}

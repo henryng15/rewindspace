@@ -936,3 +936,91 @@ func TestOpenExistingMeta(t *testing.T) {
 		t.Errorf("Settings after OpenExistingMeta = %+v, %v; want the defaults", got, err)
 	}
 }
+
+// T1.2.12: gap records. An open gap has no end until it is closed; a
+// closed gap keeps its end; at start the gaps left open end at the start
+// time; the recent count takes the open ones and those that ended since.
+func TestGapRows(t *testing.T) {
+	ctx := context.Background()
+	m := mustOpen(t, t.TempDir())
+	defer mustClose(t, m)
+	a, err := m.OpenGap(ctx, 1000, 0, "", "reconcile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := m.OpenGap(ctx, 1500, 0, "src/gen", "backpressure")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := m.OpenGap(ctx, 1600, 1600, "a.txt", "unrecorded")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CloseGap(ctx, a, 2000); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CloseGap(ctx, a, 9000); err != nil { // already closed: kept
+		t.Fatal(err)
+	}
+	if n, err := m.RecentGaps(ctx, 1700); err != nil || n != 2 {
+		t.Errorf("RecentGaps(1700) = %d, %v; want 2 (one ended at 2000, one open)", n, err)
+	}
+	if n, err := m.CloseOpenGaps(ctx, 3000); err != nil || n != 1 {
+		t.Errorf("CloseOpenGaps = %d, %v; want 1", n, err)
+	}
+	got, err := m.Gaps(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Gap{
+		{ID: a, FromMS: 1000, ToMS: 2000, Reason: "reconcile"},
+		{ID: b, FromMS: 1500, ToMS: 3000, Scope: "src/gen", Reason: "backpressure"},
+		{ID: c, FromMS: 1600, ToMS: 1600, Scope: "a.txt", Reason: "unrecorded"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("gaps = %+v, want %+v", got, want)
+	}
+	var nulls int
+	if err := m.db.QueryRowContext(ctx, `SELECT count(*) FROM gaps WHERE scope IS NULL`).Scan(&nulls); err != nil || nulls != 1 {
+		t.Errorf("gaps with a NULL scope: %d, %v; want 1 (the whole workspace)", nulls, err)
+	}
+}
+
+// T1.2.12: the scrub_corrupt count is the objects rows marked corrupt.
+func TestCorruptObjects(t *testing.T) {
+	ctx := context.Background()
+	m := mustOpen(t, t.TempDir())
+	defer mustClose(t, m)
+	for i, corrupt := range []int{0, 1, 1} {
+		if _, err := m.db.ExecContext(ctx, `INSERT INTO objects(id, kind, plain_len, corrupt) VALUES (?, 0, 1, ?)`,
+			[]byte{byte(i)}, corrupt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := m.CorruptObjects(ctx); err != nil || n != 2 {
+		t.Errorf("CorruptObjects = %d, %v; want 2", n, err)
+	}
+}
+
+// T1.2.12: the time of the last captured version bounds the downtime gap
+// after a crash; 0 while nothing was captured.
+func TestLastCaptureMS(t *testing.T) {
+	ctx := context.Background()
+	m := mustOpen(t, t.TempDir())
+	defer mustClose(t, m)
+	if n, err := m.LastCaptureMS(ctx); err != nil || n != 0 {
+		t.Errorf("LastCaptureMS of an empty database = %d, %v; want 0", n, err)
+	}
+	id, err := m.PathID(ctx, "a", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for seq, at := range []int64{500, 900, 700} {
+		if _, err := m.db.ExecContext(ctx, `INSERT INTO versions(path_id, seq, kind, captured_at_ms) VALUES (?, ?, 1, ?)`, id, seq+1, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := m.LastCaptureMS(ctx); err != nil || n != 900 {
+		t.Errorf("LastCaptureMS = %d, %v; want 900", n, err)
+	}
+}
