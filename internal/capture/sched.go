@@ -560,9 +560,12 @@ func (s *Scheduler) Event(e Event) {
 // after its walk, so a candidate can be stale (issue #56): a file created
 // and recorded after its directory was listed comes out deleted, one
 // deleted after it was stat'ed comes out created. So a deleted candidate
-// gets its tombstone only if lstat no longer finds the path, and a
+// gets its tombstone only if lstat no longer finds the path or finds
+// something that is neither a regular file nor a symlink there, and a
 // created or modified one is read only if the path is still there and
-// the table holds nothing newer (an equal tuple or a later ctime). A
+// the table holds nothing newer: not an equal tuple, and not a later
+// ctime unless the file is still as the scan saw it (the wall clock
+// stepped back). A
 // candidate on a path being read makes that read end in a tombstone
 // (deleted) or in another read (created or modified). A deleted
 // candidate the scope takes out is skipped, and a created or modified

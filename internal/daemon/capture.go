@@ -36,6 +36,9 @@ const (
 	// captureQueue is how many work items wait for a worker. The
 	// scheduler keeps what does not fit and offers it again (Offer).
 	captureQueue = 64
+	// marksInFlight bounds the tombstones and missed markers that are
+	// submitted and not handled yet. It is one full commit group.
+	marksInFlight = 256
 )
 
 // youngAge is how recent a file's ctime makes its read young (issue
@@ -65,6 +68,8 @@ type wsCapture struct {
 	// rescan wakes the goroutine that applies scope changes and runs the
 	// scans they call for (rescanner).
 	rescan chan struct{}
+	// marks holds a slot for each mark submitted and not handled yet.
+	marks chan struct{}
 
 	// seq is the last workspace sequence number given out (versions.seq).
 	seq atomic.Int64
@@ -168,6 +173,7 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		work:   make(chan job, captureQueue),
 		wake:   make(chan struct{}, 1),
 		rescan: make(chan struct{}, 1),
+		marks:  make(chan struct{}, marksInFlight),
 		scope:  st.scope, watched: st.scope, protectSecrets: st.protectSecrets,
 		paths: map[string]int64{}, owed: map[int64]string{}, denied: map[string]int64{},
 		reg: r, dir: dir, keyInFile: keySrc == store.KeyInFile, defaultQuota: quotaFor(dir),
@@ -767,14 +773,31 @@ func (c *wsCapture) rename(j job) capture.Result {
 	return capture.Result{Outcome: capture.OutcomeDurable, Version: done.VersionID}
 }
 
-// mark stores a tombstone or a missed marker. One that cannot be stored
-// is logged and gets a gap record.
+// mark stores a tombstone or a missed marker. It returns once the row is
+// submitted, without waiting for its group commit, so that many deletions
+// share commits and do not hold the workers (second review of PR #120);
+// with marksInFlight of them not handled it waits for one. The path stays
+// in owed until marked has handled the outcome. The row's seq, not the
+// time of its commit, orders it among the versions of its path.
 func (c *wsCapture) mark(j job, kind int64, at time.Time) {
 	c.setDenied(j.w.Path, false)
+	c.marks <- struct{}{}
 	p, err := c.submit(j.w.Path, j.seq, store.Write{Version: &store.Version{Seq: j.seq, Kind: kind, CapturedAtMS: at.UnixMilli()}})
-	if err == nil {
-		_, err = p.Wait(context.Background())
+	if err != nil {
+		c.marked(j, kind, at, err)
+		return
 	}
+	c.wg.Add(1) // the caller is counted in wg, so it cannot be at zero
+	go func() {
+		defer c.wg.Done()
+		_, err := p.Wait(context.Background())
+		c.marked(j, kind, at, err)
+	}()
+}
+
+// marked handles the end of a mark. One that cannot be stored is logged
+// and gets a gap record.
+func (c *wsCapture) marked(j job, kind int64, at time.Time, err error) {
 	c.noteStore(err)
 	if err != nil {
 		c.log.Error("storing a marker failed", "path", j.w.Path, "kind", kind, "err", err)
@@ -783,6 +806,7 @@ func (c *wsCapture) mark(j job, kind int64, at time.Time) {
 	c.mu.Lock()
 	delete(c.owed, j.seq)
 	c.mu.Unlock()
+	<-c.marks
 }
 
 // version is the versions row of content read with the stat st.
