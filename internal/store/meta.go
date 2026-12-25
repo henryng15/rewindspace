@@ -358,19 +358,28 @@ func (m *Meta) Workspace(ctx context.Context) (info WorkspaceInfo, ok bool, err 
 const rootVersion = 2
 
 // ReadWorkspace reads the workspace row of dir/meta.sqlite3 without
-// creating or migrating anything: it opens the database read-only (SQLite
-// may still create the -shm file of a WAL database). A missing database is
-// an error matching fs.ErrNotExist. A database too old to hold a root
-// (an empty file is version 0) is an error, and one newer than
-// SchemaVersion is refused with *SchemaTooNewError. ok is false when there
-// is no row or its root is NULL.
+// creating or migrating anything: it opens the database read-only, and the
+// main file is never written (SQLite may still create the -shm file and an
+// empty -wal file of a WAL database). A missing database is an error
+// matching fs.ErrNotExist. A database too old to hold a root (an empty
+// file is version 0) is an error, and one newer than SchemaVersion is
+// refused with *SchemaTooNewError. ok is false when there is no row or its
+// root is not an absolute clean path (NULL, empty, relative or not clean):
+// registration writes only resolved roots, so any other root is damage.
 func ReadWorkspace(ctx context.Context, dir string) (info WorkspaceInfo, ok bool, err error) {
 	m, err := openMetaReadOnly(ctx, dir, rootVersion)
 	if err != nil {
 		return WorkspaceInfo{}, false, err
 	}
 	defer m.Close()
-	return m.Workspace(ctx)
+	info, ok, err = m.Workspace(ctx)
+	if err != nil || !ok {
+		return WorkspaceInfo{}, false, err
+	}
+	if !filepath.IsAbs(info.Root) || filepath.Clean(info.Root) != info.Root {
+		return WorkspaceInfo{}, false, nil
+	}
+	return info, true, nil
 }
 
 // SetWorkspace writes root and protectSecrets into the one workspace row,
