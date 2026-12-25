@@ -13,3 +13,14 @@ gdrive: /home/ana/gdrive fuse.rclone rw,nosuid,nodev,relatime,user_id=1000,group
 /dev/sdb1 /media/ana/USB fuseblk rw,nosuid,nodev,relatime,user_id=0,group_id=0,default_permissions,allow_other,blksize=4096 0 0
 /dev/fuse /home/ana/fused fuse rw,nosuid,nodev,relatime,user_id=1000,group_id=1000 0 0
 /dev/sdc1 /net/home/ana/local xfs rw,relatime,attr2,inode64,noquota 0 0
+gpfs0 /gpfs/fs0 gpfs rw,relatime 0 0
+beegfs_nodev /mnt/beegfs beegfs rw,relatime,cfgFile=/etc/beegfs/beegfs-client.conf 0 0
+tcp://10.0.0.7:3334/orangefs /mnt/orangefs orangefs rw,relatime 0 0
+tcp://10.0.0.7:3334/pvfs2-fs /mnt/pvfs2 pvfs2 rw,relatime 0 0
+/dev/mapper/shared1 /cluster/ocfs2 ocfs2 rw,relatime,_netdev,heartbeat=local,nointr,data=ordered,errors=remount-ro,atime_quantum=60,coherency=full,user_xattr,acl 0 0
+/dev/mapper/shared2 /cluster/gfs2 gfs2 rw,relatime,_netdev 0 0
+nwserver/vol1 /mnt/netware ncpfs rw,relatime 0 0
+coda /coda coda rw,relatime 0 0
+gluster1:/gv0 /mnt/gluster glusterfs rw,relatime 0 0
+10.0.0.8 /mnt/9p-tcp 9p rw,relatime,trans=tcp,port=564,access=user 0 0
+10.0.0.9 /mnt/9p-rdma 9p rw,relatime,trans=rdma,port=5640 0 0

@@ -49,8 +49,8 @@ func TestParse(t *testing.T) {
 		t.Errorf("/mnt/c = %+v", c)
 	}
 
-	if n := len(parse(t, "mounts-network.txt")); n != 15 {
-		t.Errorf("mounts-network.txt: got %d mounts, want 15", n)
+	if n := len(parse(t, "mounts-network.txt")); n != 26 {
+		t.Errorf("mounts-network.txt: got %d mounts, want 26", n)
 	}
 
 	for _, bad := range []string{"onlytwo fields\n", "a b c\n"} {
@@ -106,6 +106,20 @@ func TestFor(t *testing.T) {
 		{"mounts-network.txt", "/home/ana/remote/app", "/home/ana/remote", "fuse.sshfs", SSHFS},
 		{"mounts-network.txt", "/mnt/ceph/app", "/mnt/ceph", "ceph", Network},
 		{"mounts-network.txt", "/lustre/app", "/lustre", "lustre", Network},
+		// Kernel network and cluster filesystems (PR 47 review, should-fix 1).
+		{"mounts-network.txt", "/gpfs/fs0/app", "/gpfs/fs0", "gpfs", Network},
+		{"mounts-network.txt", "/mnt/beegfs/app", "/mnt/beegfs", "beegfs", Network},
+		{"mounts-network.txt", "/mnt/orangefs/app", "/mnt/orangefs", "orangefs", Network},
+		{"mounts-network.txt", "/mnt/pvfs2/app", "/mnt/pvfs2", "pvfs2", Network},
+		{"mounts-network.txt", "/cluster/ocfs2/app", "/cluster/ocfs2", "ocfs2", Network},
+		{"mounts-network.txt", "/cluster/gfs2/app", "/cluster/gfs2", "gfs2", Network},
+		{"mounts-network.txt", "/mnt/netware/app", "/mnt/netware", "ncpfs", Network},
+		{"mounts-network.txt", "/coda/app", "/coda", "coda", Network},
+		{"mounts-network.txt", "/mnt/gluster/app", "/mnt/gluster", "glusterfs", Network},
+		// 9p from a remote server is network; 9p over virtio or a WSL file
+		// descriptor is not (issue #48 decides those).
+		{"mounts-network.txt", "/mnt/9p-tcp/app", "/mnt/9p-tcp", "9p", Network},
+		{"mounts-network.txt", "/mnt/9p-rdma/app", "/mnt/9p-rdma", "9p", Network},
 		{"mounts-network.txt", "/home/ana/gdrive/app", "/home/ana/gdrive", "fuse.rclone", FUSE},
 		{"mounts-network.txt", "/media/ana/USB/app", "/media/ana/USB", "fuseblk", FUSE},
 		{"mounts-network.txt", "/home/ana/fused", "/home/ana/fused", "fuse", FUSE},
@@ -160,6 +174,17 @@ func TestClass(t *testing.T) {
 	if got, want := Drvfs.Reason(), "WSL does not report file changes on Windows drives. "+
 		"Move the project into the Linux filesystem, for example ~/projects."; got != want {
 		t.Errorf("drvfs copy = %q, want %q", got, want)
+	}
+	// fuseblk is a local disk (ntfs-3g, exfat-fuse on a USB disk), so the
+	// FUSE copy must not send the user to a local disk (PR 47 review, nit 1).
+	if r := FUSE.Reason(); strings.Contains(r, "local disk") || !strings.Contains(r, "~/projects") {
+		t.Errorf("FUSE copy %q must fit fuseblk: no \"local disk\" advice, still an example path", r)
+	}
+	// Only a transport to a remote server makes 9p a network filesystem.
+	for _, opts := range []string{"rw,trans=virtio", "rw,trans=fd,rfd=8,wfd=8", "rw,aname=drivers;trans=tcp", "rw,transport=tcp", ""} {
+		if c := (Mount{Type: "9p", Options: opts}).Class(); c != Unlisted {
+			t.Errorf("9p %q: class %v, want unlisted", opts, c)
+		}
 	}
 	// Type names are matched exactly: a prefix of a refused type is not refused.
 	for _, typ := range []string{"nfsd", "cifsx", "fusectl", "fuse_", "ext4dev", "EXT4"} {
