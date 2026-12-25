@@ -103,7 +103,7 @@ export interface WorkspaceProbeResult {
   reason?: string;
   /** Set only on a supported filesystem. */
   estimate?: ProbeEstimate;
-  /** Set only on a supported filesystem. */
+  /** Set only on a supported filesystem, and absent there too when the daemon cannot read /proc. */
   watches?: ProbeWatches;
 }
 

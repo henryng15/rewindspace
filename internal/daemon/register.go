@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -32,9 +34,14 @@ const (
 	newPrefix     = ".new-" // workspaces/.new-<id>: a registration in progress
 )
 
-// probeBudget bounds the walk of workspace.probe. A var so tests can cut
-// the walk short.
-var probeBudget = 2 * time.Second
+// probeBudget bounds the walk of workspace.probe, probeBatch is how many
+// entries of a directory it reads at a time, and probeNow is its clock.
+// Vars so tests can cut the walk short.
+var (
+	probeBudget = 2 * time.Second
+	probeBatch  = 256
+	probeNow    = time.Now
+)
 
 // registry registers workspaces in the store at dataDir (T1.2.13,
 // docs/02-architecture.md section 4 "Identifiers and initialisation").
@@ -204,7 +211,7 @@ func (r *registry) probe(ctx context.Context, p proto.WorkspaceProbeParams) (pro
 		res.Reason = m.Reason()
 		return res, nil
 	}
-	est, ids := estimate(root, list, time.Now().Add(probeBudget))
+	est, ids := estimate(root, list, probeBudget)
 	res.Estimate = &est
 
 	b, err := doctor.UserBudget(r.procFS, r.uid, r.pid)
@@ -259,61 +266,84 @@ func (r *registry) mountFor(root string) (mounts.Mount, []mounts.Mount, *rpcErro
 }
 
 // estimate walks the default scope under root with secret files excluded,
-// without following symlinks or entering a mount below root, until
-// deadline. Partial is set when it stops at the deadline, skips a mount
+// without following symlinks or entering a mount below root, for at most
+// budget. It reads each directory probeBatch entries at a time and checks
+// the clock between batches, so one huge directory cannot hold it past
+// the budget. Partial is set when it stops at the budget, skips a mount
 // or cannot read a directory. ids are the identities of the directories
 // it counted, where known.
-func estimate(root string, list []mounts.Mount, deadline time.Time) (est proto.ProbeEstimate, ids []doctor.Watch) {
+func estimate(root string, list []mounts.Mount, budget time.Duration) (est proto.ProbeEstimate, ids []doctor.Watch) {
+	deadline := probeNow().Add(budget)
 	nested := map[string]bool{}
 	for _, m := range list {
 		if d := filepath.Clean(m.Dir); d != root && strings.HasPrefix(d, strings.TrimSuffix(root, "/")+"/") {
 			nested[d] = true
 		}
 	}
-	fsys := os.DirFS(root)
-	scope, err := capture.NewScope(fsys, nil, false)
+	scope, err := capture.NewScope(os.DirFS(root), nil, false)
 	if err != nil { // only a bad user rule fails, and there is none
 		est.Partial = true
 		return est, nil
 	}
-	fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
-		if time.Now().After(deadline) {
-			est.Partial = true
-			return fs.SkipAll
+	addDir := func(info fs.FileInfo) {
+		est.Dirs++
+		if w, ok := doctor.WatchOf(info); ok {
+			ids = append(ids, w)
 		}
+	}
+	if info, err := os.Lstat(root); err == nil {
+		addDir(info)
+	}
+	pending := []string{"."} // slash-separated paths relative to root
+	for len(pending) > 0 {
+		dir := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		f, err := os.Open(filepath.Join(root, filepath.FromSlash(dir)))
 		if err != nil {
 			est.Partial = true // an unreadable folder: its content is not counted
-			return nil
+			continue
 		}
-		if d.IsDir() {
-			if p != "." {
-				if scope.Decide(p, true).Class != capture.InScope {
-					return fs.SkipDir
-				}
-				if nested[filepath.Join(root, filepath.FromSlash(p))] {
-					est.Partial = true // T1.2.16 enters supported mounts
-					return fs.SkipDir
-				}
+		for {
+			if probeNow().After(deadline) {
+				f.Close()
+				est.Partial = true
+				return est, ids
 			}
-			est.Dirs++
-			if info, err := d.Info(); err == nil {
-				if w, ok := doctor.WatchOf(info); ok {
-					ids = append(ids, w)
+			entries, err := f.ReadDir(probeBatch)
+			for _, d := range entries {
+				rel := path.Join(dir, d.Name())
+				switch {
+				case d.IsDir():
+					if scope.Decide(rel, true).Class != capture.InScope {
+						continue
+					}
+					if nested[filepath.Join(root, filepath.FromSlash(rel))] {
+						est.Partial = true // T1.2.16 enters supported mounts
+						continue
+					}
+					if info, err := d.Info(); err == nil {
+						addDir(info)
+					} else {
+						est.Dirs++
+					}
+					pending = append(pending, rel)
+				case d.Type().IsRegular() && scope.Decide(rel, false).Class == capture.InScope:
+					if info, err := d.Info(); err == nil { // else removed meanwhile
+						est.Files++
+						est.Bytes += info.Size()
+					}
 				}
+				// Links, devices, excluded and secret files are not counted.
 			}
-			return nil
+			if err != nil {
+				if !errors.Is(err, io.EOF) {
+					est.Partial = true
+				}
+				break
+			}
 		}
-		if !d.Type().IsRegular() || scope.Decide(p, false).Class != capture.InScope {
-			return nil // links, devices, excluded and secret files
-		}
-		info, err := d.Info()
-		if err != nil {
-			return nil // removed meanwhile
-		}
-		est.Files++
-		est.Bytes += info.Size()
-		return nil
-	})
+		f.Close()
+	}
 	return est, ids
 }
 

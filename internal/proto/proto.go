@@ -108,7 +108,8 @@ type WorkspaceProbeResult struct {
 	// Reason is the EXPERIENCE copy of a refused filesystem; empty when
 	// supported.
 	Reason string `json:"reason,omitempty"`
-	// Estimate and Watches are set only on a supported filesystem.
+	// Estimate is set only on a supported filesystem. Watches is too, and
+	// it is also absent when /proc cannot be read (the daemon logs why).
 	Estimate *ProbeEstimate `json:"estimate,omitempty"`
 	Watches  *ProbeWatches  `json:"watches,omitempty"`
 }

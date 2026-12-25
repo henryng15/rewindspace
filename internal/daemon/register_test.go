@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -267,7 +268,7 @@ func TestProbeCountsKnownTree(t *testing.T) {
 // shortens the 2 s budget.
 func TestProbeCutWalk(t *testing.T) {
 	old := probeBudget
-	probeBudget = 0
+	probeBudget = -time.Second // already over when the walk starts
 	t.Cleanup(func() { probeBudget = old })
 	res, rerr := testRegistry(t, rootExt4).probe(context.Background(), proto.WorkspaceProbeParams{Root: knownTree(t)})
 	if rerr != nil || res.Estimate == nil {
@@ -428,5 +429,58 @@ func TestRegisterRetriesUnreadableWorkspaceDB(t *testing.T) {
 	}
 	if _, rerr := restarted.register(ctx, proto.WorkspaceRegisterParams{Root: realTemp(t)}); rerr != nil {
 		t.Errorf("a new root after the database opens again: %+v", rerr)
+	}
+}
+
+// PR #81 review: a folder the walk cannot read is not counted and makes
+// the counts partial.
+func TestProbeUnreadableFolder(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any folder")
+	}
+	root := knownTree(t)
+	locked := filepath.Join(root, "locked")
+	writeFile(t, filepath.Join(locked, "hidden.txt"), "not counted")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+	res, rerr := testRegistry(t, rootExt4).probe(context.Background(), proto.WorkspaceProbeParams{Root: root})
+	if rerr != nil || res.Estimate == nil {
+		t.Fatalf("probe = %+v, %+v", res, rerr)
+	}
+	// The locked folder itself is a directory to watch; its content is unknown.
+	if want := (proto.ProbeEstimate{Files: 3, Bytes: 22, Dirs: 5, Partial: true}); *res.Estimate != want {
+		t.Errorf("estimate = %+v, want %+v", *res.Estimate, want)
+	}
+}
+
+// PR #81 review: the walk reads a directory probeBatch entries at a time
+// and checks its budget between batches, so it stops inside one huge
+// directory instead of reading it whole first. The clock passes the
+// budget after the first batch.
+func TestProbeChecksBudgetBetweenBatches(t *testing.T) {
+	root := realTemp(t)
+	for i := range 50 {
+		writeFile(t, filepath.Join(root, fmt.Sprintf("f%02d.txt", i)), "x")
+	}
+	oldBatch, oldNow := probeBatch, probeNow
+	t.Cleanup(func() { probeBatch, probeNow = oldBatch, oldNow })
+	probeBatch = 10
+	base := time.Now()
+	calls := 0
+	probeNow = func() time.Time {
+		calls++
+		if calls <= 2 { // the deadline, then the check before batch 1
+			return base
+		}
+		return base.Add(time.Hour)
+	}
+	res, rerr := testRegistry(t, rootExt4).probe(context.Background(), proto.WorkspaceProbeParams{Root: root})
+	if rerr != nil || res.Estimate == nil {
+		t.Fatalf("probe = %+v, %+v", res, rerr)
+	}
+	if want := (proto.ProbeEstimate{Files: 10, Bytes: 10, Dirs: 1, Partial: true}); *res.Estimate != want {
+		t.Errorf("estimate = %+v, want one batch of 10 files and partial: %+v", *res.Estimate, want)
 	}
 }
