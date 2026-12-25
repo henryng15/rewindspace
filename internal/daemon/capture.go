@@ -538,6 +538,12 @@ func (c *wsCapture) do(j job) {
 // the read, or the read or its commit failed.
 var changed = capture.Result{Outcome: capture.OutcomeChanged}
 
+// storeFailed is the outcome of a read or rename whose write to the store
+// failed: it is tried again until the path is stored.
+func storeFailed(err error) capture.Result {
+	return capture.Result{Outcome: capture.OutcomeStoreFailed, DiskFull: diskIsFull(err)}
+}
+
 // read reads the file or link of a WorkRead and stores it as a new
 // version. A file whose ctime is less than capture.RecheckDelay before
 // the read started is young: the result asks for a second read (issue
@@ -569,11 +575,13 @@ func (c *wsCapture) read(j job) capture.Result {
 		}
 	}
 	if err != nil {
-		if c.ctx.Err() == nil { // else the capture stops
-			if storeErr != nil {
-				c.noteStore(storeErr)
-			}
-			c.log.Error("read failed", "path", w.Path, "err", err)
+		if c.ctx.Err() != nil { // the capture stops
+			return changed
+		}
+		c.log.Error("read failed", "path", w.Path, "err", err)
+		if storeErr != nil {
+			c.noteStore(storeErr)
+			return storeFailed(storeErr)
 		}
 		return changed
 	}
@@ -652,7 +660,7 @@ func (c *wsCapture) commitRead(j job, w store.Write, st capture.Stat, young bool
 	c.noteStore(err)
 	if err != nil {
 		c.log.Error("storing a version failed", "path", j.w.Path, "err", err)
-		return changed
+		return storeFailed(err)
 	}
 	return capture.Result{Outcome: capture.OutcomeDurable, Stat: st, Version: done.VersionID, Recheck: young}
 }
@@ -683,7 +691,7 @@ func (c *wsCapture) rename(j job) capture.Result {
 		// Nothing is stored: the tombstone is not tried either, since it
 		// is queued again.
 		c.log.Error("rename: storing the new path failed", "from", w.From, "to", w.Path, "err", err)
-		return changed
+		return storeFailed(err)
 	}
 	from, ferr := c.submit(w.From, j.seq, store.Write{Version: &store.Version{Seq: j.seq, Kind: store.VersionTombstone, CapturedAtMS: now}})
 	if ferr == nil {
@@ -698,7 +706,7 @@ func (c *wsCapture) rename(j job) capture.Result {
 		c.log.Error("rename: storing the tombstone of the old path failed", "from", w.From, "err", ferr)
 	}
 	if err != nil || ferr != nil {
-		return changed
+		return storeFailed(errors.Join(err, ferr))
 	}
 	return capture.Result{Outcome: capture.OutcomeDurable, Version: done.VersionID}
 }

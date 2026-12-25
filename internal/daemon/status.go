@@ -377,10 +377,10 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		storeBytes:      st.storeBytes, quotaBytes: quota, corrupt: st.corrupt,
 		keyFile:      c.keyInFile,
 		gitObjects:   protectGitDir && otherDevice(filepath.Join(c.root, ".git", "objects"), c.dir),
-		diskFull:     c.diskFull.Load(),
+		diskFull:     c.diskFull.Load() || stats.StoreFailedDiskFull > 0,
 		unreadableDB: c.reg.unreadableCount.Load() > 0,
 		rootGone:     c.rootGone.Load(),
-		notCapturing: c.watcherFailed.Load(), writeFailed: c.writeFailed.Load(),
+		notCapturing: c.watcherFailed.Load(), writeFailed: c.writeFailed.Load() || stats.StoreFailed > 0,
 		unwatched: c.watcher.UnwatchedDirs(), unsupportedFS: st.unsupportedFS,
 	}
 	for _, p := range open {
@@ -522,17 +522,23 @@ func (c *wsCapture) stopGaps(lost []string) {
 	c.openGapAt(gapKey{reason: gapStopped}, now)
 }
 
+// diskIsFull reports whether a write failed for a full disk.
+func diskIsFull(err error) bool {
+	return errors.Is(err, syscall.ENOSPC) || strings.Contains(err.Error(), "database or disk is full")
+}
+
 // noteStore keeps how the last writes to the store ended (spec section 8);
 // err is from a write, never from reading the workspace. A failed one sets
 // diskFull or writeFailed, and a write that succeeds clears both. Free
-// space found by refresh clears diskFull.
+// space found by refresh clears diskFull. A path that stays unstored
+// keeps its causes whatever these say (capture.Stats.StoreFailed).
 func (c *wsCapture) noteStore(err error) {
 	switch {
 	case err == nil:
 		c.diskFull.Store(false)
 		c.writeFailed.Store(false)
 	case errors.Is(err, context.Canceled): // the capture stops
-	case errors.Is(err, syscall.ENOSPC) || strings.Contains(err.Error(), "database or disk is full"):
+	case diskIsFull(err):
 		c.diskFull.Store(true)
 	default:
 		c.writeFailed.Store(true)
