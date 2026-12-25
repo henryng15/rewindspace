@@ -618,7 +618,15 @@ func TestSchedDirMove(t *testing.T) {
 	if n := len(contents(h.tab, "src")); n != 0 {
 		t.Errorf("%d entries left under src", n)
 	}
-	for p, v := range map[string]int64{"dst/x.go": 1, "dst/sub/y.go": 2} {
+	// Until a rename commits, its target holds a placeholder version.
+	for p := range map[string]bool{"dst/x.go": true, "dst/sub/y.go": true} {
+		if e, _ := h.tab.Lookup(p); e.State != PathClean || e.Version >= 0 {
+			t.Errorf("%s: %+v, want clean with a placeholder version", p, e)
+		}
+	}
+	h.s.Complete(renamed("src/sub/y.go", "dst/sub/y.go", 2), durableResult(Stat{}, 11))
+	h.s.Complete(renamed("src/x.go", "dst/x.go", 1), durableResult(Stat{}, 12))
+	for p, v := range map[string]int64{"dst/x.go": 12, "dst/sub/y.go": 11} {
 		if e, _ := h.tab.Lookup(p); e.State != PathClean || e.Version != v {
 			t.Errorf("%s: %+v, want clean with version %d", p, e, v)
 		}
@@ -881,7 +889,7 @@ func TestSchedScanMeetsRead(t *testing.T) {
 		h.s.Scanned(res)
 		h.s.Complete(read("a.txt"), durableResult(readStat, 2))
 		h.after(150 * time.Millisecond)
-		h.want(read("a.txt"))
+		h.want(reconcile("a.txt")) // the scan found the change
 	})
 	t.Run("deleted in an overflow", func(t *testing.T) {
 		h := newSched(t)
@@ -902,7 +910,7 @@ func TestSchedScanMeetsRead(t *testing.T) {
 		}
 		h.s.Scanned(res)
 		h.s.Complete(read("d/a.txt"), durableResult(readStat, 2))
-		h.want(tomb("d/a.txt", 2))
+		h.want(Work{Kind: WorkTombstone, Path: "d/a.txt", Version: 2, Reconcile: true})
 		if _, ok := h.tab.Lookup("d/a.txt"); ok {
 			t.Error("deleted path still in the table")
 		}
@@ -934,7 +942,7 @@ func TestSchedScanMeetsRead(t *testing.T) {
 		h.s.Scanned(res)
 		h.s.Complete(read("hot/a"), durableResult(readStat, 1))
 		h.after(150 * time.Millisecond)
-		h.want(read("hot/a"))
+		h.want(reconcile("hot/a"))
 	})
 }
 
@@ -1143,6 +1151,8 @@ type modelStore struct {
 	latest  map[string]int64 // path -> last version, 0 when none or deleted
 	reads   []modelRead
 	renames []Work
+	// renamed and tombstoned count the items checked.
+	renamed, tombstoned int
 }
 
 type modelRead struct {
@@ -1173,12 +1183,14 @@ func (m *modelStore) Offer(w Work) bool {
 				w.Path, w.Version, m.pathOf[w.Version], w.Path, m.latest[w.Path])
 		}
 		m.latest[w.Path] = 0
+		m.tombstoned++
 	case WorkRename:
 		if m.pathOf[w.Version] != w.From || m.latest[w.From] != w.Version {
 			m.t.Fatalf("rename %s -> %s version %d: that version is of %q, the last version of %s is %d",
 				w.From, w.Path, w.Version, m.pathOf[w.Version], w.From, m.latest[w.From])
 		}
 		m.renames = append(m.renames, w)
+		m.renamed++
 	}
 	return true
 }
@@ -1220,10 +1232,27 @@ func (m *modelStore) completeRename(s *Scheduler, i int) {
 // must name the last version of its path when it is offered, and once
 // everything is committed the table must hold, for every file on disk,
 // the version of its content, and nothing for a deleted file.
+//
+// rapid runs 100 sequences per Check (-rapid.checks); the test runs 10
+// rounds, so 1000 sequences, about 0.3 s.
 func TestSchedRenameModel(t *testing.T) {
 	base := t.TempDir()
 	paths := []string{"a", "b", "c", "d"}
-	rapid.Check(t, func(rt *rapid.T) {
+	var sequences, renames, tombstones int
+	for range 10 {
+		rapid.Check(t, func(rt *rapid.T) {
+			m := modelSequence(rt, base, paths)
+			sequences++
+			renames += m.renamed
+			tombstones += m.tombstoned
+		})
+	}
+	t.Logf("%d sequences, %d renames and %d tombstones checked", sequences, renames, tombstones)
+}
+
+// modelSequence runs one random sequence of TestSchedRenameModel.
+func modelSequence(rt *rapid.T, base string, paths []string) *modelStore {
+	{
 		root, err := os.MkdirTemp(base, "ws")
 		if err != nil {
 			rt.Fatal(err)
@@ -1242,30 +1271,42 @@ func TestSchedRenameModel(t *testing.T) {
 		}
 		var writes int
 		var cookie uint32
-		steps := rapid.IntRange(1, 40).Draw(rt, "steps")
+		write := func(p string) {
+			writes++
+			existed := exists(p)
+			content := fmt.Sprintf("w%d%s", writes, strings.Repeat("x", writes%5))
+			if err := os.WriteFile(filepath.Join(root, p), []byte(content), 0o600); err != nil {
+				rt.Fatal(err)
+			}
+			if !existed {
+				s.Event(Event{Op: OpCreate, Path: p})
+			}
+			s.Event(Event{Op: OpModify, Path: p})
+			s.Event(Event{Op: OpCloseWrite, Path: p})
+		}
+		// Start from captured files, so renames have versions to move.
+		for _, p := range paths[:rapid.IntRange(0, len(paths)).Draw(rt, "initial")] {
+			write(p)
+		}
+		clock.add(time.Second)
+		s.Advance()
+		for len(m.reads) > 0 {
+			m.completeRead(s, 0)
+		}
+		steps := rapid.IntRange(1, 60).Draw(rt, "steps")
 		for range steps {
 			p := rapid.SampledFrom(paths).Draw(rt, "path")
-			switch rapid.IntRange(0, 5).Draw(rt, "op") {
-			case 0: // write
-				writes++
-				existed := exists(p)
-				content := fmt.Sprintf("w%d%s", writes, strings.Repeat("x", writes%5))
-				if err := os.WriteFile(filepath.Join(root, p), []byte(content), 0o600); err != nil {
-					rt.Fatal(err)
-				}
-				if !existed {
-					s.Event(Event{Op: OpCreate, Path: p})
-				}
-				s.Event(Event{Op: OpModify, Path: p})
-				s.Event(Event{Op: OpCloseWrite, Path: p})
-			case 1: // rm
+			switch op := rapid.IntRange(0, 9).Draw(rt, "op"); {
+			case op <= 1:
+				write(p)
+			case op == 2: // rm
 				if exists(p) {
 					if err := os.Remove(filepath.Join(root, p)); err != nil {
 						rt.Fatal(err)
 					}
 					s.Event(Event{Op: OpDelete, Path: p})
 				}
-			case 2: // mv
+			case op <= 5: // mv
 				q := rapid.SampledFrom(paths).Draw(rt, "to")
 				if q != p && exists(p) {
 					if err := os.Rename(filepath.Join(root, p), filepath.Join(root, q)); err != nil {
@@ -1275,15 +1316,15 @@ func TestSchedRenameModel(t *testing.T) {
 					s.Event(Event{Op: OpMovedFrom, Path: p, Cookie: cookie})
 					s.Event(Event{Op: OpMovedTo, Path: q, Cookie: cookie})
 				}
-			case 3: // commit a read
+			case op == 6: // commit a read
 				if len(m.reads) > 0 {
 					m.completeRead(s, rapid.IntRange(0, len(m.reads)-1).Draw(rt, "read"))
 				}
-			case 4: // commit a rename
+			case op <= 8: // commit a rename
 				if len(m.renames) > 0 {
 					m.completeRename(s, rapid.IntRange(0, len(m.renames)-1).Draw(rt, "rename"))
 				}
-			case 5:
+			default:
 				clock.add(time.Duration(rapid.IntRange(1, 200).Draw(rt, "ms")) * time.Millisecond)
 				s.Advance()
 			}
@@ -1318,5 +1359,6 @@ func TestSchedRenameModel(t *testing.T) {
 				rt.Fatalf("%s holds %q: table %+v (%v), last version %d with %q", p, b, e, ok, v, m.content[v])
 			}
 		}
-	})
+		return m
+	}
 }

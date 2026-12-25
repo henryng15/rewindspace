@@ -71,9 +71,10 @@ type Work struct {
 	// From is the old path of a WorkRename.
 	From string
 	// Version is the last durable version a WorkTombstone points back
-	// to, or whose object a WorkRename reuses. It is always a version of
-	// the path it names: a tombstone or rename of a path whose own rename
-	// is not committed yet waits until it is (see Complete).
+	// to, or whose object a WorkRename reuses. It is always the last
+	// version of the path it names when the item is offered: work on a
+	// path goes out in event order and waits for the uncommitted renames
+	// on that path (see note).
 	Version int64
 	// LastEvent is the wall time of the last event seen on the path of
 	// a WorkMissed.
@@ -227,6 +228,9 @@ type flight struct {
 	// renamed to an in-scope path, which is read: its content is not
 	// lost, so it gets no missed marker.
 	dirtied, gone, moved bool
+	// byScan says a scan, not an event, dirtied the path or found it
+	// gone: the re-read or the tombstone is reconcile work (P1-FR-19).
+	byScan bool
 }
 
 // held is a known path taken out of the table when it was deleted or
@@ -306,23 +310,34 @@ type Scheduler struct {
 	live      int // items of prioLive
 	liveBytes int64
 	flights   map[string]*flight
-	notes     []Work
+	notes     []note
 	scans     []scanReq
 	halves    map[uint32]*half
 	scanMode  map[string]bool
-	// renames are the paths whose rename is not committed yet.
-	renames map[string]*pendingRename
+	// committing maps each rename offered and not completed to the
+	// placeholder version it gave its target, and busy counts those
+	// renames per path, source and target.
+	committing map[Work]int64
+	busy       map[string]int
+	// placeholder is the last placeholder version handed out.
+	placeholder int64
 	// refused says the worker refused work in the last pump.
 	refused bool
 }
 
-// pendingRename is a rename onto a path that is not committed yet. Until
-// it is, the path's entry carries row, the version of the rename's
-// source; work that points back to that row for this path waits in held
-// for the rename's own row.
-type pendingRename struct {
-	row  int64
-	held []Work
+// note is a work item that reads nothing: a tombstone, a rename or a
+// missed marker. Notes go out in event order per path: a note waits
+// while an earlier note on one of its paths waits, or while a rename on
+// one of them is offered and not committed (see pump).
+//
+// Until a rename commits, its target's entry holds a placeholder: a
+// negative version that the rename's Complete replaces everywhere with
+// the rename's own version. Since a note on the target waits for the
+// rename, its version is real when it is offered.
+type note struct {
+	w Work
+	// placeholder is the version a rename gave its target.
+	placeholder int64
 }
 
 // NewScheduler returns the scheduler of the workspace at root (an
@@ -341,7 +356,9 @@ func newScheduler(root string, scope *Scope, table *Table, worker Worker, now fu
 		flights:  map[string]*flight{},
 		halves:   map[uint32]*half{},
 		scanMode: map[string]bool{},
-		renames:  map[string]*pendingRename{},
+
+		committing: map[Work]int64{},
+		busy:       map[string]int{},
 	}
 	s.lstat = s.lstatBeneath
 	return s
@@ -425,7 +442,7 @@ func (s *Scheduler) Scanned(res ScanResult) {
 			// this change, whose event may be lost (an overflow): read
 			// the path again after it.
 			if _, err := s.lstat(c.Path); err == nil {
-				f.dirtied, f.gone, f.last = true, false, now
+				f.dirtied, f.gone, f.last, f.byScan = true, false, now, true
 			}
 			continue
 		}
@@ -470,39 +487,32 @@ func (s *Scheduler) Ingest(path string, class IngestClass, st Stat) {
 // unstable until it is quiet for 2 s. OutcomeVanished records a missed
 // marker, and a tombstone if the path had a durable version.
 //
-// For a rename, OutcomeDurable records r.Version, the new version of
-// w.Path, unless the path changed since, and releases the tombstones and
-// renames of w.Path that waited for it, pointing at r.Version. Every
-// WorkRename must be reported, or that work waits for good.
+// For a rename, OutcomeDurable gives w.Path its version r.Version, in
+// the table and in every waiting item that took the placeholder, and
+// lets the work on w.From and w.Path that waited for it go. Every
+// WorkRename must be reported, or that work waits for good; an outcome
+// other than durable gives w.Path the version of w.From.
 func (s *Scheduler) Complete(w Work, r Result) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
 	switch w.Kind {
 	case WorkRename:
-		row := w.Version
-		if r.Outcome == OutcomeDurable {
-			row = r.Version
-			s.setVersion(w.Path, w.Version, row)
-		}
-		pr := s.renames[w.Path]
-		if pr == nil || pr.row != w.Version {
+		ph, ok := s.committing[w]
+		if !ok {
 			break
 		}
-		delete(s.renames, w.Path)
-		for _, x := range pr.held {
-			if x.Version == pr.row {
-				x.Version = row
+		delete(s.committing, w)
+		for _, p := range []string{w.From, w.Path} {
+			if s.busy[p]--; s.busy[p] == 0 {
+				delete(s.busy, p)
 			}
-			if x.Kind == WorkRename {
-				// x renames w.Path on: its target took the old row too.
-				s.setVersion(x.Path, pr.row, row)
-				if t := s.renames[x.Path]; t != nil && t.row == pr.row {
-					t.row = row
-				}
-			}
-			s.note(x)
 		}
+		v := w.Version
+		if r.Outcome == OutcomeDurable {
+			v = r.Version
+		}
+		s.resolve(w.Path, ph, v)
 	case WorkRead:
 		if f := s.flights[w.Path]; f != nil {
 			delete(s.flights, w.Path)
@@ -510,6 +520,31 @@ func (s *Scheduler) Complete(w Work, r Result) {
 		}
 	}
 	s.pump(now)
+}
+
+// resolve replaces the placeholder version ph of the target p of a
+// rename with v wherever it is: the table entry of p (no other entry
+// gets it: a path renamed on gets a placeholder of its own), and the
+// notes, rename halves and reads that copied it.
+func (s *Scheduler) resolve(p string, ph, v int64) {
+	s.setVersion(p, ph, v)
+	for i := range s.notes {
+		if s.notes[i].w.Version == ph {
+			s.notes[i].w.Version = v
+		}
+	}
+	for _, h := range s.halves {
+		for i := range h.held {
+			if h.held[i].entry.Version == ph {
+				h.held[i].entry.Version = v
+			}
+		}
+	}
+	for _, f := range s.flights {
+		if f.version == ph {
+			f.version = v
+		}
+	}
 }
 
 // setVersion sets the version of p to v if it is still old.
@@ -521,6 +556,15 @@ func (s *Scheduler) setVersion(p string, old, v int64) {
 	})
 }
 
+// redirty queues p again after a change that came during its read f; a
+// change a scan found keeps its reconcile source.
+func (s *Scheduler) redirty(p string, f *flight) {
+	s.dirty(p, f.last, settleDelay)
+	if it := s.pending[p]; it != nil && f.byScan {
+		it.reconcile = true
+	}
+}
+
 // finish ends the read of p.
 func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 	switch r.Outcome {
@@ -530,12 +574,12 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 			if f.dirtied && !f.moved {
 				s.note(Work{Kind: WorkMissed, Path: p, LastEvent: f.last})
 			}
-			s.note(Work{Kind: WorkTombstone, Path: p, Version: r.Version})
+			s.note(Work{Kind: WorkTombstone, Path: p, Version: r.Version, Reconcile: f.byScan})
 			return
 		}
 		_ = s.table.Upsert(p, func(e *Entry) { *e = Entry{Stat: r.Stat, Version: r.Version, State: PathClean} })
 		if f.dirtied {
-			s.dirty(p, f.last, settleDelay)
+			s.redirty(p, f)
 		}
 	case OutcomeVanished:
 		if !f.moved {
@@ -543,12 +587,12 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 		}
 		if f.dirtied && !f.gone {
 			// Created again since: read the new file.
-			s.dirty(p, f.last, settleDelay)
+			s.redirty(p, f)
 			return
 		}
 		s.table.Delete(p)
-		if f.version > 0 {
-			s.noteFor(p, Work{Kind: WorkTombstone, Path: p, Version: f.version})
+		if f.version != 0 {
+			s.note(Work{Kind: WorkTombstone, Path: p, Version: f.version, Reconcile: f.byScan})
 		}
 	default: // OutcomeChanged
 		if f.gone {
@@ -556,8 +600,8 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 			if !f.moved {
 				s.note(Work{Kind: WorkMissed, Path: p, LastEvent: f.last})
 			}
-			if f.version > 0 {
-				s.noteFor(p, Work{Kind: WorkTombstone, Path: p, Version: f.version})
+			if f.version != 0 {
+				s.note(Work{Kind: WorkTombstone, Path: p, Version: f.version, Reconcile: f.byScan})
 			}
 			return
 		}
@@ -645,7 +689,7 @@ func (s *Scheduler) dirty(p string, at time.Time, delay time.Duration) {
 	// A read in progress hears of the change even in scan mode: the
 	// folder's scan does not find a change that the read's stat missed.
 	if f := s.flights[p]; f != nil {
-		f.dirtied, f.gone, f.last = true, false, at
+		f.dirtied, f.gone, f.last, f.byScan = true, false, at, false
 		return
 	}
 	if s.inScanMode(p) {
@@ -730,7 +774,7 @@ func (s *Scheduler) drop(it *item) {
 	delete(s.pending, it.path)
 }
 
-func (s *Scheduler) note(w Work) { s.notes = append(s.notes, w) }
+func (s *Scheduler) note(w Work) { s.notes = append(s.notes, note{w: w}) }
 
 // scan queues a scan of dir, due at the given time, unless a queued scan
 // of dir or of a directory above it runs no earlier.
@@ -748,7 +792,7 @@ func (s *Scheduler) scan(dir string, due time.Duration, backpressure bool) {
 // and a tombstone if it had a durable version.
 func (s *Scheduler) deleted(p string, reconcile bool) {
 	if f := s.flights[p]; f != nil {
-		f.gone = true
+		f.gone, f.byScan = true, reconcile
 		return
 	}
 	if h, ok := s.detach(p); ok {
@@ -774,23 +818,9 @@ func (s *Scheduler) gone(h held, reconcile bool) {
 	if h.item != nil {
 		s.note(Work{Kind: WorkMissed, Path: h.path, LastEvent: h.item.last})
 	}
-	if h.entry.Version > 0 {
-		s.noteFor(h.path, Work{Kind: WorkTombstone, Path: h.path, Version: h.entry.Version, Reconcile: reconcile})
+	if h.entry.Version != 0 {
+		s.note(Work{Kind: WorkTombstone, Path: h.path, Version: h.entry.Version, Reconcile: reconcile})
 	}
-}
-
-// noteFor queues w, a tombstone of subject or a rename from it, whose
-// Version is the version the table holds for subject. While a rename
-// onto subject is not committed, that version is the row of the rename's
-// source, not one of subject: w then waits for the rename to complete
-// and gets its row (P1-FR-14: a tombstone points back to the last
-// durable version of its own path).
-func (s *Scheduler) noteFor(subject string, w Work) {
-	if r := s.renames[subject]; r != nil && w.Version == r.row {
-		r.held = append(r.held, w)
-		return
-	}
-	s.note(w)
 }
 
 // moved handles one half of a rename. The first half waits for the
@@ -911,8 +941,8 @@ func (s *Scheduler) landFile(h held, q string, now time.Time, checkStat bool) {
 	if f := s.flights[q]; f != nil {
 		// q is being read: its reader sees a new file. h ends here.
 		f.dirtied, f.gone, f.last = true, false, now
-		if h.entry.Version > 0 {
-			s.noteFor(h.path, Work{Kind: WorkTombstone, Path: h.path, Version: h.entry.Version})
+		if h.entry.Version != 0 {
+			s.note(Work{Kind: WorkTombstone, Path: h.path, Version: h.entry.Version})
 		}
 		return
 	}
@@ -933,16 +963,12 @@ func (s *Scheduler) landFile(h held, q string, now time.Time, checkStat bool) {
 			changed = true
 		}
 	}
-	if err := s.table.Upsert(q, func(e *Entry) { *e = Entry{Stat: st, Version: h.entry.Version, State: PathClean} }); err != nil {
+	s.placeholder--
+	ph := s.placeholder
+	if err := s.table.Upsert(q, func(e *Entry) { *e = Entry{Stat: st, Version: ph, State: PathClean} }); err != nil {
 		return
 	}
-	s.noteFor(h.path, Work{Kind: WorkRename, Path: q, From: h.path, Version: h.entry.Version})
-	if old := s.renames[q]; old != nil {
-		// q was renamed onto before and replaced again: what waited for
-		// that rename goes as it is.
-		s.notes = append(s.notes, old.held...)
-	}
-	s.renames[q] = &pendingRename{row: h.entry.Version}
+	s.notes = append(s.notes, note{w: Work{Kind: WorkRename, Path: q, From: h.path, Version: h.entry.Version}, placeholder: ph})
 	if changed {
 		s.dirty(q, now, settleDelay)
 	}
@@ -1024,7 +1050,7 @@ func (s *Scheduler) backpressure() {
 	for g := range counted {
 		for _, it := range groups[g] {
 			s.drop(it)
-			if e, ok := s.table.Lookup(it.path); ok && e.Version > 0 {
+			if e, ok := s.table.Lookup(it.path); ok && e.Version != 0 {
 				_ = s.table.Upsert(it.path, func(e *Entry) { e.State, e.Deadline = PathClean, 0 })
 			} else {
 				s.table.Delete(it.path)
@@ -1067,16 +1093,38 @@ func (s *Scheduler) pump(now time.Time) {
 		it.ready = true
 		heap.Push(&s.ready[it.prio], it)
 	}
+	var blocked map[string]bool
 	for progress := true; progress; {
 		progress = false
-		for len(s.notes) > 0 {
-			if !s.worker.Offer(s.notes[0]) {
+		// Notes in order, each after the earlier notes on its paths and
+		// the uncommitted renames on them; blocked collects the paths
+		// with a note still waiting, which reads wait for too.
+		blocked = map[string]bool{}
+		var waiting []note
+		for i, n := range s.notes {
+			paths := []string{n.w.Path}
+			if n.w.Kind == WorkRename {
+				paths = append(paths, n.w.From)
+			}
+			if slices.ContainsFunc(paths, func(p string) bool { return blocked[p] || s.busy[p] > 0 }) {
+				for _, p := range paths {
+					blocked[p] = true
+				}
+				waiting = append(waiting, n)
+				continue
+			}
+			if !s.worker.Offer(n.w) {
+				s.notes = append(waiting, s.notes[i:]...)
 				return
 			}
-			s.notes = s.notes[1:]
+			if n.w.Kind == WorkRename {
+				s.committing[n.w] = n.placeholder
+				s.busy[n.w.From]++
+				s.busy[n.w.Path]++
+			}
 			progress = true
 		}
-		s.notes = nil
+		s.notes = waiting
 		for i := 0; i < len(s.scans); {
 			r := s.scans[i]
 			switch {
@@ -1104,9 +1152,20 @@ func (s *Scheduler) pump(now time.Time) {
 				break
 			}
 			q := &s.ready[p]
+			// A read waits for the renames on its path, so its version
+			// comes after theirs.
+			var later []*item
 			for len(*q) > 0 {
 				it := (*q)[0]
+				if s.busy[it.path] > 0 || blocked[it.path] {
+					heap.Pop(q)
+					later = append(later, it)
+					continue
+				}
 				if !s.worker.Offer(Work{Kind: WorkRead, Path: it.path, Reconcile: it.reconcile}) {
+					for _, x := range later {
+						heap.Push(q, x)
+					}
 					return
 				}
 				s.drop(it)
@@ -1117,6 +1176,9 @@ func (s *Scheduler) pump(now time.Time) {
 				})
 				s.flights[it.path] = f
 				progress = true
+			}
+			for _, x := range later {
+				heap.Push(q, x)
 			}
 		}
 	}
