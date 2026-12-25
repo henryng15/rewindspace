@@ -81,6 +81,7 @@ type wsCapture struct {
 	statusDone   chan struct{}
 	stale        atomic.Bool // the slow status inputs are to be taken again
 	diskFull     atomic.Bool
+	writeFailed  atomic.Bool // a write to the store failed, the disk not full
 	rootGone     atomic.Bool
 	// watcherFailed says the watcher stopped while the capture runs.
 	watcherFailed atomic.Bool
@@ -569,7 +570,9 @@ func (c *wsCapture) read(j job) capture.Result {
 	}
 	if err != nil {
 		if c.ctx.Err() == nil { // else the capture stops
-			c.noteStore(err)
+			if storeErr != nil {
+				c.noteStore(storeErr)
+			}
 			c.log.Error("read failed", "path", w.Path, "err", err)
 		}
 		return changed
@@ -600,9 +603,26 @@ func (c *wsCapture) read(j job) capture.Result {
 
 // put stores the content r. It sets storeErr when the store, not r, failed.
 func (c *wsCapture) put(r io.Reader, storeErr *error) ([32]byte, error) {
-	id, err := c.objs.PutReader(c.ctx, r)
-	*storeErr = err
+	in := &sourceReader{r: r}
+	id, err := c.objs.PutReader(c.ctx, in)
+	if in.err == nil {
+		*storeErr = err
+	}
 	return id, err
+}
+
+// sourceReader keeps the error of the content that put reads.
+type sourceReader struct {
+	r   io.Reader
+	err error
+}
+
+func (s *sourceReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if err != nil && err != io.EOF {
+		s.err = err
+	}
+	return n, err
 }
 
 // setDenied keeps whether the file rel cannot be read, for its gap.

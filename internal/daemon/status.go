@@ -68,6 +68,7 @@ const (
 	gapRootGone   = "root_gone"
 	gapWatcher    = "watcher_failed" // the watcher stopped reporting changes
 	gapReadDenied = "read_denied"    // a file in scope cannot be read
+	gapWrite      = "store_write_failed"
 )
 
 const (
@@ -106,7 +107,7 @@ type statusInput struct {
 
 	keyFile, gitObjects, storePermissions, diskFull bool
 	storeDeleted, storeDamaged, unreadableDB        bool
-	rootGone, notCapturing                          bool
+	rootGone, notCapturing, writeFailed             bool
 	unsupported                                     []proto.StatusItem // T1.2.16
 	unsupportedFS                                   bool
 }
@@ -134,7 +135,7 @@ func evaluate(in statusInput) (string, []proto.StatusReason, proto.UnprotectedCo
 	}
 	unwatched := onceUnwatched(in)
 
-	unprotected := in.rootGone || in.notCapturing
+	unprotected := in.rootGone || in.notCapturing || in.writeFailed
 	for _, on := range []bool{
 		add(in.storePermissions, causeStorePermissions, 0),
 		add(in.diskFull, causeStoreDiskFull, 0),
@@ -379,8 +380,8 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		diskFull:     c.diskFull.Load(),
 		unreadableDB: c.reg.unreadableCount.Load() > 0,
 		rootGone:     c.rootGone.Load(),
-		notCapturing: c.watcherFailed.Load(),
-		unwatched:    c.watcher.UnwatchedDirs(), unsupportedFS: st.unsupportedFS,
+		notCapturing: c.watcherFailed.Load(), writeFailed: c.writeFailed.Load(),
+		unwatched: c.watcher.UnwatchedDirs(), unsupportedFS: st.unsupportedFS,
 	}
 	for _, p := range open {
 		if protectGitDir || p.Dir != ".git" && !strings.HasPrefix(p.Dir, ".git/") {
@@ -413,6 +414,9 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 	}
 	if c.watcherFailed.Load() {
 		want[gapKey{reason: gapWatcher}] = ms
+	}
+	if in.writeFailed {
+		want[gapKey{reason: gapWrite}] = ms
 	}
 	for p, at := range denied {
 		if scope.Decide(p, false).Class == capture.InScope {
@@ -518,15 +522,20 @@ func (c *wsCapture) stopGaps(lost []string) {
 	c.openGapAt(gapKey{reason: gapStopped}, now)
 }
 
-// noteStore keeps whether the store's disk is full (spec section 8): a
-// write that fails for it sets the flag, and a write that succeeds clears
-// it, as does free space found by refresh. Another error says nothing.
+// noteStore keeps how the last writes to the store ended (spec section 8);
+// err is from a write, never from reading the workspace. A failed one sets
+// diskFull or writeFailed, and a write that succeeds clears both. Free
+// space found by refresh clears diskFull.
 func (c *wsCapture) noteStore(err error) {
 	switch {
 	case err == nil:
 		c.diskFull.Store(false)
+		c.writeFailed.Store(false)
+	case errors.Is(err, context.Canceled): // the capture stops
 	case errors.Is(err, syscall.ENOSPC) || strings.Contains(err.Error(), "database or disk is full"):
 		c.diskFull.Store(true)
+	default:
+		c.writeFailed.Store(true)
 	}
 }
 
