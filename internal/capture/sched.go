@@ -156,6 +156,9 @@ const (
 	// again, so it comes back without a new event and without a busy
 	// loop while the worker is full.
 	retryDelay = 10 * time.Millisecond
+	// scanTimeout is how long a scan of a folder in scan mode may go
+	// without a result before it is offered again.
+	scanTimeout = 60 * time.Second
 )
 
 // prio is a read queue, in the order the queues are served.
@@ -426,7 +429,11 @@ func (s *Scheduler) Event(e Event) {
 // the table holds nothing newer (an equal tuple or a later ctime). A
 // candidate on a path being read makes that read end in a tombstone
 // (deleted) or in another read (created or modified).
-func (s *Scheduler) Scanned(res ScanResult) {
+//
+// w is the scan work item the result is for, as offered, or a WorkScan
+// of the scanned directory for a scan the caller ran; err is the error
+// Scan returned.
+func (s *Scheduler) Scanned(w Work, res ScanResult, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
@@ -680,6 +687,12 @@ func (s *Scheduler) BackpressureDirs() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Sorted(maps.Keys(s.scanMode))
+}
+
+// Close stops the scheduler and returns, sorted, the folders still in
+// scan mode.
+func (s *Scheduler) Close() []string {
+	return nil // not implemented
 }
 
 // dirty marks p dirty after an event seen at the wall time at: its

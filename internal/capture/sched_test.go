@@ -1,8 +1,10 @@
 package capture
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -137,6 +139,9 @@ func (h *sched) wantState(path string, want PathState) {
 func read(path string) Work      { return Work{Kind: WorkRead, Path: path} }
 func reconcile(path string) Work { return Work{Kind: WorkRead, Path: path, Reconcile: true} }
 func scanOf(dir string) Work     { return Work{Kind: WorkScan, Path: dir} }
+
+// modeScan is the scan of a folder in scan mode, with its scan id.
+func modeScan(dir string, id int64) Work { return Work{Kind: WorkScan, Path: dir, Version: id} }
 
 func tomb(path string, v int64) Work {
 	return Work{Kind: WorkTombstone, Path: path, Version: v}
@@ -411,7 +416,8 @@ func TestSchedIngestPaused(t *testing.T) {
 // with the most pending paths switch to scan mode until the queue is
 // back at the low bound; their events no longer queue reads but deletes
 // still make tombstones; the scan of each is offered once the queue is
-// at the low bound, and the folder leaves scan mode then (spec 5).
+// at the low bound, events queue reads again from then on, and the
+// folder leaves scan mode when the scan succeeds (spec 5).
 func TestSchedBackpressure(t *testing.T) {
 	h := newSched(t)
 	h.s.lowPaths, h.s.highPaths = 4, 8
@@ -441,13 +447,17 @@ func TestSchedBackpressure(t *testing.T) {
 
 	h.w.room = -1
 	h.s.Advance()
-	h.want(tomb("hot/kept.go", 2), scanOf("hot"))
-	if got := h.s.BackpressureDirs(); len(got) != 0 {
-		t.Errorf("BackpressureDirs after the scan started = %q, want none", got)
+	h.want(tomb("hot/kept.go", 2), modeScan("hot", 1))
+	if got := h.s.BackpressureDirs(); !slices.Equal(got, []string{"hot"}) {
+		t.Errorf("BackpressureDirs while the scan runs = %q, want [hot]", got)
 	}
-	h.ev(OpModify, "hot/f0")
+	h.ev(OpModify, "hot/f0") // recorded while the scan runs
 	h.after(150 * time.Millisecond)
 	h.want(read("hot/f0"), read("r"), read("warm/a"), read("warm/b"))
+	h.s.Scanned(modeScan("hot", 1), ScanResult{}, nil)
+	if got := h.s.BackpressureDirs(); len(got) != 0 {
+		t.Errorf("BackpressureDirs after the scan succeeded = %q, want none", got)
+	}
 }
 
 // TestSchedBackpressureScanWaits: the scan of a folder in scan mode
@@ -469,7 +479,243 @@ func TestSchedBackpressureScanWaits(t *testing.T) {
 	h.s.Advance()
 	h.want()
 	h.after(150 * time.Millisecond)
-	h.want(read("b/y"), read("c/z"), scanOf("hot"), scanOf("a"))
+	h.want(read("b/y"), read("c/z"), modeScan("hot", 1), modeScan("a", 2))
+}
+
+// hotFolder puts the folder hot in scan mode: 5 pending paths in it are
+// above the high bound of 4, and dropping them brings the queue to the
+// low bound of 2. The worker takes nothing yet.
+func hotFolder(t *testing.T) *sched {
+	t.Helper()
+	h := newSched(t)
+	h.s.lowPaths, h.s.highPaths = 2, 4
+	h.w.room = 0
+	for i := range 5 {
+		h.ev(OpModify, fmt.Sprintf("hot/f%d", i))
+	}
+	h.wantModeDirs("hot")
+	h.w.room = -1
+	return h
+}
+
+// scanningHot is hotFolder with the first scan of hot offered.
+func scanningHot(t *testing.T) *sched {
+	t.Helper()
+	h := hotFolder(t)
+	h.s.Advance()
+	h.want(modeScan("hot", 1))
+	return h
+}
+
+func (h *sched) wantModeDirs(dirs ...string) {
+	h.t.Helper()
+	if got := h.s.BackpressureDirs(); !slices.Equal(got, dirs) {
+		h.t.Errorf("BackpressureDirs = %q, want %q", got, dirs)
+	}
+}
+
+// wantDeadline checks that NextDeadline is d from now.
+func (h *sched) wantDeadline(d time.Duration) {
+	h.t.Helper()
+	got, ok := h.s.NextDeadline()
+	if want := h.clock.now().Add(d); !ok || !got.Equal(want) {
+		h.t.Errorf("NextDeadline = %v (%v), want now + %v", got.Sub(h.clock.now()), ok, d)
+	}
+}
+
+var errScan = errors.New("scan failed")
+
+// TestSchedScanModeSuccess: a folder leaves scan mode only when its own
+// scan reports a whole subtree without an error; a scan of the same
+// folder that is not the scan-mode scan does not count.
+func TestSchedScanModeSuccess(t *testing.T) {
+	h := scanningHot(t)
+	h.wantModeDirs("hot")
+	h.s.Scanned(scanOf("."), ScanResult{}, nil)
+	h.s.Scanned(scanOf("hot"), ScanResult{}, nil)
+	h.wantModeDirs("hot")
+	h.s.Scanned(modeScan("hot", 1), ScanResult{}, nil)
+	h.wantModeDirs()
+	h.after(time.Hour)
+	h.want()
+}
+
+// TestSchedScanModeRetry: a failed scan keeps the folder in scan mode and
+// is retried after 1 s, doubling up to 30 s, until a scan succeeds.
+func TestSchedScanModeRetry(t *testing.T) {
+	h := scanningHot(t)
+	for i, d := range []time.Duration{1, 2, 4, 8, 16, 30, 30} {
+		id := int64(i + 1)
+		h.s.Scanned(modeScan("hot", id), ScanResult{}, errScan)
+		h.wantModeDirs("hot")
+		h.wantDeadline(d * time.Second)
+		h.after(d*time.Second - time.Millisecond)
+		h.want()
+		h.after(time.Millisecond)
+		h.want(modeScan("hot", id+1))
+	}
+	h.s.Scanned(modeScan("hot", 8), ScanResult{}, nil)
+	h.wantModeDirs()
+}
+
+// TestSchedScanModePartial: a subfolder the scan could not read stays in
+// scan mode with its own retried scan; the folder itself leaves. A scan
+// that could not read the folder itself, or the directory above it,
+// failed.
+func TestSchedScanModePartial(t *testing.T) {
+	t.Run("below", func(t *testing.T) {
+		h := scanningHot(t)
+		h.s.Scanned(modeScan("hot", 1), ScanResult{Unreadable: []string{"hot/locked"}}, nil)
+		h.wantModeDirs("hot/locked")
+		h.ev(OpModify, "hot/a")
+		h.after(150 * time.Millisecond)
+		h.want(read("hot/a"))
+		h.wantDeadline(850 * time.Millisecond)
+		h.after(850 * time.Millisecond)
+		h.want(modeScan("hot/locked", 2))
+		h.s.Scanned(modeScan("hot/locked", 2), ScanResult{Unreadable: []string{"hot/locked"}}, nil)
+		h.wantModeDirs("hot/locked")
+		h.after(2 * time.Second)
+		h.want(modeScan("hot/locked", 3))
+		h.s.Scanned(modeScan("hot/locked", 3), ScanResult{}, nil)
+		h.wantModeDirs()
+	})
+	for _, u := range []string{"hot", "."} {
+		t.Run("at "+u, func(t *testing.T) {
+			h := scanningHot(t)
+			h.s.Scanned(modeScan("hot", 1), ScanResult{Unreadable: []string{u}}, nil)
+			h.wantModeDirs("hot")
+			h.after(time.Second)
+			h.want(modeScan("hot", 2))
+		})
+	}
+}
+
+// TestSchedScanModeRefused: a scan the worker refused is offered again
+// within 10 ms, and the folder stays in scan mode meanwhile.
+func TestSchedScanModeRefused(t *testing.T) {
+	h := hotFolder(t)
+	h.w.room = 0
+	h.s.Advance()
+	h.want()
+	h.wantModeDirs("hot")
+	h.wantDeadline(retryDelay)
+	h.w.room = -1
+	h.after(retryDelay)
+	h.want(modeScan("hot", 1))
+	h.wantModeDirs("hot")
+}
+
+// TestSchedScanModeLost: a scan with no result 60 s after it was offered
+// is offered again. A late result of the first one still counts, since
+// it was offered after the folder lost its reads.
+func TestSchedScanModeLost(t *testing.T) {
+	h := scanningHot(t)
+	h.wantDeadline(scanTimeout)
+	h.after(scanTimeout - time.Millisecond)
+	h.want()
+	h.after(time.Millisecond)
+	h.want(modeScan("hot", 2))
+	h.wantModeDirs("hot")
+	h.s.Scanned(modeScan("hot", 1), ScanResult{}, nil)
+	h.wantModeDirs()
+	if d, ok := h.s.NextDeadline(); ok {
+		t.Errorf("NextDeadline after the scan succeeded = now + %v, want none", d.Sub(h.clock.now()))
+	}
+}
+
+// TestSchedScanModeEventsKept: once the scan of a folder is offered, its
+// events queue reads again, while it stays in scan mode.
+func TestSchedScanModeEventsKept(t *testing.T) {
+	h := scanningHot(t)
+	h.ev(OpModify, "hot/f0")
+	h.ev(OpCreate, "hot/sub/new")
+	h.after(150 * time.Millisecond)
+	h.want(read("hot/f0"), read("hot/sub/new"))
+	h.wantModeDirs("hot")
+}
+
+// TestSchedScanModeHighAgain: a folder whose events push the queue above
+// the high bound again while its scan runs loses its reads again, and
+// only a scan offered after that ends scan mode.
+func TestSchedScanModeHighAgain(t *testing.T) {
+	h := scanningHot(t)
+	h.w.room = 0
+	for i := range 5 {
+		h.ev(OpModify, fmt.Sprintf("hot/g%d", i))
+	}
+	h.wantModeDirs("hot")
+	for i := range 5 {
+		if st := h.state(fmt.Sprintf("hot/g%d", i)); st == PathDirty {
+			t.Errorf("hot/g%d still dirty after hot lost its reads again", i)
+		}
+	}
+	h.s.Scanned(modeScan("hot", 1), ScanResult{}, nil)
+	h.wantModeDirs("hot")
+	h.w.room = -1
+	h.s.Advance()
+	h.want(modeScan("hot", 2))
+	h.s.Scanned(modeScan("hot", 2), ScanResult{}, nil)
+	h.wantModeDirs()
+}
+
+// TestSchedScanModeCandidates: the candidates of a scan do not count
+// toward the high bound, so a scan that finds more changes than the bound
+// does not put its folder back in scan mode, which would repeat forever.
+func TestSchedScanModeCandidates(t *testing.T) {
+	h := scanningHot(t)
+	var res ScanResult
+	var want []Work
+	for i := range 6 {
+		p := fmt.Sprintf("hot/c%d", i)
+		put(t, h.root, p, "new")
+		res.Changes = append(res.Changes, Change{Kind: ChangeCreated, Path: p, Stat: diskStat(t, h.root, p)})
+		want = append(want, reconcile(p))
+	}
+	h.s.Scanned(modeScan("hot", 1), res, nil)
+	h.wantModeDirs()
+	h.want(want...)
+}
+
+// TestSchedScanModeQueueDrained: a folder does not leave scan mode
+// because the queue drained: its scan goes out once the queue is at the
+// low bound, and the folder stays until the scan reports.
+func TestSchedScanModeQueueDrained(t *testing.T) {
+	h := hotFolder(t)
+	h.w.room = 0
+	for _, p := range []string{"a/1", "a/2", "a/3"} {
+		h.ev(OpModify, p) // 3 > 2: the scan waits
+	}
+	h.w.room = -1
+	h.s.Advance()
+	h.want()
+	h.after(150 * time.Millisecond)
+	h.want(read("a/1"), read("a/2"), read("a/3"), modeScan("hot", 1))
+	for i, p := range []string{"a/1", "a/2", "a/3"} {
+		h.s.Complete(read(p), durableResult(Stat{}, int64(i+1)))
+	}
+	h.wantModeDirs("hot")
+	h.after(scanTimeout - time.Millisecond)
+	h.want()
+	h.wantModeDirs("hot")
+}
+
+// TestSchedScanModeClose: Close returns the folders still in scan mode,
+// whose scans are not finished; afterwards nothing is offered and a late
+// result changes nothing, so restart reconciliation covers them.
+func TestSchedScanModeClose(t *testing.T) {
+	h := scanningHot(t)
+	if got := h.s.Close(); !slices.Equal(got, []string{"hot"}) {
+		t.Errorf("Close = %q, want [hot]", got)
+	}
+	h.s.Scanned(modeScan("hot", 1), ScanResult{}, nil)
+	h.wantModeDirs("hot")
+	h.ev(OpModify, "x")
+	h.after(time.Hour)
+	h.want()
+	if _, ok := h.s.NextDeadline(); ok {
+		t.Error("NextDeadline after Close is set")
+	}
 }
 
 // TestSchedRename: IN_MOVED_FROM and IN_MOVED_TO with the same cookie
@@ -685,7 +931,7 @@ func TestSchedScanned(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.s.Scanned(res)
+	h.s.Scanned(scanOf("."), res, nil)
 	h.want(
 		Work{Kind: WorkTombstone, Path: "gone.txt", Version: 5, Reconcile: true},
 		reconcile("mod.txt"), reconcile("new.txt"))
@@ -697,7 +943,7 @@ func TestSchedScanStale(t *testing.T) {
 	h := newSched(t)
 	put(t, h.root, "a.txt", "a")
 	set(t, h.tab, "a.txt", Entry{Stat: Stat{CtimeNs: 9}, Version: 2, State: PathClean})
-	h.s.Scanned(ScanResult{Changes: []Change{{Kind: ChangeModified, Path: "a.txt", Stat: Stat{CtimeNs: 5}}}})
+	h.s.Scanned(scanOf("."), ScanResult{Changes: []Change{{Kind: ChangeModified, Path: "a.txt", Stat: Stat{CtimeNs: 5}}}}, nil)
 	h.after(time.Second)
 	h.want()
 }
@@ -742,7 +988,7 @@ func TestSchedScanRace(t *testing.T) {
 	if got := changeList(res); !slices.Contains(got, "created "+first) || !slices.Contains(got, "deleted d/new") {
 		t.Fatalf("the race did not happen: changes %q", got)
 	}
-	h.s.Scanned(res)
+	h.s.Scanned(scanOf("."), res, nil)
 	h.w.room = -1
 	v := map[string]int64{"d/one": 1, "d/two": 2}[first]
 	h.after(150 * time.Millisecond)
@@ -860,7 +1106,7 @@ func TestSchedScanDeletedBehindLink(t *testing.T) {
 	h.durable("d/a.txt", 3)
 	put(t, h.root, "../elsewhere/a.txt", "a")
 	symlink(t, filepath.Join(h.root, "../elsewhere"), filepath.Join(h.root, "d"))
-	h.s.Scanned(ScanResult{Changes: []Change{{Kind: ChangeDeleted, Path: "d/a.txt"}}})
+	h.s.Scanned(scanOf("."), ScanResult{Changes: []Change{{Kind: ChangeDeleted, Path: "d/a.txt"}}}, nil)
 	h.want(Work{Kind: WorkTombstone, Path: "d/a.txt", Version: 3, Reconcile: true})
 }
 
@@ -886,7 +1132,7 @@ func TestSchedScanMeetsRead(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		h.s.Scanned(res)
+		h.s.Scanned(scanOf("."), res, nil)
 		h.s.Complete(read("a.txt"), durableResult(readStat, 2))
 		h.after(150 * time.Millisecond)
 		h.want(reconcile("a.txt")) // the scan found the change
@@ -908,7 +1154,7 @@ func TestSchedScanMeetsRead(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		h.s.Scanned(res)
+		h.s.Scanned(scanOf("."), res, nil)
 		h.s.Complete(read("d/a.txt"), durableResult(readStat, 2))
 		h.want(Work{Kind: WorkTombstone, Path: "d/a.txt", Version: 2, Reconcile: true})
 		if _, ok := h.tab.Lookup("d/a.txt"); ok {
@@ -934,12 +1180,9 @@ func TestSchedScanMeetsRead(t *testing.T) {
 		h.ev(OpModify, "hot/a")
 		h.w.room = -1
 		h.s.Advance()
-		h.want(scanOf("hot"))
+		h.want(modeScan("hot", 1))
 		res, err := Scan(h.root, scopeFor(t, h.root), "hot", h.tab)
-		if err != nil {
-			t.Fatal(err)
-		}
-		h.s.Scanned(res)
+		h.s.Scanned(modeScan("hot", 1), res, err)
 		h.s.Complete(read("hot/a"), durableResult(readStat, 1))
 		h.after(150 * time.Millisecond)
 		h.want(reconcile("hot/a"))
@@ -1120,7 +1363,7 @@ func TestSchedScanReadReconcile(t *testing.T) {
 		if err := os.Remove(filepath.Join(h.root, "a.txt")); err != nil {
 			t.Fatal(err)
 		}
-		h.s.Scanned(ScanResult{Changes: []Change{{Kind: ChangeDeleted, Path: "a.txt"}}})
+		h.s.Scanned(scanOf("."), ScanResult{Changes: []Change{{Kind: ChangeDeleted, Path: "a.txt"}}}, nil)
 		h.s.Complete(read("a.txt"), durableResult(readStat, 2))
 		h.want(Work{Kind: WorkTombstone, Path: "a.txt", Version: 2, Reconcile: true})
 	})
@@ -1133,7 +1376,7 @@ func TestSchedScanReadReconcile(t *testing.T) {
 		h.want(read("a.txt"))
 		readStat := diskStat(t, h.root, "a.txt")
 		put(t, h.root, "a.txt", "v2 longer")
-		h.s.Scanned(ScanResult{Changes: []Change{{Kind: ChangeModified, Path: "a.txt", Stat: diskStat(t, h.root, "a.txt")}}})
+		h.s.Scanned(scanOf("."), ScanResult{Changes: []Change{{Kind: ChangeModified, Path: "a.txt", Stat: diskStat(t, h.root, "a.txt")}}}, nil)
 		h.s.Complete(read("a.txt"), durableResult(readStat, 2))
 		h.after(150 * time.Millisecond)
 		h.want(reconcile("a.txt"))
@@ -1151,8 +1394,22 @@ type modelStore struct {
 	latest  map[string]int64 // path -> last version, 0 when none or deleted
 	reads   []modelRead
 	renames []Work
+	scans   []*modelScan
 	// renamed and tombstoned count the items checked.
 	renamed, tombstoned int
+	// scanned counts the scans by how they ended: succeeded, failed,
+	// partial and lost.
+	scanned [4]int
+}
+
+// modelScan is a scan offered to the model worker. A scan walks the
+// disk at one moment and reports later, so its result can be older than
+// the events the scheduler has seen since.
+type modelScan struct {
+	w      Work
+	walked bool
+	res    ScanResult
+	err    error
 }
 
 type modelRead struct {
@@ -1191,6 +1448,8 @@ func (m *modelStore) Offer(w Work) bool {
 		}
 		m.renames = append(m.renames, w)
 		m.renamed++
+	case WorkScan:
+		m.scans = append(m.scans, &modelScan{w: w})
 	}
 	return true
 }
@@ -1226,6 +1485,54 @@ func (m *modelStore) completeRename(s *Scheduler, i int) {
 	s.Complete(w, durableResult(Stat{}, m.next))
 }
 
+// Scan outcomes of TestSchedScanModeModel.
+const (
+	scanSucceeds = iota
+	scanFails
+	scanPartial
+	scanLost
+)
+
+// walkScan runs the walk of the i-th pending scan, if it has not run.
+func (m *modelStore) walkScan(scope *Scope, tab *Table, i int) {
+	sc := m.scans[i]
+	if !sc.walked {
+		sc.res, sc.err = Scan(m.root, scope, sc.w.Path, tab)
+		sc.walked = true
+	}
+}
+
+// completeScan ends the i-th pending scan with the given outcome. A
+// partial scan could not read a subfolder: the folder sub when it lies
+// below the scanned one, whose changes the result then leaves out, else
+// one that does not exist, or at random the scanned folder itself.
+func (m *modelStore) completeScan(rt *rapid.T, s *Scheduler, scope *Scope, tab *Table, i, outcome int) {
+	if outcome == scanSucceeds || outcome == scanPartial {
+		m.walkScan(scope, tab, i)
+	}
+	sc := m.scans[i]
+	m.scans = slices.Delete(m.scans, i, i+1)
+	m.scanned[outcome]++
+	switch outcome {
+	case scanSucceeds:
+		s.Scanned(sc.w, sc.res, sc.err)
+	case scanPartial:
+		res := sc.res
+		u := path.Join(sc.w.Path, "locked")
+		if inSubtree("sub", sc.w.Path) && sc.w.Path != "sub" {
+			u = "sub"
+		}
+		if rapid.Bool().Draw(rt, "unreadable self") {
+			u = sc.w.Path
+		}
+		res.Changes = slices.DeleteFunc(slices.Clone(res.Changes), func(c Change) bool { return inSubtree(c.Path, u) })
+		res.Unreadable = append(slices.Clone(res.Unreadable), u)
+		s.Scanned(sc.w, res, sc.err)
+	case scanFails:
+		s.Scanned(sc.w, ScanResult{}, errScan)
+	}
+}
+
 // TestSchedRenameModel runs random sequences of writes, deletes and
 // renames over 4 files, with reads and renames committed late and out of
 // order, against a model of the write path. Every tombstone and rename
@@ -1240,8 +1547,11 @@ func TestSchedRenameModel(t *testing.T) {
 	paths := []string{"a", "b", "c", "d"}
 	var sequences, renames, tombstones int
 	for range 10 {
+		if t.Failed() {
+			break // one shrunk failure is enough
+		}
 		rapid.Check(t, func(rt *rapid.T) {
-			m := modelSequence(rt, base, paths)
+			m := modelSequence(rt, base, paths, false)
 			sequences++
 			renames += m.renamed
 			tombstones += m.tombstoned
@@ -1250,8 +1560,37 @@ func TestSchedRenameModel(t *testing.T) {
 	t.Logf("%d sequences, %d renames and %d tombstones checked", sequences, renames, tombstones)
 }
 
-// modelSequence runs one random sequence of TestSchedRenameModel.
-func modelSequence(rt *rapid.T, base string, paths []string) *modelStore {
+// TestSchedScanModeModel is TestSchedRenameModel with bounds of a few
+// paths, so the root folder or sub switches to scan mode, and scans that
+// walk early and report late, and succeed, fail, are partial or are
+// lost. The worker may not finish its
+// scans before the end. Then every file must be as the model says or lie
+// in a folder still in scan mode: a change dropped in scan mode is never
+// lost without a gap still open.
+func TestSchedScanModeModel(t *testing.T) {
+	base := t.TempDir()
+	paths := []string{"a", "b", "sub/c", "sub/d"}
+	var sequences int
+	var scanned [4]int
+	for range 10 {
+		if t.Failed() {
+			break // one shrunk failure is enough
+		}
+		rapid.Check(t, func(rt *rapid.T) {
+			m := modelSequence(rt, base, paths, true)
+			sequences++
+			for i, n := range m.scanned {
+				scanned[i] += n
+			}
+		})
+	}
+	t.Logf("%d sequences; scans: %d succeeded, %d failed, %d partial, %d lost",
+		sequences, scanned[scanSucceeds], scanned[scanFails], scanned[scanPartial], scanned[scanLost])
+}
+
+// modelSequence runs one random sequence of TestSchedRenameModel, or of
+// TestSchedScanModeModel with scans.
+func modelSequence(rt *rapid.T, base string, paths []string, scans bool) *modelStore {
 	{
 		root, err := os.MkdirTemp(base, "ws")
 		if err != nil {
@@ -1261,10 +1600,21 @@ func modelSequence(rt *rapid.T, base string, paths []string) *modelStore {
 		if err != nil {
 			rt.Fatal(err)
 		}
+		for _, p := range paths {
+			if err := os.MkdirAll(filepath.Join(root, filepath.Dir(p)), 0o700); err != nil {
+				rt.Fatal(err)
+			}
+		}
 		clock := &fakeClock{t: t0}
 		tab := NewTable()
 		m := &modelStore{t: rt, root: root, content: map[int64]string{}, pathOf: map[int64]string{}, latest: map[string]int64{}}
 		s := newScheduler(root, scope, tab, m, clock.now)
+		finish := true // the worker finishes its scans at the end
+		if scans {
+			s.highPaths = rapid.IntRange(1, 3).Draw(rt, "high")
+			s.lowPaths = rapid.IntRange(0, s.highPaths-1).Draw(rt, "low")
+			finish = rapid.Bool().Draw(rt, "finish scans")
+		}
 		exists := func(p string) bool {
 			_, err := os.Lstat(filepath.Join(root, p))
 			return err == nil
@@ -1296,7 +1646,11 @@ func modelSequence(rt *rapid.T, base string, paths []string) *modelStore {
 		steps := rapid.IntRange(1, 60).Draw(rt, "steps")
 		for range steps {
 			p := rapid.SampledFrom(paths).Draw(rt, "path")
-			switch op := rapid.IntRange(0, 9).Draw(rt, "op"); {
+			ops := 9
+			if scans {
+				ops = 12
+			}
+			switch op := rapid.IntRange(0, ops).Draw(rt, "op"); {
 			case op <= 1:
 				write(p)
 			case op == 2: // rm
@@ -1324,28 +1678,55 @@ func modelSequence(rt *rapid.T, base string, paths []string) *modelStore {
 				if len(m.renames) > 0 {
 					m.completeRename(s, rapid.IntRange(0, len(m.renames)-1).Draw(rt, "rename"))
 				}
-			default:
+			case op == 9:
 				clock.add(time.Duration(rapid.IntRange(1, 200).Draw(rt, "ms")) * time.Millisecond)
+				s.Advance()
+			case op == 10: // end a scan
+				if len(m.scans) > 0 {
+					i := rapid.IntRange(0, len(m.scans)-1).Draw(rt, "scan")
+					m.completeScan(rt, s, scope, tab, i, rapid.IntRange(scanSucceeds, scanLost).Draw(rt, "outcome"))
+				}
+			case op == 11: // a scan walks now and reports later
+				if len(m.scans) > 0 {
+					m.walkScan(scope, tab, rapid.IntRange(0, len(m.scans)-1).Draw(rt, "walk"))
+				}
+			default: // past the backoff or the scan timeout
+				clock.add(time.Duration(rapid.IntRange(1, 61).Draw(rt, "s")) * time.Second)
 				s.Advance()
 			}
 		}
-		for range 1000 {
+		for i := range 200 {
 			for len(m.reads) > 0 {
 				m.completeRead(s, 0)
 			}
 			for len(m.renames) > 0 {
 				m.completeRename(s, 0)
 			}
+			for range len(m.scans) { // not the scans these offer
+				outcome := scanSucceeds
+				if !finish {
+					outcome = scanLost
+				}
+				m.completeScan(rt, s, scope, tab, 0, outcome)
+			}
 			clock.add(3 * time.Second)
 			s.Advance()
-			if _, ok := s.NextDeadline(); !ok && len(m.reads) == 0 && len(m.renames) == 0 {
+			_, ok := s.NextDeadline()
+			if len(m.reads) == 0 && len(m.renames) == 0 && (!ok || !finish && i >= 25) {
 				break
 			}
 		}
 		if len(m.reads) > 0 || len(m.renames) > 0 {
 			rt.Fatalf("work never settled: %d reads, %d renames", len(m.reads), len(m.renames))
 		}
+		open := s.BackpressureDirs()
+		if finish && len(open) > 0 {
+			rt.Fatalf("folders still in scan mode after every scan succeeded: %q", open)
+		}
 		for _, p := range paths {
+			if slices.ContainsFunc(open, func(d string) bool { return inSubtree(p, d) }) {
+				continue // its gap is still open
+			}
 			e, ok := tab.Lookup(p)
 			b, err := os.ReadFile(filepath.Join(root, p))
 			if err != nil {
