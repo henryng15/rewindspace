@@ -513,3 +513,29 @@ func TestScopeChangedAppliesAtOnce(t *testing.T) {
 type refuseAll struct{}
 
 func (refuseAll) Offer(capture.Work) bool { return false }
+
+// Two scope changes that wait for the rescanner together ask for a scan
+// of the whole workspace: the scheduler dropped the pending reads of what
+// the first one took out, and the second may bring it back in.
+func TestScopeRequestsMerged(t *testing.T) {
+	root := realTemp(t)
+	scope := func(exclude ...string) *capture.Scope {
+		s, err := capture.NewScope(os.DirFS(root), exclude, false, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	old := scope()
+	table := capture.NewTable()
+	c := &wsCapture{id: "ws", root: root, table: table, scope: old, watched: old, rescan: make(chan struct{}, 1)}
+	c.sched = capture.NewScheduler(root, old, table, refuseAll{})
+	c.request(scope("gen/"), false)
+	if c.full {
+		t.Fatal("one scope change asks for a scan of the whole workspace")
+	}
+	c.request(scope(), false)
+	if !c.full {
+		t.Error("two merged scope changes do not ask for a scan of the whole workspace")
+	}
+}

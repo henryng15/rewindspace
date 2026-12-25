@@ -67,11 +67,16 @@ type wsCapture struct {
 	// The registry reads and writes it with its lock held.
 	protectSecrets bool
 
+	// watched is the scope the watcher has, which only the rescanner
+	// goroutine reads and writes after the start.
+	watched *capture.Scope
+
 	mu sync.Mutex
-	// scope is the scope applied: the scheduler and the watcher have it.
+	// scope is the scope in force: the scheduler has it and the scans
+	// use it.
 	scope *capture.Scope
-	// want is a scope not applied yet, or nil; full asks for a scan of
-	// the whole workspace once it is applied.
+	// want is a scope the watcher does not have yet, or nil; full asks
+	// for a scan of the whole workspace once the watcher has it.
 	want *capture.Scope
 	full bool
 	// paths caches the paths row id of each path written.
@@ -120,7 +125,7 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		work:   make(chan job, captureQueue),
 		wake:   make(chan struct{}, 1),
 		rescan: make(chan struct{}, 1),
-		scope:  st.scope, protectSecrets: st.protectSecrets,
+		scope:  st.scope, watched: st.scope, protectSecrets: st.protectSecrets,
 		paths: map[string]int64{},
 	}
 	fail := func(err error) (*wsCapture, error) {
@@ -192,14 +197,26 @@ func (c *wsCapture) closeStore() {
 	}
 }
 
-// request asks for scope (nil keeps the current one) to be applied, and,
-// with full, for a scan of the whole workspace after it. Requests made
-// before the last one was applied are merged: the scope is the newest
-// and the scan covers what every one of them called for.
+// request puts scope (nil keeps the current one) in force, and asks the
+// rescanner to give it to the watcher and, with full, for a scan of the
+// whole workspace after it. The scheduler and the scans have the new
+// scope when request returns, so a change made after it is judged by
+// that scope (second review of PR #99); the walk of the watcher and the
+// scans come later. Requests made before the rescanner took the last one
+// are merged: the watcher gets the newest scope, and the scan covers what
+// every one of them called for. Two scopes merged ask for a scan of the
+// whole workspace, since the scheduler dropped the pending reads of what
+// the scope between them took out, which a scan of what the newest one
+// brings in compared with the watcher's would miss. The caller holds the
+// registry's lock, so requests run one at a time.
 func (c *wsCapture) request(scope *capture.Scope, full bool) {
+	if scope != nil {
+		c.sched.SetScope(scope)
+	}
 	c.mu.Lock()
 	if scope != nil {
-		c.want = scope
+		full = full || c.want != nil
+		c.scope, c.want = scope, scope
 	}
 	c.full = c.full || full
 	c.mu.Unlock()
@@ -215,12 +232,12 @@ func (c *wsCapture) currentScope() *capture.Scope {
 	return c.scope
 }
 
-// rescanner applies the scopes that request asks for, one at a time and
-// in order, and runs the scans they call for (P1-FR-04, issue #90): the
-// scheduler first, so the events of the folders the new scope brings in
-// are kept, then the watcher, which watches those folders, then a scan of
-// each subtree the new scope brings in, which finds what is there from
-// before its watch. What the new scope takes out needs no scan: its
+// rescanner gives the watcher the scopes that request put in force, one
+// at a time and in order, and runs the scans they call for (P1-FR-04,
+// issue #90). The scheduler has the scope already, so the events of the
+// folders it brings in are kept; the watcher then watches those folders,
+// and a scan of each subtree the new scope brings in finds what is there
+// from before its watch. What the new scope takes out needs no scan: its
 // watches and pending reads are dropped, and its earlier versions stay.
 func (c *wsCapture) rescanner() {
 	defer c.wg.Done()
@@ -231,19 +248,16 @@ func (c *wsCapture) rescanner() {
 		case <-c.rescan:
 		}
 		c.mu.Lock()
-		old, next, full := c.scope, c.want, c.full
+		next, full := c.want, c.full
 		c.want, c.full = nil, false
-		if next != nil {
-			c.scope = next
-		}
 		c.mu.Unlock()
 		var dirs []string
 		if next != nil {
-			c.sched.SetScope(next)
 			c.watcher.SetScope(next)
 			if !full {
-				dirs = gained(c.root, old, next)
+				dirs = gained(c.root, c.watched, next)
 			}
+			c.watched = next
 		}
 		if full {
 			dirs = []string{"."}
