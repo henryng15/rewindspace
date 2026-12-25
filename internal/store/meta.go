@@ -393,3 +393,35 @@ func (m *Meta) SetWorkspace(ctx context.Context, root string, protectSecrets boo
 	}
 	return nil
 }
+
+// Settings are the per-workspace settings of docs/02-architecture.md
+// section 8 that the daemon stores (migration 3, T1.2.15). protectSecrets
+// is not here: it is the protect_secrets column of migration 2
+// (WorkspaceInfo).
+type Settings struct {
+	Enabled        bool
+	MaxFileSizeMiB int64
+	// QuotaGiB is nil for the default: 5 GiB or 10% of the free space.
+	QuotaGiB             *float64
+	RetentionDays        int64
+	Exclude              []string // gitignore patterns, added to the defaults
+	ProtectGitDir        bool
+	RiskyMinDeletedFiles int64
+	RiskyMinChangedMiB   int64
+}
+
+// DefaultSettings are the section 8 defaults, the values of a workspace
+// row that no settings.set has changed.
+func DefaultSettings() Settings {
+	return Settings{}
+}
+
+// Settings returns the settings of the workspace row.
+func (m *Meta) Settings(ctx context.Context) (Settings, error) {
+	return Settings{}, errors.New("not implemented")
+}
+
+// SetSettings writes s into the workspace row, which must exist.
+func (m *Meta) SetSettings(ctx context.Context, s Settings) error {
+	return errors.New("not implemented")
+}

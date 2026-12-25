@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -262,12 +263,6 @@ func mustClose(t *testing.T, m *Meta) {
 	}
 }
 
-func TestSchemaVersionIsTwo(t *testing.T) {
-	if SchemaVersion != 2 {
-		t.Fatalf("SchemaVersion = %d, want 2", SchemaVersion)
-	}
-}
-
 func TestOpenMetaFreshMatchesDocSchema(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "workspaces", "ws1")
 	before := time.Now().UnixMilli()
@@ -499,6 +494,10 @@ func TestOpenMetaV1Fixture(t *testing.T) {
 	defer mustClose(t, m)
 	if info, ok, err := m.Workspace(context.Background()); err != nil || ok {
 		t.Errorf("Workspace on a migrated v1 database = %+v, %v, %v; want not ok (root NULL)", info, ok, err)
+	}
+	// Migration 3 (T1.2.15) gives the kept row the default settings.
+	if got, err := m.Settings(context.Background()); err != nil || !reflect.DeepEqual(got, DefaultSettings()) {
+		t.Errorf("Settings on a migrated v1 database = %+v, %v; want the defaults", got, err)
 	}
 }
 
@@ -817,5 +816,81 @@ func TestReadWorkspace(t *testing.T) {
 		if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
 			t.Errorf("%s: ReadWorkspace changed the database (%d to %d bytes, %v)", name, len(before), len(after), err)
 		}
+	}
+}
+
+func TestSchemaVersionIsThree(t *testing.T) {
+	if SchemaVersion != 3 {
+		t.Fatalf("SchemaVersion = %d, want 3", SchemaVersion)
+	}
+}
+
+// T1.2.15: a workspace row has the section 8 defaults until settings are
+// written, and written settings survive a reopen.
+func TestSettingsRow(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	m := mustOpen(t, dir)
+	if err := m.SetWorkspace(ctx, "/home/ana/app", true); err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Settings{Enabled: true, MaxFileSizeMiB: 32, RetentionDays: 7, Exclude: []string{},
+		ProtectGitDir: true, RiskyMinDeletedFiles: 20, RiskyMinChangedMiB: 50}
+	if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(DefaultSettings(), want) {
+		t.Fatalf("Settings of a new row = %+v, DefaultSettings = %+v; want %+v", got, DefaultSettings(), want)
+	}
+	quota := 2.5
+	set := Settings{Enabled: false, MaxFileSizeMiB: 8, QuotaGiB: &quota, RetentionDays: 30,
+		Exclude: []string{"dist/", "*.log"}, ProtectGitDir: false, RiskyMinDeletedFiles: 5, RiskyMinChangedMiB: 1}
+	if err := m.SetSettings(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	mustClose(t, m)
+
+	m = mustOpen(t, dir)
+	defer mustClose(t, m)
+	if got, err := m.Settings(ctx); err != nil || !reflect.DeepEqual(got, set) {
+		t.Errorf("Settings after reopen = %+v, %v; want %+v", got, err, set)
+	}
+	if info, ok, err := m.Workspace(ctx); err != nil || !ok || info != (WorkspaceInfo{Root: "/home/ana/app", ProtectSecrets: true}) {
+		t.Errorf("SetSettings changed the workspace row: %+v, %v, %v", info, ok, err)
+	}
+	set.QuotaGiB = nil
+	if err := m.SetSettings(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := m.Settings(ctx); err != nil || got.QuotaGiB != nil {
+		t.Errorf("Settings after a nil quota = %+v, %v; want the default quota (nil)", got, err)
+	}
+}
+
+// Migration 3 keeps a v2 row (a registered workspace) and gives it the
+// default settings.
+func TestMigrateV2RowToV3(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	m, err := openMeta(ctx, dir, migrations[:2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetWorkspace(ctx, "/home/ana/app", true); err != nil {
+		t.Fatal(err)
+	}
+	mustClose(t, m)
+
+	m = mustOpen(t, dir)
+	defer mustClose(t, m)
+	if rows := migrationRows(t, m.db); len(rows) != 3 || rows[2].version != 3 {
+		t.Fatalf("schema_migrations = %+v, want versions 1 to 3", rows)
+	}
+	if info, ok, err := m.Workspace(ctx); err != nil || !ok || info != (WorkspaceInfo{Root: "/home/ana/app", ProtectSecrets: true}) {
+		t.Errorf("workspace row after migration 3 = %+v, %v, %v", info, ok, err)
+	}
+	if got, err := m.Settings(ctx); err != nil || !reflect.DeepEqual(got, DefaultSettings()) {
+		t.Errorf("Settings after migration 3 = %+v, %v; want the defaults", got, err)
 	}
 }

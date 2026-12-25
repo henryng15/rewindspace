@@ -1,0 +1,226 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"reflect"
+	"testing"
+
+	"github.com/henryng15/rewindspace/internal/capture"
+	"github.com/henryng15/rewindspace/internal/proto"
+	"github.com/henryng15/rewindspace/internal/store"
+)
+
+// registeredWorkspace registers a new root and returns the registry, the
+// workspace id and the root.
+func registeredWorkspace(t *testing.T) (*registry, string, string) {
+	t.Helper()
+	r := testRegistry(t, rootExt4)
+	root := realTemp(t)
+	res, rerr := r.register(context.Background(), proto.WorkspaceRegisterParams{Root: root})
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	return r, res.WorkspaceID, root
+}
+
+func setSetting(r *registry, id, key, value string) *rpcError {
+	p := proto.SettingsSetParams{WorkspaceID: id, Key: key}
+	if value != "" {
+		p.Value = json.RawMessage(value)
+	}
+	_, rerr := r.setSetting(context.Background(), p)
+	return rerr
+}
+
+// stored reads the settings and protect_secrets from the database of
+// workspace id.
+func stored(t *testing.T, r *registry, id string) (store.Settings, bool) {
+	t.Helper()
+	m, err := store.OpenMeta(context.Background(), filepath.Join(r.dataDir, workspacesDir, id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	s, err := m.Settings(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, ok, err := m.Workspace(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("workspace row: %v, %v", ok, err)
+	}
+	return s, info.ProtectSecrets
+}
+
+func state(t *testing.T, r *registry, id string) wsState {
+	t.Helper()
+	st, err := r.workspaceState(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// T1.2.15 Done when: a handler test per key. Each value is applied to the
+// in-memory state and stored in the workspace database.
+func TestSettingsSetEachKey(t *testing.T) {
+	quota := 2.5
+	for _, tc := range []struct {
+		key, value string
+		want       func(s *store.Settings, protect *bool)
+	}{
+		{"enabled", "false", func(s *store.Settings, _ *bool) { s.Enabled = false }},
+		{"maxFileSizeMiB", "8", func(s *store.Settings, _ *bool) { s.MaxFileSizeMiB = 8 }},
+		{"quotaGiB", "2.5", func(s *store.Settings, _ *bool) { s.QuotaGiB = &quota }},
+		{"quotaGiB", "null", func(s *store.Settings, _ *bool) { s.QuotaGiB = nil }},
+		{"retentionDays", "30", func(s *store.Settings, _ *bool) { s.RetentionDays = 30 }},
+		{"exclude", `["dist/", "*.log"]`, func(s *store.Settings, _ *bool) { s.Exclude = []string{"dist/", "*.log"} }},
+		{"exclude", `[]`, func(s *store.Settings, _ *bool) { s.Exclude = []string{} }},
+		{"protectSecrets", "true", func(_ *store.Settings, p *bool) { *p = true }},
+		{"protectSecrets", "null", func(*store.Settings, *bool) {}}, // not answered yet: the registered answer stays
+		{"protectGitDir", "false", func(s *store.Settings, _ *bool) { s.ProtectGitDir = false }},
+		{"riskyAction.minDeletedFiles", "5", func(s *store.Settings, _ *bool) { s.RiskyMinDeletedFiles = 5 }},
+		{"riskyAction.minChangedMiB", "1", func(s *store.Settings, _ *bool) { s.RiskyMinChangedMiB = 1 }},
+	} {
+		t.Run(tc.key+"="+tc.value, func(t *testing.T) {
+			r, id, _ := registeredWorkspace(t)
+			want, protect := store.DefaultSettings(), false
+			if tc.key == "quotaGiB" && tc.value == "null" {
+				if rerr := setSetting(r, id, "quotaGiB", "7"); rerr != nil {
+					t.Fatal(rerr)
+				}
+			}
+			tc.want(&want, &protect)
+			if rerr := setSetting(r, id, tc.key, tc.value); rerr != nil {
+				t.Fatalf("settings.set %s = %s: %+v", tc.key, tc.value, rerr)
+			}
+			st := state(t, r, id)
+			if !reflect.DeepEqual(st.settings, want) || st.protectSecrets != protect {
+				t.Errorf("state = %+v protect %v, want %+v protect %v", st.settings, st.protectSecrets, want, protect)
+			}
+			if s, p := stored(t, r, id); !reflect.DeepEqual(s, want) || p != protect {
+				t.Errorf("stored = %+v protect %v, want %+v protect %v", s, p, want, protect)
+			}
+		})
+	}
+}
+
+// T1.2.15 Done when: an invalid value, an unknown or later-phase key and a
+// call without workspace_id are rejected with -32602 and change nothing.
+func TestSettingsSetRejects(t *testing.T) {
+	r, id, _ := registeredWorkspace(t)
+	before, protect := stored(t, r, id)
+	for _, tc := range []struct{ id, key, value string }{
+		{"", "enabled", "false"},
+		{"0123456789abcdef0123456789abcdef", "enabled", "false"}, // not registered
+		{"not-an-id", "enabled", "false"},
+		{id, "nope", "1"},
+		{id, "barrier.timeoutMs", "5000"}, // Phase 2
+		{id, "staleContext.mode", `"warn"`},
+		{id, "rewindspace.enabled", "false"}, // keys come without the prefix
+		{id, "enabled", ""},                  // no value
+		{id, "enabled", `"false"`},
+		{id, "enabled", "null"},
+		{id, "maxFileSizeMiB", "0"},
+		{id, "maxFileSizeMiB", "-1"},
+		{id, "maxFileSizeMiB", "1.5"},
+		{id, "maxFileSizeMiB", `"32"`},
+		{id, "maxFileSizeMiB", "null"},
+		{id, "maxFileSizeMiB", "3000000000"},
+		{id, "quotaGiB", "0"},
+		{id, "quotaGiB", "-2"},
+		{id, "quotaGiB", `"5"`},
+		{id, "retentionDays", "0"},
+		{id, "retentionDays", "7.5"},
+		{id, "exclude", `"dist/"`},
+		{id, "exclude", "null"},
+		{id, "exclude", "[1]"},
+		{id, "exclude", `["ok", "[abc"]`},
+		{id, "protectSecrets", `"yes"`},
+		{id, "protectGitDir", "null"},
+		{id, "protectGitDir", "1"},
+		{id, "riskyAction.minDeletedFiles", "0"},
+		{id, "riskyAction.minChangedMiB", "2.5"},
+	} {
+		rerr := setSetting(r, tc.id, tc.key, tc.value)
+		if rerr == nil || rerr.Code != proto.CodeInvalidParams {
+			t.Errorf("settings.set {%q, %q, %s} = %+v, want -32602", tc.id, tc.key, tc.value, rerr)
+		}
+	}
+	if s, p := stored(t, r, id); !reflect.DeepEqual(s, before) || p != protect {
+		t.Errorf("a rejected settings.set changed the database: %+v protect %v, want %+v protect %v", s, p, before, protect)
+	}
+	if st := state(t, r, id); !reflect.DeepEqual(st.settings, before) || st.protectSecrets != protect {
+		t.Errorf("a rejected settings.set changed the state: %+v", st)
+	}
+}
+
+// T1.2.15 Done when: a value survives a daemon restart.
+func TestSettingsSurviveRestart(t *testing.T) {
+	ctx := context.Background()
+	r, id, _ := registeredWorkspace(t)
+	for key, value := range map[string]string{"exclude": `["build/"]`, "retentionDays": "14", "protectSecrets": "true"} {
+		if rerr := setSetting(r, id, key, value); rerr != nil {
+			t.Fatal(rerr)
+		}
+	}
+	restarted := newRegistry(r.dataDir, r.kc, r.log)
+	restarted.readMounts, restarted.procFS = r.readMounts, r.procFS
+	restarted.start(ctx)
+	st := state(t, restarted, id)
+	want := store.DefaultSettings()
+	want.Exclude, want.RetentionDays = []string{"build/"}, 14
+	if !reflect.DeepEqual(st.settings, want) || !st.protectSecrets {
+		t.Errorf("state after a restart = %+v protect %v, want %+v protect true", st.settings, st.protectSecrets, want)
+	}
+	if d := st.scope.Decide("build/out.js", false); d.Class != capture.ExcludedUser {
+		t.Errorf("scope after a restart: build/out.js is %v, want excluded by the stored rule", d.Class)
+	}
+}
+
+// T1.2.15 Done when: a change to exclude takes effect without a restart.
+// The scope of the workspace state is rebuilt from the new rules; capture
+// reads that scope once T1.2.12 wires it in.
+func TestSettingsExcludeTakesEffectWithoutRestart(t *testing.T) {
+	r, id, _ := registeredWorkspace(t)
+	class := func() capture.Class { return state(t, r, id).scope.Decide("dist/app.js", false).Class }
+	if c := class(); c != capture.InScope {
+		t.Fatalf("dist/app.js before the change: %v, want in scope", c)
+	}
+	if rerr := setSetting(r, id, "exclude", `["dist/"]`); rerr != nil {
+		t.Fatal(rerr)
+	}
+	if c := class(); c != capture.ExcludedUser {
+		t.Errorf("dist/app.js after exclude [dist/]: %v, want excluded by the user", c)
+	}
+	if rerr := setSetting(r, id, "exclude", `[]`); rerr != nil {
+		t.Fatal(rerr)
+	}
+	if c := class(); c != capture.InScope {
+		t.Errorf("dist/app.js after exclude []: %v, want in scope again", c)
+	}
+}
+
+// protectSecrets from settings.set and from a re-register both rebuild
+// the scope.
+func TestSettingsProtectSecretsRebuildsScope(t *testing.T) {
+	r, id, root := registeredWorkspace(t)
+	class := func() capture.Class { return state(t, r, id).scope.Decide(".env", false).Class }
+	if c := class(); c != capture.ExcludedSecret {
+		t.Fatalf(".env before: %v, want excluded as a secret", c)
+	}
+	if rerr := setSetting(r, id, "protectSecrets", "true"); rerr != nil {
+		t.Fatal(rerr)
+	}
+	if c := class(); c != capture.InScope {
+		t.Errorf(".env after protectSecrets true: %v, want in scope", c)
+	}
+	if _, rerr := r.register(context.Background(), proto.WorkspaceRegisterParams{Root: root, ProtectSecrets: false}); rerr != nil {
+		t.Fatal(rerr)
+	}
+	if c := class(); c != capture.ExcludedSecret || state(t, r, id).protectSecrets {
+		t.Errorf(".env after a re-register without protect_secrets: %v, want excluded as a secret", c)
+	}
+}
