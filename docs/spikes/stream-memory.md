@@ -50,8 +50,40 @@ Warm, default GC, incompressible content. Each pair is one process per size, rep
 |---|---|---|
 | 6 runs, rand | 2.0, 0.1, 4.5, 2.6, 3.2, 1.4 | 1.3, 1.1, 2.1, 0.4, 2.8, 1.9 |
 
+## The check chosen for T1.2.7
+
+The owner approved checking the trend with the file size (option A) and then left the sizes and the threshold to these measurements, on the condition that no growth with the file size is hidden.
+
+**First version, 32 MiB against 400 MiB, limit 8 MiB.** It was not stable. In the trend runs above, the `GetWriter` rise was 6.5 to 7.7 MiB. In the test itself, one of three runs failed with 8.9 MiB. A 32 MiB run is too short for the default GC to reach the level it settles at, so the baseline moves.
+
+**Chosen check, 100 MiB against 400 MiB, limit 16 MiB.**
+- **Repeats:** each size runs twice in the same process, and the lower figure counts.
+- **Why the minimum:** the noise is garbage the collector has not reclaimed yet, and that only ever adds. Growth with the file size shows in every run. So the minimum removes noise and hides no growth.
+- **Why 16 MiB:** memory that grew with the file would rise by about 300 MiB over this span. 16 MiB catches any retention of 5.3% of the file or more.
+
+Ten runs of the test, warm codec, default GC. Each figure is the lower of two, PutReader / GetWriter, in MiB.
+
+| Run | 100 MiB | 400 MiB | Rise |
+|---|---|---|---|
+| 1 | 53.0 / 42.5 | 53.4 / 43.7 | 0.4 / 1.2 |
+| 2 | 52.6 / 40.0 | 53.2 / 45.2 | 0.7 / 5.3 |
+| 3 | 52.0 / 42.1 | 53.5 / 44.4 | 1.4 / 2.3 |
+| 4 | 51.0 / 42.5 | 52.9 / 43.7 | 1.9 / 1.3 |
+| 5 | 50.0 / 40.8 | 53.2 / 43.3 | 3.2 / 2.5 |
+| 6 | 52.7 / 37.7 | 53.5 / 43.0 | 0.8 / 5.3 |
+| 7 | 51.0 / 41.0 | 52.7 / 43.7 | 1.7 / 2.8 |
+| 8 | 53.8 / 40.2 | 53.5 / 44.5 | -0.3 / 4.4 |
+| 9 | 51.1 / 40.9 | 52.6 / 44.0 | 1.5 / 3.0 |
+| 10 | 55.1 / 38.6 | 52.7 / 44.9 | -2.4 / 6.3 |
+| race 1 | 48.5 / 40.9 | 50.9 / 42.7 | 2.4 / 1.7 |
+| race 2 | 48.5 / 40.9 | 51.1 / 43.7 | 2.6 / 2.8 |
+
+- **Largest rise:** 6.3 MiB, so the 16 MiB limit is 2.5 times it. 8 MiB would have left only 1.7 MiB of margin.
+- **The test can fail:** with `PutReader` changed on purpose to keep a tenth of every chunk, it fails. PutReader rose by 77.0 MiB and GetWriter by 46.9 MiB.
+- **Run time:** under `-race` the test takes about 41 s on REF-WSL.
+
 ## Reading
 
 - **No growth with file size:** with a warm codec at the default GC, the growth levels off from about 100 MiB on, near 52 to 56 MiB for put and 42 to 45 MiB for get.
 - **What the default-GC figure counts:** mostly the pacer's headroom. The collector lets garbage grow to about the size of the live heap, and the codec is most of that heap. That is why it is above 32 MiB, cold or warm, with either codec setting.
-- **The 8 MiB trend threshold from 32 MiB to 400 MiB is tight for GetWriter:** 6.5 to 7.7 MiB in five runs. The 32 MiB file is still below the plateau. From 100 MiB to 400 MiB the largest difference was 4.5 MiB.
+- **The rise from 100 MiB to 400 MiB is noise:** 6.3 MiB at most, against about 300 MiB for memory that grew with the file. The section above gives the numbers.
