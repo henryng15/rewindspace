@@ -1,0 +1,377 @@
+// Package capture turns workspace changes into stored versions. This file
+// holds the exclude engine: which paths of a workspace are in scope
+// (docs/01-protection-guarantees.md sections 1.3 and 1.4).
+package capture
+
+import (
+	"fmt"
+	"io/fs"
+	"path"
+	"strings"
+)
+
+// Class says why a path is or is not captured into the general store.
+type Class int
+
+const (
+	// InScope paths are captured (subject to the size limit, spec 1.1).
+	InScope Class = iota
+	// ExcludedDefault paths are under a default exclude of spec 1.3.
+	ExcludedDefault
+	// ExcludedUser paths match a rewindspace.exclude rule.
+	ExcludedUser
+	// ExcludedSecret paths match a secret pattern of spec 1.4 and the user
+	// has not opted in to protecting secret files.
+	ExcludedSecret
+	// GitObjects paths are the pack files of the workspace's .git/,
+	// routed to Git protection (spec 1.5) instead of the general store.
+	// Whether they are protected depends on the state of Git protection
+	// (P1-FR-07), not on this engine.
+	GitObjects
+)
+
+// String returns a stable id for the class.
+func (c Class) String() string {
+	switch c {
+	case InScope:
+		return "in_scope"
+	case ExcludedDefault:
+		return "excluded_default"
+	case ExcludedUser:
+		return "excluded_user"
+	case ExcludedSecret:
+		return "excluded_secret"
+	case GitObjects:
+		return "git_objects"
+	}
+	return fmt.Sprintf("class(%d)", int(c))
+}
+
+// Decision is the engine's answer for one path.
+type Decision struct {
+	Class Class
+	// Rule is the rule that decided: a pattern of the spec 1.3 table, a
+	// rewindspace.exclude entry as configured, or a spec 1.4 secret
+	// pattern. Status and the protection report count excluded paths by
+	// Class and Rule (P1-FR-92). For an in-scope secret file it is the
+	// secret pattern; for any other in-scope path it is empty.
+	Rule string
+	// Secret is true when the path matches a secret pattern, also when
+	// the user opted in and the path is in scope (its diffs are redacted
+	// and it is never exported, spec 1.4).
+	Secret bool
+}
+
+// defaultRule is one directory row of the spec 1.3 table.
+type defaultRule struct {
+	rule string
+	// marker, when set, is the file that positively identifies the
+	// directory; sibling says whether it sits next to the directory
+	// rather than inside it. An empty marker means "always".
+	marker  string
+	sibling bool
+}
+
+// defaultDirs maps a directory name to its spec 1.3 row. Names match at
+// any depth and case-sensitively, like the rest of the engine on Linux.
+var defaultDirs = map[string]defaultRule{
+	"node_modules":  {rule: "node_modules/"},
+	".venv":         {rule: ".venv/", marker: "pyvenv.cfg"},
+	"venv":          {rule: "venv/", marker: "pyvenv.cfg"},
+	"env":           {rule: "env/", marker: "pyvenv.cfg"},
+	"__pycache__":   {rule: "__pycache__/"},
+	".pytest_cache": {rule: ".pytest_cache/"},
+	".mypy_cache":   {rule: ".mypy_cache/"},
+	".ruff_cache":   {rule: ".ruff_cache/"},
+	"target":        {rule: "target/", marker: "Cargo.toml", sibling: true},
+	".next":         {rule: ".next/"},
+	".turbo":        {rule: ".turbo/"},
+	".nuxt":         {rule: ".nuxt/"},
+	".parcel-cache": {rule: ".parcel-cache/"},
+	".gradle":       {rule: ".gradle/"},
+}
+
+// gitObjectsRule is the spec 1.3 row for Git pack files. It has a middle
+// slash, so like any such gitignore pattern it is anchored at the
+// workspace root: only the entries of the root .git/objects/pack match.
+// Packs of nested repositories and submodules stay in the general store.
+const gitObjectsRule = ".git/objects/pack/*"
+
+// secretPatterns are the spec 1.4 patterns, in spec order. They match the
+// name of a file (not a directory) at any depth.
+var secretPatterns = []string{
+	".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*",
+	"*.p12", "credentials*.json", ".npmrc", ".pypirc",
+}
+
+// userRule is one compiled rewindspace.exclude entry (gitignore syntax).
+type userRule struct {
+	text    string // the entry as configured, reported as Decision.Rule
+	negate  bool
+	dirOnly bool
+	// base rules have no slash except a trailing one: they match the
+	// last path segment at any depth. Other rules are anchored at the
+	// workspace root and match segment by segment.
+	base bool
+	segs []string // path.Match patterns; "**" is a globstar segment
+}
+
+// Scope decides which paths of one workspace are in scope. It is safe for
+// concurrent use: Decide only reads it and the filesystem.
+type Scope struct {
+	fsys           fs.FS
+	rules          []userRule
+	protectSecrets bool
+}
+
+// NewScope returns the engine for a workspace. fsys is the workspace root
+// (os.DirFS(root)); positive identification reads marker files from it.
+// exclude holds the rewindspace.exclude entries, one gitignore pattern
+// each, added to the defaults: they exclude more but never re-include
+// what a default or the secret policy excludes. protectSecrets is the
+// user's answer to the secret prompt; an unanswered prompt is false.
+// An entry that is not a valid pattern is an error that names it.
+func NewScope(fsys fs.FS, exclude []string, protectSecrets bool) (*Scope, error) {
+	s := &Scope{fsys: fsys, protectSecrets: protectSecrets}
+	for _, e := range exclude {
+		r, ok, err := compileRule(e)
+		if err != nil {
+			return nil, fmt.Errorf("capture: exclude rule %q: %w", e, err)
+		}
+		if ok {
+			s.rules = append(s.rules, r)
+		}
+	}
+	return s, nil
+}
+
+// Decide returns the decision for rel, a slash-separated path relative to
+// the workspace root that satisfies fs.ValidPath. isDir says whether rel
+// is a directory; a symlink is not one, since links are never followed
+// (spec 1.1). A path under an excluded directory gets that directory's
+// decision, as gitignore does: nothing inside it can be re-included.
+func (s *Scope) Decide(rel string, isDir bool) Decision {
+	if rel == "." || rel == "" {
+		return Decision{}
+	}
+	segs := strings.Split(rel, "/")
+	for i := 1; i < len(segs); i++ {
+		if d := s.decideOne(segs[:i], true); d.Class != InScope {
+			return d
+		}
+	}
+	return s.decideOne(segs, isDir)
+}
+
+// decideOne decides the path segs on its own, ignoring its ancestors.
+// Defaults come first, then the secret policy, then user rules.
+func (s *Scope) decideOne(segs []string, isDir bool) Decision {
+	n := len(segs)
+	if n == 4 && segs[0] == ".git" && segs[1] == "objects" && segs[2] == "pack" {
+		return Decision{Class: GitObjects, Rule: gitObjectsRule}
+	}
+	if isDir {
+		if r, ok := defaultDirs[segs[n-1]]; ok && s.identified(segs, r) {
+			return Decision{Class: ExcludedDefault, Rule: r.rule}
+		}
+	}
+	var secret string
+	if !isDir {
+		secret = secretPattern(segs[n-1])
+		if secret != "" && !s.protectSecrets {
+			return Decision{Class: ExcludedSecret, Rule: secret, Secret: true}
+		}
+	}
+	if r := s.lastMatch(segs, isDir); r != nil && !r.negate {
+		return Decision{Class: ExcludedUser, Rule: r.text, Secret: secret != ""}
+	}
+	return Decision{Rule: secret, Secret: secret != ""}
+}
+
+// identified reports whether the directory segs is positively identified
+// as r. A marker that cannot be read (missing, permission denied) does
+// not identify it, so the directory stays in scope.
+func (s *Scope) identified(segs []string, r defaultRule) bool {
+	if r.marker == "" {
+		return true
+	}
+	if s.fsys == nil {
+		return false
+	}
+	dir := path.Join(segs...)
+	if r.sibling {
+		dir = path.Dir(dir)
+	}
+	fi, err := fs.Stat(s.fsys, path.Join(dir, r.marker))
+	return err == nil && !fi.IsDir()
+}
+
+// secretPattern returns the first secret pattern that matches name, or "".
+func secretPattern(name string) string {
+	for _, p := range secretPatterns {
+		if ok, _ := path.Match(p, name); ok {
+			return p
+		}
+	}
+	return ""
+}
+
+// lastMatch returns the last user rule that matches segs, as gitignore
+// does, or nil.
+func (s *Scope) lastMatch(segs []string, isDir bool) *userRule {
+	for i := len(s.rules) - 1; i >= 0; i-- {
+		r := &s.rules[i]
+		if r.dirOnly && !isDir {
+			continue
+		}
+		var ok bool
+		if r.base {
+			ok, _ = path.Match(r.segs[0], segs[len(segs)-1])
+		} else {
+			ok = matchSegs(r.segs, segs)
+		}
+		if ok {
+			return r
+		}
+	}
+	return nil
+}
+
+// matchSegs matches path segments against pattern segments. A "**"
+// segment matches zero or more segments, except at the end of the
+// pattern, where it matches one or more ("abc/**" matches what is inside
+// abc, not abc itself). It runs in O(len(pat) * len(segs)): a table row
+// per pattern segment, built from the end, says which suffixes of segs
+// the rest of the pattern matches.
+func matchSegs(pat, segs []string) bool {
+	n := len(segs)
+	// next[j] reports whether pat[i+1:] matches segs[j:]; cur is the row
+	// for pat[i:]. The row for the empty pattern matches only segs[n:].
+	next := make([]bool, n+1)
+	cur := make([]bool, n+1)
+	next[n] = true
+	for i := len(pat) - 1; i >= 0; i-- {
+		switch {
+		case pat[i] == "**" && i == len(pat)-1:
+			for j := range cur {
+				cur[j] = j < n
+			}
+		case pat[i] == "**":
+			cur[n] = next[n]
+			for j := n - 1; j >= 0; j-- {
+				cur[j] = next[j] || cur[j+1]
+			}
+		default:
+			cur[n] = false
+			for j := n - 1; j >= 0; j-- {
+				ok := next[j+1]
+				if ok {
+					ok, _ = path.Match(pat[i], segs[j])
+				}
+				cur[j] = ok
+			}
+		}
+		cur, next = next, cur
+	}
+	return next[0]
+}
+
+// compileRule parses one gitignore line. ok is false for a blank line or
+// a comment.
+func compileRule(line string) (r userRule, ok bool, err error) {
+	r.text = line
+	p := trimTrailingSpaces(line)
+	if p == "" || p[0] == '#' {
+		return r, false, nil
+	}
+	if p[0] == '!' {
+		r.negate = true
+		p = p[1:]
+	}
+	if strings.HasSuffix(p, "/") {
+		r.dirOnly = true
+		p = p[:len(p)-1]
+	}
+	if p == "" {
+		return r, false, nil
+	}
+	if strings.Contains(p, "/") {
+		p = strings.TrimPrefix(p, "/")
+		for _, seg := range strings.Split(p, "/") {
+			// Consecutive globstars mean the same as one.
+			if seg == "**" && len(r.segs) > 0 && r.segs[len(r.segs)-1] == "**" {
+				continue
+			}
+			r.segs = append(r.segs, seg)
+		}
+	} else {
+		r.base = true
+		r.segs = []string{p}
+	}
+	for i, seg := range r.segs {
+		if seg == "**" {
+			continue
+		}
+		seg = bangClass(seg)
+		if _, err := path.Match(seg, ""); err != nil {
+			return r, false, err
+		}
+		r.segs[i] = seg
+	}
+	return r, true, nil
+}
+
+// trimTrailingSpaces drops trailing spaces that are not escaped with a
+// backslash, as Git does.
+func trimTrailingSpaces(s string) string {
+	end := -1
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ':
+			if end < 0 {
+				end = i
+			}
+		case '\\':
+			i++
+			end = -1
+		default:
+			end = -1
+		}
+	}
+	if end >= 0 {
+		return s[:end]
+	}
+	return s
+}
+
+// bangClass rewrites the gitignore class negation "[!...]" to the
+// "[^...]" that path.Match understands.
+func bangClass(seg string) string {
+	if !strings.Contains(seg, "[!") {
+		return seg
+	}
+	var b strings.Builder
+	inClass := false
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		switch {
+		case c == '\\' && i+1 < len(seg):
+			b.WriteByte(c)
+			i++
+			c = seg[i]
+		case !inClass && c == '[':
+			inClass = true
+			b.WriteByte(c)
+			if i+1 < len(seg) && seg[i+1] == '!' {
+				i++
+				c = '^'
+			} else {
+				continue
+			}
+		case inClass && c == ']':
+			inClass = false
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
