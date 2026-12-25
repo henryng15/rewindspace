@@ -182,7 +182,11 @@ func (s *Scope) Decide(rel string, isDir bool) Decision {
 // Defaults come first, then the secret policy, then user rules.
 func (s *Scope) decideOne(segs []string, isDir bool) Decision {
 	n := len(segs)
-	if segs[0] == ".git" && n > 1 && !isDir {
+	// Inside the root .git/ the default and secret rules do not apply:
+	// Git protection and versioning decide, and only user rules still
+	// exclude (spec 1.3).
+	inGit := segs[0] == ".git" && n > 1
+	if inGit && !isDir {
 		if !s.protectGitDir {
 			return Decision{Class: ExcludedUser, Rule: protectGitDirRule}
 		}
@@ -190,13 +194,13 @@ func (s *Scope) decideOne(segs []string, isDir bool) Decision {
 			return Decision{Class: GitObjects, Rule: rule}
 		}
 	}
-	if isDir {
+	if isDir && !inGit {
 		if r, ok := defaultDirs[segs[n-1]]; ok && s.identified(segs, r) {
 			return Decision{Class: ExcludedDefault, Rule: r.rule}
 		}
 	}
 	var secret string
-	if !isDir {
+	if !isDir && !inGit {
 		secret = secretPattern(segs[n-1])
 		if secret != "" && !s.protectSecrets {
 			return Decision{Class: ExcludedSecret, Rule: secret, Secret: true}
@@ -206,6 +210,15 @@ func (s *Scope) decideOne(segs []string, isDir bool) Decision {
 		return Decision{Class: ExcludedUser, Rule: r.text, Secret: secret != ""}
 	}
 	return Decision{Rule: secret, Secret: secret != ""}
+}
+
+// gitContentOut reports whether segs is the root .git/ or below it while
+// protectGitDir is false: nothing there is in scope, so a scan does not
+// enter it and status does not count its folders as unreadable or
+// unwatched (spec 1.5 and 2.2), though the watcher still watches it for
+// git_op.
+func (s *Scope) gitContentOut(segs []string) bool {
+	return !s.protectGitDir && segs[0] == ".git"
 }
 
 // gitObject returns the rule that sends the file segs, under the root

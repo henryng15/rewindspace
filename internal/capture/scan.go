@@ -137,7 +137,7 @@ type ScanResult struct {
 // ever followed, also not when an ancestor of dir was replaced by a link
 // (then nothing at or below dir is on disk). A dir that is a file or a
 // link is scanned as that one entry. Directories that scope excludes are
-// not entered; other file types (FIFOs, sockets, devices) are not files
+// not entered, nor is the root .git/ while protectGitDir is false; other file types (FIFOs, sockets, devices) are not files
 // in scope. An entry or directory that vanishes or is replaced while the
 // scan runs (between openat, getdents and fstatat) counts as absent. The
 // root must be a directory that can be opened and listed: a missing root
@@ -195,6 +195,9 @@ func (w *scanner) start(rootDir *os.File, dir string) error {
 		return w.walk(rootDir, ".")
 	}
 	segs := strings.Split(dir, "/")
+	if w.scope.gitContentOut(segs) {
+		return nil
+	}
 	parent := rootDir
 	for i := range len(segs) - 1 {
 		rel := strings.Join(segs[:i+1], "/")
@@ -302,7 +305,8 @@ func (w *scanner) visit(parent *os.File, parentRel, name string) error {
 			w.state[rel] = statOf(&st)
 		}
 	case unix.S_IFDIR:
-		if w.scope.decideOne(strings.Split(rel, "/"), true).Class != InScope {
+		segs := strings.Split(rel, "/")
+		if w.scope.decideOne(segs, true).Class != InScope || w.scope.gitContentOut(segs) {
 			return nil
 		}
 		d, err := w.open(parent, name, rel)

@@ -22,8 +22,10 @@ const GitObjectsUnprotected = "git_objects_unprotected"
 type LinkStatus int
 
 const (
-	// LinkDone: gitlinks holds a hard link to the file.
-	LinkDone LinkStatus = iota
+	// LinkUnknown is the zero value, returned with every error.
+	LinkUnknown LinkStatus = iota
+	// LinkDone: gitlinks holds a durable hard link to the file.
+	LinkDone
 	// LinkVanished: the file is gone, or is not a regular file, or a
 	// link is on its path: nothing was linked.
 	LinkVanished
@@ -35,6 +37,8 @@ const (
 // String returns a stable id for the status.
 func (s LinkStatus) String() string {
 	switch s {
+	case LinkUnknown:
+		return "unknown"
 	case LinkDone:
 		return "done"
 	case LinkVanished:
@@ -65,16 +69,19 @@ func (s LinkStatus) Cause() string {
 // is linked from that descriptor, so only a regular file of the
 // workspace is linked (LinkVanished otherwise). A link that already
 // points to the file is kept; a link to an older file at the same path
-// (Git rewrote the commit-graph through a rename) is replaced. The new
-// link's directory is synced before LinkDone. When the store is on
-// another filesystem (EXDEV) nothing is linked or copied: LinkUnprotected.
+// (Git rewrote the commit-graph through a rename) is replaced. The link's
+// directory is synced before LinkDone, also when the link was already in
+// place, since the call that made it may have died before its sync. When
+// the store is on another filesystem (another device, or EXDEV) nothing
+// is linked or copied, and no directory is made: LinkUnprotected. Every
+// error comes with LinkUnknown.
 func LinkGitObject(root, rel, gitlinks string) (LinkStatus, error) {
 	if rel == "." || !fs.ValidPath(rel) {
-		return 0, fmt.Errorf("capture: Git object path %q is not valid", rel)
+		return LinkUnknown, fmt.Errorf("capture: Git object path %q is not valid", rel)
 	}
 	rootFD, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return 0, fmt.Errorf("open root %s: %w", root, err)
+		return LinkUnknown, fmt.Errorf("open root %s: %w", root, err)
 	}
 	defer unix.Close(rootFD)
 	fd, err := unix.Openat2(rootFD, rel, &unix.OpenHow{
@@ -85,25 +92,31 @@ func LinkGitObject(root, rel, gitlinks string) (LinkStatus, error) {
 		return LinkVanished, nil
 	}
 	if err != nil {
-		return 0, fmt.Errorf("open %s: %w", rel, err)
+		return LinkUnknown, fmt.Errorf("open %s: %w", rel, err)
 	}
 	defer unix.Close(fd)
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return 0, fmt.Errorf("stat %s: %w", rel, err)
+		return LinkUnknown, fmt.Errorf("stat %s: %w", rel, err)
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return LinkVanished, nil
 	}
 
 	dst := filepath.Join(gitlinks, filepath.FromSlash(rel))
+	dir := filepath.Dir(dst)
 	var cur unix.Stat_t
 	if unix.Lstat(dst, &cur) == nil && cur.Dev == st.Dev && cur.Ino == st.Ino {
+		if err := dirSync(dir); err != nil {
+			return LinkUnknown, err
+		}
 		return LinkDone, nil
 	}
-	dir := filepath.Dir(dst)
+	if dev, ok := deviceOf(dir); ok && dev != st.Dev {
+		return LinkUnprotected, nil
+	}
 	if err := mkdirAllSync(dir); err != nil {
-		return 0, err
+		return LinkUnknown, err
 	}
 	// The descriptor is linked through /proc, which needs no capability,
 	// unlike AT_EMPTY_PATH.
@@ -118,15 +131,34 @@ func LinkGitObject(root, rel, gitlinks string) (LinkStatus, error) {
 	case errors.Is(err, unix.ENOENT) && unix.Fstat(fd, &st) == nil && st.Nlink == 0:
 		return LinkVanished, nil // deleted after it was opened
 	case err != nil:
-		return 0, fmt.Errorf("link %s: %w", rel, err)
+		return LinkUnknown, fmt.Errorf("link %s: %w", rel, err)
 	}
 	if err := dirSync(dir); err != nil {
 		// Without the sync the link may not survive a crash. Removing it
 		// makes the next call link and sync again, rather than keep it.
 		_ = os.Remove(dst)
-		return 0, err
+		return LinkUnknown, err
 	}
 	return LinkDone, nil
+}
+
+// deviceOf returns the device of dir, or of its nearest ancestor that
+// exists. Another device than the file's is another filesystem, where a
+// hard link fails with EXDEV.
+func deviceOf(dir string) (uint64, bool) {
+	for {
+		var st unix.Stat_t
+		if err := unix.Stat(dir, &st); err == nil {
+			return st.Dev, true
+		} else if !errors.Is(err, unix.ENOENT) {
+			return 0, false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return 0, false
+		}
+		dir = parent
+	}
 }
 
 // replaceLink links src to a temporary name next to dst and renames it
