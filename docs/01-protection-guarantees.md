@@ -39,9 +39,11 @@ Regenerable directories are excluded by default because they are large and can b
 
 Not excluded by default: `dist/`, `build/`, `out/`, `data/`. They may contain hand-made content; the user can exclude them.
 
+Inside the workspace root `.git/` the directory rows of this table and the secret patterns of section 1.4 do not apply: there, Git protection and versioning decide (section 1.5), and only `rewindspace.exclude` rules still exclude. A submodule checked out at `node_modules/foo` keeps its Git directory `.git/modules/node_modules/foo/` under Git protection, and a branch named `release.key` keeps its ref versioned. The `.git/` of a nested repository outside the root `.git/` is not Git protection's and follows the normal rules.
+
 ### 1.4 Secret files
 
-Files matching secret patterns (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `*.p12`, `credentials*.json`, `.npmrc`, `.pypirc`) are **excluded until the user decides**.
+Files matching secret patterns (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `*.p12`, `credentials*.json`, `.npmrc`, `.pypirc`) are **excluded until the user decides**, except inside the workspace root `.git/` (section 1.3).
 
 - On first registration, the extension MUST ask once: "Protect secret files? They are stored encrypted on this machine only."
 - If the user does not answer, they stay excluded and the status shows "secret files not protected".
