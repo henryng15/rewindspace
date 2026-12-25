@@ -40,7 +40,8 @@ const (
 	// current tick of the coarse clock (spec section 8, racy
 	// timestamps): a later write in the same tick could leave its stat
 	// equal, so no stat comparison could see it. Nothing is read or
-	// stored; the read is tried again later and counts as a torn try.
+	// stored; the read is tried again later and counts as a torn try,
+	// so the wiring maps it to the scheduler's OutcomeChanged.
 	ReadRacy
 )
 
