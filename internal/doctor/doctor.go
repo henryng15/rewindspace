@@ -142,9 +142,10 @@ func Collect(fsys fs.FS, p string) []Item {
 	}
 
 	add("path", p, false)
-	// The shared classifier decides, as registration does (T1.2.2). The
-	// copy of a refused class goes on the drvfs line for drvfs and on the
-	// filesystem line for every other class.
+	// The shared classifier decides, as registration does (T1.2.2): every
+	// type but ext4, btrfs and xfs is refused (issue #48). The copy goes
+	// on the drvfs line for drvfs and on the filesystem line for every
+	// other refused class.
 	list, err := parseFile(fsys, mounts.Parse, "proc/self/mounts")
 	m, found := mounts.For(list, p)
 	switch c := m.Class(); {
@@ -157,9 +158,9 @@ func Collect(fsys fs.FS, p string) []Item {
 		add("drvfs", unknown(err), true)
 	case c == mounts.Drvfs:
 		add("filesystem", m.Type+", mounted at "+m.Dir, false)
-		add("drvfs", "yes. Not supported: "+c.Reason(), true)
+		add("drvfs", "yes. Not supported: "+m.Reason(), true)
 	case c.Refused():
-		add("filesystem", m.Type+", mounted at "+m.Dir+". Not supported: "+c.Reason(), true)
+		add("filesystem", m.Type+", mounted at "+m.Dir+". Not supported: "+m.Reason(), true)
 		add("drvfs", "no", false)
 	default:
 		add("filesystem", m.Type+", mounted at "+m.Dir, false)
