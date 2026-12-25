@@ -11,7 +11,7 @@ For anyone who builds, tests or changes this repository: people and coding agent
 | **Git** | any recent | Clone and branches |
 | **Go** | `go1.27.5` (`go.mod`: `go 1.27.0`, `toolchain go1.27.5`) | Daemon, CLI, tests. CI reads the version from `go.mod` |
 | **C compiler** (`gcc`) | any | `go test -race` needs cgo |
-| **Node.js and npm** | an LTS release; CI uses the newest (`lts/*`), Node 24 also works | Extension build, lint and tests. `package.json` sets no Node engine; the bundle targets `node22` |
+| **Node.js and npm** | Node 22.13 or newer (vitest 5.1.2 needs `^22.12 \|\| ^24 \|\| >=26`, eslint 10.17.0 needs `^20.19 \|\| ^22.13 \|\| >=24`); CI uses the newest LTS (`lts/*`), Node 24 also works | Extension build, lint and tests. `package.json` sets no Node engine; the bundle targets `node22` |
 | **staticcheck** | `v0.8.2` (staticcheck 2026.2.2) | Lint. Run with `go run`, nothing to install |
 | **govulncheck** | `v1.11.0` | Vulnerability check. Run with `go run`, nothing to install |
 | **sqlite3 CLI** | any 3.x | Only to rebuild the `meta_v1` test fixture |
@@ -83,7 +83,7 @@ go run ./cmd/rws doctor          # OS, kernel, WSL, filesystem of . (or a path),
 go run ./cmd/rws --version
 ```
 
-`rws doctor` exits 1 when a check fails, for example on `/mnt/c`. Only one daemon runs per OS user: a second one prints `already running (pid N)` and exits with code 3 (under `go run` you see `exit status 3`). To build versioned binaries instead, see [README.md](README.md#build).
+`rws doctor` exits 1 when a check fails, for example on `/mnt/c`. Only one daemon runs per runtime directory (`$XDG_RUNTIME_DIR/rewindspace`), which the test-daemon tip below relies on: a second one prints `already running (pid N)` and exits with code 3 (under `go run` you see `exit status 3`). To build versioned binaries instead, see [README.md](README.md#build).
 
 **Where it keeps its files** (`internal/daemon` `DefaultPaths`):
 
@@ -114,7 +114,7 @@ go test ./internal/store/
 
 ## Workflow
 
-The full rules are in `AGENTS.md`. It is kept out of git, so a fresh clone does not have it; [README.md](README.md) explains the local symlink. In brief:
+The full rules are in `AGENTS.md`. It is kept out of git, so a fresh clone does not have it: ask the owner for a copy. [README.md](README.md) explains the local symlink. In brief:
 
 - **Plan first:** every change traces to a task in [docs/phases/](docs/phases/), a requirement id or an ADR. No task, no code: add the task first and get the owner's approval.
 - **Spec wins:** behaviour follows [docs/01-protection-guarantees.md](docs/01-protection-guarantees.md); change the spec first, then the code. Code, tests and Definition of Done: [docs/03-engineering-standards.md](docs/03-engineering-standards.md).
