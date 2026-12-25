@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -440,6 +441,12 @@ func (s *ObjectStore) Put(ctx context.Context, content []byte) ([32]byte, error)
 	return id, nil
 }
 
+// PutReader stores the content r yields, as Put stores it (T1.2.7,
+// issue #34). Not implemented yet.
+func (s *ObjectStore) PutReader(ctx context.Context, r io.Reader) ([32]byte, error) {
+	return [32]byte{}, errors.New("object store: PutReader not implemented")
+}
+
 // batch holds what commits together: the records appended for one or
 // more writes, waiting for their rows, the chunks rows of their manifests
 // and the versions rows of the group commit coordinator.
@@ -824,6 +831,12 @@ func insertVersion(ctx context.Context, tx *sql.Tx, bv *batchVersion, obj any) e
 // is ErrObjectCorrupt and does not match it.
 func (s *ObjectStore) Get(ctx context.Context, id [32]byte) ([]byte, error) {
 	return s.get(ctx, id, false)
+}
+
+// GetWriter writes the content of object id to w, as Get returns it
+// (T1.2.7, issue #34). Not implemented yet.
+func (s *ObjectStore) GetWriter(ctx context.Context, id [32]byte, w io.Writer) error {
+	return errors.New("object store: GetWriter not implemented")
 }
 
 // get is Get. A chunk of a manifest (inManifest) must be a blob or chunk
