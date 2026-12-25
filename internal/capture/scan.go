@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"iter"
 	"os"
 	"slices"
 	"strings"
@@ -63,6 +64,37 @@ type Change struct {
 	Stat Stat
 }
 
+// Known is the last known state a scan compares with: the Path State
+// Table (Table) or a plain map (KnownMap). A scan reads it after its walk
+// and changes nothing in it.
+type Known interface {
+	// LookupStat returns the tuple of path and whether path is known.
+	LookupStat(path string) (Stat, bool)
+	// SubtreeStats yields every known path at or below dir ("." for
+	// all) with its tuple, in no particular order.
+	SubtreeStats(dir string) iter.Seq2[string, Stat]
+}
+
+// KnownMap is a Known held in a map from path to tuple.
+type KnownMap map[string]Stat
+
+// LookupStat returns the tuple of path.
+func (m KnownMap) LookupStat(path string) (Stat, bool) {
+	st, ok := m[path]
+	return st, ok
+}
+
+// SubtreeStats yields the paths of m at or below dir.
+func (m KnownMap) SubtreeStats(dir string) iter.Seq2[string, Stat] {
+	return func(yield func(string, Stat) bool) {
+		for p, st := range m {
+			if inSubtree(p, dir) && !yield(p, st) {
+				return
+			}
+		}
+	}
+}
+
 // ScanResult is what one scan found.
 type ScanResult struct {
 	// Changes are the candidates, sorted by Path, one per path.
@@ -82,15 +114,15 @@ type ScanResult struct {
 // known, the last known state, and returns the change candidates.
 //
 // root is the workspace root (an absolute path); dir is a slash-separated
-// path relative to it, "." for a full scan. known maps paths relative to
-// root to their last tuple; only its paths at or below dir count, and
-// Scan does not change it. A path is created when it is on disk and not
-// in known, modified when its tuple differs (any field) and deleted when
-// it is in known, in scope (scope.Decide) and not on disk. A known path
-// that scope now excludes is neither: it is left out of the result.
-// Renames are not paired: a renamed file is the deletion of its old path
-// and the creation of its new one, and the reader's dedup keeps its
-// content from being stored again.
+// path relative to it, "." for a full scan. known gives the last tuple of
+// paths relative to root (nil is the empty state); only its paths at or
+// below dir count, and Scan does not change it. A path is created when it
+// is on disk and not in known, modified when its tuple differs (any
+// field) and deleted when it is in known, in scope (scope.Decide) and not
+// on disk. A known path that scope now excludes is neither: it is left
+// out of the result. Renames are not paired: a renamed file is the
+// deletion of its old path and the creation of its new one, and the
+// reader's dedup keeps its content from being stored again.
 //
 // Directories are descended with openat and O_NOFOLLOW, so no link is
 // ever followed, also not when an ancestor of dir was replaced by a link
@@ -108,7 +140,7 @@ type ScanResult struct {
 // every candidate is still a path that was in that state, and the
 // changes made after a directory was read come as watcher events or the
 // next scan.
-func Scan(root string, scope *Scope, dir string, known map[string]Stat) (ScanResult, error) {
+func Scan(root string, scope *Scope, dir string, known Known) (ScanResult, error) {
 	if !fs.ValidPath(dir) {
 		return ScanResult{}, fmt.Errorf("capture: scan %s: invalid path %q", root, dir)
 	}
@@ -122,6 +154,9 @@ func Scan(root string, scope *Scope, dir string, known map[string]Stat) (ScanRes
 	w := &scanner{scope: scope, state: map[string]Stat{}}
 	if err := w.start(rootDir, dir); err != nil {
 		return ScanResult{}, fmt.Errorf("capture: scan %s: %w", root, err)
+	}
+	if known == nil {
+		known = KnownMap(nil)
 	}
 	return w.result(dir, known), nil
 }
@@ -288,12 +323,12 @@ func inSubtree(rel, dir string) bool {
 }
 
 // result compares what the scan found with known.
-func (w *scanner) result(dir string, known map[string]Stat) ScanResult {
+func (w *scanner) result(dir string, known Known) ScanResult {
 	slices.Sort(w.unreadable)
 	w.unreadable = slices.Compact(w.unreadable)
 	res := ScanResult{State: w.state, Unreadable: w.unreadable}
 	for p, st := range w.state {
-		old, ok := known[p]
+		old, ok := known.LookupStat(p)
 		switch {
 		case !ok:
 			res.Changes = append(res.Changes, Change{Kind: ChangeCreated, Path: p, Stat: st})
@@ -301,10 +336,7 @@ func (w *scanner) result(dir string, known map[string]Stat) ScanResult {
 			res.Changes = append(res.Changes, Change{Kind: ChangeModified, Path: p, Stat: st})
 		}
 	}
-	for p, st := range known {
-		if !inSubtree(p, dir) {
-			continue
-		}
+	for p, st := range known.SubtreeStats(dir) {
 		if _, ok := w.state[p]; ok {
 			continue
 		}
