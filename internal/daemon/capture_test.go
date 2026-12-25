@@ -539,3 +539,43 @@ func TestScopeRequestsMerged(t *testing.T) {
 		t.Error("two merged scope changes do not ask for a scan of the whole workspace")
 	}
 }
+
+// Issue #103: a read the scheduler offered before a scope change took its
+// path out, and that a worker takes after the change returned, stores
+// nothing: the reader judges the path by the scope in force. The read
+// runs here as a worker would run it.
+func TestCaptureReadAfterScopeChange(t *testing.T) {
+	for _, tc := range []struct {
+		name, rel string
+		secrets   bool
+		change    func(t *testing.T, r *registry, id, root string)
+	}{
+		{"exclude", "gen/x.txt", false, func(t *testing.T, r *registry, id, _ string) {
+			mustSet(t, r, id, "exclude", `["gen/"]`)
+		}},
+		// Spec 1.4: a re-register that turns protect_secrets off.
+		{"protectSecrets false", ".env", true, func(t *testing.T, r *registry, _, root string) {
+			register(t, r, root, false)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := testRegistry(t, rootExt4)
+			root := realTemp(t)
+			writeFile(t, filepath.Join(root, tc.rel), "before")
+			id := register(t, r, root, tc.secrets)
+			waitLatest(t, r, id, tc.rel, content("before"))
+
+			tc.change(t, r, id, root)
+			writeFile(t, filepath.Join(root, tc.rel), "after")
+			time.Sleep(50 * time.Millisecond) // past the coarse clock tick: the read is not racy
+			c := captureOf(r, id)
+			res := c.read(job{w: capture.Work{Kind: capture.WorkRead, Path: tc.rel}, seq: c.seq.Add(1)})
+			if res.Outcome == capture.OutcomeDurable {
+				t.Errorf("read of %s after the change that takes it out returned: %+v, want not durable", tc.rel, res)
+			}
+			if vs := versionsOf(t, r, id, tc.rel); !slices.Equal(vs, []version{content("before")}) {
+				t.Errorf("versions of %s after the change that takes it out: %v, want the earlier one only", tc.rel, vs)
+			}
+		})
+	}
+}
