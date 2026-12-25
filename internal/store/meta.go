@@ -27,6 +27,7 @@ var migrations = [...]string{
 	schemaV1,
 	migrationV2,
 	migrationV3,
+	migrationV4,
 }
 
 // SchemaVersion is the newest metadata schema version this binary knows.
@@ -141,7 +142,11 @@ ALTER TABLE workspace ADD COLUMN risky_min_changed_mib INTEGER NOT NULL DEFAULT 
 
 // migrationV4 adds the rest of the stat tuple and the young mark
 // (T1.2.8), docs/02-architecture.md section 4.2 "Migration 4".
-const migrationV4 = ""
+const migrationV4 = `
+ALTER TABLE versions ADD COLUMN ctime_ns INTEGER;                  -- NULL: no stat taken (marker, rename, older row)
+ALTER TABLE versions ADD COLUMN inode INTEGER;                     -- NULL as ctime_ns
+ALTER TABLE versions ADD COLUMN young INTEGER NOT NULL DEFAULT 0;  -- 1: a young read that no later read confirmed
+`
 
 // busyTimeoutMS is how long a connection waits for a lock before SQLITE_BUSY.
 const busyTimeoutMS = 5000

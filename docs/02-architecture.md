@@ -388,6 +388,16 @@ Phase 2-4 tables (`sessions`, `tool_calls`, `read_receipts`, `drafts`) are speci
   6. `Fsck` authenticates every record of every pack, orphans included, so a damaged record fails a plain `rws fsck` too, also after its row is lost and also in a sealed pack, whether or not the pack passes `Verify` (issue #86, PR #87 review, issue #88, P1-FR-36). Since issue #88 the object store authenticates the records of its open pack when it reopens it (section 4.1.1), so a record damaged while no writer held the pack is set aside with its pack, not sealed in. This step still finds damage in a pack sealed before that change, and damage that came while a writer held the pack.
 - **Integrity summary** (`rws doctor`, issue #23): built from `objects.corrupt` and `packs.scrubbed_at_ms` of every workspace store, opened read-only (no database is created or migrated; SQLite may create the `-shm` file of a WAL database): how many stored copies failed verification, the newest check time and how many packs were never checked. The scrubber (T1.5.5) writes the same two columns, so no table records fsck runs.
 
+Migration 4 (the stat tuple of a version and the young mark, T1.2.8, issues #54 and #95):
+
+```sql
+ALTER TABLE versions ADD COLUMN ctime_ns INTEGER;                  -- NULL: no stat taken (marker, rename, older row)
+ALTER TABLE versions ADD COLUMN inode INTEGER;                     -- NULL as ctime_ns
+ALTER TABLE versions ADD COLUMN young INTEGER NOT NULL DEFAULT 0;  -- 1: a young read that no later read confirmed
+```
+
+A content or symlink version read from disk stores the full stat tuple `(mode, size, mtime_ns, ctime_ns, inode)` of the read. Tombstones, missed markers and rename rows have NULL `ctime_ns` and `inode`, since no stat of them is taken. At daemon start the Path State Table is rebuilt from the latest version (highest `seq`) of each path: a path whose latest version is a tombstone gets no entry; every other path gets a clean entry. An entry has no full stat tuple, so it matches no file, when its latest version has NULL `ctime_ns`, is a missed marker, is still marked `young`, or cannot be used (a column of the wrong type, no object id, or an object that is missing or marked `corrupt`). The reconcile scan of the start then reads that file once, or gives it a tombstone if it is gone. `young` is set for a content version read while its file was young (Phase 1 section 5.4) and cleared, in a group commit of its own or with other writes, by a later read that finds the same content.
+
 ## 5. IPC protocol
 
 - **Transport:** JSON-RPC 2.0, newline-delimited, over a Unix domain socket at `$STATE_DIR/daemon.sock` with mode `0600`. Windows later: named pipe with an ACL for the current user.

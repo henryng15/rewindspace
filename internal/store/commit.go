@@ -73,6 +73,12 @@ type Write struct {
 // hasObject reports whether w stores Content as an object, and refuses a
 // write that the versions kinds do not allow.
 func (w Write) hasObject() (bool, error) {
+	if w.Confirm != 0 {
+		if len(w.Content) > 0 || w.Version != nil || w.Object != nil {
+			return false, errors.New("commit: a write that confirms a version has nothing else")
+		}
+		return false, nil
+	}
 	if w.Object != nil {
 		switch {
 		case len(w.Content) > 0:
@@ -198,6 +204,9 @@ func (c *Committer) Submit(ctx context.Context, w Write) (*Pending, error) {
 			close(p.done)
 			return p, nil
 		}
+	}
+	if w.Confirm != 0 {
+		c.b.confirms = append(c.b.confirms, w.Confirm)
 	}
 	if w.Version != nil {
 		p.version = len(c.b.versions)

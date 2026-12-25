@@ -121,6 +121,9 @@ type wsCapture struct {
 	full bool
 	// paths caches the paths row id of each path written.
 	paths map[string]int64
+	// young holds the versions found young at the start and not
+	// confirmed or replaced since.
+	young map[string]unconfirmed
 }
 
 // job is a work item with the sequence number its versions take. The
@@ -133,9 +136,9 @@ type job struct {
 
 // startCapture starts the capture of workspace id with its state st. It
 // opens the workspace store, starts the watcher, the scheduler and their
-// goroutines, and queues a reconcile scan of the whole workspace: the
-// start behaviour until the initial ingest of T1.2.8 replaces it. The
-// caller holds r.mu.
+// goroutines. The Path State Table is rebuilt from the store first
+// (rebuildTable), and a reconcile scan of the whole workspace compares the
+// disk with it. The caller holds r.mu.
 func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*wsCapture, error) {
 	storeID, reason, err := CheckStore(r.dataDir)
 	switch {
@@ -188,6 +191,9 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	if err := c.recoverGaps(ctx); err != nil {
 		return fail(err)
 	}
+	if c.young, err = rebuildTable(ctx, meta, c.table, c.log); err != nil {
+		return fail(err)
+	}
 	c.sched = capture.NewScheduler(c.root, c.scope, c.table, c)
 	if c.watcher, err = capture.NewWatcher(c.root, c.scope); err != nil {
 		return fail(err)
@@ -199,7 +205,8 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		c.links.hold = func(rel string) { hold(c.ctx, rel) }
 	}
 	// The watcher watches already, so a change after this scan's walk
-	// comes as an event.
+	// comes as an event. The scan finds what changed while the daemon
+	// did not run.
 	c.request(nil, true)
 	// The first status comes before the scan can end, so its gap is
 	// recorded.
@@ -563,9 +570,12 @@ func storeFailed(err error) capture.Result {
 }
 
 // read reads the file or link of a WorkRead and stores it as a new
-// version. A file whose ctime is less than capture.RecheckDelay before
-// the read started is young: the result asks for a second read (issue
-// #74). A second read stores a new version only if the content changed.
+// version. A file whose ctime is less than youngAge before the read
+// started is young: its version is marked and the result asks for a
+// second read (issue #74). A second read stores a new version only if the
+// content changed, and clears the mark otherwise. So does the first read
+// of a path whose version was found young at the start, if the stat is
+// also the stored one (unchanged).
 // A path out of the scope in force is not read: the scheduler offered it
 // before a scope change took it out (issue #103), and it ends the read as
 // one whose stat changed by releasing the path.
@@ -617,14 +627,42 @@ func (c *wsCapture) read(j job) capture.Result {
 		return changed
 	}
 	obj := res.ID
+	young := !w.Recheck && start.UnixNano()-res.Stat.CtimeNs < int64(youngAge)
+	same := capture.Result{Outcome: capture.OutcomeDurable, Stat: res.Stat}
 	if w.Recheck {
 		v, ok, err := c.meta.Version(c.ctx, w.Version)
 		if err == nil && ok && v.HasObject && v.Object == obj {
-			return capture.Result{Outcome: capture.OutcomeDurable, Stat: res.Stat, Version: w.Version}
+			c.confirm(w.Version)
+			same.Version = w.Version
+			return same
 		}
+	} else if prev, ok := c.unconfirmed(w.Path); ok && prev.object == obj && prev.stat == res.Stat {
+		// Still young: the mark stays for the second read asked for.
+		if !young {
+			c.confirm(prev.version)
+		}
+		same.Version, same.Recheck = prev.version, young
+		return same
 	}
-	young := !w.Recheck && start.UnixNano()-res.Stat.CtimeNs < int64(capture.RecheckDelay)
-	return c.commitRead(j, store.Write{Object: &obj, Version: c.version(store.VersionContent, j.seq, res.Stat)}, res.Stat, young)
+	v := c.version(store.VersionContent, j.seq, res.Stat)
+	v.Young = young
+	return c.commitRead(j, store.Write{Object: &obj, Version: v}, res.Stat, young)
+}
+
+func (c *wsCapture) unconfirmed(rel string) (unconfirmed, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	u, ok := c.young[rel]
+	return u, ok
+}
+
+// confirm clears the young mark of the version id with the next group
+// commit, which is not waited for: a mark that stays costs one more read
+// after the next start.
+func (c *wsCapture) confirm(id int64) {
+	if _, err := c.commit.Submit(c.ctx, store.Write{Confirm: id}); err != nil {
+		c.log.Debug("cannot confirm a version", "version", id, "err", err)
+	}
 }
 
 // put stores the content r. It sets storeErr when the store, not r, failed.
@@ -751,7 +789,8 @@ func (c *wsCapture) mark(j job, kind int64, at time.Time) {
 func (c *wsCapture) version(kind, seq int64, st capture.Stat) *store.Version {
 	n := func(v int64) sql.NullInt64 { return sql.NullInt64{Int64: v, Valid: true} }
 	return &store.Version{Seq: seq, Kind: kind, CapturedAtMS: time.Now().UnixMilli(),
-		Size: n(st.Size), Mode: n(int64(st.Mode)), MtimeNS: n(st.MtimeNs)}
+		Size: n(st.Size), Mode: n(int64(st.Mode)), MtimeNS: n(st.MtimeNs),
+		CtimeNS: n(st.CtimeNs), Inode: n(int64(st.Inode))}
 }
 
 // submit gives w's version the paths row of rel and submits it.
@@ -769,6 +808,9 @@ func (c *wsCapture) submit(rel string, seq int64, w store.Write) (*store.Pending
 		c.mu.Unlock()
 	}
 	w.Version.PathID = id
+	c.mu.Lock()
+	delete(c.young, rel) // a new version replaces the young one
+	c.mu.Unlock()
 	return c.commit.Submit(c.ctx, w)
 }
 

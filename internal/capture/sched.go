@@ -591,7 +591,9 @@ func (s *Scheduler) Scanned(w Work, res ScanResult, err error) {
 			if !s.inScope(c.Path, false) {
 				continue
 			}
-			if _, err := s.lstat(c.Path); gone(err) {
+			// A directory, a FIFO or a socket at the path is not the file.
+			st, err := s.lstat(c.Path)
+			if t := st.Mode & unix.S_IFMT; gone(err) || err == nil && t != unix.S_IFREG && t != unix.S_IFLNK {
 				s.deleted(c.Path, true) // a read in progress ends in a tombstone
 			}
 			continue
@@ -605,11 +607,18 @@ func (s *Scheduler) Scanned(w Work, res ScanResult, err error) {
 			}
 			continue
 		}
-		if old, ok := s.table.Lookup(c.Path); ok && (old.Stat == c.Stat || old.Stat.CtimeNs > c.Stat.CtimeNs) {
+		old, known := s.table.Lookup(c.Path)
+		if known && old.Stat == c.Stat {
 			continue
 		}
-		if _, err := s.lstat(c.Path); err != nil {
+		cur, err := s.lstat(c.Path)
+		if err != nil {
 			continue // gone since the walk: its delete event follows
+		}
+		// A later ctime in the table is a newer read, unless the file is
+		// still as the scan saw it: then the clock stepped back.
+		if known && old.Stat.CtimeNs > c.Stat.CtimeNs && cur != c.Stat {
+			continue
 		}
 		s.candidate(c.Path, c.Stat.Size, now)
 	}
