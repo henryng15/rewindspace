@@ -144,9 +144,9 @@ type packLoc struct {
 //   - Every record that no objects row points to is read back and checked
 //     as Reindex checks it, in every pack: Verify proves only that a
 //     sealed pack did not change after its seal (PR #87 review). One that
-//     fails is a PackProblem (issue #86); a pack that failed Verify is
-//     reported once instead. A record a row points to is checked once,
-//     through the row.
+//     fails is a PackProblem (issue #86), also in a sealed pack that failed
+//     Verify, which is reported as well (issue #88). A record a row points
+//     to is checked once, through the row.
 //   - Unreferenced records that pass are orphans: harmless records of
 //     failed commits, reported but not corruption. Pack files
 //     without a packs row are listed in Unindexed, also not corruption.
@@ -189,7 +189,6 @@ func Fsck(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys De
 	ioErr := func(seq uint64, err error) error { return fmt.Errorf("fsck: pack %d: %w", seq, err) }
 
 	records := map[packLoc]int64{} // every record found, by location, with its size
-	failedVerify := map[uint64]bool{}
 	var checked []uint64
 	for _, seq := range slices.Sorted(maps.Keys(files)) {
 		r, err := OpenPackReader(filepath.Join(dir, files[seq]), storeID)
@@ -211,7 +210,6 @@ func Fsck(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys De
 			if err != nil {
 				problem(seq, err)
 				verifyFailed = true
-				failedVerify[seq] = true
 			}
 		}
 		for e, err := range r.Scan() {
@@ -276,7 +274,8 @@ func Fsck(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys De
 	// The records left are the unreferenced ones. Each is read back and
 	// checked as Reindex checks it, in sealed packs too: Verify proves
 	// only that a pack did not change after its seal (issue #86, PR #87
-	// review). A pack that failed Verify is reported once already.
+	// review). In a pack that failed Verify too, so a damaged record there
+	// is reported with its offset, not counted as an orphan (issue #88).
 	orphans := slices.SortedFunc(maps.Keys(records), func(a, b packLoc) int {
 		return cmp.Or(cmp.Compare(a.seq, b.seq), cmp.Compare(a.off, b.off))
 	})
@@ -285,16 +284,14 @@ func Fsck(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys De
 		for j < len(orphans) && orphans[j].seq == seq {
 			j++
 		}
-		if !failedVerify[seq] {
-			bad, err := s.verifyOrphans(filepath.Join(dir, files[seq]), seq, orphans[i:j])
-			if err != nil {
-				return rep, ioErr(seq, err)
-			}
-			for _, loc := range orphans[i:j] {
-				if err := bad[loc.off]; err != nil {
-					problem(seq, err)
-					delete(records, loc)
-				}
+		bad, err := s.verifyOrphans(filepath.Join(dir, files[seq]), seq, orphans[i:j])
+		if err != nil {
+			return rep, ioErr(seq, err)
+		}
+		for _, loc := range orphans[i:j] {
+			if err := bad[loc.off]; err != nil {
+				problem(seq, err)
+				delete(records, loc)
 			}
 		}
 		i = j
@@ -510,8 +507,7 @@ func (s *ObjectStore) verifyOrphans(path string, seq uint64, locs []packLoc) (ma
 // verifyRecord authenticates and decodes the record e of pack seq and
 // checks it: its kind must be known, a blob or chunk must hash to its id
 // and a manifest must decode. Reindex indexes only the records that pass;
-// Fsck reports an unreferenced record of a pack without a footer that
-// fails (issue #86).
+// Fsck reports an unreferenced record of any pack that fails (issue #86).
 func (s *ObjectStore) verifyRecord(seq uint64, e PackEntry) (h RecordHeader, kind int64, plain []byte, entries []manifestEntry, err error) {
 	h, plain, err = s.codec.Decode(e.Raw)
 	if err != nil {
