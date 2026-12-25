@@ -316,6 +316,21 @@ ALTER TABLE workspace ADD COLUMN protect_secrets INTEGER NOT NULL DEFAULT 0;
 
 Registration inserts the one `workspace` row. A second `workspace.register` of the same root writes its `protect_secrets` over the stored value. Capture applies the value: T1.2.12, which wires capture into the daemon, passes it to the scope at start and rebuilds the scope with a rescan when a re-register changes it.
 
+Migration 3 (per-workspace settings, T1.2.15, issues #49 and #63):
+
+```sql
+ALTER TABLE workspace ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE workspace ADD COLUMN max_file_size_mib INTEGER NOT NULL DEFAULT 32;
+ALTER TABLE workspace ADD COLUMN quota_gib REAL;               -- NULL: the default, 5 GiB or 10% of free space
+ALTER TABLE workspace ADD COLUMN retention_days INTEGER NOT NULL DEFAULT 7;
+ALTER TABLE workspace ADD COLUMN exclude TEXT NOT NULL DEFAULT '[]';  -- JSON array of gitignore patterns, added to the defaults
+ALTER TABLE workspace ADD COLUMN protect_git_dir INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE workspace ADD COLUMN risky_min_deleted_files INTEGER NOT NULL DEFAULT 20;
+ALTER TABLE workspace ADD COLUMN risky_min_changed_mib INTEGER NOT NULL DEFAULT 50;
+```
+
+The columns hold the Phase 1 settings of section 8, one per key, with the section 8 default; `protectSecrets` stays in `protect_secrets` (migration 2), so `settings.set protectSecrets` and `workspace.register` write the same column. A database migrated from version 2 gets the defaults. `settings.set` (`internal/daemon/settings.go`) validates the key and value first (section 8), then writes the row in one transaction, then replaces the workspace's in-memory state: the settings and the scope, rebuilt from `exclude` and `protect_secrets`. A rejected call changes neither. The daemon loads that state from the row the first time a workspace needs it, so a value survives a restart. Capture is not wired into the daemon yet: T1.2.12 reads this state, and the subtree rescan of what a changed `exclude` or `protectSecrets` brings into or takes out of scope comes with it.
+
 Phase 2-4 tables (`sessions`, `tool_calls`, `read_receipts`, `drafts`) are specified in their phase documents.
 
 **Connection setup and migrations** (`internal/store/meta.go`, T1.1.3):
@@ -442,3 +457,13 @@ User settings (VS Code `rewindspace.*`, mirrored to the daemon per workspace):
 | `rewindspace.barrier.onTimeout` | `proceed` | 2 |
 | `rewindspace.staleContext.mode` | `warn` | 3 |
 | `rewindspace.drafts.maxConcurrent` | computed from free RAM | 4 |
+
+**`settings.set {workspace_id, key, value}`** (T1.2.15) sets one setting of one registered workspace; Phase 1 has no global settings. `key` is the setting name without the `rewindspace.` prefix (`exclude`, `riskyAction.minDeletedFiles`), and only the Phase 1 keys above are accepted. A missing, malformed or unregistered `workspace_id`, any other key, a missing value and an invalid value are rejected with `-32602` and change nothing. Valid values:
+
+- `enabled`, `protectGitDir`: `true` or `false`.
+- `maxFileSizeMiB`, `retentionDays`, `riskyAction.minDeletedFiles`, `riskyAction.minChangedMiB`: a whole number from 1 to 2147483647.
+- `quotaGiB`: a positive number, or `null` for the default.
+- `exclude`: an array of strings, each a valid gitignore pattern for the scope engine.
+- `protectSecrets`: `true` or `false`; `null` (not answered yet) is accepted and keeps the stored value.
+
+The stored values are in the `workspace` row (section 4.2, migration 3).
