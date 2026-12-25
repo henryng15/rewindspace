@@ -57,10 +57,14 @@ type registry struct {
 	uid, pid   int
 
 	// mu makes registrations run one at a time, so two calls for one
-	// root get one id. It guards loaded and roots.
+	// root get one id. It guards loaded, roots, unreadable and states.
 	mu     sync.Mutex
 	loaded bool              // the store was opened: .new-* removed, roots read
 	roots  map[string]string // workspace root -> workspace id
+	// states holds the loaded state of workspaces, by id (settings.go).
+	// A re-register drops its entry, so the next use reads the new
+	// protect_secrets from the database.
+	states map[string]*wsState
 	// unreadable holds the ids of workspaces whose database exists but
 	// cannot be read or gives no root. Their roots are unknown, so no new root registers
 	// while one is left (docs/02-architecture.md section 4, Lookup).
@@ -164,6 +168,7 @@ func (r *registry) register(ctx context.Context, p proto.WorkspaceRegisterParams
 	}
 
 	if id, ok := r.roots[root]; ok {
+		delete(r.states, id)
 		err := r.update(ctx, id, root, p.ProtectSecrets)
 		if err == nil {
 			return proto.WorkspaceRegisterResult{WorkspaceID: id}, nil
@@ -650,11 +655,7 @@ func (r *registry) readRoot(ctx context.Context, dir string) (string, error) {
 // update stores protect_secrets of a registered workspace. It fails with
 // fs.ErrNotExist when the workspace database is gone.
 func (r *registry) update(ctx context.Context, id, root string, protectSecrets bool) error {
-	dir := filepath.Join(r.dataDir, workspacesDir, id)
-	if _, err := os.Stat(filepath.Join(dir, store.MetaFileName)); err != nil {
-		return err
-	}
-	m, err := store.OpenMeta(ctx, dir)
+	m, err := store.OpenExistingMeta(ctx, filepath.Join(r.dataDir, workspacesDir, id))
 	if err != nil {
 		return err
 	}

@@ -32,6 +32,8 @@ var goldens = []struct {
 	{MethodWorkspaceProbe + ".result.json", func() any { return new(WorkspaceProbeResult) }},
 	{MethodWorkspaceRegister + ".params.json", func() any { return new(WorkspaceRegisterParams) }},
 	{MethodWorkspaceRegister + ".result.json", func() any { return new(WorkspaceRegisterResult) }},
+	{MethodSettingsSet + ".params.json", func() any { return new(SettingsSetParams) }},
+	{MethodSettingsSet + ".result.json", func() any { return new(SettingsSetResult) }},
 	{"error.protocol_mismatch.data.json", func() any { return new(ProtocolMismatchData) }},
 	{"error.unsupported_filesystem.data.json", func() any { return new(UnsupportedFilesystemData) }},
 	{"error.store_damaged.data.json", func() any { return new(StoreDamagedData) }},

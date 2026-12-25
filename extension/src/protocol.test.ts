@@ -8,6 +8,8 @@ import {
   type HelloParams,
   type HelloResult,
   type ProtocolMismatchData,
+  type SettingsSetParams,
+  type SettingsSetResult,
   type ShutdownParams,
   type ShutdownResult,
   type StatusParams,
@@ -73,6 +75,12 @@ const samples: Record<string, unknown> = {
   [`${Method.WorkspaceRegister}.result.json`]: {
     workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
   } satisfies DeepRequired<WorkspaceRegisterResult>,
+  [`${Method.SettingsSet}.params.json`]: {
+    workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
+    key: "exclude",
+    value: ["dist/", "*.log"],
+  } satisfies DeepRequired<SettingsSetParams>,
+  [`${Method.SettingsSet}.result.json`]: {} satisfies DeepRequired<SettingsSetResult>,
   "error.protocol_mismatch.data.json": {
     daemon_protocol: 1,
     client_protocol: 2,

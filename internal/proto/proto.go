@@ -7,6 +7,8 @@
 // TypeScript type together.
 package proto
 
+import "encoding/json"
+
 // ProtocolVersion is the protocol major version. Client and daemon must
 // agree on it; daemon.hello fails with CodeProtocolMismatch otherwise.
 const ProtocolVersion = 1
@@ -19,6 +21,8 @@ const (
 
 	MethodWorkspaceProbe    = "workspace.probe"
 	MethodWorkspaceRegister = "workspace.register"
+
+	MethodSettingsSet = "settings.set"
 )
 
 // Error codes. The JSON-RPC 2.0 standard codes are listed only where the
@@ -157,3 +161,16 @@ type UnsupportedFilesystemData struct {
 type StoreDamagedData struct {
 	Reason string `json:"reason"` // StoreTOMLMissing, StoreTOMLInvalid or WorkspaceUnreadable
 }
+
+// SettingsSetParams sets one setting of a workspace (T1.2.15). Key is a
+// Phase 1 setting of docs/02-architecture.md section 8 without its
+// "rewindspace." prefix, such as "exclude" or
+// "riskyAction.minDeletedFiles". Value is its JSON value.
+type SettingsSetParams struct {
+	WorkspaceID string          `json:"workspace_id"`
+	Key         string          `json:"key"`
+	Value       json.RawMessage `json:"value"`
+}
+
+// SettingsSetResult is empty.
+type SettingsSetResult struct{}

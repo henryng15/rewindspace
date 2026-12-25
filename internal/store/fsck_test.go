@@ -719,3 +719,18 @@ func TestFsckAuthenticatesSealedPackOrphans(t *testing.T) {
 		t.Errorf("problem %q, want it to name offset %d", msg, r1.offset)
 	}
 }
+
+// rws doctor reads a version 2 database that no daemon of this binary has
+// migrated yet: ReadIntegrity needs only version 1 columns and must not
+// refuse it (T1.2.15).
+func TestReadIntegrityV2Database(t *testing.T) {
+	dir := t.TempDir()
+	m, err := openMeta(t.Context(), dir, migrations[:2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustClose(t, m)
+	if got, err := ReadIntegrity(t.Context(), dir); err != nil || got.Packs != 0 {
+		t.Fatalf("ReadIntegrity of a version 2 database = %+v, %v; want no packs and no error", got, err)
+	}
+}
