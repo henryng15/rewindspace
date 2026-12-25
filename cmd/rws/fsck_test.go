@@ -241,6 +241,7 @@ func TestFsckReindexRestoresObjects(t *testing.T) {
 	if got := objectIDs(t, e, id); !slices.Equal(got, want) {
 		t.Errorf("objects after reindex: %v, want %v", got, want)
 	}
+	t.Logf("rws fsck --reindex:\n%s", r.stdout)
 	wantLine(t, "rws fsck --reindex", r, "workspace "+id+" ")
 	if !strings.Contains(r.stdout, "4 rows added") || !strings.Contains(r.stdout, ": clean") {
 		t.Errorf("rws fsck --reindex: %q, want 4 rows added and then clean", r.stdout)
@@ -343,6 +344,7 @@ func TestFsckUnreadableWorkspace(t *testing.T) {
 		if r.code != 1 {
 			t.Errorf("rws %v: %+v, want exit 1", args, r)
 		}
+		t.Logf("rws %v:\n%s", args, r.stdout)
 		wantLine(t, fmt.Sprint(args), r, "workspace "+ids[0]+": cannot read its database")
 		wantLine(t, fmt.Sprint(args), r, "workspace "+ids[1]+" ")
 		if !strings.Contains(r.stdout, ": clean") {
@@ -372,6 +374,7 @@ func TestFsckReportsCorruptObject(t *testing.T) {
 	if r.code != 1 {
 		t.Errorf("rws fsck on a corrupt object: %+v, want exit 1", r)
 	}
+	t.Logf("rws fsck:\n%s", r.stdout)
 	wantLine(t, "rws fsck", r, "workspace "+id+" ")
 	if !strings.Contains(r.stdout, "1 stored copy failed verification") || !strings.Contains(r.stdout, "  object ") {
 		t.Errorf("rws fsck: %q, want the corrupt object named", r.stdout)

@@ -16,6 +16,10 @@ const usage = `Usage:
   rws status          show the running daemon
   rws doctor [path]   check this machine and the filesystem of path
                       (default: the current directory)
+  rws fsck [--reindex]
+                      check every workspace store (stop the daemon
+                      first); --reindex rebuilds the object index from
+                      the packs before the check
   rws --version       print the version
 `
 

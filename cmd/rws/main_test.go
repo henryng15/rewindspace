@@ -212,7 +212,7 @@ func TestUsage(t *testing.T) {
 		{"fsck", "extra"}, {"fsck", "--nope"}} {
 		r := rws(t, e, "", args...)
 		if r.code != 2 || r.stdout != "" || !strings.Contains(r.stderr, "Usage:\n  rws status ") ||
-			!strings.Contains(r.stderr, "\n  rws doctor [path] ") || !strings.Contains(r.stderr, "\n  rws fsck [--reindex] ") {
+			!strings.Contains(r.stderr, "\n  rws doctor [path] ") || !strings.Contains(r.stderr, "\n  rws fsck [--reindex]\n") {
 			t.Errorf("rws %v: %+v, want exit 2 and the usage on stderr", args, r)
 		}
 	}

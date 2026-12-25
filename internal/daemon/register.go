@@ -441,30 +441,40 @@ func newID() string {
 // store holds no data, so it can be initialised. reason is set when the
 // store is damaged.
 func (r *registry) checkStore() (present bool, reason string, err error) {
-	_, err = readStoreFile(filepath.Join(r.dataDir, storeFileName))
+	id, reason, err := CheckStore(r.dataDir)
+	return id != "", reason, err
+}
+
+// CheckStore is the store check of architecture section 4 on dataDir
+// ($DATA_DIR). It returns the store id of a valid store.toml. Without
+// store.toml, id and reason are both empty when the store holds no data
+// yet, and reason is proto.StoreTOMLMissing when it does; a store.toml
+// that is not valid gives proto.StoreTOMLInvalid. It writes nothing.
+func CheckStore(dataDir string) (id, reason string, err error) {
+	f, err := readStoreFile(filepath.Join(dataDir, storeFileName))
 	switch {
 	case err == nil:
-		return true, "", nil
+		return f.StoreID, "", nil
 	case errors.Is(err, errStoreFileInvalid):
-		return false, proto.StoreTOMLInvalid, nil
+		return "", proto.StoreTOMLInvalid, nil
 	case !errors.Is(err, fs.ErrNotExist):
-		return false, "", err
+		return "", "", err
 	}
-	holds, err := r.holdsData()
+	holds, err := holdsData(dataDir)
 	if err != nil {
-		return false, "", err
+		return "", "", err
 	}
 	if holds {
-		return false, proto.StoreTOMLMissing, nil
+		return "", proto.StoreTOMLMissing, nil
 	}
-	return false, "", nil
+	return "", "", nil
 }
 
 // holdsData reports whether the store holds data: workspaces/ has an entry
 // other than a .new-* one, or keys/ exists and there is no valid
 // store.toml.new (architecture section 4).
-func (r *registry) holdsData() (bool, error) {
-	entries, err := os.ReadDir(filepath.Join(r.dataDir, workspacesDir))
+func holdsData(dataDir string) (bool, error) {
+	entries, err := os.ReadDir(filepath.Join(dataDir, workspacesDir))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return false, err
 	}
@@ -473,12 +483,12 @@ func (r *registry) holdsData() (bool, error) {
 			return true, nil
 		}
 	}
-	if _, err := os.Lstat(filepath.Join(r.dataDir, store.KeysDirName)); errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Lstat(filepath.Join(dataDir, store.KeysDirName)); errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	} else if err != nil {
 		return false, err
 	}
-	_, err = readStoreFile(filepath.Join(r.dataDir, storeNewName))
+	_, err = readStoreFile(filepath.Join(dataDir, storeNewName))
 	switch {
 	case err == nil:
 		return false, nil
