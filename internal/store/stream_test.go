@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"os"
 	"runtime"
@@ -385,9 +386,6 @@ func TestPutReaderDoesNotHoldLockWhileReading(t *testing.T) {
 	mustGet(t, s, mustPut(t, s, []byte("small")), []byte("small"))
 }
 
-// streamSize is the file size of the memory test.
-const streamSize = 100 << 20
-
 // heapSampler records the highest live heap (runtime/metrics heap
 // objects) it sees, from its own goroutine every millisecond and at
 // every sample call.
@@ -474,18 +472,18 @@ func (w *sampledWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// streamRun stores streamSize bytes from seed through PutReader and
+// streamRun stores size bytes from seed through PutReader and
 // restores them through GetWriter with the collector's GC percent set to
 // gcPercent, and returns the peak heap growth of each, over the heap live
 // before it.
-func streamRun(t *testing.T, s *objStore, seed byte, gcPercent int) (put, get int64) {
+func streamRun(t *testing.T, s *objStore, size int, seed byte, gcPercent int) (put, get int64) {
 	t.Helper()
 	defer debug.SetGCPercent(debug.SetGCPercent(gcPercent))
 	runtime.GC()
 	runtime.GC()
 	base := heapNow()
 	h := startHeapSampler()
-	src := &sampledReader{src: rand.NewChaCha8([32]byte(seqBytes(seed, 32))), n: streamSize, hash: blake3.New(), h: h}
+	src := &sampledReader{src: rand.NewChaCha8([32]byte(seqBytes(seed, 32))), n: size, hash: blake3.New(), h: h}
 	id, err := s.PutReader(t.Context(), src)
 	putPeak := h.end()
 	if err != nil {
@@ -502,43 +500,64 @@ func streamRun(t *testing.T, s *objStore, seed byte, gcPercent int) (put, get in
 	if err != nil {
 		t.Fatalf("GetWriter: %v", err)
 	}
-	if dst.n != streamSize || !bytes.Equal(dst.hash.Sum(nil), src.hash.Sum(nil)) {
-		t.Fatalf("GetWriter wrote %d bytes that do not match the %d bytes put", dst.n, streamSize)
+	if dst.n != size || !bytes.Equal(dst.hash.Sum(nil), src.hash.Sum(nil)) {
+		t.Fatalf("GetWriter wrote %d bytes that do not match the %d bytes put", dst.n, size)
 	}
 	return int64(putPeak) - int64(base), int64(getPeak) - int64(base2)
 }
 
-// T1.2.7 Done when: a 100 MiB file stored through PutReader and restored
-// through GetWriter grows the peak heap by less than 32 MiB, and the
-// restored bytes match.
-//
-// The limit is checked with the collector at a GC percent of 10, so the
-// peak is the memory the stream holds: at the default of 100 the
-// collector lets garbage pile up to the size of the heap live before, and
-// that heap is mostly the zstd encoder, made once per process with one
-// encoder per CPU (about 37 MiB of live heap on 16 CPUs, 22 MiB on 4),
-// so the figure would measure the machine, not the file. The default run
-// is logged too.
-func TestStreamMemory100MiB(t *testing.T) {
+// T1.2.7 Done when (owner decision of 2026-12-25 in PR #72, option A,
+// sizes chosen by the measurements in docs/spikes/stream-memory.md): with
+// the zstd codec made first and the default GC, the peak heap growth of
+// PutReader and of GetWriter rises by less than 16 MiB from a 100 MiB file
+// to a 400 MiB file, and the restored bytes match. Memory that grew with
+// the file would rise by about 300 MiB there; 16 MiB catches a slope of
+// 5.3% or more, and is 2.5 times the largest rise of 10 runs on REF-WSL
+// (6.3 MiB, GetWriter), where 8 MiB left a margin of 1.7 MiB. Each size runs twice and the lower figure counts: the
+// noise, garbage the collector has not reclaimed yet, only ever adds,
+// while growth with the file shows in every run, so the minimum removes
+// noise and hides no growth. 32 MiB is logged, not checked: it is below
+// the level the default GC settles at, which made a 32 MiB baseline
+// flaky (8.9 MiB in one run). The growth itself is mostly the collector's
+// headroom over the live heap, which the codec fills, so it is logged,
+// not checked; so is the growth at a GC percent of 10, a supplementary
+// figure. Heap is not RSS: the daemon's RSS is T1.5.4.
+func TestStreamMemoryTrend(t *testing.T) {
 	if testing.Short() {
-		t.Skip("100 MiB memory test skipped in -short mode")
+		t.Skip("400 MiB memory test skipped in -short mode")
 	}
 	s := openObjStore(t, t.TempDir(), testKeys(1))
-	const limit = 32 << 20
+	const mib, limit = 1 << 20, 16 << 20
 	// The zstd encoder and decoder are made once per process, on first
 	// use: a fixed cost, not growth with the file, so they are made first.
 	if err := s.GetWriter(t.Context(), mustPut(t, s, compressible(chunkMax)), io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	const mib = 1 << 20
-	put, get := streamRun(t, s, 0x77, 10)
-	t.Logf("100 MiB at GC percent 10: PutReader peak heap growth %.1f MiB, GetWriter %.1f MiB (limit %d MiB)",
-		float64(put)/mib, float64(get)/mib, limit/mib)
-	dput, dget := streamRun(t, s, 0x78, 100)
-	t.Logf("100 MiB at GC percent 100: PutReader peak heap growth %.1f MiB, GetWriter %.1f MiB (not checked)",
-		float64(dput)/mib, float64(dget)/mib)
-	if put >= limit || get >= limit {
-		t.Fatalf("peak heap growth PutReader %d, GetWriter %d bytes, want both below %d", put, get, limit)
+	seed := byte(0x70)
+	low := func(size int) (put, get int64, all string) {
+		put, get = math.MaxInt64, math.MaxInt64
+		for range 2 {
+			seed++
+			p, g := streamRun(t, s, size, seed, 100)
+			put, get = min(put, p), min(get, g)
+			all += fmt.Sprintf(" %.1f/%.1f", float64(p)/mib, float64(g)/mib)
+		}
+		return put, get, all
+	}
+	put32, get32 := streamRun(t, s, 32<<20, 0x60, 100)
+	put100, get100, all100 := low(100 << 20)
+	put400, get400, all400 := low(400 << 20)
+	put10, get10 := streamRun(t, s, 100<<20, 0x61, 10)
+	t.Logf("default GC, codec warm, PutReader/GetWriter MiB: 32 MiB %.1f/%.1f (not checked); 100 MiB runs%s, lower %.1f/%.1f; 400 MiB runs%s, lower %.1f/%.1f; rise %.1f/%.1f (limit %d)",
+		float64(put32)/mib, float64(get32)/mib, all100, float64(put100)/mib, float64(get100)/mib,
+		all400, float64(put400)/mib, float64(get400)/mib, float64(put400-put100)/mib, float64(get400-get100)/mib, limit/mib)
+	t.Logf("GC percent 10, codec warm, 100 MiB: PutReader %.1f MiB, GetWriter %.1f MiB (supplementary, not checked)",
+		float64(put10)/mib, float64(get10)/mib)
+	if d := put400 - put100; d >= limit {
+		t.Errorf("PutReader peak heap growth rose by %.1f MiB from 100 MiB to 400 MiB, want less than %d MiB", float64(d)/mib, limit/mib)
+	}
+	if d := get400 - get100; d >= limit {
+		t.Errorf("GetWriter peak heap growth rose by %.1f MiB from 100 MiB to 400 MiB, want less than %d MiB", float64(d)/mib, limit/mib)
 	}
 }
 

@@ -36,6 +36,12 @@ const (
 	// barrier's gaps until a read succeeds (T1.2.9 adds that outcome to
 	// the scheduler).
 	ReadDenied
+	// ReadRacy is a read not done because the file changed in the
+	// current tick of the coarse clock (spec section 8, racy
+	// timestamps): a later write in the same tick could leave its stat
+	// equal, so no stat comparison could see it. Nothing is read or
+	// stored; the read is tried again later and counts as a torn try.
+	ReadRacy
 )
 
 // ReadResult is what ReadFile reports.
@@ -99,13 +105,19 @@ func ReadFile(root, rel string, put func(io.Reader) ([32]byte, error)) (ReadResu
 		return ReadResult{}, fmt.Errorf("open %s: %w", rel, err)
 	}
 	defer unix.Close(fd)
+	// The clock is read before the stat: a write after the stat gets a
+	// ctime at or after the sample (spec section 8, racy timestamps).
+	sample := coarseNow()
 	var ust unix.Stat_t
 	if err := unix.Fstat(fd, &ust); err != nil {
 		return ReadResult{}, fmt.Errorf("stat %s: %w", rel, err)
 	}
-	before := statOf(&ust)
+	before := readStat(&ust)
 	if before.Mode&unix.S_IFMT != unix.S_IFREG {
 		return ReadResult{Status: ReadVanished}, nil // replaced since the first stat
+	}
+	if racy(before.CtimeNs, sample) {
+		return ReadResult{Status: ReadRacy}, nil
 	}
 
 	r := &tornReader{fd: fd, rootFD: rootFD, rel: rel, before: before, left: before.Size}
@@ -123,6 +135,38 @@ func ReadFile(root, rel string, put func(io.Reader) ([32]byte, error)) (ReadResu
 		return ReadResult{}, fmt.Errorf("capture: put returned before it read %s to the end", rel)
 	}
 	return ReadResult{Status: ReadDone, Stat: before, ID: id}, nil
+}
+
+// coarseNow is CLOCK_REALTIME_COARSE in nanoseconds, the clock that
+// file timestamps come from before Linux 6.13. A variable so a test can
+// simulate a coarse kernel.
+var coarseNow = func() int64 {
+	var ts unix.Timespec
+	_ = unix.ClockGettime(unix.CLOCK_REALTIME_COARSE, &ts)
+	return ts.Nano()
+}
+
+// readStatHook, when set by a test, changes every stat the reader takes,
+// to simulate coarse timestamps. It is nil outside tests.
+var readStatHook func(*Stat)
+
+// racyFuture is how far a ctime may lie after the clock sample and still
+// count as racy; beyond it the wall clock stepped back (spec section 8).
+const racyFuture = int64(1e9)
+
+// racy reports whether a file whose stat has ctime, taken just after the
+// coarse clock read sample, changed in the current tick (spec section 8).
+func racy(ctime, sample int64) bool {
+	return racyFuture < 0 // stub: not implemented yet
+}
+
+// readStat is statOf with readStatHook applied.
+func readStat(st *unix.Stat_t) Stat {
+	s := statOf(st)
+	if readStatHook != nil {
+		readStatHook(&s)
+	}
+	return s
 }
 
 // fileEnd maps an error of the file to the status it ends a read with.
@@ -156,7 +200,7 @@ func statBeneath(rootFD int, rel string) (Stat, error) {
 	if err := unix.Fstat(fd, &st); err != nil {
 		return Stat{}, err
 	}
-	return statOf(&st), nil
+	return readStat(&st), nil
 }
 
 // tornReader reads the open file fd for put and ends with io.EOF only
@@ -228,7 +272,7 @@ func (r *tornReader) check() error {
 	if err := unix.Fstat(r.fd, &st); err != nil {
 		return err
 	}
-	if statOf(&st) != r.before {
+	if readStat(&st) != r.before {
 		return errChanged
 	}
 	return nil

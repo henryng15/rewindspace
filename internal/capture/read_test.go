@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -59,7 +60,21 @@ func readTestFile(t *testing.T, rel string, size int) (string, []byte) {
 	if err := os.WriteFile(name, content, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	waitCoarsePast(t, diskStat(t, root, rel).CtimeNs)
 	return root, content
+}
+
+// waitCoarsePast waits until the coarse clock is past ctime, so a read of
+// a file changed at ctime is not racy (spec section 8).
+func waitCoarsePast(t *testing.T, ctime int64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for coarseNow() <= ctime {
+		if time.Now().After(deadline) {
+			t.Fatal("coarse clock did not pass the ctime")
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func mustReadFile(t *testing.T, root, rel string, put func(io.Reader) ([32]byte, error)) ReadResult {
@@ -337,18 +352,19 @@ func TestReadFileConcurrentWriter(t *testing.T) {
 		switch res.Status {
 		case ReadDone:
 			check(res)
-		case ReadChanged:
+		case ReadChanged, ReadRacy:
 		default:
-			t.Fatalf("status %d during appends, want ReadDone or ReadChanged", res.Status)
+			t.Fatalf("status %d during appends, want ReadDone, ReadChanged or ReadRacy", res.Status)
 		}
 	}
 	wg.Wait()
+	waitCoarsePast(t, diskStat(t, root, "log").CtimeNs)
 	res := mustReadFile(t, root, "log", put)
 	if res.Status != ReadDone || res.Stat.Size != total {
 		t.Fatalf("after the writer stopped: status %d, size %d, want ReadDone of %d bytes", res.Status, res.Stat.Size, total)
 	}
 	check(res)
-	t.Logf("reads during appends: %d done, %d changed", counts[ReadDone], counts[ReadChanged])
+	t.Logf("reads during appends: %d done, %d changed, %d racy", counts[ReadDone], counts[ReadChanged], counts[ReadRacy])
 }
 
 // midChange is a reader that runs change once, after n bytes of r.
@@ -419,5 +435,175 @@ func TestReadFileChangedStoresNoRow(t *testing.T) {
 		}
 		s.Close()
 		meta.Close()
+	}
+}
+
+// kernelBefore613 reports whether the running kernel predates multigrain
+// timestamps (Linux 6.13), where ctime comes from the coarse clock.
+func kernelBefore613(t *testing.T) (string, bool) {
+	t.Helper()
+	var u unix.Utsname
+	if err := unix.Uname(&u); err != nil {
+		t.Fatal(err)
+	}
+	rel := unix.ByteSliceToString(u.Release[:])
+	var major, minor int
+	if _, err := fmt.Sscanf(rel, "%d.%d", &major, &minor); err != nil {
+		t.Fatalf("kernel release %q: %v", rel, err)
+	}
+	return rel, major < 6 || major == 6 && minor < 13
+}
+
+// PR #72, spec section 8 (racy timestamps), on the running kernel: the
+// reader's sequence is a clock sample, then the stat it compares with,
+// and a writer may write in between and after. Every second same-size
+// write that leaves the stat equal must be flagged by the racy rule. On a
+// kernel before 6.13 such writes happen: at least one in 2000 tries.
+func TestRacyRuleOnThisKernel(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(name, make([]byte, 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(name, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var res unix.Timespec
+	if err := unix.ClockGetres(unix.CLOCK_REALTIME_COARSE, &res); err != nil {
+		t.Fatal(err)
+	}
+	const tries = 2000
+	equal, missed := 0, 0
+	for i := range tries {
+		if _, err := f.WriteAt([]byte{byte(i)}, 10); err != nil {
+			t.Fatal(err)
+		}
+		sample := coarseNow()
+		var a, b unix.Stat_t
+		if err := unix.Fstat(int(f.Fd()), &a); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteAt([]byte{byte(i + 1)}, 20); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Fstat(int(f.Fd()), &b); err != nil {
+			t.Fatal(err)
+		}
+		if statOf(&a) == statOf(&b) {
+			equal++
+			if !racy(statOf(&a).CtimeNs, sample) {
+				missed++
+			}
+		}
+	}
+	rel, old := kernelBefore613(t)
+	t.Logf("kernel %s, coarse clock resolution %d ns: %d of %d second writes left the stat equal, %d of them not flagged racy",
+		rel, res.Nano(), equal, tries, missed)
+	if missed != 0 {
+		t.Fatalf("kernel %s, coarse resolution %d ns: %d of %d stat-equal second writes (of %d tries) were not flagged racy",
+			rel, res.Nano(), missed, equal, tries)
+	}
+	if old && equal == 0 {
+		t.Fatalf("kernel %s predates multigrain timestamps, but no second write in %d tries left the stat equal", rel, tries)
+	}
+}
+
+// simulateCoarse makes the reader see the timestamps of a kernel before
+// 6.13 with a tick of tick: every stat's mtime and ctime, and the clock
+// sample, are cut down to the tick.
+func simulateCoarse(t *testing.T, tick int64) {
+	t.Helper()
+	oldNow, oldHook := coarseNow, readStatHook
+	realNow := coarseNow
+	coarseNow = func() int64 { n := realNow(); return n - n%tick }
+	readStatHook = func(s *Stat) {
+		s.MtimeNs -= s.MtimeNs % tick
+		s.CtimeNs -= s.CtimeNs % tick
+	}
+	t.Cleanup(func() { coarseNow, readStatHook = oldNow, oldHook })
+}
+
+// PR #72, spec section 8: with coarse timestamps (simulated, a 50 ms
+// tick so the test stays inside one), a same-size write in place during
+// the read leaves the stat equal. The racy rule must keep ReadFile from
+// returning ReadDone with that torn content.
+func TestReadFileRacySimulated(t *testing.T) {
+	const size, tick = 256 << 10, int64(50e6)
+	for i := range 20 {
+		root := t.TempDir()
+		name := filepath.Join(root, "f")
+		content := bytes.Repeat([]byte{'a'}, size)
+		simulateCoarse(t, tick)
+		if err := os.WriteFile(name, content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c := collect{n: size / 4, mid: func() {
+			f, err := os.OpenFile(name, os.O_WRONLY, 0)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer f.Close()
+			if _, err := f.WriteAt([]byte("XYZ"), size-10); err != nil {
+				t.Error(err)
+			}
+		}}
+		res := mustReadFile(t, root, "f", c.put)
+		if res.Status == ReadDone {
+			t.Fatalf("try %d: ReadDone after a same-size write in the same tick during the read; stored %d bytes, torn: %v",
+				i, c.got.Len(), !bytes.Equal(c.got.Bytes(), content))
+		}
+		if res.Status != ReadRacy && res.Status != ReadChanged {
+			t.Fatalf("try %d: status %d, want ReadRacy or ReadChanged", i, res.Status)
+		}
+	}
+}
+
+// PR #72, spec section 8: a racy read reads nothing, and the same file
+// read again once the clock is past its ctime is ReadDone. This is what
+// keeps racy reads from repeating for a file that does not change.
+func TestReadFileRacyThenDone(t *testing.T) {
+	root, content := readTestFile(t, "f", 70_000)
+	ctime := diskStat(t, root, "f").CtimeNs
+	old := coarseNow
+	coarseNow = func() int64 { return ctime } // the read starts in the tick of the change
+	var c collect
+	res := mustReadFile(t, root, "f", c.put)
+	coarseNow = old
+	if res.Status != ReadRacy || c.got.Len() != 0 {
+		t.Fatalf("status %d after reading %d bytes, want ReadRacy and nothing read", res.Status, c.got.Len())
+	}
+	var c2 collect
+	if res := mustReadFile(t, root, "f", c2.put); res.Status != ReadDone || !bytes.Equal(c2.got.Bytes(), content) {
+		t.Fatalf("second read: status %d, %d bytes, want ReadDone with the content", res.Status, c2.got.Len())
+	}
+}
+
+// PR #72, spec section 8: a ctime less than 1 s after the clock sample is
+// racy; more than 1 s after it, the wall clock stepped back and the rule
+// is skipped, so a clock step cannot keep a file unread.
+func TestReadFileRacyClockStep(t *testing.T) {
+	root, content := readTestFile(t, "f", 70_000)
+	ctime := diskStat(t, root, "f").CtimeNs
+	old := coarseNow
+	t.Cleanup(func() { coarseNow = old })
+	for _, c := range []struct {
+		behind int64
+		want   ReadStatus
+	}{
+		{0, ReadRacy},
+		{int64(500e6), ReadRacy},
+		{int64(2e9), ReadDone},
+	} {
+		coarseNow = func() int64 { return ctime - c.behind }
+		var got collect
+		res := mustReadFile(t, root, "f", got.put)
+		if res.Status != c.want {
+			t.Fatalf("clock %d ns behind the ctime: status %d, want %d", c.behind, res.Status, c.want)
+		}
+		if c.want == ReadDone && !bytes.Equal(got.got.Bytes(), content) {
+			t.Fatalf("clock %d ns behind: read %d bytes, want the content", c.behind, got.got.Len())
+		}
 	}
 }
