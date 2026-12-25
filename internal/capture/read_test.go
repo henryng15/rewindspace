@@ -2,6 +2,7 @@ package capture
 
 import (
 	"bytes"
+	"database/sql"
 	"errors"
 	"io"
 	"os"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/zeebo/blake3"
 	"golang.org/x/sys/unix"
+	_ "modernc.org/sqlite"
 
 	"github.com/henryng15/rewindspace/internal/store"
 )
@@ -347,4 +349,75 @@ func TestReadFileConcurrentWriter(t *testing.T) {
 	}
 	check(res)
 	t.Logf("reads during appends: %d done, %d changed", counts[ReadDone], counts[ReadChanged])
+}
+
+// midChange is a reader that runs change once, after n bytes of r.
+type midChange struct {
+	r      io.Reader
+	n      int
+	change func()
+}
+
+func (m *midChange) Read(p []byte) (int, error) {
+	if m.change != nil && m.n <= 0 {
+		m.change()
+		m.change = nil
+	}
+	if m.change != nil {
+		p = p[:min(len(p), m.n)]
+	}
+	k, err := m.r.Read(p)
+	m.n -= k
+	return k, err
+}
+
+// PR #72 review nit 5: a torn read through the real PutReader stores no
+// objects row, for a blob and for chunked content.
+func TestReadFileChangedStoresNoRow(t *testing.T) {
+	for _, size := range []int{256 << 10, 3 << 20} {
+		ctx := t.Context()
+		dir := t.TempDir()
+		meta, err := store.OpenMeta(ctx, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := store.OpenObjectStore(ctx, meta, filepath.Join(dir, "packs", "00"), [16]byte{1}, store.DeriveKeys([store.MasterKeySize]byte{2}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, _ := readTestFile(t, "f", size)
+		name := filepath.Join(root, "f")
+		waitCtimeTick(t, root, map[string]Stat{"f": diskStat(t, root, "f")})
+		put := func(r io.Reader) ([32]byte, error) {
+			return s.PutReader(ctx, &midChange{r: r, n: size / 2, change: func() {
+				f, err := os.OpenFile(name, os.O_WRONLY|os.O_APPEND, 0)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer f.Close()
+				if _, err := f.Write([]byte("more")); err != nil {
+					t.Error(err)
+				}
+			}})
+		}
+		res := mustReadFile(t, root, "f", put)
+		if res.Status != ReadChanged {
+			t.Fatalf("%d bytes: status %d, want ReadChanged", size, res.Status)
+		}
+		db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, store.MetaFileName)+"?mode=ro")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM objects`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
+		if n != 0 {
+			t.Fatalf("%d bytes: %d objects rows after a torn read, want 0", size, n)
+		}
+		s.Close()
+		meta.Close()
+	}
 }

@@ -541,3 +541,96 @@ func TestStreamMemory100MiB(t *testing.T) {
 		t.Fatalf("peak heap growth PutReader %d, GetWriter %d bytes, want both below %d", put, get, limit)
 	}
 }
+
+// PR #72 review should-fix 2: Get preallocates the exact plain length of
+// chunked content, so its result buffer is the object and nothing more,
+// and it allocates no more than a few times the object in total.
+func TestGetAllocatesPlainLength(t *testing.T) {
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	const size = 16 << 20
+	content := goldenInput(size)
+	id := mustPut(t, s, content)
+	mustGet(t, s, id, content) // the codec is made once, outside the count
+	runtime.GC()
+	var m0, m1 runtime.MemStats
+	runtime.ReadMemStats(&m0)
+	got, err := s.Get(t.Context(), id)
+	runtime.ReadMemStats(&m1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != size || cap(got) != size {
+		t.Fatalf("Get returned len %d cap %d, want both %d", len(got), cap(got), size)
+	}
+	if alloc := m1.TotalAlloc - m0.TotalAlloc; alloc > 4*size {
+		t.Fatalf("Get allocated %d bytes for a %d byte object, want at most %d", alloc, size, 4*size)
+	}
+}
+
+// PR #72 review should-fix 3: PutReader, like Put, treats a row marked
+// corrupt as no dedup hit: it stores the content again, repoints the row
+// and clears the mark, for every content shape.
+func TestPutReaderStoresAgainOverCorruptRow(t *testing.T) {
+	cases := []struct {
+		name    string
+		content []byte
+		damage  func(t *testing.T, s *objStore, id [32]byte) [][32]byte // the ids it damaged and marked
+	}{
+		{"blob", detBytes(7, 3000), damageWhole},
+		{"one-chunk blob", make([]byte, chunkThreshold), damageWhole},
+		{"manifest", goldenInput(6 << 20), damageWhole},
+		{"chunk of a manifest", goldenInput(6 << 20), func(t *testing.T, s *objStore, id [32]byte) [][32]byte {
+			c := chunkRows(t, s.meta, id)[1]
+			damageRecord(t, s, c)
+			// As Fsck marks them: the chunk and the manifest that lists it.
+			markCorrupt(t, s, id, c)
+			return [][32]byte{id, c}
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := openObjStore(t, t.TempDir(), testKeys(1))
+			id := mustPut(t, s, c.content)
+			damaged := c.damage(t, s, id)
+			old := map[[32]byte]int64{}
+			for _, d := range damaged {
+				old[d] = readObjectRow(t, s.meta, d).offset
+			}
+			if got := mustPutReader(t, s, bytes.NewReader(c.content)); got != id {
+				t.Fatalf("PutReader returned another id")
+			}
+			if got := markedCorrupt(t, s.meta); len(got) != 0 {
+				t.Fatalf("%d rows still marked corrupt", len(got))
+			}
+			for _, d := range damaged {
+				if readObjectRow(t, s.meta, d).offset == old[d] {
+					t.Fatalf("row %x still points at the damaged record", d[:4])
+				}
+			}
+			mustGetWriter(t, s, id, c.content)
+			mustGet(t, s, id, c.content)
+		})
+	}
+}
+
+// damageWhole damages the record of id and marks its row corrupt.
+func damageWhole(t *testing.T, s *objStore, id [32]byte) [][32]byte {
+	damageRecord(t, s, id)
+	markCorrupt(t, s, id)
+	return [][32]byte{id}
+}
+
+func damageRecord(t *testing.T, s *objStore, id [32]byte) {
+	t.Helper()
+	r := readObjectRow(t, s.meta, id)
+	flipByte(t, openPackPath(s.dir, r), r.offset+RecordHeaderSize+5)
+}
+
+func markCorrupt(t *testing.T, s *objStore, ids ...[32]byte) {
+	t.Helper()
+	for _, id := range ids {
+		if _, err := s.meta.db.ExecContext(t.Context(), `UPDATE objects SET corrupt = 1 WHERE id = ?`, id[:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
