@@ -12,6 +12,7 @@ export const Method = {
   Shutdown: "daemon.shutdown",
   WorkspaceProbe: "workspace.probe",
   WorkspaceRegister: "workspace.register",
+  SettingsSet: "settings.set",
 } as const;
 
 /**
@@ -116,6 +117,31 @@ export interface WorkspaceRegisterResult {
   /** 32 lowercase hex digits. */
   workspace_id: string;
 }
+
+/**
+ * The Phase 1 settings of docs/02-architecture.md section 8, without the
+ * "rewindspace." prefix.
+ */
+export type SettingKey =
+  | "enabled"
+  | "maxFileSizeMiB"
+  | "quotaGiB"
+  | "retentionDays"
+  | "exclude"
+  | "protectSecrets"
+  | "protectGitDir"
+  | "riskyAction.minDeletedFiles"
+  | "riskyAction.minChangedMiB";
+
+export interface SettingsSetParams {
+  /** 32 lowercase hex digits; required, Phase 1 has no global settings. */
+  workspace_id: string;
+  key: SettingKey;
+  /** The JSON value of the setting. */
+  value: unknown;
+}
+
+export type SettingsSetResult = Record<string, never>;
 
 /** Error data of ErrorCode.UnsupportedFilesystem. */
 export interface UnsupportedFilesystemData {

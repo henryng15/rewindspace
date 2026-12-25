@@ -681,11 +681,12 @@ type Integrity struct {
 // from objects.corrupt and packs.scrubbed_at_ms, which Fsck and the
 // scrubber (T1.5.5) write (issue #23). It opens the database read-only:
 // no database is created or migrated (SQLite may still create the -shm
-// file of a WAL database). A missing database is an error matching
-// fs.ErrNotExist.
+// file of a WAL database), so it also reads a version 2 database that no
+// daemon has migrated to version 3 yet. A missing database is an error
+// matching fs.ErrNotExist.
 func ReadIntegrity(ctx context.Context, dir string) (Integrity, error) {
 	var in Integrity
-	m, err := openMetaReadOnly(ctx, dir, SchemaVersion)
+	m, err := openMetaReadOnly(ctx, dir, rootVersion)
 	if err != nil {
 		return in, err
 	}

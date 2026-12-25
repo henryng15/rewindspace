@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -25,6 +26,7 @@ const MetaFileName = "meta.sqlite3"
 var migrations = [...]string{
 	schemaV1,
 	migrationV2,
+	migrationV3,
 }
 
 // SchemaVersion is the newest metadata schema version this binary knows.
@@ -124,6 +126,19 @@ ALTER TABLE workspace ADD COLUMN root TEXT;   -- absolute real path of the works
 ALTER TABLE workspace ADD COLUMN protect_secrets INTEGER NOT NULL DEFAULT 0;
 `
 
+// migrationV3 adds the per-workspace settings (T1.2.15), docs/02-architecture.md
+// section 4.2 "Migration 3".
+const migrationV3 = `
+ALTER TABLE workspace ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE workspace ADD COLUMN max_file_size_mib INTEGER NOT NULL DEFAULT 32;
+ALTER TABLE workspace ADD COLUMN quota_gib REAL;               -- NULL: the default, 5 GiB or 10% of free space
+ALTER TABLE workspace ADD COLUMN retention_days INTEGER NOT NULL DEFAULT 7;
+ALTER TABLE workspace ADD COLUMN exclude TEXT NOT NULL DEFAULT '[]';  -- JSON array of gitignore patterns, added to the defaults
+ALTER TABLE workspace ADD COLUMN protect_git_dir INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE workspace ADD COLUMN risky_min_deleted_files INTEGER NOT NULL DEFAULT 20;
+ALTER TABLE workspace ADD COLUMN risky_min_changed_mib INTEGER NOT NULL DEFAULT 50;
+`
+
 // busyTimeoutMS is how long a connection waits for a lock before SQLITE_BUSY.
 const busyTimeoutMS = 5000
 
@@ -150,6 +165,31 @@ type Meta struct {
 // *SchemaTooNewError and left unchanged.
 func OpenMeta(ctx context.Context, dir string) (*Meta, error) {
 	return openMeta(ctx, dir, migrations[:])
+}
+
+// OpenExistingMeta opens dir/meta.sqlite3 for writing and migrates it to
+// SchemaVersion, as OpenMeta does, but never creates the directory or the
+// file: a missing one is an error matching fs.ErrNotExist (PR #89 review).
+func OpenExistingMeta(ctx context.Context, dir string) (*Meta, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve metadata directory: %w", err)
+	}
+	path := filepath.Join(dir, MetaFileName)
+	if _, err := os.Stat(path); err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	// metaDSN opens with mode=rw, so SQLite does not create the file
+	// either if it goes away after the Stat.
+	db, err := sql.Open("sqlite", metaDSN(path))
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	if err := migrate(ctx, db, path, migrations[:]); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Meta{db: db}, nil
 }
 
 func openMeta(ctx context.Context, dir string, migs []string) (*Meta, error) {
@@ -390,6 +430,76 @@ func (m *Meta) SetWorkspace(ctx context.Context, root string, protectSecrets boo
 		root, protectSecrets)
 	if err != nil {
 		return fmt.Errorf("write workspace row: %w", err)
+	}
+	return nil
+}
+
+// Settings are the per-workspace settings of docs/02-architecture.md
+// section 8 that the daemon stores (migration 3, T1.2.15). protectSecrets
+// is not here: it is the protect_secrets column of migration 2
+// (WorkspaceInfo).
+type Settings struct {
+	Enabled        bool
+	MaxFileSizeMiB int64
+	// QuotaGiB is nil for the default: 5 GiB or 10% of the free space.
+	QuotaGiB             *float64
+	RetentionDays        int64
+	Exclude              []string // gitignore patterns, added to the defaults
+	ProtectGitDir        bool
+	RiskyMinDeletedFiles int64
+	RiskyMinChangedMiB   int64
+}
+
+// DefaultSettings are the section 8 defaults, the values of a workspace
+// row that no settings.set has changed.
+func DefaultSettings() Settings {
+	return Settings{Enabled: true, MaxFileSizeMiB: 32, RetentionDays: 7, Exclude: []string{},
+		ProtectGitDir: true, RiskyMinDeletedFiles: 20, RiskyMinChangedMiB: 50}
+}
+
+// Settings returns the settings of the workspace row. A database without
+// the row is an error.
+func (m *Meta) Settings(ctx context.Context) (Settings, error) {
+	var s Settings
+	var quota sql.NullFloat64
+	var exclude string
+	err := m.db.QueryRowContext(ctx, `SELECT enabled, max_file_size_mib, quota_gib, retention_days, exclude,
+		protect_git_dir, risky_min_deleted_files, risky_min_changed_mib FROM workspace WHERE id = 1`).
+		Scan(&s.Enabled, &s.MaxFileSizeMiB, &quota, &s.RetentionDays, &exclude,
+			&s.ProtectGitDir, &s.RiskyMinDeletedFiles, &s.RiskyMinChangedMiB)
+	if err != nil {
+		return Settings{}, fmt.Errorf("read workspace settings: %w", err)
+	}
+	if quota.Valid {
+		s.QuotaGiB = &quota.Float64
+	}
+	if err := json.Unmarshal([]byte(exclude), &s.Exclude); err != nil || s.Exclude == nil {
+		return Settings{}, fmt.Errorf("read workspace settings: exclude %q is not a JSON array of strings", exclude)
+	}
+	return s, nil
+}
+
+// SetSettings writes s into the workspace row, which must exist. The
+// row's other columns are kept.
+func (m *Meta) SetSettings(ctx context.Context, s Settings) error {
+	exclude := s.Exclude
+	if exclude == nil {
+		exclude = []string{}
+	}
+	ex, err := json.Marshal(exclude)
+	if err != nil {
+		return fmt.Errorf("write workspace settings: %w", err)
+	}
+	res, err := m.db.ExecContext(ctx, `UPDATE workspace SET enabled = ?, max_file_size_mib = ?, quota_gib = ?,
+		retention_days = ?, exclude = ?, protect_git_dir = ?, risky_min_deleted_files = ?, risky_min_changed_mib = ?
+		WHERE id = 1`,
+		s.Enabled, s.MaxFileSizeMiB, s.QuotaGiB, s.RetentionDays, string(ex),
+		s.ProtectGitDir, s.RiskyMinDeletedFiles, s.RiskyMinChangedMiB)
+	if err != nil {
+		return fmt.Errorf("write workspace settings: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return fmt.Errorf("write workspace settings: no workspace row")
 	}
 	return nil
 }

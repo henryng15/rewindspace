@@ -290,6 +290,17 @@ func (s *server) dispatch(method string, params json.RawMessage) (any, *rpcError
 			return nil, rerr
 		}
 		return res, nil
+
+	case proto.MethodSettingsSet:
+		var p proto.SettingsSetParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.setSetting(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
 	}
 	return nil, &rpcError{Code: proto.CodeMethodNotFound, Message: "Method not found"}
 }
