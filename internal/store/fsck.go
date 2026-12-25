@@ -356,11 +356,14 @@ type ReindexReport struct {
 // existing row is kept unless its own record is damaged and this record
 // is an intact copy of the same id; then the row is repointed to the copy
 // and its corrupt mark cleared (Repaired). A row with no intact copy stays
-// for Fsck to report. A row that already points at a record this scan
-// authenticated loses a stale corrupt mark, such as one Fsck set while
-// the row's packs row was lost (Cleared, issue #39); a manifest's mark is
-// cleared only when none of its chunks is missing or still marked. Every pack file gets its packs row (path, size,
-// sealed), and live_bytes is recomputed from the objects rows. Each pack
+// for Fsck to report. A row that points at an authenticated record but
+// disagrees with it on kind, plain_len or stored_len, which Get rejects,
+// is set from the record (repoint, Repaired). A row that already points
+// at a record this scan authenticated loses a stale corrupt mark, such as
+// one Fsck set while the row's packs row was lost (Cleared, issue #39); a
+// manifest's mark is cleared only when none of its chunks is missing or
+// still marked. Every pack file gets its packs row (path, size, sealed),
+// and live_bytes is recomputed from the objects rows. Each pack
 // is fsynced before the transaction that indexes it, so no row ever
 // references bytes that are not durable (spec section 3). Pack files are
 // not changed. The caller must own the store (no daemon writes it).
