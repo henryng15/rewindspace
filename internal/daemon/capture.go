@@ -38,6 +38,10 @@ const (
 	captureQueue = 64
 )
 
+// youngAge is how recent a file's ctime makes its read young (issue
+// #74). A var so tests can raise it.
+var youngAge = capture.RecheckDelay
+
 // wsCapture runs the capture of one registered workspace.
 type wsCapture struct {
 	id, root string

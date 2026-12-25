@@ -34,12 +34,19 @@ const (
 // write's content. The caller gives every other field; PathID must name a
 // paths row.
 type Version struct {
-	PathID       int64
-	Seq          int64
-	Kind         int64 // VersionContent, VersionTombstone, VersionSymlink or VersionMissed
-	Size         sql.NullInt64
-	Mode         sql.NullInt64
-	MtimeNS      sql.NullInt64
+	PathID  int64
+	Seq     int64
+	Kind    int64 // VersionContent, VersionTombstone, VersionSymlink or VersionMissed
+	Size    sql.NullInt64
+	Mode    sql.NullInt64
+	MtimeNS sql.NullInt64
+	// CtimeNS and Inode complete the stat tuple the content was read
+	// with; they are NULL where no stat was taken (a marker, a rename).
+	CtimeNS, Inode sql.NullInt64
+	// Young marks a content version whose read was young (its file
+	// changed just before it): a later read that finds the same content
+	// clears it with Write.Confirm.
+	Young        bool
 	CapturedAtMS int64
 	EventID      sql.NullInt64
 	ActionID     sql.NullInt64
@@ -52,6 +59,10 @@ type Version struct {
 type Write struct {
 	Content []byte
 	Version *Version
+	// Confirm, when set, is the id of a young versions row whose content
+	// a later read found unchanged: the group's transaction clears its
+	// mark. The write has nothing else.
+	Confirm int64
 	// Object, when set, is the id of an object stored already, by
 	// ObjectStore.PutReader for content read as a stream (T1.2.12): the
 	// versions row references it and nothing is staged. Content must then

@@ -139,6 +139,10 @@ ALTER TABLE workspace ADD COLUMN risky_min_deleted_files INTEGER NOT NULL DEFAUL
 ALTER TABLE workspace ADD COLUMN risky_min_changed_mib INTEGER NOT NULL DEFAULT 50;
 `
 
+// migrationV4 adds the rest of the stat tuple and the young mark
+// (T1.2.8), docs/02-architecture.md section 4.2 "Migration 4".
+const migrationV4 = ""
+
 // busyTimeoutMS is how long a connection waits for a lock before SQLITE_BUSY.
 const busyTimeoutMS = 5000
 

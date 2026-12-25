@@ -819,9 +819,9 @@ func TestReadWorkspace(t *testing.T) {
 	}
 }
 
-func TestSchemaVersionIsThree(t *testing.T) {
-	if SchemaVersion != 3 {
-		t.Fatalf("SchemaVersion = %d, want 3", SchemaVersion)
+func TestSchemaVersionIsFour(t *testing.T) {
+	if SchemaVersion != 4 {
+		t.Fatalf("SchemaVersion = %d, want 4", SchemaVersion)
 	}
 }
 
@@ -884,8 +884,8 @@ func TestMigrateV2RowToV3(t *testing.T) {
 
 	m = mustOpen(t, dir)
 	defer mustClose(t, m)
-	if rows := migrationRows(t, m.db); len(rows) != 3 || rows[2].version != 3 {
-		t.Fatalf("schema_migrations = %+v, want versions 1 to 3", rows)
+	if rows := migrationRows(t, m.db); len(rows) != SchemaVersion || rows[2].version != 3 {
+		t.Fatalf("schema_migrations = %+v, want versions 1 to %d", rows, SchemaVersion)
 	}
 	if info, ok, err := m.Workspace(ctx); err != nil || !ok || info != (WorkspaceInfo{Root: "/home/ana/app", ProtectSecrets: true}) {
 		t.Errorf("workspace row after migration 3 = %+v, %v, %v", info, ok, err)
