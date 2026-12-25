@@ -176,7 +176,7 @@ inotify needs one watch per directory. If `inotify_add_watch` fails with `ENOSPC
 - The status shows "Degraded: N directories without live watch" with the command to raise the limit.
 - Barriers always scan unwatched subtrees (section 2.2).
 
-If the kernel reports `IN_Q_OVERFLOW`, events were lost: the daemon MUST run a full reconcile scan of the workspace and record a gap for the overflow period.
+If the kernel reports `IN_Q_OVERFLOW`, events were lost: the daemon MUST run a full reconcile scan of the workspace and record a gap for the overflow period. A scan that fails, or cannot read a directory, MUST be retried, and the gap stays open (as scan mode, section 5) until a scan of that folder succeeds.
 
 ### 6.3 Unsupported, detected and refused
 
