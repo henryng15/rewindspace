@@ -1,40 +1,93 @@
-// This file holds the inotify watcher (T1.2.3, phase 1 section 5.4).
+// This file holds the inotify watcher (T1.2.3, phase 1 section 5.4): one
+// inotify instance per workspace, one watch per in-scope directory, and
+// the ENOSPC and IN_Q_OVERFLOW handling of spec section 6.2. It turns raw
+// inotify events into a small typed stream for the scheduler (T1.2.6).
 
 package capture
 
 import (
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
+	"path"
+	"path/filepath"
+	"slices"
 	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Op is the kind of an Event.
 type Op uint8
 
 const (
-	// OpCreate is IN_CREATE.
+	// OpCreate is IN_CREATE: a file, directory or link was created.
 	OpCreate Op = iota + 1
-	// OpModify is IN_MODIFY.
+	// OpModify is IN_MODIFY: a file was written to.
 	OpModify
-	// OpCloseWrite is IN_CLOSE_WRITE.
+	// OpCloseWrite is IN_CLOSE_WRITE: a file open for writing was closed.
 	OpCloseWrite
-	// OpAttrib is IN_ATTRIB.
+	// OpAttrib is IN_ATTRIB: metadata changed (mode, owner, times, links).
 	OpAttrib
-	// OpDelete is IN_DELETE.
+	// OpDelete is IN_DELETE: an entry was removed.
 	OpDelete
-	// OpMovedFrom is IN_MOVED_FROM.
+	// OpMovedFrom is IN_MOVED_FROM: an entry was renamed away from Path.
 	OpMovedFrom
-	// OpMovedTo is IN_MOVED_TO.
+	// OpMovedTo is IN_MOVED_TO: an entry was renamed to Path.
 	OpMovedTo
-	// OpOverflow is IN_Q_OVERFLOW.
+	// OpOverflow is IN_Q_OVERFLOW: the kernel queue of this workspace's
+	// instance overflowed and events were lost. It is the gap signal of
+	// section 5.4: the caller starts a gap and a full reconcile scan
+	// (T1.2.4) of this workspace. Path is empty.
 	OpOverflow
-	// OpRootGone says the workspace root was deleted, moved or unmounted.
+	// OpRootGone says the workspace root was deleted, moved or unmounted
+	// (IN_DELETE_SELF, IN_MOVE_SELF or IN_UNMOUNT on the root). It comes
+	// once; Path is empty.
 	OpRootGone
 )
 
+// String returns the name of the op.
+func (o Op) String() string {
+	switch o {
+	case OpCreate:
+		return "create"
+	case OpModify:
+		return "modify"
+	case OpCloseWrite:
+		return "close_write"
+	case OpAttrib:
+		return "attrib"
+	case OpDelete:
+		return "delete"
+	case OpMovedFrom:
+		return "moved_from"
+	case OpMovedTo:
+		return "moved_to"
+	case OpOverflow:
+		return "overflow"
+	case OpRootGone:
+		return "root_gone"
+	}
+	return fmt.Sprintf("op(%d)", int(o))
+}
+
 // Event is one change the watcher saw.
+//
+// Path is slash-separated and relative to the workspace root. It may be
+// an excluded path (a secret file, a node_modules directory created in a
+// watched directory): the watcher only guarantees that no watch exists at
+// or below an excluded directory, so the caller applies the scope to every
+// event. A rename is an OpMovedFrom and an OpMovedTo with the same nonzero
+// Cookie; the watcher does not pair them for the caller (T1.2.6 does), and
+// a half without its pair moved out of or into the workspace.
+//
+// An OpCreate or OpMovedTo event of a directory comes only after the
+// watcher has watched that directory and every in-scope directory below
+// it, so a scan of the subtree that starts after the event misses no
+// change: anything that changes later produces its own event.
 type Event struct {
 	Op     Op
 	Path   string
@@ -42,49 +95,657 @@ type Event struct {
 	Cookie uint32
 }
 
-// eventBuffer is the capacity of the event channel.
+// eventBuffer is the capacity of the event channel. When the caller falls
+// further behind, the reader stops reading and the kernel queue
+// (fs.inotify.max_queued_events) fills until it overflows, which the
+// caller learns as OpOverflow.
 const eventBuffer = 4096
 
-// movePairWindow is how long a directory's IN_MOVED_FROM waits for its
-// IN_MOVED_TO.
+// readBuffer holds the raw events of one read.
+const readBuffer = 64 << 10
+
+// maxEventSize is the size of the largest raw event: the header and a
+// name of NAME_MAX bytes with its NUL.
+const maxEventSize = unix.SizeofInotifyEvent + 255 + 1
+
+// movePairWindow is how long a directory's IN_MOVED_FROM waits for the
+// IN_MOVED_TO with its cookie (section 5.4 pairs renames within 100 ms).
+// Without it, the directory moved out of the workspace and its watches go.
 const movePairWindow = 100 * time.Millisecond
 
+// watchMask is what every watch asks for. IN_ONLYDIR and IN_DONT_FOLLOW
+// keep a directory that was replaced by a file or a symlink from being
+// watched (links are never followed, spec 1.1). IN_EXCL_UNLINK drops
+// events on files after they were unlinked.
+const watchMask = unix.IN_CREATE | unix.IN_MODIFY | unix.IN_CLOSE_WRITE | unix.IN_ATTRIB |
+	unix.IN_DELETE | unix.IN_MOVED_FROM | unix.IN_MOVED_TO | unix.IN_DELETE_SELF | unix.IN_MOVE_SELF |
+	unix.IN_ONLYDIR | unix.IN_DONT_FOLLOW | unix.IN_EXCL_UNLINK
+
+// addWatchFunc is inotify_add_watch. Tests replace it to run out of
+// watches at a chosen count.
 type addWatchFunc func(fd int, path string, mask uint32) (int, error)
 
-// Watcher watches the in-scope directories of one workspace.
+// Watcher watches the in-scope directories of one workspace with its own
+// inotify instance, so the queue limit and IN_Q_OVERFLOW are per
+// workspace (section 5.4).
+//
+// The watch registry is a tree of the directories the watcher knows, each
+// with its watch descriptor or none. A directory has no watch when
+// inotify_add_watch failed with ENOSPC on it or on an ancestor (spec 6.2:
+// the subtree is unwatched) or with another error such as EACCES;
+// UnwatchedDirs lists them for the status (`unwatched_dirs`) and for the
+// periodic stat scan of unwatched subtrees.
 type Watcher struct {
-	fd     int
+	root     string
+	fsys     fs.FS
+	scope    *Scope
+	addWatch addWatchFunc
+
+	file   *os.File // the inotify instance, read through the runtime poller
+	fd     int      // its descriptor, used under mu while the file is open
 	events chan Event
-	mu     sync.Mutex
+
+	done      chan struct{} // closed by Close
+	exited    chan struct{} // closed when the reader returns
+	closeOnce sync.Once
+	closeErr  error
+
+	mu       sync.Mutex
+	closed   bool
+	err      error
+	rootDir  *dirNode
+	byWD     map[int]*dirNode
+	pending  map[uint32]*pendingMove // directories moved away, by cookie
+	rootGone bool
 }
 
-// NewWatcher starts watching root.
+// dirNode is one directory of the registry.
+type dirNode struct {
+	parent   *dirNode
+	name     string
+	wd       int // -1 when the directory has no watch
+	children map[string]*dirNode
+	// moving is set on a directory that was renamed away and waits for
+	// its IN_MOVED_TO. While set, the node has no parent.
+	moving *pendingMove
+}
+
+// pendingMove is a directory renamed away whose IN_MOVED_TO has not come.
+type pendingMove struct {
+	node     *dirNode
+	deadline time.Time
+	// held are raw events from inside the subtree that came before the
+	// pair was resolved: their path is known only once it is.
+	held []rawEvent
+}
+
+type rawEvent struct {
+	wd     int
+	mask   uint32
+	cookie uint32
+	name   string
+}
+
+// NewWatcher creates an inotify instance for the workspace at root (an
+// absolute path), watches root and every in-scope directory below it
+// that scope allows, and starts delivering events. root must be a
+// directory that can be watched; running out of watches (ENOSPC) is not
+// an error: the directories left over are listed by UnwatchedDirs.
 func NewWatcher(root string, scope *Scope) (*Watcher, error) {
-	return newWatcher(root, scope, nil)
+	return newWatcher(root, scope, unix.InotifyAddWatch)
 }
 
 func newWatcher(root string, scope *Scope, add addWatchFunc) (*Watcher, error) {
-	return nil, errors.New("not implemented")
+	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
+	if err != nil {
+		return nil, fmt.Errorf("capture: inotify_init1: %w", err)
+	}
+	w := &Watcher{
+		root:     root,
+		fsys:     os.DirFS(root),
+		scope:    scope,
+		addWatch: add,
+		// A non-blocking descriptor is read through the runtime poller,
+		// so Close interrupts a read and read deadlines work.
+		file:    os.NewFile(uintptr(fd), "inotify"),
+		fd:      fd,
+		events:  make(chan Event, eventBuffer),
+		done:    make(chan struct{}),
+		exited:  make(chan struct{}),
+		rootDir: &dirNode{wd: -1},
+		byWD:    map[int]*dirNode{},
+		pending: map[uint32]*pendingMove{},
+	}
+	if _, err := w.addWatch(fd, root, watchMask); err != nil && !errors.Is(err, unix.ENOSPC) {
+		w.file.Close()
+		return nil, fmt.Errorf("capture: watch %s: %w", root, err)
+	}
+	w.mu.Lock()
+	w.addTree(w.rootDir, ".", nil)
+	w.mu.Unlock()
+	go w.run()
+	return w, nil
 }
 
-// Events returns the event stream.
+// Events returns the event stream. It is closed after Close, or after a
+// read error that Err returns.
 func (w *Watcher) Events() <-chan Event { return w.events }
 
-// UnwatchedDirs lists the directories without a live watch.
-func (w *Watcher) UnwatchedDirs() []string { return nil }
-
-// Err returns the error that ended the event stream.
-func (w *Watcher) Err() error { return nil }
-
-// Close stops the watcher.
-func (w *Watcher) Close() error { return nil }
-
-// watchedDirs lists the directories with a live watch.
-func (w *Watcher) watchedDirs() []string { return nil }
-
-// WalkDirs calls fn for the directories the watcher watches.
-func WalkDirs(fsys fs.FS, scope *Scope, start string, fn func(rel string, d fs.DirEntry) error) error {
-	return errors.New("not implemented")
+// UnwatchedDirs lists the directories that have no live watch, sorted,
+// as paths relative to the root ("." for the root itself).
+func (w *Watcher) UnwatchedDirs() []string {
+	return w.dirs(func(n *dirNode) bool { return n.wd < 0 })
 }
 
-var _ = os.NewFile
+// watchedDirs lists the directories that have a live watch, sorted.
+func (w *Watcher) watchedDirs() []string {
+	return w.dirs(func(n *dirNode) bool { return n.wd >= 0 })
+}
+
+func (w *Watcher) dirs(keep func(*dirNode) bool) []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var out []string
+	var visit func(n *dirNode, rel string)
+	visit = func(n *dirNode, rel string) {
+		if keep(n) {
+			out = append(out, rel)
+		}
+		for name, c := range n.children {
+			visit(c, path.Join(rel, name))
+		}
+	}
+	visit(w.rootDir, ".")
+	slices.Sort(out)
+	return out
+}
+
+// Err returns the read error that ended the event stream, if any.
+func (w *Watcher) Err() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.err
+}
+
+// Close stops the watcher and closes its inotify instance, which removes
+// every watch. It waits for the reader to stop; the event stream is then
+// closed. Calling it again returns the first result.
+func (w *Watcher) Close() error {
+	w.closeOnce.Do(func() {
+		close(w.done)
+		w.mu.Lock()
+		w.closed = true
+		w.closeErr = w.file.Close()
+		w.mu.Unlock()
+	})
+	<-w.exited
+	return w.closeErr
+}
+
+// run reads raw events until Close or a read error.
+func (w *Watcher) run() {
+	defer close(w.exited)
+	defer close(w.events)
+	buf := make([]byte, readBuffer)
+	for {
+		w.mu.Lock()
+		deadline := w.nextDeadline()
+		w.mu.Unlock()
+		if !deadline.IsZero() {
+			// A deadline already past would fail the read without trying
+			// it; queued events come first.
+			deadline = later(deadline, time.Now().Add(time.Millisecond))
+		}
+		// Setting a deadline fails only once the file is closed, which
+		// the read reports.
+		_ = w.file.SetReadDeadline(deadline)
+		n, err := w.file.Read(buf)
+
+		w.mu.Lock()
+		if w.closed {
+			w.mu.Unlock()
+			return
+		}
+		var out []Event
+		// drained says the kernel queue was empty after this read, so
+		// every event queued before it has been handled. Only then can a
+		// directory renamed away be sure its IN_MOVED_TO is not waiting in
+		// the queue behind a reader that fell behind.
+		var drained bool
+		switch {
+		case err == nil:
+			out = w.handle(buf[:n], out)
+			drained = n <= len(buf)-maxEventSize
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			drained = true
+		default:
+			w.err = fmt.Errorf("capture: read inotify events: %w", err)
+			w.mu.Unlock()
+			return
+		}
+		if drained {
+			w.expire(time.Now())
+		}
+		w.mu.Unlock()
+
+		for _, ev := range out {
+			select {
+			case w.events <- ev:
+			case <-w.done:
+				return
+			}
+		}
+	}
+}
+
+// handle translates the raw events of one read.
+func (w *Watcher) handle(buf []byte, out []Event) []Event {
+	for len(buf) >= unix.SizeofInotifyEvent {
+		ev := rawEvent{
+			wd:     int(int32(binary.NativeEndian.Uint32(buf[0:]))),
+			mask:   binary.NativeEndian.Uint32(buf[4:]),
+			cookie: binary.NativeEndian.Uint32(buf[8:]),
+		}
+		size := int(binary.NativeEndian.Uint32(buf[12:]))
+		name := buf[unix.SizeofInotifyEvent:min(len(buf), unix.SizeofInotifyEvent+size)]
+		for len(name) > 0 && name[len(name)-1] == 0 {
+			name = name[:len(name)-1]
+		}
+		ev.name = string(name)
+		buf = buf[min(len(buf), unix.SizeofInotifyEvent+size):]
+		out = w.translate(ev, out)
+	}
+	return out
+}
+
+// opFor returns the op of a raw event mask, 0 for none.
+func opFor(mask uint32) Op {
+	switch {
+	case mask&unix.IN_CREATE != 0:
+		return OpCreate
+	case mask&unix.IN_MODIFY != 0:
+		return OpModify
+	case mask&unix.IN_CLOSE_WRITE != 0:
+		return OpCloseWrite
+	case mask&unix.IN_ATTRIB != 0:
+		return OpAttrib
+	case mask&unix.IN_DELETE != 0:
+		return OpDelete
+	case mask&unix.IN_MOVED_FROM != 0:
+		return OpMovedFrom
+	case mask&unix.IN_MOVED_TO != 0:
+		return OpMovedTo
+	}
+	return 0
+}
+
+// translate updates the registry for one raw event and appends what the
+// caller sees, following section 5.4.
+func (w *Watcher) translate(ev rawEvent, out []Event) []Event {
+	if ev.mask&unix.IN_Q_OVERFLOW != 0 {
+		// Events were lost, so the registry may miss directories created
+		// or keep ones removed meanwhile. Fix it before the caller starts
+		// its reconcile scan.
+		w.resync()
+		return append(out, Event{Op: OpOverflow})
+	}
+	n := w.byWD[ev.wd]
+	if n == nil {
+		// A watch the registry already dropped: its queued events and its
+		// IN_IGNORED still arrive.
+		return out
+	}
+	if ev.mask&unix.IN_IGNORED != 0 {
+		// The kernel removed the watch: the directory is gone, or its
+		// filesystem was unmounted.
+		delete(w.byWD, ev.wd)
+		n.wd = -1
+		if n == w.rootDir {
+			return w.gone(out)
+		}
+		w.removeTree(n)
+		return out
+	}
+	if ev.name == "" {
+		// An event on the watched directory itself. Its parent reports
+		// the same change with a name, except for the root.
+		if n == w.rootDir && ev.mask&(unix.IN_DELETE_SELF|unix.IN_MOVE_SELF|unix.IN_UNMOUNT) != 0 {
+			return w.gone(out)
+		}
+		return out
+	}
+	rel, pm, ok := w.rel(n)
+	if !ok {
+		return out
+	}
+	if pm != nil {
+		pm.held = append(pm.held, ev)
+		return out
+	}
+	op := opFor(ev.mask)
+	if op == 0 {
+		return out
+	}
+	dir := ev.mask&unix.IN_ISDIR != 0
+	childRel := path.Join(rel, ev.name)
+	e := Event{Op: op, Path: childRel, Dir: dir, Cookie: ev.cookie}
+	if !dir {
+		return append(out, e)
+	}
+	switch op {
+	case OpCreate:
+		w.addChild(n, ev.name, childRel)
+	case OpMovedTo:
+		if pm := w.pending[ev.cookie]; pm != nil {
+			delete(w.pending, ev.cookie)
+			return w.landed(pm, n, ev.name, childRel, e, out)
+		}
+		w.addChild(n, ev.name, childRel)
+	case OpMovedFrom:
+		if c := n.children[ev.name]; c != nil {
+			n.unlink(c)
+			c.moving = &pendingMove{node: c, deadline: time.Now().Add(movePairWindow)}
+			w.pending[ev.cookie] = c.moving
+		}
+	case OpDelete:
+		if c := n.children[ev.name]; c != nil {
+			w.removeTree(c)
+		}
+	}
+	return append(out, e)
+}
+
+// addChild watches the new directory name of parent, at rel, and its
+// subtree, unless the scope excludes it.
+func (w *Watcher) addChild(parent *dirNode, name, rel string) {
+	if w.scope.Decide(rel, true).Class != InScope {
+		if old := parent.children[name]; old != nil {
+			w.removeTree(old)
+		}
+		return
+	}
+	w.addTree(parent.child(name), rel, nil)
+}
+
+// landed attaches a directory renamed inside the workspace at its new
+// place, then replays the events held while it was away.
+func (w *Watcher) landed(pm *pendingMove, parent *dirNode, name, rel string, e Event, out []Event) []Event {
+	c := pm.node
+	c.moving = nil
+	if old := parent.children[name]; old != nil {
+		// rename(2) replaced an empty directory.
+		w.removeTree(old)
+	}
+	parent.link(name, c)
+	if w.scope.Decide(rel, true).Class != InScope {
+		// Renamed to an excluded name such as node_modules.
+		w.removeTree(c)
+	}
+	out = append(out, e)
+	for _, h := range pm.held {
+		out = w.translate(h, out)
+	}
+	return out
+}
+
+// gone reports the loss of the root once.
+func (w *Watcher) gone(out []Event) []Event {
+	if w.rootGone {
+		return out
+	}
+	w.rootGone = true
+	return append(out, Event{Op: OpRootGone})
+}
+
+// rel returns the path of n relative to the root. pm is set when n lies in
+// a directory renamed away whose pair has not come yet. ok is false when
+// n is no longer in the tree.
+func (w *Watcher) rel(n *dirNode) (rel string, pm *pendingMove, ok bool) {
+	var names []string
+	top := n
+	for top.parent != nil {
+		names = append(names, top.name)
+		top = top.parent
+	}
+	switch {
+	case top == w.rootDir:
+	case top.moving != nil:
+		return "", top.moving, true
+	default:
+		return "", nil, false
+	}
+	slices.Reverse(names)
+	return path.Join(append([]string{"."}, names...)...), nil, true
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// nextDeadline is the earliest deadline of the pending moves, zero for
+// none.
+func (w *Watcher) nextDeadline() time.Time {
+	var d time.Time
+	for _, pm := range w.pending {
+		if d.IsZero() || pm.deadline.Before(d) {
+			d = pm.deadline
+		}
+	}
+	return d
+}
+
+// expire drops the directories renamed away whose pair did not come in
+// time: they left the workspace (section 5.4, IN_MOVED_FROM without pair),
+// so their watches go and their held events are dropped.
+func (w *Watcher) expire(now time.Time) {
+	for cookie, pm := range w.pending {
+		if !now.Before(pm.deadline) {
+			delete(w.pending, cookie)
+			pm.node.moving = nil
+			w.removeTree(pm.node)
+		}
+	}
+}
+
+// child returns the node of the subdirectory name, creating it unwatched.
+func (n *dirNode) child(name string) *dirNode {
+	if c := n.children[name]; c != nil {
+		return c
+	}
+	c := &dirNode{wd: -1}
+	n.link(name, c)
+	return c
+}
+
+func (n *dirNode) isAncestorOf(c *dirNode) bool {
+	for p := c.parent; p != nil; p = p.parent {
+		if p == n {
+			return true
+		}
+	}
+	return false
+}
+
+func (n *dirNode) link(name string, c *dirNode) {
+	if n.children == nil {
+		n.children = map[string]*dirNode{}
+	}
+	c.parent, c.name = n, name
+	n.children[name] = c
+}
+
+func (n *dirNode) unlink(c *dirNode) {
+	delete(n.children, c.name)
+	c.parent = nil
+}
+
+// removeTree takes n and its subtree out of the registry and removes
+// their watches.
+func (w *Watcher) removeTree(n *dirNode) {
+	if n.parent != nil {
+		n.parent.unlink(n)
+	}
+	var drop func(n *dirNode)
+	drop = func(n *dirNode) {
+		if n.wd >= 0 {
+			delete(w.byWD, n.wd)
+			// The watch may be gone already (EINVAL); its IN_IGNORED is
+			// dropped as the descriptor is no longer known.
+			_, _ = unix.InotifyRmWatch(w.fd, uint32(n.wd))
+			n.wd = -1
+		}
+		for _, c := range n.children {
+			drop(c)
+		}
+		n.children = nil
+	}
+	drop(n)
+}
+
+// addTree watches the directory rel, whose node n is in the tree, and
+// every in-scope directory below it. seen, when not nil, collects every
+// node the walk visited.
+func (w *Watcher) addTree(n *dirNode, rel string, seen map[*dirNode]bool) {
+	nodes := map[string]*dirNode{}
+	err := WalkDirs(w.fsys, w.scope, rel, func(p string, d fs.DirEntry) error {
+		node := n
+		if p != rel {
+			parent := nodes[path.Dir(p)]
+			if parent == nil {
+				return fs.SkipDir
+			}
+			node = parent.child(d.Name())
+			if parent.wd < 0 {
+				// spec 6.2: below a directory without a watch the whole
+				// subtree is unwatched; do not try.
+				w.unwatch(node)
+				nodes[p] = node
+				if seen != nil {
+					seen[node] = true
+				}
+				return nil
+			}
+		}
+		if !w.watch(node, p) {
+			w.removeTree(node)
+			return fs.SkipDir
+		}
+		nodes[p] = node
+		if seen != nil {
+			seen[node] = true
+		}
+		return nil
+	})
+	if err != nil && n != w.rootDir {
+		// The directory itself vanished or was replaced before the walk.
+		w.removeTree(n)
+	}
+}
+
+// watch adds the watch of node, a directory at rel. It returns false when
+// the directory is gone or no longer a directory.
+func (w *Watcher) watch(node *dirNode, rel string) bool {
+	wd, err := w.addWatch(w.fd, filepath.Join(w.root, filepath.FromSlash(rel)), watchMask)
+	switch {
+	case err == nil:
+	case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENOTDIR):
+		return false
+	default:
+		// ENOSPC (spec 6.2) or a directory that cannot be watched, such as
+		// EACCES: it stays in the tree without a watch.
+		w.unwatch(node)
+		return true
+	}
+	if other := w.byWD[wd]; other != nil && other != node {
+		if other.isAncestorOf(node) {
+			// A bind mount of an ancestor: watching and walking it again
+			// would loop.
+			return false
+		}
+		// The same directory is known at another place: it was renamed
+		// while events were lost. Its old node is stale; its
+		// subdirectories are found again here.
+		if other.parent != nil {
+			other.parent.unlink(other)
+		}
+		other.wd = -1
+	}
+	if node.wd >= 0 && node.wd != wd {
+		// The directory was replaced by another one with the same name.
+		delete(w.byWD, node.wd)
+		_, _ = unix.InotifyRmWatch(w.fd, uint32(node.wd))
+	}
+	node.wd = wd
+	w.byWD[wd] = node
+	return true
+}
+
+// unwatch marks node as having no watch.
+func (w *Watcher) unwatch(node *dirNode) {
+	if node.wd >= 0 {
+		delete(w.byWD, node.wd)
+		_, _ = unix.InotifyRmWatch(w.fd, uint32(node.wd))
+		node.wd = -1
+	}
+}
+
+// resync brings the registry in line with the filesystem after events
+// were lost: it walks the whole tree, adding a watch for every in-scope
+// directory (an existing watch comes back with its descriptor, which also
+// finds directories renamed meanwhile), and drops every directory the walk
+// did not find. Directories without a watch are tried again.
+func (w *Watcher) resync() {
+	for cookie, pm := range w.pending {
+		delete(w.pending, cookie)
+		pm.node.moving = nil
+	}
+	seen := map[*dirNode]bool{w.rootDir: true}
+	w.addTree(w.rootDir, ".", seen)
+	var prune func(n *dirNode)
+	prune = func(n *dirNode) {
+		for _, c := range n.children {
+			if seen[c] {
+				prune(c)
+			} else {
+				w.removeTree(c)
+			}
+		}
+	}
+	prune(w.rootDir)
+	for wd, n := range w.byWD {
+		if !seen[n] {
+			delete(w.byWD, wd)
+			_, _ = unix.InotifyRmWatch(w.fd, uint32(wd))
+			n.wd = -1
+		}
+	}
+}
+
+// WalkDirs calls fn for start and every directory below it that the
+// watcher watches: the directories that scope keeps in scope
+// (Scope.Decide), in lexical pre-order, as slash-separated paths relative
+// to the root of fsys. start is such a path, "." for the root. WalkDirs
+// does not descend into excluded directories and never follows symlinks.
+// A directory that cannot be listed (removed meanwhile, permission denied)
+// is skipped after fn saw it. An excluded start visits nothing; a start
+// that does not exist is an error.
+func WalkDirs(fsys fs.FS, scope *Scope, start string, fn func(rel string, d fs.DirEntry) error) error {
+	return fs.WalkDir(fsys, start, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if d == nil {
+				return err
+			}
+			return nil
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		if scope.Decide(p, true).Class != InScope {
+			return fs.SkipDir
+		}
+		return fn(p, d)
+	})
+}

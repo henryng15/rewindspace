@@ -402,6 +402,9 @@ func enospcChild(t *testing.T, root string) {
 	if got := kernelWatches(t, w); got != 3 {
 		t.Errorf("kernel holds %d watches, want 3", got)
 	}
+	if _, err := unix.InotifyAddWatch(w.fd, filepath.Join(root, "b"), watchMask); !errors.Is(err, unix.ENOSPC) {
+		t.Errorf("a fourth watch: %v, want ENOSPC from the kernel", err)
+	}
 	writeFile(t, filepath.Join(root, "a/x/f"))
 	next(t, w, is(OpCloseWrite, "a/x/f"))
 }

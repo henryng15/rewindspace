@@ -1,7 +1,8 @@
 // Package doctor checks the machine Rewindspace runs on: OS, kernel, WSL,
 // the filesystem of a workspace path and the inotify limits (P0-FR-09),
-// the OS keychain and the store directory (T1.1.7), the store integrity
-// summary and the daemon version match (T1.1.8).
+// the inotify watches in use against the limit (T1.2.3), the OS keychain
+// and the store directory (T1.1.7), the store integrity summary and the
+// daemon version match (T1.1.8).
 //
 // The parsers are pure functions over readers, so tests run them on fixture
 // files in testdata/. The mounts parser and the filesystem classifier live
