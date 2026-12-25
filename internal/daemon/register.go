@@ -568,7 +568,7 @@ func (r *registry) load(ctx context.Context) error {
 		}
 		root, err := r.readRoot(ctx, p)
 		if err != nil {
-			r.log.Error("workspace database does not open: new roots are refused until it does", "dir", p, "err", err)
+			r.log.Error("workspace database cannot be read: new roots are refused until it can", "dir", p, "err", err)
 			unreadable = append(unreadable, name)
 			continue
 		}
@@ -613,28 +613,25 @@ func (r *registry) retryUnreadable(ctx context.Context) {
 	r.unreadable = still
 }
 
-// readRoot returns the root stored in the workspace database in dir. It
-// returns "" and no error for a workspace to skip: one without a database
-// or with a NULL root (schema v1). A database that exists but does not
-// open, or whose row cannot be read, is an error.
+// readRoot returns the root stored in the workspace database in dir,
+// reading it without creating or migrating anything (issue #82). It
+// returns "" and no error for a workspace without a database, which is
+// skipped. Every other database that gives no root is an error: one that
+// does not open, is empty, has a schema older than v2 or newer than this
+// binary, or has no workspace row or a NULL root. Registration writes the
+// row before the workspace directory gets its name, so such a database is
+// damaged, not new.
 func (r *registry) readRoot(ctx context.Context, dir string) (string, error) {
-	if _, err := os.Stat(filepath.Join(dir, store.MetaFileName)); errors.Is(err, fs.ErrNotExist) {
+	info, ok, err := store.ReadWorkspace(ctx, dir)
+	if errors.Is(err, fs.ErrNotExist) {
 		r.log.Warn("skipping a workspace without a database", "dir", dir)
 		return "", nil
-	} else if err != nil {
-		return "", err
 	}
-	m, err := store.OpenMeta(ctx, dir)
-	if err != nil {
-		return "", err
-	}
-	defer m.Close()
-	info, ok, err := m.Workspace(ctx)
 	if err != nil {
 		return "", err
 	}
 	if !ok {
-		r.log.Warn("skipping a workspace with no root (schema v1)", "dir", dir)
+		return "", errors.New("workspace database has no workspace row or no root")
 	}
 	return info.Root, nil
 }

@@ -747,3 +747,61 @@ func TestMetaDSN(t *testing.T) {
 		t.Errorf("DSN parameters = %v, want %v", got, want)
 	}
 }
+
+// ReadWorkspace reads the row without creating or migrating anything, and
+// tells a database that gives no root apart from one that gives a root
+// (issue #82).
+func TestReadWorkspace(t *testing.T) {
+	ctx := context.Background()
+
+	if _, _, err := ReadWorkspace(ctx, t.TempDir()); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("no database: err = %v, want fs.ErrNotExist", err)
+	}
+
+	withRoot := t.TempDir()
+	m := mustOpen(t, withRoot)
+	if err := m.SetWorkspace(ctx, "/home/ana/app", true); err != nil {
+		t.Fatal(err)
+	}
+	mustClose(t, m)
+	info, ok, err := ReadWorkspace(ctx, withRoot)
+	if want := (WorkspaceInfo{Root: "/home/ana/app", ProtectSecrets: true}); err != nil || !ok || info != want {
+		t.Errorf("database with a root = %+v, %v, %v; want %+v", info, ok, err, want)
+	}
+
+	noRow := t.TempDir()
+	mustClose(t, mustOpen(t, noRow))
+	if info, ok, err := ReadWorkspace(ctx, noRow); err != nil || ok {
+		t.Errorf("database without a row = %+v, %v, %v; want not ok", info, ok, err)
+	}
+
+	newer := t.TempDir()
+	mustClose(t, mustOpen(t, newer))
+	db := rawOpen(t, filepath.Join(newer, MetaFileName))
+	if _, err := db.Exec(`INSERT INTO schema_migrations(version, applied_at_ms) VALUES (?, 0)`, SchemaVersion+1); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	var tooNew *SchemaTooNewError
+	if _, _, err := ReadWorkspace(ctx, newer); !errors.As(err, &tooNew) {
+		t.Errorf("newer schema: err = %v, want *SchemaTooNewError", err)
+	}
+
+	empty := t.TempDir()
+	if err := os.WriteFile(filepath.Join(empty, MetaFileName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, dir := range map[string]string{"empty file": empty, "schema v1": copyFixture(t)} {
+		path := filepath.Join(dir, MetaFileName)
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info, ok, err := ReadWorkspace(ctx, dir); err == nil {
+			t.Errorf("%s: ReadWorkspace = %+v, %v, nil; want an error", name, info, ok)
+		}
+		if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
+			t.Errorf("%s: ReadWorkspace changed the database (%d to %d bytes, %v)", name, len(before), len(after), err)
+		}
+	}
+}

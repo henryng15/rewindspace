@@ -223,9 +223,9 @@ func metaDSN(path string) string {
 
 // openMetaReadOnly opens dir/meta.sqlite3 for reading only: it never
 // creates the file (a missing one is an error matching fs.ErrNotExist)
-// and never migrates it. A schema newer than SchemaVersion is refused with
-// *SchemaTooNewError.
-func openMetaReadOnly(ctx context.Context, dir string) (*Meta, error) {
+// and never migrates it. A schema older than minVersion is an error, and
+// one newer than SchemaVersion is refused with *SchemaTooNewError.
+func openMetaReadOnly(ctx context.Context, dir string, minVersion int) (*Meta, error) {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve metadata directory: %w", err)
@@ -248,8 +248,8 @@ func openMetaReadOnly(ctx context.Context, dir string) (*Meta, error) {
 		err = fmt.Errorf("read schema version of %s: %w", path, err)
 	case v > SchemaVersion:
 		err = &SchemaTooNewError{Path: path, Version: v, Known: SchemaVersion}
-	case v < SchemaVersion:
-		err = fmt.Errorf("%s has schema version %d, older than version %d: open the store with the daemon first", path, v, SchemaVersion)
+	case v < minVersion:
+		err = fmt.Errorf("%s has schema version %d, older than version %d: open the store with the daemon first", path, v, minVersion)
 	}
 	if err != nil {
 		db.Close()
@@ -352,6 +352,25 @@ func (m *Meta) Workspace(ctx context.Context) (info WorkspaceInfo, ok bool, err 
 	}
 	info.Root = root.String
 	return info, true, nil
+}
+
+// rootVersion is the schema version that added workspace.root.
+const rootVersion = 2
+
+// ReadWorkspace reads the workspace row of dir/meta.sqlite3 without
+// creating or migrating anything: it opens the database read-only (SQLite
+// may still create the -shm file of a WAL database). A missing database is
+// an error matching fs.ErrNotExist. A database too old to hold a root
+// (an empty file is version 0) is an error, and one newer than
+// SchemaVersion is refused with *SchemaTooNewError. ok is false when there
+// is no row or its root is NULL.
+func ReadWorkspace(ctx context.Context, dir string) (info WorkspaceInfo, ok bool, err error) {
+	m, err := openMetaReadOnly(ctx, dir, rootVersion)
+	if err != nil {
+		return WorkspaceInfo{}, false, err
+	}
+	defer m.Close()
+	return m.Workspace(ctx)
 }
 
 // SetWorkspace writes root and protectSecrets into the one workspace row,
