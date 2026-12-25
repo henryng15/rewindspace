@@ -176,6 +176,7 @@ export type WorkspaceState = "protected" | "catching_up" | "degraded" | "paused"
 export type StatusCause =
   | "unwatched_dirs"
   | "backpressure"
+  | "capture_slow"
   | "user_excluded"
   | "quota_near"
   | "scrub_corrupt"
