@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"slices"
 	"strings"
 )
 
@@ -23,10 +24,11 @@ const (
 	// ExcludedSecret paths match a secret pattern of spec 1.4 and the user
 	// has not opted in to protecting secret files.
 	ExcludedSecret
-	// GitObjects paths are the pack files of the workspace's .git/,
-	// routed to Git protection (spec 1.5) instead of the general store.
-	// Whether they are protected depends on the state of Git protection
-	// (P1-FR-07), not on this engine.
+	// GitObjects paths are the immutable object files of the workspace's
+	// .git/ and of its submodule Git directories, routed to Git
+	// protection (spec 1.5, LinkGitObject) instead of the general store.
+	// Whether they are protected depends on Git protection (P1-FR-07):
+	// they are L0 when the store is on another filesystem.
 	GitObjects
 )
 
@@ -91,11 +93,19 @@ var defaultDirs = map[string]defaultRule{
 	".gradle":       {rule: ".gradle/"},
 }
 
-// gitObjectsRule is the spec 1.3 row for Git pack files. It has a middle
-// slash, so like any such gitignore pattern it is anchored at the
-// workspace root: only the entries of the root .git/objects/pack match.
-// Packs of nested repositories and submodules stay in the general store.
-const gitObjectsRule = ".git/objects/pack/*"
+// The rules of the spec 1.3 row for Git objects: the objects/** of the
+// root .git/, and of each submodule Git directory under .git/modules/.
+// They are anchored at the workspace root, so the .git/ of a nested
+// repository outside .git/ stays in the general store.
+const (
+	gitObjectsRule    = ".git/objects/**"
+	subObjectsRule    = ".git/modules/**/objects/**"
+	protectGitDirRule = "rewindspace.protectGitDir"
+)
+
+// versionedObjects are the small text files under objects/ that are
+// versioned like other mutable .git/ files (spec 1.5).
+var versionedObjects = []string{"info/alternates", "info/packs"}
 
 // secretPatterns are the spec 1.4 patterns, in spec order. They match the
 // name of a file (not a directory) at any depth.
@@ -131,7 +141,10 @@ type Scope struct {
 // each, added to the defaults: they exclude more but never re-include
 // what a default or the secret policy excludes. protectSecrets is the
 // user's answer to the secret prompt; an unanswered prompt is false.
-// protectGitDir is rewindspace.protectGitDir (spec 1.5).
+// protectGitDir is rewindspace.protectGitDir (spec 1.5): false excludes
+// every file under the root .git/ with the rule rewindspace.protectGitDir,
+// while the directories of .git/ stay in scope, so the watcher keeps
+// watching them and Git operations are still detected (git_op).
 // An entry that is not a valid pattern is an error that names it.
 func NewScope(fsys fs.FS, exclude []string, protectSecrets, protectGitDir bool) (*Scope, error) {
 	s := &Scope{fsys: fsys, protectSecrets: protectSecrets, protectGitDir: protectGitDir}
@@ -169,8 +182,13 @@ func (s *Scope) Decide(rel string, isDir bool) Decision {
 // Defaults come first, then the secret policy, then user rules.
 func (s *Scope) decideOne(segs []string, isDir bool) Decision {
 	n := len(segs)
-	if n == 4 && segs[0] == ".git" && segs[1] == "objects" && segs[2] == "pack" {
-		return Decision{Class: GitObjects, Rule: gitObjectsRule}
+	if segs[0] == ".git" && n > 1 && !isDir {
+		if !s.protectGitDir {
+			return Decision{Class: ExcludedUser, Rule: protectGitDirRule}
+		}
+		if rule := s.gitObject(segs); rule != "" {
+			return Decision{Class: GitObjects, Rule: rule}
+		}
 	}
 	if isDir {
 		if r, ok := defaultDirs[segs[n-1]]; ok && s.identified(segs, r) {
@@ -188,6 +206,68 @@ func (s *Scope) decideOne(segs []string, isDir bool) Decision {
 		return Decision{Class: ExcludedUser, Rule: r.text, Secret: secret != ""}
 	}
 	return Decision{Rule: secret, Secret: secret != ""}
+}
+
+// gitObject returns the rule that sends the file segs, under the root
+// .git/, to Git protection, or "" when it is versioned. It walks down from
+// the root .git/ one Git directory at a time: in a Git directory, objects/
+// holds its objects, refs/ and logs/ hold no Git directory, and any other
+// entry may hold a submodule Git directory (spec 1.3), except at the root,
+// where only modules/ may.
+func (s *Scope) gitObject(segs []string) string {
+	rule := gitObjectsRule
+	for b := 1; b < len(segs)-1; {
+		// segs[:b] is a Git directory and the file is below segs[b].
+		switch segs[b] {
+		case "objects":
+			if slices.Contains(versionedObjects, strings.Join(segs[b+1:], "/")) {
+				return ""
+			}
+			return rule
+		case "refs", "logs":
+			return ""
+		}
+		first := b + 1
+		if b == 1 { // the root: only .git/modules/<name>/...
+			if segs[1] != "modules" {
+				return ""
+			}
+			first = 3
+		}
+		// The shallowest Git directory below segs[b] that holds the file.
+		next := 0
+		for k := first; k < len(segs)-1; k++ {
+			if s.isGitDir(segs[:k]) {
+				next = k
+				break
+			}
+		}
+		if next == 0 {
+			return ""
+		}
+		b, rule = next, subObjectsRule
+	}
+	return ""
+}
+
+// isGitDir is Git's is_git_directory test (spec 1.3): the directory segs
+// holds HEAD, objects/ and refs/. A file that cannot be read does not
+// count.
+func (s *Scope) isGitDir(segs []string) bool {
+	if s.fsys == nil {
+		return false
+	}
+	dir := path.Join(segs...)
+	head, err := fs.Stat(s.fsys, path.Join(dir, "HEAD"))
+	if err != nil || head.IsDir() {
+		return false
+	}
+	for _, d := range []string{"objects", "refs"} {
+		if fi, err := fs.Stat(s.fsys, path.Join(dir, d)); err != nil || !fi.IsDir() {
+			return false
+		}
+	}
+	return true
 }
 
 // identified reports whether the directory segs is positively identified

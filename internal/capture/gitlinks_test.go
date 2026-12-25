@@ -5,7 +5,9 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -213,5 +215,91 @@ func TestLinkGitObjectOtherFilesystem(t *testing.T) {
 	})
 	if st := LinkDone.Cause(); st != "" {
 		t.Errorf("LinkDone.Cause() = %q, want empty", st)
+	}
+}
+
+// A real repository with a submodule: every file under an objects/ of the
+// root .git/ or of the submodule's Git directory goes to Git protection,
+// except objects/info/alternates and objects/info/packs, and every other
+// file of .git/ is versioned. The linked objects keep their bytes after
+// git gc --prune=now deletes or repacks the originals.
+func TestLinkGitObjectRealRepository(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	base := t.TempDir()
+	gitCmd := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-c", "protocol.file.allow=always",
+			"-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main"}, args...)...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	sub, root := filepath.Join(base, "sub"), filepath.Join(base, "ws")
+	for _, d := range []string{sub, root} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitCmd(d, "init", "-q")
+		if err := os.WriteFile(filepath.Join(d, "a.txt"), []byte("hello "+d), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitCmd(d, "add", "a.txt")
+		gitCmd(d, "commit", "-q", "-m", "one")
+	}
+	gitCmd(root, "submodule", "add", "-q", sub, "libs/foo")
+	gitCmd(root, "commit", "-q", "-m", "sub")
+	gitCmd(root, "commit-graph", "write", "--reachable")
+
+	scope := newScope(t, os.DirFS(root), nil, false)
+	gitlinks := filepath.Join(t.TempDir(), "gitlinks")
+	linked := map[string][]byte{}
+	sawSub := false
+	err := fs.WalkDir(os.DirFS(root), ".git", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		dec := scope.Decide(p, false)
+		inObjects := strings.Contains(p, "/objects/") &&
+			!strings.HasSuffix(p, "/objects/info/alternates") && !strings.HasSuffix(p, "/objects/info/packs")
+		if (dec.Class == GitObjects) != inObjects {
+			t.Errorf("Decide(%s) = %+v, want Git objects: %v", p, dec, inObjects)
+		}
+		if dec.Class != GitObjects {
+			return nil
+		}
+		sawSub = sawSub || dec.Rule == ".git/modules/**/objects/**"
+		data, err := os.ReadFile(filepath.Join(root, p))
+		if err != nil {
+			return err
+		}
+		if st := link(t, root, p, gitlinks); st != LinkDone {
+			t.Errorf("LinkGitObject(%s) = %v, want LinkDone", p, st)
+		}
+		linked[p] = data
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sawSub || linked[".git/objects/info/commit-graph"] == nil {
+		t.Fatalf("linked %d objects, submodule objects %v, commit-graph %v", len(linked), sawSub, linked[".git/objects/info/commit-graph"] != nil)
+	}
+	gitCmd(root, "gc", "-q", "--prune=now")
+	gone := 0
+	for p, data := range linked {
+		if _, err := os.Lstat(filepath.Join(root, p)); errors.Is(err, fs.ErrNotExist) {
+			gone++
+		}
+		got, err := os.ReadFile(filepath.Join(gitlinks, filepath.FromSlash(p)))
+		if err != nil || !bytes.Equal(got, data) {
+			t.Errorf("link of %s after git gc: %d bytes, %v; want the original %d bytes", p, len(got), err, len(data))
+		}
+	}
+	if gone == 0 {
+		t.Errorf("git gc deleted none of the %d linked objects; the test proves nothing", len(linked))
 	}
 }

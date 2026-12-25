@@ -155,7 +155,7 @@ func (r *registry) setSetting(ctx context.Context, p proto.SettingsSetParams) (p
 	next := *cur
 	next.settings.Exclude = slices.Clone(cur.settings.Exclude)
 	c.apply(&next)
-	if next.scope, err = capture.NewScope(os.DirFS(next.root), next.settings.Exclude, next.protectSecrets, true); err != nil {
+	if next.scope, err = capture.NewScope(os.DirFS(next.root), next.settings.Exclude, next.protectSecrets, next.settings.ProtectGitDir); err != nil {
 		return none, internalError(err)
 	}
 
@@ -269,7 +269,7 @@ func (r *registry) stateLocked(ctx context.Context, id string) (*wsState, *rpcEr
 	if !ok {
 		return nil, r.settingFailed(errors.New("workspace database has no root"))
 	}
-	scope, err := capture.NewScope(os.DirFS(root), s.Exclude, info.ProtectSecrets, true)
+	scope, err := capture.NewScope(os.DirFS(root), s.Exclude, info.ProtectSecrets, s.ProtectGitDir)
 	if err != nil {
 		return nil, r.settingFailed(err)
 	}
