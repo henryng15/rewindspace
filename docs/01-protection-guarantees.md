@@ -86,14 +86,14 @@ When a version is known to be missed (an event arrived but the content was gone 
 
 A barrier is a synchronous call `checkpoint.barrier(workspace, timeout)`:
 
-1. Drain every pending watcher notification already delivered by the OS.
+1. Drain every pending watcher notification already delivered by the OS, and re-read the mount table (section 6.3), so a mount made just before the barrier is seen.
 2. Stat-scan every path marked dirty, every subtree that has no active watch (section 6.2) and every folder in scan mode (section 5, section 6.2).
 3. Capture every changed in-scope file found in steps 1-2.
 4. Make all of it durable (section 3).
 5. Return a checkpoint id with `barrier_ok = true` only if steps 1-4 completed for every path they cover. Otherwise return it with `barrier_ok = false` and `gaps`, one entry `{path, reason}` per folder or file that is not covered:
    - `timeout`: the timeout ended before steps 1-4 completed (no `path`: it covers the whole workspace).
    - `permission_denied`: an in-scope folder or file cannot be read (`EACCES` or `EPERM`), found by this barrier, by the last scan of that folder or by the last content read of that file. A file whose content read failed this way stays pending, never `clean`, until a read of it succeeds or it is deleted or leaves scope; step 3 of every barrier reads it again. This holds for as long as the folder or file stays in scope and unreadable: it is never silently skipped.
-   - `unsupported_filesystem`: an in-scope folder is an unsupported subtree (section 6.3): the root of a mount whose type is not on the allow-list. The watcher and scans never enter it, so nothing under it is covered.
+   - `unsupported_filesystem`: an in-scope folder is an unsupported subtree (section 6.3): the root of a mount whose type is not on the allow-list. The watcher and scans never enter it, so nothing under it is covered. The entry also carries `fs_type`, the type of that mount.
    - `scan_failed`: the step 2 scan of a folder in scan mode or of an unwatched subtree failed or did not complete, for any other reason.
 
    Paths in `gaps` are relative to the workspace root. The barrier's own scans and reads are taken ahead of queued work and are not held back by the backpressure bounds (section 5); only the timeout limits them (provisional decision of 2026-12-25; the owner can override it).
@@ -158,6 +158,8 @@ POSIX has no atomic multi-file replace, so multi-file restores are **journaled**
 5. On daemon start, any restore in `applying` state (interrupted by a crash) MUST be either **resumed** (default, idempotent per file because of the conflict rule) or **rolled back** to the pre-restore checkpoint if resume fails. At daemon start this step wins over step 6: a resume that hits an error is rolled back, and the restore is marked `failed` only if the rollback fails too.
 6. A restore that stopped on an error is marked `failed` and shown as partial. It is not resumed on daemon start: it stays partial until the user resumes it or undoes it. Undo reverts every target whose current content equals the restore's target content to its pre-restore copy, including items renamed inside the failed batch (the conflict rule skips anything changed since), and closes the failed restore as `rolled_back`.
 
+A target path inside an unsupported subtree (section 6.3) is never written: the plan lists it as not restorable, and only a restore to a copy elsewhere is offered for it.
+
 During a restore, the daemon ignores its own writes for capture purposes but records them as a `restore` action in the Timeline.
 
 ## 5. Resource guarantees
@@ -207,7 +209,10 @@ Registration MUST refuse a workspace whose root is on any filesystem type that i
 - The watcher and every scan stop at it and never enter it. Nothing under it is captured, so it is L0.
 - The status is Degraded with cause `unsupported_subtree`, which names each such folder and its type (section 7).
 - Every barrier returns `barrier_ok = false` with an `unsupported_filesystem` gap for it (section 2.2), unless the user excludes the folder by a rule; then it is listed as excluded and not protected.
-- A mount point whose type is on the allow-list is watched and captured like any other folder.
+- A mount point whose type is on the allow-list is watched and captured like any other folder, unless it is inside an unsupported subtree: nothing under an unsupported subtree is entered, whatever its type.
+- Versions captured under a folder before a mount hides it are kept. The hidden paths get no tombstone and no missed marker, because they were not deleted; they are shown as not protected while the mount is there. When the mount goes away, a reconcile scan of the folder records what changed, as the reconcile after a daemon restart does.
+- A restore never writes into an unsupported subtree: `restore.plan` lists each target path there under `not_restorable` with reason `unsupported_filesystem`, and it can be restored to a copy elsewhere (section 4.1).
+- If the workspace root itself becomes a mount of a refused type after registration, the workspace is Unprotected with cause `unsupported_fs`, as a refused registration would be, until the mount goes away.
 
 ### 6.4 Later
 
