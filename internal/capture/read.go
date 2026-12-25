@@ -26,9 +26,9 @@ const (
 	// mtime, ctime or mode, or more or fewer bytes than its size (a torn
 	// read). It is the scheduler's OutcomeChanged.
 	ReadChanged
-	// ReadVanished is a read that found the file gone, replaced by
-	// another file, or not a regular file, at the start or at the end. It
-	// is the scheduler's OutcomeVanished.
+	// ReadVanished is a read that found the file gone or replaced by
+	// another file, at the start or at the end. It is the scheduler's
+	// OutcomeVanished.
 	ReadVanished
 	// ReadDenied is a read refused with EACCES or EPERM, of the file or
 	// of a directory above it; ReadResult.Err is that error. Spec section
@@ -43,6 +43,12 @@ const (
 	// stored; the read is tried again later and counts as a torn try,
 	// so the wiring maps it to the scheduler's OutcomeChanged.
 	ReadRacy
+	// ReadNotRegular is a path that is there but is not a regular file:
+	// ReadResult.Stat is its stat, taken without following a link, so
+	// the caller can tell a symlink, which ReadLink reads, from a FIFO, a
+	// socket, a device or a directory, which are not files in scope
+	// (spec 1.1). Nothing is opened for reading.
+	ReadNotRegular
 )
 
 // ReadResult is what ReadFile reports.
@@ -64,7 +70,8 @@ var (
 // (store.ObjectStore.PutReader). No link is followed, at rel or above it,
 // and rel never resolves outside root (openat2 with RESOLVE_BENEATH and
 // RESOLVE_NO_SYMLINKS); a path that is not a regular file is not opened
-// for reading, so a FIFO or a device is never waited on.
+// for reading, so a FIFO or a device is never waited on: it ends
+// ReadNotRegular with its stat.
 //
 // The stat of the open file before the read is compared, when the read
 // reaches the end, with the stat of rel at that moment and with the stat
@@ -90,7 +97,7 @@ func ReadFile(root, rel string, put func(io.Reader) ([32]byte, error)) (ReadResu
 	// FIFO or a device is not opened for reading.
 	st, err := statBeneath(rootFD, rel)
 	if err == nil && st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return ReadResult{Status: ReadVanished}, nil
+		return ReadResult{Status: ReadNotRegular, Stat: st}, nil
 	}
 	fd := -1
 	if err == nil {
@@ -115,7 +122,9 @@ func ReadFile(root, rel string, put func(io.Reader) ([32]byte, error)) (ReadResu
 	}
 	before := readStat(&ust)
 	if before.Mode&unix.S_IFMT != unix.S_IFREG {
-		return ReadResult{Status: ReadVanished}, nil // replaced since the first stat
+		// Replaced since the first stat by what O_NOFOLLOW opens: a FIFO,
+		// a socket, a device or a directory.
+		return ReadResult{Status: ReadNotRegular, Stat: before}, nil
 	}
 	if racy(before.CtimeNs, sample) {
 		return ReadResult{Status: ReadRacy}, nil
@@ -136,6 +145,62 @@ func ReadFile(root, rel string, put func(io.Reader) ([32]byte, error)) (ReadResu
 		return ReadResult{}, fmt.Errorf("capture: put returned before it read %s to the end", rel)
 	}
 	return ReadResult{Status: ReadDone, Stat: before, ID: id}, nil
+}
+
+// ReadLink reads the target of the symlink rel, relative to root, which
+// a version records instead of following the link (spec 1.1, P1-FR-21).
+// No link above rel is followed and rel never resolves outside root, as
+// for ReadFile. It ends ReadDone with the target and the link's stat
+// when the stat of rel is the same after readlink as before; ReadChanged
+// when it is not (the link was replaced meanwhile); ReadVanished when rel
+// is gone or not a symlink; ReadDenied for EACCES or EPERM. Other errors
+// are errors.
+func ReadLink(root, rel string) (string, ReadResult, error) {
+	rootFD, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return "", ReadResult{}, fmt.Errorf("open root %s: %w", root, err)
+	}
+	defer unix.Close(rootFD)
+	fd, err := unix.Openat2(rootFD, rel, &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if res, ok := fileEnd(err); ok {
+		return "", res, nil
+	}
+	if err != nil {
+		return "", ReadResult{}, fmt.Errorf("open %s: %w", rel, err)
+	}
+	defer unix.Close(fd)
+	var ust unix.Stat_t
+	if err := unix.Fstat(fd, &ust); err != nil {
+		return "", ReadResult{}, fmt.Errorf("stat %s: %w", rel, err)
+	}
+	before := readStat(&ust)
+	if before.Mode&unix.S_IFMT != unix.S_IFLNK {
+		return "", ReadResult{Status: ReadVanished}, nil
+	}
+	// One byte more than the size: a target that fills the buffer is
+	// longer than the stat said, so the link changed.
+	buf := make([]byte, before.Size+1)
+	n, err := unix.Readlinkat(fd, "", buf)
+	if res, ok := fileEnd(err); ok {
+		return "", res, nil
+	}
+	if err != nil {
+		return "", ReadResult{}, fmt.Errorf("readlink %s: %w", rel, err)
+	}
+	after, err := statBeneath(rootFD, rel)
+	if res, ok := fileEnd(err); ok {
+		return "", res, nil
+	}
+	if err != nil {
+		return "", ReadResult{}, fmt.Errorf("stat %s: %w", rel, err)
+	}
+	if after != before || int64(n) != before.Size {
+		return "", ReadResult{Status: ReadChanged}, nil
+	}
+	return string(buf[:n]), ReadResult{Status: ReadDone, Stat: before}, nil
 }
 
 // coarseNow is CLOCK_REALTIME_COARSE in nanoseconds, the clock that

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -162,9 +163,11 @@ func TestReadFileChangedDuringRead(t *testing.T) {
 	}
 }
 
-// T1.2.7: a file deleted or replaced during the read, or gone or not a
-// regular file when the read starts, has vanished. Links are not
-// followed, and a FIFO is not waited on.
+// T1.2.7: a file deleted or replaced during the read, or gone when the
+// read starts, has vanished. A path that is there but is not a regular
+// file (a link, a directory, a FIFO) is ReadNotRegular with its own stat,
+// so the wiring gives a FIFO no missed marker (PR #99 review). Links are
+// not followed, and a FIFO is not waited on.
 func TestReadFileVanished(t *testing.T) {
 	const size = 64 << 10
 	t.Run("deleted during the read", func(t *testing.T) {
@@ -215,7 +218,12 @@ func TestReadFileVanished(t *testing.T) {
 	if err := unix.Mkfifo(filepath.Join(root, "d/fifo"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	notRegular := []string{"d/link", "d/sub", "d/fifo"}
 	for _, rel := range []string{"missing", "d/missing", "missing/f", "d/link", "dirlink/f", "d/sub", "d/fifo", "d/f/x"} {
+		want := ReadVanished
+		if slices.Contains(notRegular, rel) {
+			want = ReadNotRegular
+		}
 		t.Run(rel, func(t *testing.T) {
 			type result struct {
 				res ReadResult
@@ -228,8 +236,11 @@ func TestReadFileVanished(t *testing.T) {
 			}()
 			select {
 			case r := <-done:
-				if r.err != nil || r.res.Status != ReadVanished {
-					t.Fatalf("status %d, error %v, want ReadVanished", r.res.Status, r.err)
+				if r.err != nil || r.res.Status != want {
+					t.Fatalf("status %d, error %v, want %d", r.res.Status, r.err, want)
+				}
+				if want == ReadNotRegular && r.res.Stat != diskStat(t, root, rel) {
+					t.Fatalf("stat %+v, want the path's own %+v", r.res.Stat, diskStat(t, root, rel))
 				}
 			case <-time.After(10 * time.Second):
 				t.Fatal("ReadFile blocked")

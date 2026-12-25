@@ -461,7 +461,7 @@ func (l *UnwatchedLoop) Tick() {
 		if hasAncestorIn(d, listed) {
 			continue // the scan of the ancestor covers d
 		}
-		res, err := Scan(l.w.root, l.w.scope, d, l.s.table)
+		res, err := Scan(l.w.root, l.w.currentScope(), d, l.s.table)
 		l.s.Scanned(Work{Kind: WorkScan, Path: d}, res, err)
 	}
 }

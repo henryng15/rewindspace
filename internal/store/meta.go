@@ -503,3 +503,57 @@ func (m *Meta) SetSettings(ctx context.Context, s Settings) error {
 	}
 	return nil
 }
+
+// PathID returns the id of the paths row of rel, a workspace-relative
+// path, inserting the row with first_seen_seq seq when there is none
+// (T1.2.12: capture gives the paths rows, docs/02-architecture.md section
+// 4.2).
+func (m *Meta) PathID(ctx context.Context, rel string, seq int64) (int64, error) {
+	if _, err := m.db.ExecContext(ctx, `INSERT INTO paths(rel_path, first_seen_seq) VALUES (?, ?)
+		ON CONFLICT(rel_path) DO NOTHING`, rel, seq); err != nil {
+		return 0, fmt.Errorf("insert paths row: %w", err)
+	}
+	var id int64
+	if err := m.db.QueryRowContext(ctx, `SELECT id FROM paths WHERE rel_path = ?`, rel).Scan(&id); err != nil {
+		return 0, fmt.Errorf("read paths row: %w", err)
+	}
+	return id, nil
+}
+
+// VersionRow is a versions row as capture reads it back.
+type VersionRow struct {
+	PathID, Seq, Kind int64
+	Object            [32]byte // zero when HasObject is false
+	HasObject         bool
+	Size, Mode        sql.NullInt64
+	MtimeNS           sql.NullInt64
+}
+
+// Version returns the versions row id. ok is false when there is none.
+func (m *Meta) Version(ctx context.Context, id int64) (v VersionRow, ok bool, err error) {
+	var obj []byte
+	err = m.db.QueryRowContext(ctx, `SELECT path_id, seq, kind, object_id, size, mode, mtime_ns FROM versions WHERE id = ?`, id).
+		Scan(&v.PathID, &v.Seq, &v.Kind, &obj, &v.Size, &v.Mode, &v.MtimeNS)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return VersionRow{}, false, nil
+	case err != nil:
+		return VersionRow{}, false, fmt.Errorf("read versions row %d: %w", id, err)
+	case obj == nil:
+	case len(obj) != len(v.Object):
+		return VersionRow{}, false, fmt.Errorf("read versions row %d: object id of %d bytes", id, len(obj))
+	default:
+		v.Object, v.HasObject = [32]byte(obj), true
+	}
+	return v, true, nil
+}
+
+// LastSeq returns the highest seq of the versions rows, 0 when there are
+// none: capture's workspace sequence goes on after it at start.
+func (m *Meta) LastSeq(ctx context.Context) (int64, error) {
+	var n int64
+	if err := m.db.QueryRowContext(ctx, `SELECT coalesce(max(seq), 0) FROM versions`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("read the last seq: %w", err)
+	}
+	return n, nil
+}

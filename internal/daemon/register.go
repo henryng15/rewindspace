@@ -69,6 +69,9 @@ type registry struct {
 	// cannot be read or gives no root. Their roots are unknown, so no new root registers
 	// while one is left (docs/02-architecture.md section 4, Lookup).
 	unreadable []string
+	// captures holds the running capture of each registered workspace,
+	// by id (capture.go).
+	captures map[string]*wsCapture
 }
 
 func newRegistry(dataDir string, kc store.Keychain, log *slog.Logger) *registry {
@@ -111,6 +114,10 @@ func (r *registry) start(ctx context.Context) {
 	default:
 		if err := r.load(ctx); err != nil {
 			r.log.Error("cannot open the store", "data_dir", r.dataDir, "err", err)
+			return
+		}
+		for _, id := range r.roots {
+			r.captureRegistered(ctx, id)
 		}
 	}
 }
@@ -171,6 +178,7 @@ func (r *registry) register(ctx context.Context, p proto.WorkspaceRegisterParams
 		delete(r.states, id)
 		err := r.update(ctx, id, root, p.ProtectSecrets)
 		if err == nil {
+			r.captureRegistered(ctx, id)
 			return proto.WorkspaceRegisterResult{WorkspaceID: id}, nil
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
@@ -179,6 +187,7 @@ func (r *registry) register(ctx context.Context, p proto.WorkspaceRegisterParams
 		// Its database is gone: register the root anew, as the next
 		// daemon start would.
 		r.log.Warn("workspace database missing, registering the root again", "workspace_id", id, "root", root)
+		r.stopCapture(id)
 		delete(r.roots, root)
 	}
 	if len(r.unreadable) > 0 {
@@ -194,6 +203,7 @@ func (r *registry) register(ctx context.Context, p proto.WorkspaceRegisterParams
 		return none, r.failed("create the workspace", err)
 	}
 	r.log.Info("workspace registered", "workspace_id", id, "root", root, "protect_secrets", p.ProtectSecrets)
+	r.captureRegistered(ctx, id)
 	return proto.WorkspaceRegisterResult{WorkspaceID: id}, nil
 }
 

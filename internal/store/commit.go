@@ -52,11 +52,27 @@ type Version struct {
 type Write struct {
 	Content []byte
 	Version *Version
+	// Object, when set, is the id of an object stored already, by
+	// ObjectStore.PutReader for content read as a stream (T1.2.12): the
+	// versions row references it and nothing is staged. Content must then
+	// be empty and Version a content or symlink version.
+	Object *[32]byte
 }
 
 // hasObject reports whether w stores Content as an object, and refuses a
 // write that the versions kinds do not allow.
 func (w Write) hasObject() (bool, error) {
+	if w.Object != nil {
+		switch {
+		case len(w.Content) > 0:
+			return false, fmt.Errorf("commit: a write of a stored object has no content, but %d bytes were given", len(w.Content))
+		case w.Version == nil:
+			return false, errors.New("commit: a write of a stored object needs its versions row")
+		case w.Version.Kind != VersionContent && w.Version.Kind != VersionSymlink:
+			return false, fmt.Errorf("commit: a version of kind %d has no object", w.Version.Kind)
+		}
+		return true, nil
+	}
 	if w.Version == nil {
 		return true, nil
 	}
@@ -147,7 +163,10 @@ func (c *Committer) Submit(ctx context.Context, w Write) (*Pending, error) {
 		return nil, err
 	}
 	var id [32]byte
-	if hasObj {
+	switch {
+	case w.Object != nil:
+		id = *w.Object
+	case hasObj:
 		id = c.s.objectID(w.Content)
 	}
 	c.mu.Lock()
@@ -156,7 +175,7 @@ func (c *Committer) Submit(ctx context.Context, w Write) (*Pending, error) {
 		return nil, ErrCommitterClosed
 	}
 	p := &Pending{done: make(chan struct{}), res: Committed{ObjectID: id}, version: -1}
-	if hasObj {
+	if hasObj && w.Object == nil {
 		c.s.mu.Lock()
 		err := c.s.stage(ctx, &c.b, id, w.Content)
 		c.s.mu.Unlock()

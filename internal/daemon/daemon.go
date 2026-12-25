@@ -105,6 +105,7 @@ func Run(ctx context.Context, p Paths, version string) error {
 
 	reg := newRegistry(p.DataDir, store.OSKeychain{}, log)
 	reg.start(ctx)
+	defer reg.stop()
 
 	sockPath := filepath.Join(p.StateDir, SocketName)
 	ln, err := listen(sockPath)

@@ -20,8 +20,8 @@ import (
 
 // wsState is the in-memory state of one registered workspace that the
 // settings feed (T1.2.15): the current settings, the protect_secrets
-// answer and the scope built from them. Capture reads it once T1.2.12
-// wires capture into the daemon.
+// answer and the scope built from them. Capture starts with its scope
+// and takes every new one (capture.go, T1.2.12).
 type wsState struct {
 	root           string
 	settings       store.Settings
@@ -165,6 +165,7 @@ func (r *registry) setSetting(ctx context.Context, p proto.SettingsSetParams) (p
 		// state was cached: never create a new one (PR #89 review).
 		// workspace.register registers such a root anew, under a new id.
 		delete(r.states, p.WorkspaceID)
+		r.stopCapture(p.WorkspaceID)
 		return none, invalidParams(fmt.Errorf("workspace_id %s is not registered: its database is gone", p.WorkspaceID))
 	}
 	if err != nil {
@@ -185,6 +186,7 @@ func (r *registry) setSetting(ctx context.Context, p proto.SettingsSetParams) (p
 		return none, r.settingFailed(err)
 	}
 	r.states[p.WorkspaceID] = &next
+	r.scopeChanged(p.WorkspaceID, cur, &next)
 	r.log.Info("setting changed", "workspace_id", p.WorkspaceID, "key", p.Key, "value", string(p.Value))
 	return none, nil
 }
