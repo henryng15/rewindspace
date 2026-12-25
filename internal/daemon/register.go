@@ -73,6 +73,11 @@ type registry struct {
 	// captures holds the running capture of each registered workspace,
 	// by id (capture.go).
 	captures map[string]*wsCapture
+	// captureErrs holds why the last start of a capture failed, by id.
+	captureErrs map[string]error
+	// unreadableCount is len(unreadable), for the status of the captures,
+	// which does not take mu.
+	unreadableCount atomic.Int32
 	// notify sends status.changed to the connected clients (server.go).
 	notify atomic.Pointer[func(proto.StatusChangedParams)]
 	// holdWork is a seam for tests: a capture worker calls it before it
@@ -611,6 +616,7 @@ func (r *registry) load(ctx context.Context) error {
 		}
 	}
 	r.roots, r.unreadable, r.loaded = roots, unreadable, true
+	r.unreadableCount.Store(int32(len(unreadable)))
 	return nil
 }
 
@@ -642,6 +648,7 @@ func (r *registry) retryUnreadable(ctx context.Context) {
 		r.addRoot(r.roots, root, id)
 	}
 	r.unreadable = still
+	r.unreadableCount.Store(int32(len(still)))
 }
 
 // readRoot returns the root stored in the workspace database in dir,

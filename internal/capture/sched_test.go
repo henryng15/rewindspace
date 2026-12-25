@@ -2005,12 +2005,14 @@ func TestSchedStats(t *testing.T) {
 	h.ev(OpCreate, "a.txt")
 	h.ev(OpCreate, "b.txt")
 	put(t, h.root, "c.txt", "c")
+	h.w.room = 0 // a scan candidate is due at once: keep it pending
 	h.s.Scanned(scanOf("."), ScanResult{Changes: []Change{{Path: "c.txt", Kind: ChangeCreated, Stat: diskStat(t, h.root, "c.txt")}}}, nil)
 	if got := h.s.Stats(); got.Pending != 3 || got.Reconciling != 1 {
 		t.Errorf("Stats with two events and a scan candidate = %+v, want 3 pending, 1 reconciling", got)
 	}
+	h.w.room = -1
 	h.after(150 * time.Millisecond)
-	h.want(read("a.txt"), read("b.txt"), reconcile("c.txt"))
+	h.want(reconcile("c.txt"), read("a.txt"), read("b.txt"))
 	h.clock.add(50 * time.Millisecond)
 	h.s.Complete(read("a.txt"), durableResult(Stat{Size: 1}, 1))
 	h.clock.add(100 * time.Millisecond)

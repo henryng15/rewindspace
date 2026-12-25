@@ -188,6 +188,21 @@ func TestStatusProtectedAndGaps(t *testing.T) {
 	if gaps := gapsOf(t, r2, id); !hasGap(gaps, "daemon_stopped", "", false) {
 		t.Errorf("gaps after a restart = %+v, want a closed daemon_stopped gap", gaps)
 	}
+	// After a crash no daemon_stopped gap is open: the downtime starts at
+	// the last capture.
+	r2.stop()
+	m, err := store.OpenExistingMeta(context.Background(), filepath.Join(r2.dataDir, workspacesDir, id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.CloseOpenGaps(context.Background(), time.Now().UnixMilli())
+	if cerr := m.Close(); err != nil || cerr != nil {
+		t.Fatal(err, cerr)
+	}
+	r3 := restart(t, r2)
+	if gaps := gapsOf(t, r3, id); !hasGap(gaps, "daemon_down", "", false) {
+		t.Errorf("gaps after a crash = %+v, want a daemon_down gap", gaps)
+	}
 }
 
 func TestStatusUnknownWorkspace(t *testing.T) {
@@ -236,9 +251,13 @@ func TestStatusUnreadableFolder(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Chmod(denied, 0o700) })
 	id := register(t, r, root, false)
-	res := waitStatus(t, r, id, inState(proto.StateDegraded))
-	if got := causes(res); !slices.Equal(got, []string{"backpressure"}) || res.Reasons[0].Count != 1 {
-		t.Errorf("reasons = %+v, want one backpressure folder", res.Reasons)
+	// The unreadable folder has no watch either: it shows under
+	// unwatched_dirs until its first scan fails.
+	res := waitStatus(t, r, id, func(res proto.WorkspaceStatusResult) bool {
+		return slices.Equal(causes(res), []string{"backpressure"})
+	})
+	if res.State != proto.StateDegraded || res.Reasons[0].Count != 1 {
+		t.Errorf("status = %+v, want degraded with one backpressure folder", res)
 	}
 	waitStatus(t, r, id, func(proto.WorkspaceStatusResult) bool {
 		return hasGap(gapsOf(t, r, id), "backpressure", "denied", true)
@@ -246,6 +265,9 @@ func TestStatusUnreadableFolder(t *testing.T) {
 	if err := os.Chmod(denied, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// Its watch comes with the next unwatched pass, run here rather than
+	// after its 30 s.
+	captureOf(r, id).loop.Tick()
 	waitStatus(t, r, id, inState(proto.StateProtected))
 	if gaps := gapsOf(t, r, id); !hasGap(gaps, "backpressure", "denied", false) {
 		t.Errorf("gaps = %+v, want the backpressure gap closed", gaps)

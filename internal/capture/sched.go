@@ -265,6 +265,8 @@ type flight struct {
 	// byScan says a scan, not an event, dirtied the path or found it
 	// gone: the re-read or the tombstone is reconcile work (P1-FR-19).
 	byScan bool
+	// recheck marks the second read of a young file.
+	recheck bool
 	// lost is the time of the change the read was for, set when the file
 	// was deleted or renamed over during the read: if the read then finds
 	// no file in scope (OutcomeNotFile), that change was never read and
@@ -325,6 +327,8 @@ type modeDir struct {
 	// yet, or 0: the next scan of the folder waits for its result, so
 	// one walk of the folder runs at a time (issue #62).
 	out int64
+	// from is when the folder entered scan mode.
+	from time.Time
 }
 
 // Scheduler schedules the capture of one workspace (phase 1 sections 5.2,
@@ -395,6 +399,17 @@ type Scheduler struct {
 	// refused says the worker refused work in the last pump.
 	refused bool
 	closed  bool
+	// lags are the times from the last event to the durable end of the
+	// event reads of the last minute, oldest first (Stats).
+	lags []lagSample
+	// ended are the periods of scan mode not reported yet
+	// (ScanModePeriods).
+	ended []ScanModePeriod
+}
+
+// lagSample is the lag of one read, which ended at at.
+type lagSample struct {
+	at, lag time.Duration
 }
 
 // recheckReq is a second read waiting for its time. It goes out only if
@@ -603,14 +618,15 @@ func (s *Scheduler) modeScanned(w Work, res ScanResult, err error, now time.Time
 		s.modeScan(w.Path, t+retryWait(md.fails))
 		return
 	case failed:
-		s.rescan(w.Path, t)
+		s.rescan(w.Path, now)
 		return
 	case valid:
 		delete(s.modes, w.Path)
+		s.ended = append(s.ended, ScanModePeriod{Dir: w.Path, From: md.from, To: now})
 		s.scans = slices.DeleteFunc(s.scans, func(r scanReq) bool { return r.mode && r.dir == w.Path })
 	}
 	for _, u := range below {
-		s.rescan(u, t)
+		s.rescan(u, now)
 	}
 }
 
@@ -619,10 +635,11 @@ func (s *Scheduler) modeScanned(w Work, res ScanResult, err error, now time.Time
 // offered from now on can end it, since the scans offered so far may
 // have walked before the changes the failed scan missed. Its scan is due
 // after the first retry wait unless one is queued already.
-func (s *Scheduler) rescan(dir string, t time.Duration) {
+func (s *Scheduler) rescan(dir string, now time.Time) {
+	t := s.clock(now)
 	md := s.modes[dir]
 	if md == nil {
-		md = &modeDir{scanning: true, fails: 1}
+		md = &modeDir{scanning: true, fails: 1, from: now}
 		s.modes[dir] = md
 	}
 	md.valid = s.scanID + 1
@@ -726,6 +743,9 @@ func (s *Scheduler) Complete(w Work, r Result) {
 	case WorkRead:
 		if f := s.flights[w.Path]; f != nil {
 			delete(s.flights, w.Path)
+			if r.Outcome == OutcomeDurable && !f.reconcile && !f.recheck {
+				s.addLag(now, now.Sub(f.last))
+			}
 			s.finish(w.Path, f, r, now)
 		}
 	}
@@ -1455,7 +1475,7 @@ func (s *Scheduler) backpressure() {
 	for _, d := range chosen {
 		md := s.modes[d]
 		if md == nil {
-			md = &modeDir{}
+			md = &modeDir{from: s.now()}
 			s.modes[d] = md
 		}
 		// The scans offered so far may have run before the reads were
@@ -1582,7 +1602,7 @@ func (s *Scheduler) pump(now time.Time) {
 			}
 			s.rechecks = s.rechecks[1:]
 			_ = s.table.Upsert(r.path, func(e *Entry) { e.State, e.Deadline = PathReading, 0 })
-			s.flights[r.path] = &flight{version: r.version, last: now}
+			s.flights[r.path] = &flight{version: r.version, last: now, recheck: true}
 			progress = true
 		}
 		for p := range numPrio {
@@ -1674,7 +1694,37 @@ type Stats struct {
 
 // Stats returns a snapshot of the scheduler.
 func (s *Scheduler) Stats() Stats {
-	return Stats{}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := Stats{Pending: len(s.pending), Reconciling: s.reconciling}
+	s.expireLags(s.clock(s.now()))
+	if n := len(s.lags); n > 0 {
+		lags := make([]time.Duration, n)
+		for i, l := range s.lags {
+			lags[i] = l.lag
+		}
+		slices.Sort(lags)
+		st.LagP99 = lags[(99*n+99)/100-1]
+	}
+	return st
+}
+
+// lagWindow is how long a read counts toward Stats.LagP99.
+const lagWindow = time.Minute
+
+func (s *Scheduler) addLag(now time.Time, lag time.Duration) {
+	t := s.clock(now)
+	s.expireLags(t)
+	s.lags = append(s.lags, lagSample{at: t, lag: lag})
+}
+
+// expireLags drops the lags of reads that ended lagWindow or more before t.
+func (s *Scheduler) expireLags(t time.Duration) {
+	i := 0
+	for i < len(s.lags) && t-s.lags[i].at >= lagWindow {
+		i++
+	}
+	s.lags = s.lags[i:]
 }
 
 // ScanModePeriod is a period a folder spent in scan mode: From is when it
@@ -1689,7 +1739,13 @@ type ScanModePeriod struct {
 // last call, in the order they ended, so the status engine records a gap
 // for every period, also one that began and ended between two calls.
 func (s *Scheduler) ScanModePeriods() (open, ended []ScanModePeriod) {
-	return nil, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range slices.Sorted(maps.Keys(s.modes)) {
+		open = append(open, ScanModePeriod{Dir: d, From: s.modes[d].from})
+	}
+	ended, s.ended = s.ended, nil
+	return open, ended
 }
 
 // Unfinished returns, sorted and once each, the paths of the work not
@@ -1700,5 +1756,23 @@ func (s *Scheduler) ScanModePeriods() (open, ended []ScanModePeriod) {
 // Work handed to the worker that needs no report (a tombstone, a missed
 // marker) is the worker's to account for.
 func (s *Scheduler) Unfinished() []string {
-	return nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	paths := map[string]bool{}
+	add := func(w Work) {
+		paths[w.Path] = true
+		if w.Kind == WorkRename {
+			paths[w.From] = true
+		}
+	}
+	for _, n := range s.notes {
+		add(n.w)
+	}
+	for w := range s.committing {
+		add(w)
+	}
+	for p := range s.flights {
+		paths[p] = true
+	}
+	return slices.Sorted(maps.Keys(paths))
 }
