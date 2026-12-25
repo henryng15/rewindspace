@@ -114,10 +114,17 @@ $DATA_DIR/                      # 0700
     packs/
       00/0000000001.pack        # sealed, immutable
       00/0000000002.pack.open   # current pack, append-only
-    gitlinks/                   # hard links to .git immutable objects (section 1.5 of spec)
+    gitlinks/                   # hard links to .git immutable objects (section 1.5 of spec), at their workspace paths
     drafts/<draft_id>/          # Phase 4
   workspaces/.new-<workspace_id>/ # a registration in progress; removed at daemon start
 ```
+
+**Git links** (`internal/capture/gitlinks.go`, T1.2.14, spec section 1.5): `gitlinks/<rel>` is a hard link to the Git object file at the workspace path `<rel>`, for example `gitlinks/.git/objects/pack/pack-<hash>.pack`. Its directories are created with mode `0700`.
+
+- **Making a link:** the object is opened below the workspace root with `openat2` (`O_PATH`, `RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS`), so no link is followed and only a regular file is linked. It is linked from that descriptor (`linkat` of `/proc/self/fd/<fd>` with `AT_SYMLINK_FOLLOW`), then the directory of the link is `fsync`ed.
+- **Same path, new file:** most object names are content hashes, so a link that already points to the same file is kept. Git rewrites the commit-graph files and `multi-pack-index` through a new file and a rename; the newer file then replaces the link, through a temporary name and a rename, so the link always holds the latest file at that path.
+- **Another filesystem:** when `linkat` fails with `EXDEV`, nothing is linked or copied, and the object is L0 with the status cause `git_objects_unprotected` (EXPERIENCE status reasons).
+- Calling it for each object is the wiring of T1.2.12; restoring from the links is M1.4 and releasing them is retention (M1.5).
 
 **Identifiers and initialisation** (`internal/daemon/register.go`, T1.2.13, issue #23):
 
