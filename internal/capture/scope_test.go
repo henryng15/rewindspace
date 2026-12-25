@@ -1,6 +1,7 @@
 package capture
 
 import (
+	"errors"
 	"io/fs"
 	"maps"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 )
 
 // check is one path and the decision the engine must give for it.
@@ -146,13 +148,18 @@ func TestDefaultExcludes(t *testing.T) {
 			file(".git/objects/pack/pack-1a2b.pack", gitObjects()),
 			file(".git/objects/pack/pack-1a2b.idx", gitObjects()),
 			file(".git/objects/pack/tmp_pack_x", gitObjects()),
-			file("vendor/lib/.git/objects/pack/pack-9.pack", gitObjects()), // nested repository
 			dir(".git/objects/pack", in()),
 			file(".git/HEAD", in()),
 			file(".git/index", in()),
 			file(".git/refs/heads/main", in()),
 			file(".git/objects/ab/cdef0123", in()), // only objects/pack/* is in the spec 1.3 table
+			// Spec 1.3 anchors the row at the workspace's own .git/: the
+			// packs of nested repositories and submodules stay in the
+			// general store.
+			file("vendor/lib/.git/objects/pack/pack-9.pack", in()),
+			dir("vendor/lib/.git/objects/pack", in()),
 			file(".git/modules/sub/objects/pack/p.pack", in()),
+			file("sub/.git/modules/m/objects/pack/p.idx", in()),
 			file("git/objects/pack/p.pack", in()),
 		}},
 		{"names only, not files or other cases", []check{
@@ -542,4 +549,67 @@ func TestWalkRealTree(t *testing.T) {
 	if !maps.Equal(excluded, wantEx) {
 		t.Errorf("excluded by rule = %v, want %v", excluded, wantEx)
 	}
+}
+
+// TestGlobstarCost is a regression test for review finding 1 of PR 43:
+// each "**" tried every split point, so a rule with k globstars cost
+// about depth^k on a path that almost matches. Matching must stay
+// polynomial: the bound is many orders of magnitude above what a
+// polynomial matcher needs, and far below what the old one took.
+func TestGlobstarCost(t *testing.T) {
+	rule := "**/a/**/a/**/a/**/a/**/a/**/b"
+	s := newScope(t, nil, []string{rule}, false)
+	deep := strings.Repeat("a/", 128)
+	checks := []check{
+		file(deep+"c", in()),
+		file(deep+"b", byUser(rule)),
+		dir(deep+"a", in()),
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runChecks(t, s, checks)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Decide on a depth-128 path with 6 globstars did not finish in 10 s")
+	}
+}
+
+// Consecutive globstars mean the same as one.
+func TestRepeatedGlobstars(t *testing.T) {
+	runChecks(t, newScope(t, nil, []string{"a/**/**/b", "x/**/**"}, false), []check{
+		file("a/b", byUser("a/**/**/b")),
+		file("a/1/2/3/b", byUser("a/**/**/b")),
+		file("a/c", in()),
+		dir("x", in()),
+		file("x/y", byUser("x/**/**")),
+	})
+}
+
+// A marker that cannot be read does not identify its directory, so the
+// directory stays in scope (spec 1.3: excluded only when positively
+// identified).
+func TestUnreadableMarker(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads the marker whatever its permissions")
+	}
+	root := t.TempDir()
+	venv := filepath.Join(root, ".venv")
+	if err := os.MkdirAll(venv, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(venv, "pyvenv.cfg"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(venv, 0o600); err != nil { // no search permission
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(venv, 0o755) })
+	fsys := os.DirFS(root)
+	if _, err := fs.Stat(fsys, ".venv/pyvenv.cfg"); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("stat of the marker = %v, want a permission error", err)
+	}
+	runChecks(t, newScope(t, fsys, nil, false), []check{dir(".venv", in())})
 }
