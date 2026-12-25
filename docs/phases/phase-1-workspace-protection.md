@@ -512,7 +512,7 @@ Error codes added in Phase 1 (Rewindspace range `-32000..-32099`, [Phase 0 secti
 | `-32002` | `workspace_paused` | `checkpoint.create`, `checkpoint.barrier`, `restore.plan`, `restore.apply`, `restore.undo` on a paused workspace (P1-FR-93) | `{workspace_id, paused_at}` |
 | `-32003` | `restore_applying` | `workspace.pause` while a restore of the workspace is Applying (P1-FR-93) | `{workspace_id, restore_id}` |
 | `-32004` | `unsupported_filesystem` | `workspace.register` on a path the mount classifier refuses (P1-FR-02) | `{root, fs_type, reason}`; `root` is the resolved real path |
-| `-32005` | `store_damaged` | `workspace.register` when `store.toml` is not valid, or is missing while the store holds data, also for a root that is already registered; and for a root that is not registered while a workspace database exists that does not open ([architecture section 4](../02-architecture.md#4-storage-layout)) | `{reason}`, one of `store_toml_missing`, `store_toml_invalid`, `workspace_unreadable` |
+| `-32005` | `store_damaged` | `workspace.register` when `store.toml` is not valid, or is missing while the store holds data, also for a root that is already registered; and for a root that is not registered while a workspace database exists that cannot be read, which refuses new roots but is not a damaged store (issue #82, [architecture section 4](../02-architecture.md#4-storage-layout)) | `{reason}`, one of `store_toml_missing`, `store_toml_invalid`, `workspace_unreadable` |
 
 ## 7. Milestones and tasks
 
