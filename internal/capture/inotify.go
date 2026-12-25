@@ -82,7 +82,10 @@ func (o Op) String() string {
 // or below an excluded directory, so the caller applies the scope to every
 // event. A rename is an OpMovedFrom and an OpMovedTo with the same nonzero
 // Cookie; the watcher does not pair them for the caller (T1.2.6 does), and
-// a half without its pair moved out of or into the workspace.
+// a half without its pair moved out of or into the workspace. The two
+// halves can come in either order: events from inside a directory that is
+// being renamed are held until that directory's pair arrives, so a
+// subdirectory moved out of it meanwhile can show its moved-to first.
 //
 // An OpCreate or OpMovedTo event of a directory comes only after the
 // watcher has watched that directory and every in-scope directory below
@@ -306,25 +309,11 @@ func (w *Watcher) run() {
 			w.mu.Unlock()
 			return
 		}
-		var out []Event
-		// drained says the kernel queue was empty after this read, so
-		// every event queued before it has been handled. Only then can a
-		// directory renamed away be sure its IN_MOVED_TO is not waiting in
-		// the queue behind a reader that fell behind.
-		var drained bool
-		switch {
-		case err == nil:
-			out = w.handle(buf[:n], out)
-			drained = n <= len(buf)-maxEventSize
-		case errors.Is(err, os.ErrDeadlineExceeded):
-			drained = true
-		default:
-			w.err = fmt.Errorf("capture: read inotify events: %w", err)
+		out, err := w.step(buf[:n], err, time.Now())
+		if err != nil {
+			w.err = err
 			w.mu.Unlock()
 			return
-		}
-		if drained {
-			w.expire(time.Now())
 		}
 		w.mu.Unlock()
 
@@ -336,6 +325,31 @@ func (w *Watcher) run() {
 			}
 		}
 	}
+}
+
+// step handles the result of one read: raw holds the events read, err
+// the read error. It runs with w.mu held and returns the events for the
+// caller, or the error that ends the stream. now is the time of the read.
+func (w *Watcher) step(raw []byte, err error, now time.Time) ([]Event, error) {
+	var out []Event
+	// drained says the kernel queue was empty after this read, so every
+	// event queued before it has been handled. Only then can a directory
+	// renamed away be sure its IN_MOVED_TO is not waiting in the queue
+	// behind a reader that fell behind.
+	var drained bool
+	switch {
+	case err == nil:
+		out = w.handle(raw, out)
+		drained = len(raw) <= readBuffer-maxEventSize
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		drained = true
+	default:
+		return nil, fmt.Errorf("capture: read inotify events: %w", err)
+	}
+	if drained {
+		w.expire(now)
+	}
+	return out, nil
 }
 
 // handle translates the raw events of one read.

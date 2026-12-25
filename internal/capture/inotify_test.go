@@ -2,6 +2,7 @@ package capture
 
 import (
 	"bufio"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -427,6 +428,7 @@ func TestWatcherOverflowGapsOnlyItsWorkspace(t *testing.T) {
 		t.Skipf("max_queued_events is %d; overflowing it takes too many files", queue)
 	}
 	rootA, rootB := t.TempDir(), t.TempDir()
+	mkdirs(t, rootA, "r1/sub", "gone")
 	wa := startWatcher(t, rootA, nil, nil)
 	wb := startWatcher(t, rootB, nil, nil)
 	if wa.fd == wb.fd {
@@ -439,19 +441,28 @@ func TestWatcherOverflowGapsOnlyItsWorkspace(t *testing.T) {
 	for i := range files {
 		writeFile(t, filepath.Join(rootA, fmt.Sprintf("f%06d", i)))
 	}
+	// The queue is full now: these events are lost.
 	mkdirs(t, rootA, "lost")
+	rename(t, filepath.Join(rootA, "r1"), filepath.Join(rootA, "r2"))
+	if err := os.Remove(filepath.Join(rootA, "gone")); err != nil {
+		t.Fatal(err)
+	}
 
 	writeFile(t, filepath.Join(rootB, "b.txt"))
 	_, skippedB := next(t, wb, is(OpCloseWrite, "b.txt"))
 
 	_, skippedA := next(t, wa, func(e Event) bool { return e.Op == OpOverflow })
 	for _, e := range skippedA {
-		if e.Path == "lost" {
-			t.Fatalf("the IN_CREATE of lost was delivered (%+v); the queue did not overflow", e)
+		if e.Path == "lost" || e.Path == "r1" || e.Path == "r2" || e.Path == "gone" {
+			t.Fatalf("event %+v was delivered; the queue did not overflow", e)
 		}
 	}
-	if !slices.Contains(wa.watchedDirs(), "lost") {
-		t.Errorf("after the overflow A watches %q, want lost among them", wa.watchedDirs())
+	// The resync watched the new directory, found the renamed one (and
+	// its subdirectory) under its new name, and dropped the removed one.
+	equal(t, "watched after the overflow", wa.watchedDirs(), []string{".", "lost", "r2", "r2/sub"})
+	equal(t, "unwatched after the overflow", wa.UnwatchedDirs(), nil)
+	if got := kernelWatches(t, wa); got != 4 {
+		t.Errorf("kernel holds %d watches after the overflow, want 4", got)
 	}
 
 	for _, e := range skippedB {
@@ -538,5 +549,112 @@ func TestWalkDirs(t *testing.T) {
 	equal(t, "from an excluded start", walk("a/node_modules"), nil)
 	if err := WalkDirs(fsys, scope, "missing", func(string, fs.DirEntry) error { return nil }); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("WalkDirs(missing) = %v, want ErrNotExist", err)
+	}
+}
+
+// rawBytes encodes events as the kernel does: a 16-byte header and the
+// name padded with NULs to a multiple of 16.
+func rawBytes(evs ...rawEvent) []byte {
+	var b []byte
+	for _, e := range evs {
+		name := []byte(e.name)
+		if len(name) > 0 {
+			name = append(name, make([]byte, 16-len(name)%16)...)
+		}
+		b = binary.NativeEndian.AppendUint32(b, uint32(int32(e.wd)))
+		b = binary.NativeEndian.AppendUint32(b, e.mask)
+		b = binary.NativeEndian.AppendUint32(b, e.cookie)
+		b = binary.NativeEndian.AppendUint32(b, uint32(len(name)))
+		b = append(b, name...)
+	}
+	return b
+}
+
+// step feeds hand-made raw events to w as one read, as the reader would.
+// Nothing changes on disk, so the reader itself stays blocked in read.
+func step(t *testing.T, w *Watcher, raw []byte, err error, now time.Time) []Event {
+	t.Helper()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out, err := w.step(raw, err, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// wdOf returns the watch descriptor of the directory rel.
+func wdOf(t *testing.T, w *Watcher, rel string) int {
+	t.Helper()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n := w.rootDir
+	if rel != "." {
+		for _, name := range strings.Split(rel, "/") {
+			if n = n.children[name]; n == nil {
+				t.Fatalf("no node for %s", rel)
+			}
+		}
+	}
+	return n.wd
+}
+
+// PR 51 review, should-fix 3: an event from inside a directory that is
+// being renamed is held until the pair arrives, then delivered under the
+// new path after the moved-to.
+func TestWatcherReplaysEventsHeldDuringRename(t *testing.T) {
+	root := t.TempDir()
+	mkdirs(t, root, "a")
+	w := startWatcher(t, root, nil, nil)
+	rootWD, aWD := wdOf(t, w, "."), wdOf(t, w, "a")
+	got := step(t, w, rawBytes(
+		rawEvent{wd: rootWD, mask: unix.IN_MOVED_FROM | unix.IN_ISDIR, cookie: 7, name: "a"},
+		rawEvent{wd: aWD, mask: unix.IN_CLOSE_WRITE, name: "f"},
+		rawEvent{wd: rootWD, mask: unix.IN_MOVED_TO | unix.IN_ISDIR, cookie: 7, name: "z"},
+	), nil, time.Now())
+	want := []Event{
+		{Op: OpMovedFrom, Path: "a", Dir: true, Cookie: 7},
+		{Op: OpMovedTo, Path: "z", Dir: true, Cookie: 7},
+		{Op: OpCloseWrite, Path: "z/f"},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("events %+v, want %+v", got, want)
+	}
+	equal(t, "watched", w.watchedDirs(), []string{".", "z"})
+}
+
+// PR 51 review, should-fix 3: a directory renamed away expires only after
+// a read that emptied the kernel queue (a short read or a read deadline),
+// never after a full read, even long past its 100 ms window: its
+// IN_MOVED_TO may be queued behind.
+func TestWatcherMoveExpiresOnlyAfterDrainedRead(t *testing.T) {
+	root := t.TempDir()
+	mkdirs(t, root, "a", "b")
+	w := startWatcher(t, root, nil, nil)
+	rootWD := wdOf(t, w, ".")
+	now := time.Now()
+	late := now.Add(time.Second)
+
+	step(t, w, rawBytes(rawEvent{wd: rootWD, mask: unix.IN_MOVED_FROM | unix.IN_ISDIR, cookie: 7, name: "a"}), nil, now)
+	var full []byte
+	for len(full) <= readBuffer-maxEventSize {
+		full = append(full, rawBytes(rawEvent{wd: rootWD, mask: unix.IN_MODIFY, name: "f"})...)
+	}
+	if len(full) > readBuffer {
+		t.Fatalf("filler of %d bytes does not fit one read", len(full))
+	}
+	step(t, w, full, nil, late)
+	step(t, w, rawBytes(rawEvent{wd: rootWD, mask: unix.IN_MOVED_TO | unix.IN_ISDIR, cookie: 7, name: "z"}), nil, late)
+	equal(t, "watched after a full read and the pair", w.watchedDirs(), []string{".", "b", "z"})
+
+	step(t, w, rawBytes(rawEvent{wd: rootWD, mask: unix.IN_MOVED_FROM | unix.IN_ISDIR, cookie: 8, name: "b"}), nil, now)
+	step(t, w, nil, os.ErrDeadlineExceeded, late)
+	equal(t, "watched after a read deadline", w.watchedDirs(), []string{".", "z"})
+
+	step(t, w, rawBytes(rawEvent{wd: rootWD, mask: unix.IN_MOVED_FROM | unix.IN_ISDIR, cookie: 9, name: "z"}), nil, now)
+	step(t, w, rawBytes(rawEvent{wd: rootWD, mask: unix.IN_MODIFY, name: "f"}), nil, late)
+	equal(t, "watched after a short read", w.watchedDirs(), []string{"."})
+	if got := kernelWatches(t, w); got != 1 {
+		t.Errorf("kernel holds %d watches, want 1", got)
 	}
 }
