@@ -247,7 +247,7 @@ Rows are **actions**, newest first, paged by 200. Click on an action row **expan
 The **only** Phase 1 webview: the Protection Report. Phase 2 reuses the same shell for the session detail panel.
 
 - Built from VS Code primitives: `--vscode-*` variables only, Codicons via `@vscode/codicons` CSS, native-looking buttons (`--vscode-button-background`, `--vscode-button-foreground`, radius `{rounded.DEFAULT}`).
-- Sections in order: **Status** (state, reason, last durable time), **Coverage** (in scope, protected, excluded by rule, over size, unwatched folders), **Gaps** (last 7 days), **Storage**. Each number links to the matching filtered Timeline or setting.
+- Sections in order: **Status** (state, reason, last durable time), **Coverage** (in scope, protected, excluded by rule, over size, unwatched folders, folders on an unsupported filesystem), **Gaps** (last 7 days), **Storage**. Each number links to the matching filtered Timeline or setting.
 - Strict CSP, no remote content, `{colors.focus}` focus ring, all controls reachable with Tab.
 
 ### Phase 2 to 4 additions
