@@ -45,6 +45,8 @@ In scope:
 
 Out of scope: MCP server (Phase 3), drafts and sandbox (Phase 4), Copilot or Cursor agent identity beyond what terminal and editor events show.
 
+Deferred from Phase 1, with no task yet (owner decision of 2026-12-25, issue #93): linking the history kept by unregister (P1-FR-08, T1.2.17) to a moved or re-registered root, a user action of spec section 8.
+
 ## 4. Requirements
 
 ### 4.1 Functional

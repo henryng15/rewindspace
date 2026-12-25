@@ -147,7 +147,7 @@ One row per class that registration refuses (spec 6.3, P1-FR-02): every type tha
 | **Load error** | Single row | `$(error) Could not load the Timeline: {reason}`. Click retries; context menu has Show logs |
 | **Filter matches nothing** | View message (`TreeView.message`) | `No actions match "src/**" in the last 24 h.` [Clear filter] title action |
 | **File not protected** | File History view message | `{file} is not protected: {excluded by rule / over 32 MiB / secret file}.` |
-| **Barrier gap** | Timeline gap row under the checkpoint | `Checkpoint incomplete: {path} {could not be read (permission denied) / could not be scanned / is on an unsupported filesystem ({type})}.`, and for a timeout, which has no path: `Checkpoint incomplete: the workspace was not fully checked in time.` One line per entry of `gaps`, at most 5, then `and {n} more`. Click opens the Protection Report at Coverage |
+| **Barrier gap** | Timeline gap row under the checkpoint | `Checkpoint incomplete: {path} {could not be read (permission denied) / could not be scanned / is on an unsupported filesystem ({type}) / changed moments ago and could not be checked again in time}.`, and for a timeout, which has no path: `Checkpoint incomplete: the workspace was not fully checked in time.` One line per entry of `gaps`, at most 5, then `and {n} more`. Click opens the Protection Report at Coverage |
 | **File has no versions yet** | File History view message | `No versions of {file} yet.` |
 | **Binary file** | Instead of a diff | Info message `{file} is binary (2.1 MiB, hash 9f3a…). No diff available.` [Restore to a copy...] |
 | **Secret file** | Instead of a diff | Row shows `lock`; inline action `$(eye) Reveal diff`. Diff opens only after that click |
