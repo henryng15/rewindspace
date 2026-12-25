@@ -184,6 +184,7 @@ func (w *scanner) start(rootDir *os.File, dir string) error {
 // returns nil and no error when the directory is gone or not readable;
 // the latter is recorded.
 func (w *scanner) open(parent *os.File, name, rel string) (*os.File, error) {
+	scanHook("open", rel)
 	fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	switch {
 	case err == nil:
@@ -199,6 +200,7 @@ func (w *scanner) open(parent *os.File, name, rel string) (*os.File, error) {
 
 // walk records every entry of the open directory d, whose path is rel.
 func (w *scanner) walk(d *os.File, rel string) error {
+	scanHook("list", rel)
 	names, err := d.Readdirnames(-1)
 	if err != nil {
 		return fmt.Errorf("list %s: %w", rel, err)
@@ -215,6 +217,11 @@ func (w *scanner) walk(d *os.File, rel string) error {
 	return nil
 }
 
+// scanHook is called with the step ("open", "list" or "stat") and the
+// path just before each system call of the walk. Tests replace it to
+// change the tree at that exact point.
+var scanHook = func(step, rel string) {}
+
 // errDenied says that an entry of a directory could not be stat'ed: the
 // directory is unreadable as a whole.
 var errDenied = errors.New("permission denied")
@@ -228,6 +235,7 @@ func (w *scanner) visit(parent *os.File, parentRel, name string) error {
 		rel = parentRel + "/" + name
 	}
 	var st unix.Stat_t
+	scanHook("stat", rel)
 	if err := unix.Fstatat(int(parent.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		switch {
 		case gone(err):

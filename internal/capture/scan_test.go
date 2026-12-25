@@ -617,3 +617,127 @@ func TestEventScanDir(t *testing.T) {
 		}
 	}
 }
+
+// TestScanRaces changes the tree between two system calls of the walk,
+// through scanHook, so each race happens at its exact point. A directory
+// or entry that goes away there counts as absent; the scan never fails.
+func TestScanRaces(t *testing.T) {
+	cases := []struct {
+		name, step, target string
+		remove             func(t *testing.T, name string)
+		want               []string
+	}{
+		// Removed after openat and before getdents: Linux returns ENOENT
+		// from getdents on a removed directory (PR 53 review).
+		{"dir removed before list", "list", "d", func(t *testing.T, name string) {
+			if err := os.Remove(name); err != nil {
+				t.Fatal(err)
+			}
+		}, []string{"deleted d/x.txt"}},
+		{"dir removed before open", "open", "e", func(t *testing.T, name string) {
+			if err := os.RemoveAll(name); err != nil {
+				t.Fatal(err)
+			}
+		}, []string{"deleted d/x.txt", "deleted e/y.txt"}},
+		{"dir replaced by link before open", "open", "e", func(t *testing.T, name string) {
+			if err := os.RemoveAll(name); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, t.TempDir(), name)
+		}, []string{"deleted d/x.txt", "deleted e/y.txt"}},
+		{"file removed before stat", "stat", "f.txt", func(t *testing.T, name string) {
+			if err := os.Remove(name); err != nil {
+				t.Fatal(err)
+			}
+		}, []string{"deleted d/x.txt", "deleted f.txt"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "ws")
+			put(t, root, "d/x.txt", "x")
+			put(t, root, "e/y.txt", "y")
+			put(t, root, "f.txt", "f")
+			scope := scopeFor(t, root)
+			known := scanOK(t, root, scope, ".", nil).State
+			// d is empty when the race comes, so rmdir can remove it.
+			if err := os.Remove(filepath.Join(root, "d/x.txt")); err != nil {
+				t.Fatal(err)
+			}
+
+			hit := false
+			scanHook = func(step, rel string) {
+				if step == c.step && rel == c.target && !hit {
+					hit = true
+					c.remove(t, filepath.Join(root, rel))
+				}
+			}
+			t.Cleanup(func() { scanHook = func(string, string) {} })
+
+			res, err := Scan(root, scope, ".", known)
+			if !hit {
+				t.Fatalf("hook for %s %s never ran", c.step, c.target)
+			}
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			checkConsistent(t, scope, ".", known, res)
+			wantChanges(t, res, c.want...)
+		})
+	}
+}
+
+// TestScanMkdirRmdirStress scans while empty directories are made and
+// removed in a tight loop; no scan may fail.
+func TestScanMkdirRmdirStress(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "ws")
+	mkdirs(t, root, ".")
+	scope := scopeFor(t, root)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			d := filepath.Join(root, fmt.Sprintf("d%d", i%4))
+			_ = os.Mkdir(d, 0o700)
+			_ = os.Remove(d)
+		}
+	}()
+	defer func() { close(stop); wg.Wait() }()
+	for start := time.Now(); time.Since(start) < 300*time.Millisecond; {
+		if _, err := Scan(root, scope, ".", nil); err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+	}
+}
+
+// TestScanUnreadableExcluded checks that a known path the scope excludes
+// stays out of State also when its directory cannot be read (PR 53
+// review).
+func TestScanUnreadableExcluded(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every directory")
+	}
+	root := filepath.Join(t.TempDir(), "ws")
+	put(t, root, "locked/app.log", "log")
+	put(t, root, "locked/a.txt", "a")
+	known := scanOK(t, root, scopeFor(t, root), ".", nil).State
+	scope := scopeFor(t, root, "*.log")
+	name := filepath.Join(root, "locked")
+	if err := os.Chmod(name, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(name, 0o700) })
+
+	res := scanOK(t, root, scope, ".", known)
+	wantChanges(t, res)
+	wantState(t, res, "locked/a.txt")
+	if want := []string{"locked"}; !slices.Equal(res.Unreadable, want) {
+		t.Errorf("unreadable %q, want %q", res.Unreadable, want)
+	}
+}
