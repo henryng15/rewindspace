@@ -809,3 +809,27 @@ func TestUserRulesApplyInsideGitDir(t *testing.T) {
 		file(".git/hooks/id_rsa", Decision{Rule: "id_rsa*", Secret: true}),
 	})
 }
+
+// Spec 1.3 (owner decision on issue #97): the secret patterns do not apply
+// under the refs/ and logs/ of a linked worktree's Git directory. Its other
+// files keep the rule.
+func TestLinkedWorktreeRefsAreNotSecret(t *testing.T) {
+	runChecks(t, newScope(t, nil, nil, false), []check{
+		file(".git/worktrees/wt/refs/worktree/release.key", in()),
+		file(".git/worktrees/wt/refs/bisect/id_rsa-rotation", in()),
+		file(".git/worktrees/wt/logs/refs/worktree/release.key", in()),
+		file(".git/worktrees/wt/id_rsa", bySecret("id_rsa*")),
+		file(".git/worktrees/wt/info/deploy.pem", bySecret("*.pem")),
+		file(".git/worktrees/wt/.env", bySecret(".env")),
+		// No refs/ or logs/ of a worktree: here they are the <id> itself.
+		file(".git/worktrees/refs/release.key", bySecret("*.key")),
+		file(".git/worktrees/logs/release.key", bySecret("*.key")),
+		// The decision does not cover a submodule's linked worktrees.
+		file(".git/modules/a/worktrees/wt/refs/worktree/release.key", bySecret("*.key")),
+		// A nested repository follows the normal rules.
+		file("vendor/lib/.git/worktrees/wt/refs/worktree/release.key", bySecret("*.key")),
+	})
+	runChecks(t, newScope(t, nil, []string{"*.key"}, false), []check{
+		file(".git/worktrees/wt/refs/worktree/release.key", byUser("*.key")),
+	})
+}
