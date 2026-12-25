@@ -233,7 +233,7 @@ The extension MUST show one of these states, computed by the daemon:
 
 | State | Meaning |
 |---|---|
-| **Protected** | Daemon running, watches healthy, lag p99 under target, budget OK |
+| **Protected** | Daemon running, watches healthy, capture not running behind (below), budget OK |
 | **Catching up** | Initial ingest or reconcile scan in progress; shows progress and what is already protected |
 | **Degraded** | Unwatched subtrees, unsupported subtrees (section 6.3), queue backpressure or a scan that failed or could not read a folder, capture running behind (below), budget near limit (store at or above 90% of the disk quota), or stored copies failed verification (found by the scrubber, `rws fsck` or when the store opens) |
 | **Paused** | User paused protection (see below) |
