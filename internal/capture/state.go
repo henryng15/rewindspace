@@ -94,7 +94,8 @@ const nameMax = 255
 // 100k-path workspace of TestTableMemory100k). Nodes live in fixed
 // blocks, so the array grows without copying, and it keeps its high water
 // mark: freed nodes are reused, not returned. Names of freed nodes are
-// reclaimed by compacting the arena once they are half of it.
+// reclaimed by compacting the arena once they are half of it and at
+// least 4096 bytes.
 //
 // A Table is safe for use by several goroutines: the event router, the
 // reconcile scanner, readers and the commit coordinator of the capture
@@ -180,6 +181,13 @@ func (n *node) setEntry(e Entry) {
 	n.version, n.state, n.deadline = e.Version, e.State, e.Deadline
 }
 
+// name returns the name of the node id without copying it out of the
+// arena. This is safe because arena bytes are never rewritten in place:
+// add only appends after the bytes in use (append writes past len, never
+// over a name), and compactNames copies the names into a new array and
+// leaves the old one as it was, so a string returned here keeps its
+// bytes even after the arena grows or is compacted. Callers use it only
+// under the table lock and copy it before it leaves the table.
 func (t *Table) name(id uint32) string {
 	n := t.at(id)
 	return unsafe.String(unsafe.SliceData(t.names[n.nameOff:]), int(n.nameLen))
@@ -237,8 +245,12 @@ func (t *Table) Lookup(path string) (Entry, bool) {
 }
 
 // LookupStat returns the stat tuple of path, so the table is the known
-// state of Scan.
+// state of Scan. A nil *Table knows no path, so a nil table passed as
+// Known is the empty state, as a nil Known is.
 func (t *Table) LookupStat(path string) (Stat, bool) {
+	if t == nil {
+		return Stat{}, false
+	}
 	e, ok := t.Lookup(path)
 	return e.Stat, ok
 }
@@ -321,9 +333,12 @@ func (t *Table) Subtree(dir string) iter.Seq2[string, Entry] {
 }
 
 // SubtreeStats yields the stat tuple of every entry at or below dir, so
-// the table is the known state of Scan.
+// the table is the known state of Scan. A nil *Table yields nothing.
 func (t *Table) SubtreeStats(dir string) iter.Seq2[string, Stat] {
 	return func(yield func(string, Stat) bool) {
+		if t == nil {
+			return
+		}
 		for p, e := range t.Subtree(dir) {
 			if !yield(p, e.Stat) {
 				return
@@ -537,7 +552,8 @@ func (t *Table) remove(id uint32) {
 }
 
 // compactNames rewrites the name arena without the names of freed
-// nodes once they are half of it.
+// nodes once they are half of it and at least 4096 bytes, so a small
+// table does not copy its names on every delete.
 func (t *Table) compactNames() {
 	if t.dead < 4096 || 2*t.dead < len(t.names) {
 		return
