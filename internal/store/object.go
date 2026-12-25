@@ -295,7 +295,7 @@ func (s *ObjectStore) openPacks(ctx context.Context) error {
 	var corrupt [][32]byte
 	for _, u := range ups {
 		if u.check {
-			ids, err := s.damagedObjects(ctx, u.seq)
+			ids, err := s.damagedObjects(ctx, u.seq, u.name)
 			if err != nil {
 				return err
 			}
@@ -331,32 +331,49 @@ func (s *ObjectStore) openPacks(ctx context.Context) error {
 }
 
 // damagedObjects returns the ids of the objects rows that point into the
-// damaged pack seq and whose record does not read back as Get reads it
-// (its kind, id and lengths checked against the row, authenticated and
-// hashed). A manifest's chunks are not read here. A failure to read the
+// damaged pack seq, the file name, and whose record does not read back as
+// Get reads it (its kind, id and lengths checked against the row,
+// authenticated and hashed). It reads the file by its name, not through
+// the packs row, which may be missing or name the open file (PR #41
+// review). A manifest's chunks are not read here. A failure to read the
 // pack, such as a permission or other I/O error, is returned, not taken
 // for damage, as in Fsck.
-func (s *ObjectStore) damagedObjects(ctx context.Context, seq uint64) ([][32]byte, error) {
-	rows, err := s.meta.db.QueryContext(ctx, `SELECT id FROM objects WHERE pack_id = ? ORDER BY offset`, int64(seq))
+func (s *ObjectStore) damagedObjects(ctx context.Context, seq uint64, name string) ([][32]byte, error) {
+	q, err := s.meta.db.QueryContext(ctx, `SELECT id, kind, plain_len, pack_id, offset, stored_len FROM objects
+		WHERE pack_id = ? ORDER BY offset`, int64(seq))
 	if err != nil {
 		return nil, fmt.Errorf("object store: read objects of pack %d: %w", seq, err)
 	}
 	var ids [][32]byte
-	for rows.Next() {
+	var rows []objRow
+	for q.Next() {
 		var id []byte
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
+		var row objRow
+		if err := q.Scan(&id, &row.kind, &row.plainLen, &row.packID, &row.offset, &row.storedLen); err != nil {
+			q.Close()
 			return nil, fmt.Errorf("object store: read objects of pack %d: %w", seq, err)
 		}
 		ids = append(ids, [32]byte(padID(id)))
+		rows = append(rows, row)
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+	q.Close()
+	if err := q.Err(); err != nil {
 		return nil, fmt.Errorf("object store: read objects of pack %d: %w", seq, err)
 	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	r, err := OpenPackReader(filepath.Join(s.dir, name), s.storeID)
+	if ioFailure(err) {
+		return nil, fmt.Errorf("object store: check damaged pack %d: %w", seq, err)
+	}
+	if err != nil {
+		return ids, nil // no record of a pack that does not open reads back
+	}
+	defer r.Close()
 	var bad [][32]byte
-	for _, id := range ids {
-		_, _, _, err := s.getRecord(ctx, id, false)
+	for i, id := range ids {
+		_, _, _, err := s.checkRecord(ctx, id, rows[i], false, r)
 		switch {
 		case err == nil:
 		case damaged(err):
@@ -827,16 +844,29 @@ func (s *ObjectStore) get(ctx context.Context, id [32]byte, inManifest bool) ([]
 // as get does, and returns its kind, the row's plain_len and the record
 // plaintext. A manifest is not reassembled: its chunks are not read.
 func (s *ObjectStore) getRecord(ctx context.Context, id [32]byte, inManifest bool) (RecordKind, int64, []byte, error) {
-	var kind, plainLen int64
-	var packID, offset, storedLen sql.NullInt64
+	var row objRow
 	err := s.meta.db.QueryRowContext(ctx, `SELECT kind, plain_len, pack_id, offset, stored_len FROM objects WHERE id = ?`,
-		id[:]).Scan(&kind, &plainLen, &packID, &offset, &storedLen)
+		id[:]).Scan(&row.kind, &row.plainLen, &row.packID, &row.offset, &row.storedLen)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return 0, 0, nil, fmt.Errorf("%w: %x", ErrObjectNotFound, id)
 	case err != nil:
 		return 0, 0, nil, fmt.Errorf("object store: look up object: %w", err)
 	}
+	return s.checkRecord(ctx, id, row, inManifest, nil)
+}
+
+// objRow is the location and lengths of an objects row.
+type objRow struct {
+	kind, plainLen            int64
+	packID, offset, storedLen sql.NullInt64
+}
+
+// checkRecord reads and checks the record that row, the objects row of
+// id, points to, as getRecord does. It reads from r when r is not nil,
+// else from the pack the packs row names.
+func (s *ObjectStore) checkRecord(ctx context.Context, id [32]byte, row objRow, inManifest bool, r *PackReader) (RecordKind, int64, []byte, error) {
+	kind, plainLen, packID, offset, storedLen := row.kind, row.plainLen, row.packID, row.offset, row.storedLen
 	corrupt := func(format string, args ...any) error {
 		return fmt.Errorf("%w: object %x: %s", ErrObjectCorrupt, id, fmt.Sprintf(format, args...))
 	}
@@ -850,11 +880,12 @@ func (s *ObjectStore) getRecord(ctx context.Context, id [32]byte, inManifest boo
 	if wantKind == KindManifest && inManifest {
 		return 0, 0, nil, corrupt("a manifest lists it as a chunk, but it is a manifest")
 	}
-	r, err := s.openReader(ctx, uint64(packID.Int64))
-	if err != nil {
-		return 0, 0, nil, fmt.Errorf("object %x: %w", id, err)
+	if r == nil {
+		if r, err = s.openReader(ctx, uint64(packID.Int64)); err != nil {
+			return 0, 0, nil, fmt.Errorf("object %x: %w", id, err)
+		}
+		defer r.Close()
 	}
-	defer r.Close()
 	rec, err := r.ReadRecord(offset.Int64)
 	if err != nil {
 		return 0, 0, nil, fmt.Errorf("%w: object %x in pack %d at offset %d: %w", ErrObjectCorrupt, id, packID.Int64, offset.Int64, err)

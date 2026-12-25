@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/zeebo/blake3"
+
+	"github.com/henryng15/rewindspace/internal/failpoint"
 )
 
 // WorkspacesDirName is the directory of $DATA_DIR that holds one store
@@ -325,7 +327,8 @@ type ReindexReport struct {
 	Records int // records that authenticated and were indexed or already were
 	Added   int // objects rows added
 	// Repaired counts objects rows repointed from a damaged record to an
-	// intact copy of the same id.
+	// intact copy of the same id, and rows that pointed at an intact
+	// record but disagreed with it on kind or a length, set from it.
 	Repaired int
 	// Cleared counts stale corrupt marks cleared on rows whose own
 	// record Reindex authenticated (issue #39).
@@ -427,6 +430,9 @@ func clearStaleMarks(ctx context.Context, meta *Meta, here []authRecord, rep *Re
 			rep.Cleared += int(n)
 		}
 	}
+	if err := failpoint.Inject("reindex-clear-commit"); err != nil {
+		return fmt.Errorf("reindex: commit: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("reindex: commit: %w", err)
 	}
@@ -480,6 +486,9 @@ func (s *ObjectStore) reindexPack(ctx context.Context, seq uint64, name string, 
 	}
 	// Step 1 of spec section 3: the records are durable before any row
 	// references them.
+	if err := failpoint.Inject("reindex-sync"); err != nil {
+		return fmt.Errorf("reindex: sync pack %d: %w", seq, err)
+	}
 	if err := r.sync(); err != nil {
 		return err
 	}
@@ -530,6 +539,9 @@ func (s *ObjectStore) reindexPack(ctx context.Context, seq uint64, name string, 
 			}
 		}
 	}
+	if err := failpoint.Inject("reindex-commit"); err != nil {
+		return fmt.Errorf("reindex: commit: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("reindex: commit: %w", err)
 	}
@@ -538,16 +550,28 @@ func (s *ObjectStore) reindexPack(ctx context.Context, seq uint64, name string, 
 
 // repoint points the existing objects row of p.id at p, an intact record
 // in pack seq, when the record the row points at is damaged, and reports
-// whether it did, and whether the row already pointed at p. The row's
-// record is read through the committed state, so a row added earlier in tx
-// (an intact record of this pack) is not found there and is kept.
+// whether it did, and whether the row already pointed at p. A row that
+// points at p but disagrees with it on kind, plain_len or stored_len,
+// which Get rejects, is repaired from p, since p authenticated (PR #41
+// review): only then may a stale mark be cleared. The row's record is read
+// through the committed state, so a row added earlier in tx (an intact
+// record of this pack) is not found there and is kept.
 func (s *ObjectStore) repoint(ctx context.Context, tx *sql.Tx, seq uint64, p placedRecord) (repaired, pointsHere bool, err error) {
-	var packID, off sql.NullInt64
-	if err := tx.QueryRowContext(ctx, `SELECT pack_id, offset FROM objects WHERE id = ?`, p.id[:]).Scan(&packID, &off); err != nil {
+	var packID, off, kind, plainLen, storedLen sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT pack_id, offset, kind, plain_len, stored_len FROM objects WHERE id = ?`,
+		p.id[:]).Scan(&packID, &off, &kind, &plainLen, &storedLen); err != nil {
 		return false, false, fmt.Errorf("reindex: look up object: %w", err)
 	}
 	if packID.Valid && off.Valid && packID.Int64 == int64(seq) && off.Int64 == p.off {
-		return false, true, nil
+		if kind.Int64 == p.kind && plainLen.Int64 == p.plainLen && storedLen.Int64 == p.storedLen &&
+			kind.Valid && plainLen.Valid && storedLen.Valid {
+			return false, true, nil
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE objects SET kind = ?, plain_len = ?, stored_len = ? WHERE id = ?`,
+			p.kind, p.plainLen, p.storedLen, p.id[:]); err != nil {
+			return false, false, fmt.Errorf("reindex: repair object: %w", err)
+		}
+		return true, true, nil
 	}
 	_, _, _, err = s.getRecord(ctx, p.id, false)
 	switch {
