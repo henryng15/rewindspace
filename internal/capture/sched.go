@@ -220,8 +220,11 @@ type item struct {
 	tries     int   // reads in a row whose stat changed
 	size      int64 // last known size, for the pending bytes
 	reconcile bool
-	ready     bool // in the ready queue of its prio, else in the timer heap
-	index     int
+	// tried says the reads of the change ran out of tries (tornReads):
+	// it is still retried, and no longer counts as reconciling.
+	tried bool
+	ready bool // in the ready queue of its prio, else in the timer heap
+	index int
 }
 
 // itemHeap orders items by due time, then by path.
@@ -257,6 +260,7 @@ type flight struct {
 	last      time.Time
 	tries     int
 	reconcile bool
+	tried     bool // as item.tried
 	// dirtied says a change came during the read, gone that the path
 	// was deleted or moved away after its last change. moved says it was
 	// renamed to an in-scope path, which is read: its content is not
@@ -888,11 +892,16 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 			}
 			return
 		}
+		tried := f.tried
 		if f.tries+1 < tornReads {
 			s.enqueue(p, prioLive, PathDirty, s.clock(now)+settleDelay, f.last, -1, f.reconcile, f.tries+1)
-			return
+		} else {
+			tried = true
+			s.enqueue(p, prioLive, PathUnstable, s.clock(now)+quietDelay, f.last, -1, f.reconcile, 0)
 		}
-		s.enqueue(p, prioLive, PathUnstable, s.clock(now)+quietDelay, f.last, -1, f.reconcile, 0)
+		if it := s.pending[p]; it != nil {
+			it.tried = tried
+		}
 	}
 }
 
@@ -1627,7 +1636,7 @@ func (s *Scheduler) pump(now time.Time) {
 					return
 				}
 				s.drop(it)
-				f := &flight{last: it.last, tries: it.tries, reconcile: it.reconcile}
+				f := &flight{last: it.last, tries: it.tries, reconcile: it.reconcile, tried: it.tried}
 				_ = s.table.Upsert(it.path, func(e *Entry) {
 					f.version = e.Version
 					e.State, e.Deadline = PathReading, 0
@@ -1682,8 +1691,9 @@ func (s *Scheduler) lstatBeneath(rel string) (Stat, error) {
 
 // Stats is a snapshot of the scheduler for the status engine (T1.2.12).
 type Stats struct {
-	// Pending counts the paths with a change waiting to be read, and
-	// Reconciling those of them that a scan found.
+	// Pending counts the paths with a change waiting to be read or being
+	// read, and Reconciling those of them that a scan found and whose
+	// reads have not run out of tries.
 	Pending, Reconciling int
 	// LagP99 is the p99 of the time from the last event on a path to the
 	// end of its durable read, over the reads of events (not those of a
@@ -1696,7 +1706,21 @@ type Stats struct {
 func (s *Scheduler) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := Stats{Pending: len(s.pending), Reconciling: s.reconciling}
+	st := Stats{Pending: len(s.pending)}
+	for _, it := range s.pending {
+		if it.reconcile && !it.tried {
+			st.Reconciling++
+		}
+	}
+	for _, f := range s.flights {
+		if f.recheck {
+			continue // the content is stored: the second read only checks it
+		}
+		st.Pending++
+		if f.reconcile && !f.tried || f.byScan {
+			st.Reconciling++
+		}
+	}
 	s.expireLags(s.clock(s.now()))
 	if n := len(s.lags); n > 0 {
 		lags := make([]time.Duration, n)

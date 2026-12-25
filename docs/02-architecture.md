@@ -111,6 +111,7 @@ $DATA_DIR/                      # 0700
   workspaces/<workspace_id>/
     meta.sqlite3                # metadata journal (WAL)
     meta.sqlite3-wal
+    alive                       # empty; its modification time says when capture last ran (T1.2.12)
     packs/
       00/0000000001.pack        # sealed, immutable
       00/0000000002.pack.open   # current pack, append-only

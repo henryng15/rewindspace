@@ -82,6 +82,8 @@ type wsCapture struct {
 	stale        atomic.Bool // the slow status inputs are to be taken again
 	diskFull     atomic.Bool
 	rootGone     atomic.Bool
+	// watcherFailed says the watcher stopped while the capture runs.
+	watcherFailed atomic.Bool
 
 	mu sync.Mutex
 	// quotaGiB and protectGitDir are the settings the status reads.
@@ -89,10 +91,17 @@ type wsCapture struct {
 	protectGitDir bool
 	// catchReason and catchFrom are the reason and start of the reconcile
 	// in progress, for the status and its gap; rescanPending, rescanBusy
-	// and overflow say which of its scans are not done.
-	catchReason                         string
-	catchFrom                           int64
-	rescanPending, rescanBusy, overflow bool
+	// and the overflow counts say which of its scans are not done.
+	// catchGen counts the reconciles started.
+	catchReason               string
+	catchFrom, catchGen       int64
+	rescanPending, rescanBusy bool
+	// overflows counts the queue overflows, and overflowDone how many of
+	// them a whole-workspace scan that has ended started after.
+	overflows, overflowDone int64
+	// denied holds the files that cannot be read, with the time each was
+	// first refused.
+	denied map[string]int64
 	// owed holds, by seq, the path of each tombstone and missed marker
 	// handed over and not stored yet.
 	owed map[int64]string
@@ -150,7 +159,7 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		wake:   make(chan struct{}, 1),
 		rescan: make(chan struct{}, 1),
 		scope:  st.scope, watched: st.scope, protectSecrets: st.protectSecrets,
-		paths: map[string]int64{}, owed: map[int64]string{},
+		paths: map[string]int64{}, owed: map[int64]string{}, denied: map[string]int64{},
 		reg: r, dir: dir, keyInFile: keySrc == store.KeyInFile, defaultQuota: quotaFor(dir),
 		quotaGiB: st.settings.QuotaGiB, protectGitDir: st.settings.ProtectGitDir,
 		status:     wsStatus{open: map[gapKey]*openGap{}},
@@ -270,6 +279,7 @@ func (c *wsCapture) request(scope *capture.Scope, full bool) {
 
 // startCatchUp marks a reconcile in progress. The caller holds c.mu.
 func (c *wsCapture) startCatchUp(reason string) {
+	c.catchGen++
 	if c.catchReason == "" {
 		c.catchReason, c.catchFrom = reason, time.Now().UnixMilli()
 	}
@@ -424,9 +434,7 @@ func (c *wsCapture) run() {
 		case ev, ok := <-events:
 			if !ok {
 				events = nil
-				if err := c.watcher.Err(); err != nil {
-					c.log.Error("the watcher stopped: changes are found by scans only", "err", err)
-				}
+				c.watcherStopped()
 				continue
 			}
 			c.event(ev)
@@ -445,6 +453,7 @@ func (c *wsCapture) drain(events <-chan capture.Event) <-chan capture.Event {
 		select {
 		case ev, ok := <-events:
 			if !ok {
+				c.watcherStopped()
 				return nil
 			}
 			c.event(ev)
@@ -455,6 +464,16 @@ func (c *wsCapture) drain(events <-chan capture.Event) <-chan capture.Event {
 	return nil
 }
 
+// watcherStopped handles the end of the event stream. Unless the capture
+// stops, changes are no longer reported: the workspace is Unprotected.
+func (c *wsCapture) watcherStopped() {
+	if c.ctx.Err() != nil {
+		return
+	}
+	c.watcherFailed.Store(true)
+	c.log.Error("the watcher stopped: changes are not reported", "err", c.watcher.Err())
+}
+
 func (c *wsCapture) event(ev capture.Event) {
 	switch ev.Op {
 	case capture.OpRootGone:
@@ -462,7 +481,7 @@ func (c *wsCapture) event(ev capture.Event) {
 		c.rootGone.Store(true)
 	case capture.OpOverflow:
 		c.mu.Lock()
-		c.overflow = true
+		c.overflows++
 		c.startCatchUp(gapOverflow)
 		c.mu.Unlock()
 		c.log.Warn("inotify queue overflow: the workspace is scanned again")
@@ -486,6 +505,11 @@ func (c *wsCapture) worker() {
 
 func (c *wsCapture) do(j job) {
 	w := j.w
+	// Taken before the work starts: a scan covers the overflows that came
+	// before it.
+	c.mu.Lock()
+	overflows := c.overflows
+	c.mu.Unlock()
 	if c.reg.holdWork != nil {
 		c.reg.holdWork(c.ctx, w)
 	}
@@ -495,7 +519,7 @@ func (c *wsCapture) do(j job) {
 		c.sched.Scanned(w, res, err)
 		if w.Path == "." && w.Version == 0 {
 			c.mu.Lock()
-			c.overflow = false
+			c.overflowDone = max(c.overflowDone, overflows)
 			c.mu.Unlock()
 		}
 	case capture.WorkRead:
@@ -549,6 +573,7 @@ func (c *wsCapture) read(j job) capture.Result {
 		}
 		return changed
 	}
+	c.setDenied(w.Path, res.Status == capture.ReadDenied)
 	switch res.Status {
 	case capture.ReadDone:
 	case capture.ReadVanished:
@@ -570,6 +595,17 @@ func (c *wsCapture) read(j job) capture.Result {
 	}
 	young := !w.Recheck && start.UnixNano()-res.Stat.CtimeNs < int64(capture.RecheckDelay)
 	return c.commitRead(j, store.Write{Object: &obj, Version: c.version(store.VersionContent, j.seq, res.Stat)}, res.Stat, young)
+}
+
+// setDenied keeps whether the file rel cannot be read, for its gap.
+func (c *wsCapture) setDenied(rel string, denied bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !denied {
+		delete(c.denied, rel)
+	} else if _, ok := c.denied[rel]; !ok {
+		c.denied[rel] = time.Now().UnixMilli()
+	}
 }
 
 // commitRead stores the version of a read and returns its outcome.
@@ -604,6 +640,7 @@ func (c *wsCapture) rename(j job) capture.Result {
 		c.log.Error("rename: cannot read the source version", "from", w.From, "to", w.Path, "err", err)
 		return changed
 	}
+	c.setDenied(w.From, false)
 	now := time.Now().UnixMilli()
 	to, err := c.submit(w.Path, j.seq, store.Write{Object: &src.Object, Version: &store.Version{
 		Seq: j.seq, Kind: src.Kind, Size: src.Size, Mode: src.Mode, MtimeNS: src.MtimeNS, CapturedAtMS: now}})
@@ -635,6 +672,7 @@ func (c *wsCapture) rename(j job) capture.Result {
 // mark stores a tombstone or a missed marker. One that cannot be stored
 // is logged and gets a gap record.
 func (c *wsCapture) mark(j job, kind int64, at time.Time) {
+	c.setDenied(j.w.Path, false)
 	p, err := c.submit(j.w.Path, j.seq, store.Write{Version: &store.Version{Seq: j.seq, Kind: kind, CapturedAtMS: at.UnixMilli()}})
 	if err == nil {
 		_, err = p.Wait(context.Background())

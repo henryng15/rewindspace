@@ -66,6 +66,8 @@ const (
 	gapDown       = "daemon_down"    // from the last capture to the start after a crash
 	gapUnrecorded = "unrecorded"     // a delete, rename or loss that could not be stored
 	gapRootGone   = "root_gone"
+	gapWatcher    = "watcher_failed" // the watcher stopped reporting changes
+	gapReadDenied = "read_denied"    // a file in scope cannot be read
 )
 
 const (
@@ -78,6 +80,12 @@ const (
 	// defaultQuota and the tenth of the free space: the smaller is the
 	// default disk quota (spec section 5).
 	defaultQuota = 5 << 30
+	// diskRoom is the free space at which a full store disk counts as
+	// having room again (provisional).
+	diskRoom = 16 << 20
+	// aliveName is the file in the workspace store whose modification
+	// time says when the capture last ran.
+	aliveName = "alive"
 )
 
 // statusInput is what the state and the reasons of a workspace are
@@ -200,9 +208,26 @@ func gapScope(dir string) string {
 	return dir
 }
 
+// touchAlive records that the capture runs now.
+func (c *wsCapture) touchAlive() {
+	p := filepath.Join(c.dir, aliveName)
+	now := time.Now()
+	err := os.Chtimes(p, now, now)
+	if errors.Is(err, fs.ErrNotExist) {
+		if err = os.WriteFile(p, nil, 0o600); err == nil {
+			err = os.Chtimes(p, now, now)
+		}
+	}
+	if err != nil {
+		c.log.Debug("cannot record that the capture runs", "err", err)
+	}
+}
+
 // recoverGaps ends, at the start of the capture, the gaps left open, and
 // records the time the daemon did not run: from a clean stop that gap is
-// open already, and after a crash it starts at the last capture.
+// open already, and after a crash it starts when the capture last ran
+// (touchAlive), or at the last captured version in a store without that
+// record.
 func (c *wsCapture) recoverGaps(ctx context.Context) error {
 	gaps, err := c.meta.Gaps(ctx)
 	if err != nil {
@@ -214,13 +239,21 @@ func (c *wsCapture) recoverGaps(ctx context.Context) error {
 		return err
 	}
 	now := time.Now().UnixMilli()
+	if fi, err := os.Stat(filepath.Join(c.dir, aliveName)); err == nil {
+		last = fi.ModTime().UnixMilli()
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	if _, err := c.meta.CloseOpenGaps(ctx, now); err != nil {
 		return err
 	}
 	if !stopped && last > 0 {
-		_, err = c.meta.OpenGap(ctx, last, now, "", gapDown)
+		if _, err := c.meta.OpenGap(ctx, min(last, now), now, "", gapDown); err != nil {
+			return err
+		}
 	}
-	return err
+	c.touchAlive()
+	return nil
 }
 
 // addGap records the closed gap g, now or at a later refresh.
@@ -294,8 +327,9 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 	// The flags are read before the scheduler's counts: the candidates of
 	// a scan are queued before its flag is cleared.
 	c.mu.Lock()
-	reason, from := c.catchReason, c.catchFrom
-	scanning := c.rescanPending || c.rescanBusy || c.overflow
+	reason, from, gen := c.catchReason, c.catchFrom, c.catchGen
+	scanning := c.rescanPending || c.rescanBusy || c.overflowDone < c.overflows
+	denied := maps.Clone(c.denied)
 	quotaGiB, protectGitDir, scope := c.quotaGiB, c.protectGitDir, c.scope
 	c.mu.Unlock()
 	stats := c.sched.Stats()
@@ -306,9 +340,13 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 	catching := reason != "" && (scanning || stats.Reconciling > 0)
 	if reason != "" && !catching {
 		c.mu.Lock()
-		c.catchReason = ""
+		if c.catchGen == gen {
+			c.catchReason = ""
+		} else {
+			catching = true // another reconcile started meanwhile
+		}
 		c.mu.Unlock()
-		if st.open[gapKey{reason: reason}] == nil {
+		if !catching && st.open[gapKey{reason: reason}] == nil {
 			st.backlog = append(st.backlog, store.Gap{FromMS: from, ToMS: ms, Reason: reason})
 		}
 	}
@@ -322,6 +360,10 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		}
 		m, _, rerr := c.reg.mountFor(c.root)
 		st.unsupportedFS = rerr == nil && m.Class().Refused()
+		c.touchAlive()
+		if free, ok := diskFree(c.dir); ok && free >= diskRoom {
+			c.diskFull.Store(false) // a write that fails sets it again
+		}
 	}
 
 	quota := c.defaultQuota
@@ -337,6 +379,7 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		diskFull:     c.diskFull.Load(),
 		unreadableDB: c.reg.unreadableCount.Load() > 0,
 		rootGone:     c.rootGone.Load(),
+		notCapturing: c.watcherFailed.Load(),
 		unwatched:    c.watcher.UnwatchedDirs(), unsupportedFS: st.unsupportedFS,
 	}
 	for _, p := range open {
@@ -367,6 +410,14 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 	}
 	if in.rootGone {
 		want[gapKey{reason: gapRootGone}] = ms
+	}
+	if c.watcherFailed.Load() {
+		want[gapKey{reason: gapWatcher}] = ms
+	}
+	for p, at := range denied {
+		if scope.Decide(p, false).Class == capture.InScope {
+			want[gapKey{p, gapReadDenied}] = at
+		}
 	}
 	for _, r := range reasons {
 		switch r.Cause {
@@ -467,10 +518,16 @@ func (c *wsCapture) stopGaps(lost []string) {
 	c.openGapAt(gapKey{reason: gapStopped}, now)
 }
 
-// noteStore keeps whether the last write to the store failed because its
-// disk is full (spec section 8).
+// noteStore keeps whether the store's disk is full (spec section 8): a
+// write that fails for it sets the flag, and a write that succeeds clears
+// it, as does free space found by refresh. Another error says nothing.
 func (c *wsCapture) noteStore(err error) {
-	c.diskFull.Store(err != nil && (errors.Is(err, syscall.ENOSPC) || strings.Contains(err.Error(), "database or disk is full")))
+	switch {
+	case err == nil:
+		c.diskFull.Store(false)
+	case errors.Is(err, syscall.ENOSPC) || strings.Contains(err.Error(), "database or disk is full"):
+		c.diskFull.Store(true)
+	}
 }
 
 // status is workspace.status.

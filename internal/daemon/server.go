@@ -28,12 +28,41 @@ const (
 // not read it loses its connection.
 const notifyTimeout = time.Second
 
+// notifyQueue is how many notifications wait for one client before its
+// connection is closed.
+const notifyQueue = 256
+
 // client is one connection. mu orders the writes of replies and
 // notifications; greeted, under server.mu, says daemon.hello succeeded.
+// Notifications wait in notes for the connection's writer, so their
+// sender, which holds the registry's lock, never waits for a client.
 type client struct {
 	mu      sync.Mutex
 	c       net.Conn
 	greeted bool
+	notes   chan []byte
+	done    chan struct{} // closed when the connection ends
+}
+
+func newClient(c net.Conn) *client {
+	return &client{c: c, notes: make(chan []byte, notifyQueue), done: make(chan struct{})}
+}
+
+// writeNotes writes the queued notifications until the connection ends.
+func (s *server) writeNotes(cl *client) {
+	defer s.wg.Done()
+	for {
+		select {
+		case <-cl.done:
+			return
+		case line := <-cl.notes:
+			if err := cl.write(line, notifyTimeout); err != nil {
+				s.log.Debug("notification not sent, closing the connection", "err", err)
+				cl.c.Close()
+				return
+			}
+		}
+	}
 }
 
 // write sends line, waiting at most timeout for it when that is not 0.
@@ -100,8 +129,10 @@ func (s *server) notifyStatus(p proto.StatusChangedParams) {
 	}
 	s.mu.Unlock()
 	for _, cl := range to {
-		if err := cl.write(line, notifyTimeout); err != nil {
-			s.log.Debug("notification not sent, closing the connection", "err", err)
+		select {
+		case cl.notes <- line:
+		default:
+			s.log.Debug("client does not read notifications, closing the connection")
 			cl.c.Close()
 		}
 	}
@@ -170,7 +201,7 @@ func (s *server) acceptLoop(ln *net.UnixListener) {
 		}
 		backoff = 0
 		s.mu.Lock()
-		s.conns[c] = &client{c: c}
+		s.conns[c] = newClient(c)
 		s.wg.Add(1)
 		s.mu.Unlock()
 		go s.serveConn(c)
@@ -181,11 +212,14 @@ func (s *server) serveConn(c net.Conn) {
 	s.mu.Lock()
 	cl := s.conns[c]
 	if cl == nil { // a connection served without acceptLoop, in tests
-		cl = &client{c: c}
+		cl = newClient(c)
 		s.conns[c] = cl
 	}
 	s.mu.Unlock()
 	defer s.wg.Done()
+	defer close(cl.done)
+	s.wg.Add(1)
+	go s.writeNotes(cl)
 	defer func() {
 		s.mu.Lock()
 		delete(s.conns, c)
