@@ -6,7 +6,6 @@ package daemon
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -413,7 +412,7 @@ func TestRebuild100k(t *testing.T) {
 	if _, err := rebuildTable(ctx, m, table, testRegistry(t, rootExt4).log); err != nil {
 		t.Fatal(err)
 	}
-	t.Log(fmt.Sprintf("rebuilt %d paths from %d versions in %v", table.Len(), 3*n, time.Since(start)))
+	t.Logf("rebuilt %d paths from %d versions in %v", table.Len(), 3*n, time.Since(start))
 	if table.Len() != n {
 		t.Errorf("table has %d entries, want %d", table.Len(), n)
 	}
