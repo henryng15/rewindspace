@@ -30,8 +30,8 @@ const gitlinksDir = "gitlinks"
 var linkRetry = 30 * time.Second
 
 // maxFailed bounds the failed links kept one by one. Past it the whole
-// .git/ is walked again instead.
-const maxFailed = 1000
+// .git/ is walked again instead. A var so tests can lower it.
+var maxFailed = 1000
 
 // linker links the Git object files of one workspace.
 type linker struct {
@@ -39,6 +39,7 @@ type linker struct {
 	log       *slog.Logger
 	scope     func() *capture.Scope
 	unwatched func() []string // folders without a watch
+	hold      func(string)    // called before each link; nil outside tests
 
 	wake chan struct{}
 
@@ -213,6 +214,9 @@ func (l *linker) link(rel string) {
 	if l.scope().Decide(rel, false).Class != capture.GitObjects {
 		l.done(rel)
 		return
+	}
+	if l.hold != nil {
+		l.hold(rel)
 	}
 	st, err := capture.LinkGitObject(l.root, rel, l.dir)
 	if err == nil && st != capture.LinkUnprotected {

@@ -4,14 +4,18 @@ package daemon
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -262,4 +266,151 @@ func TestStoreBytesCountsDeletedObjects(t *testing.T) {
 	if n := dirBytes(dir); n != 1005 {
 		t.Errorf("dirBytes with the original deleted = %d, want 1005", n)
 	}
+}
+
+// Spec 7: the workspace is Catching up, with the reconcile gap, until the
+// walk of .git/ has tried every object there; one that cannot be linked
+// does not keep it so.
+func TestGitObjectsCatchingUpUntilLinked(t *testing.T) {
+	fastStatus(t)
+	r := testRegistry(t, rootExt4)
+	release := make(chan struct{})
+	r.holdLink = func(ctx context.Context, _ string) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}
+	root := realTemp(t)
+	const rel = ".git/objects/ab/cdef"
+	writeFile(t, filepath.Join(root, rel), "blob")
+	writeFile(t, filepath.Join(root, "a.txt"), "a")
+	id := register(t, r, root, false)
+	waitLatest(t, r, id, "a.txt", content("a"))
+	for range 25 { // well past the scan
+		time.Sleep(20 * time.Millisecond)
+		if res := statusOf(t, r, id); res.State != proto.StateCatchingUp {
+			t.Fatalf("status with an object not linked yet = %+v, want catching_up", res)
+		}
+	}
+	if gaps := gapsOf(t, r, id); !hasGap(gaps, gapReconcile, "", true) {
+		t.Errorf("gaps = %+v, want an open reconcile gap", gaps)
+	}
+	close(release)
+	waitStatus(t, r, id, inState(proto.StateProtected))
+	if !linkedNow(r, id, root, rel) {
+		t.Errorf("Protected with %s not linked", rel)
+	}
+
+	r.stop()
+	if err := os.RemoveAll(linkPath(r, id, ".")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, linkPath(r, id, "."), "") // no link can be made now
+	n := restart(t, r)
+	waitStatus(t, n, id, func(res proto.WorkspaceStatusResult) bool {
+		return res.State == proto.StateProtected && slices.Contains(causes(res), capture.GitObjectsUnprotected)
+	})
+}
+
+// testLinker runs a linker on its own for the workspace root, with the
+// folders unwatched without a watch.
+func testLinker(t *testing.T, root string, unwatched ...string) (*linker, string) {
+	t.Helper()
+	scope, err := capture.NewScope(os.DirFS(root), nil, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), gitlinksDir)
+	l := newLinker(root, dir, slog.New(slog.NewTextHandler(io.Discard, nil)),
+		func() *capture.Scope { return scope }, func() []string { return unwatched })
+	return l, dir
+}
+
+func runLinker(t *testing.T, l *linker) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.run(ctx)
+	}()
+	t.Cleanup(func() { cancel(); <-done })
+}
+
+func waitFiles(t *testing.T, root, dir string, rels ...string) {
+	t.Helper()
+	end := time.Now().Add(5 * time.Second)
+	for _, rel := range rels {
+		for {
+			a, errA := os.Lstat(filepath.Join(root, rel))
+			b, errB := os.Lstat(filepath.Join(dir, rel))
+			if errA == nil && errB == nil && os.SameFile(a, b) {
+				break
+			}
+			if time.Now().After(end) {
+				t.Fatalf("%s is not linked", rel)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+}
+
+// The events lost by an overflow are made up for by a walk of .git/.
+func TestLinkerOverflow(t *testing.T) {
+	root := realTemp(t)
+	const rel = ".git/objects/ab/cdef"
+	writeFile(t, filepath.Join(root, rel), "blob")
+	l, dir := testLinker(t, root)
+	runLinker(t, l)
+	l.event(capture.Event{Op: capture.OpOverflow})
+	waitFiles(t, root, dir, rel)
+}
+
+// A folder of .git/ without a watch reports nothing: it is walked on each
+// tick.
+func TestLinkerUnwatched(t *testing.T) {
+	old := linkRetry
+	linkRetry = 20 * time.Millisecond
+	t.Cleanup(func() { linkRetry = old })
+	root := realTemp(t)
+	const rel = ".git/objects/ab/cdef"
+	writeFile(t, filepath.Join(root, rel), "blob")
+	l, dir := testLinker(t, root, ".git/objects/ab")
+	runLinker(t, l)
+	waitFiles(t, root, dir, rel)
+}
+
+// Past maxFailed, failures are not kept one by one, and none is lost.
+func TestLinkerTooManyFailures(t *testing.T) {
+	oldRetry, oldMax := linkRetry, maxFailed
+	linkRetry, maxFailed = 20*time.Millisecond, 2
+	t.Cleanup(func() { linkRetry, maxFailed = oldRetry, oldMax })
+	root := realTemp(t)
+	var rels []string
+	for i := range 8 {
+		rel := fmt.Sprintf(".git/objects/ab/%04d", i)
+		writeFile(t, filepath.Join(root, rel), rel)
+		rels = append(rels, rel)
+	}
+	l, dir := testLinker(t, root)
+	writeFile(t, dir, "") // a file where the folder belongs: every link fails
+	var tried atomic.Int32
+	l.hold = func(string) { tried.Add(1) }
+	for _, rel := range rels {
+		l.add(rel)
+	}
+	runLinker(t, l)
+	for end := time.Now().Add(5 * time.Second); tried.Load() < int32(len(rels)); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("tried %d links, want %d", tried.Load(), len(rels))
+		}
+	}
+	if !l.failing() {
+		t.Error("failing() = false after every link failed")
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	waitFiles(t, root, dir, rels...)
 }

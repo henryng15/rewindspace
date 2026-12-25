@@ -191,6 +191,9 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	c.loop = capture.NewUnwatchedLoop(c.watcher, c.sched)
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.links = newLinker(c.root, filepath.Join(dir, gitlinksDir), c.log, c.currentScope, c.watcher.UnwatchedDirs)
+	if hold := r.holdLink; hold != nil {
+		c.links.hold = func(rel string) { hold(c.ctx, rel) }
+	}
 	// The watcher watches already, so a change after this scan's walk
 	// comes as an event.
 	c.request(nil, true)
