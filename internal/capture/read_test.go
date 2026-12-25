@@ -322,7 +322,9 @@ func TestReadFileConcurrentWriter(t *testing.T) {
 				writeErr <- err
 				return
 			}
-			time.Sleep(200 * time.Microsecond)
+			// Longer than a coarse tick (4 ms on REF-WSL), so some reads
+			// start a tick after the last append and are not racy.
+			time.Sleep(10 * time.Millisecond)
 		}
 		writeErr <- nil
 	}()
@@ -365,6 +367,9 @@ func TestReadFileConcurrentWriter(t *testing.T) {
 	}
 	check(res)
 	t.Logf("reads during appends: %d done, %d changed, %d racy", counts[ReadDone], counts[ReadChanged], counts[ReadRacy])
+	if counts[ReadDone]+counts[ReadChanged] == 0 {
+		t.Fatal("every read during the appends was racy: the test no longer reads while the file changes")
+	}
 }
 
 // midChange is a reader that runs change once, after n bytes of r.

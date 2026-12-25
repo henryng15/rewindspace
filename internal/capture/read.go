@@ -157,7 +157,7 @@ const racyFuture = int64(1e9)
 // racy reports whether a file whose stat has ctime, taken just after the
 // coarse clock read sample, changed in the current tick (spec section 8).
 func racy(ctime, sample int64) bool {
-	return racyFuture < 0 // stub: not implemented yet
+	return ctime >= sample && ctime-sample < racyFuture
 }
 
 // readStat is statOf with readStatHook applied.
