@@ -84,6 +84,12 @@ type Work struct {
 	// Reconcile says that a scan found the change, not an event: the
 	// version's source is reconcile (P1-FR-19).
 	Reconcile bool
+	// Recheck marks the second read of a young file (issue #74, see
+	// RecheckDelay). Version is then the version the first read made: the
+	// worker stores a new version only if the content it reads now has
+	// another object id, and otherwise reports Version back as durable.
+	// The worker never asks for a second read of a second read.
+	Recheck bool
 }
 
 // Worker carries out work items.
@@ -128,7 +134,21 @@ type Result struct {
 	Outcome Outcome
 	Stat    Stat
 	Version int64
+	// Recheck, on a durable read, says the file is young: its ctime is
+	// less than RecheckDelay before the read started. The scheduler then
+	// reads it once more RecheckDelay after this read (issue #74).
+	Recheck bool
 }
+
+// RecheckDelay is N of the young-file second read (issue #74 option (b),
+// owner decision of 2026-12-25; provisional, the owner can override it).
+// A read whose file changed less than N before the read started is read
+// once more N after that read, in every mode, and a changed object id
+// becomes a new version: a same-size write in place that spans the first
+// read and ends within N is so captured in its final form, also where no
+// event or scan would see it. A write that lasts longer than N is still
+// missed (spec section 8).
+const RecheckDelay = 2 * time.Second
 
 // The timing of section 5.2 and 5.4 and the bounds of section 5.5.
 const (
@@ -826,6 +846,16 @@ func (s *Scheduler) NextDeadline() (t time.Time, ok bool) {
 		return time.Time{}, false
 	}
 	return s.epoch.Add(next), true
+}
+
+// SetScope replaces the scope of the scheduler, after a settings change
+// or a re-register (T1.2.12). Events from now on are judged by it. A
+// pending read of a path that the new scope takes out is dropped: the
+// path is clean again with its last durable stat, or forgotten if it has
+// none, and its earlier versions are kept. A read in progress finishes.
+// The caller scans what the new scope brings in.
+func (s *Scheduler) SetScope(scope *Scope) {
+	panic("not implemented")
 }
 
 // BackpressureDirs returns, sorted, the folders in scan mode (spec 5):

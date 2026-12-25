@@ -292,6 +292,24 @@ func (w *Watcher) RetryWatches() {
 	}
 }
 
+// SetScope replaces the scope of the watcher, after a settings change or
+// a re-register (T1.2.12), and walks the tree again as at start: every
+// directory the new scope keeps in scope is watched, and every directory
+// it takes out loses its watch and leaves the registry. Directories
+// renamed away and waiting for their pair keep waiting. A directory that
+// gets its watch here reports no event for what it holds: the caller
+// scans what the new scope brings in after this call.
+func (w *Watcher) SetScope(scope *Scope) {
+	panic("not implemented")
+}
+
+// currentScope returns the scope, which SetScope may replace.
+func (w *Watcher) currentScope() *Scope {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.scope
+}
+
 // watchedDirs lists the directories that have a live watch, sorted.
 func (w *Watcher) watchedDirs() []string {
 	return w.dirs(func(n *dirNode, _ string) bool { return n.wd >= 0 })

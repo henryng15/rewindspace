@@ -65,6 +65,7 @@ func testRegistry(t *testing.T, list []mounts.Mount) *registry {
 	r.readMounts = func() ([]mounts.Mount, error) { return list, nil }
 	r.procFS = fstest.MapFS{}
 	r.start(context.Background())
+	t.Cleanup(r.stop)
 	return r
 }
 
@@ -413,9 +414,7 @@ func TestRegisterRetriesUnreadableWorkspaceDB(t *testing.T) {
 	}
 	writeFile(t, db, strings.Repeat("not a database ", 512))
 
-	restarted := newRegistry(r.dataDir, r.kc, r.log)
-	restarted.readMounts, restarted.procFS = r.readMounts, r.procFS
-	restarted.start(ctx)
+	restarted := restart(t, r)
 	_, rerr = restarted.register(ctx, proto.WorkspaceRegisterParams{Root: realTemp(t)})
 	if rerr == nil || rerr.Code != proto.CodeStoreDamaged || rerr.Data != (proto.StoreDamagedData{Reason: proto.WorkspaceUnreadable}) {
 		t.Fatalf("register while a database does not open = %+v, want store_damaged workspace_unreadable", rerr)

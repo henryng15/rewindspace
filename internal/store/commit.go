@@ -52,6 +52,11 @@ type Version struct {
 type Write struct {
 	Content []byte
 	Version *Version
+	// Object, when set, is the id of an object stored already, by
+	// ObjectStore.PutReader for content read as a stream (T1.2.12): the
+	// versions row references it and nothing is staged. Content must then
+	// be empty and Version a content or symlink version.
+	Object *[32]byte
 }
 
 // hasObject reports whether w stores Content as an object, and refuses a

@@ -171,16 +171,13 @@ func TestSettingsSetRejects(t *testing.T) {
 
 // T1.2.15 Done when: a value survives a daemon restart.
 func TestSettingsSurviveRestart(t *testing.T) {
-	ctx := context.Background()
 	r, id, _ := registeredWorkspace(t)
 	for key, value := range map[string]string{"exclude": `["build/"]`, "retentionDays": "14", "protectSecrets": "true"} {
 		if rerr := setSetting(r, id, key, value); rerr != nil {
 			t.Fatal(rerr)
 		}
 	}
-	restarted := newRegistry(r.dataDir, r.kc, r.log)
-	restarted.readMounts, restarted.procFS = r.readMounts, r.procFS
-	restarted.start(ctx)
+	restarted := restart(t, r)
 	st := state(t, restarted, id)
 	want := store.DefaultSettings()
 	want.Exclude, want.RetentionDays = []string{"build/"}, 14
@@ -237,12 +234,16 @@ func TestSettingsProtectSecretsRebuildsScope(t *testing.T) {
 	}
 }
 
-// restart is a new registry on the data directory of r, started as the
-// daemon starts.
-func restart(r *registry) *registry {
+// restart stops r, as the daemon stops, and returns a new registry on its
+// data directory, started as the daemon starts and stopped at the end of
+// the test.
+func restart(t *testing.T, r *registry) *registry {
+	t.Helper()
+	r.stop()
 	n := newRegistry(r.dataDir, r.kc, r.log)
 	n.readMounts, n.procFS = r.readMounts, r.procFS
 	n.start(context.Background())
+	t.Cleanup(n.stop)
 	return n
 }
 
@@ -284,7 +285,7 @@ func TestSettingsSetWorkspaceDatabaseGone(t *testing.T) {
 					t.Errorf("the state of a workspace without a database is still cached")
 				}
 
-				restarted := restart(r)
+				restarted := restart(t, r)
 				if _, rerr := restarted.register(context.Background(), proto.WorkspaceRegisterParams{Root: realTemp(t)}); rerr != nil {
 					t.Errorf("register of a new root after a restart: %+v", rerr)
 				}
@@ -347,7 +348,7 @@ func TestSettingsSetMigratesV2Database(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	n := restart(r) // no cached state: the first settings.set opens the v2 database
+	n := restart(t, r) // no cached state: the first settings.set opens the v2 database
 	if rerr := setSetting(n, id, "retentionDays", "9"); rerr != nil {
 		t.Fatalf("settings.set on a version 2 database: %+v", rerr)
 	}
@@ -379,9 +380,7 @@ func TestSettingsProtectGitDirRebuildsScope(t *testing.T) {
 			t.Errorf("%s after protectGitDir false: %+v, want %+v", rel, d, want)
 		}
 	}
-	restarted := newRegistry(r.dataDir, r.kc, r.log)
-	restarted.readMounts, restarted.procFS = r.readMounts, r.procFS
-	restarted.start(context.Background())
+	restarted := restart(t, r)
 	if d := decide(restarted, ".git/HEAD"); d != want {
 		t.Errorf(".git/HEAD after a restart: %+v, want %+v", d, want)
 	}

@@ -503,3 +503,31 @@ func (m *Meta) SetSettings(ctx context.Context, s Settings) error {
 	}
 	return nil
 }
+
+// PathID returns the id of the paths row of rel, a workspace-relative
+// path, inserting the row with first_seen_seq seq when there is none
+// (T1.2.12: capture gives the paths rows, docs/02-architecture.md section
+// 4.2).
+func (m *Meta) PathID(ctx context.Context, rel string, seq int64) (int64, error) {
+	return 0, errors.New("not implemented")
+}
+
+// VersionRow is a versions row as capture reads it back.
+type VersionRow struct {
+	PathID, Seq, Kind int64
+	Object            [32]byte // zero when HasObject is false
+	HasObject         bool
+	Size, Mode        sql.NullInt64
+	MtimeNS           sql.NullInt64
+}
+
+// Version returns the versions row id. ok is false when there is none.
+func (m *Meta) Version(ctx context.Context, id int64) (v VersionRow, ok bool, err error) {
+	return VersionRow{}, false, errors.New("not implemented")
+}
+
+// LastSeq returns the highest seq of the versions rows, 0 when there are
+// none: capture's workspace sequence goes on after it at start.
+func (m *Meta) LastSeq(ctx context.Context) (int64, error) {
+	return 0, errors.New("not implemented")
+}

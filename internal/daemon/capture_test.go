@@ -1,0 +1,356 @@
+package daemon
+
+// In-process tests of the capture wiring (T1.2.12 part 1): each registered
+// workspace runs the watcher, the scheduler, the unwatched loop and the
+// reader, and writes versions to its store.
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/henryng15/rewindspace/internal/proto"
+	"github.com/henryng15/rewindspace/internal/store"
+)
+
+// captureTimeout bounds every wait for a version; the race detector is
+// slow.
+const captureTimeout = 15 * time.Second
+
+// version is one versions row of a path: its kind and, for content and
+// symlink versions, the content.
+type version struct {
+	kind    int64
+	content string
+}
+
+func (v version) String() string {
+	switch v.kind {
+	case store.VersionContent:
+		return fmt.Sprintf("content %q", v.content)
+	case store.VersionTombstone:
+		return "tombstone"
+	case store.VersionSymlink:
+		return fmt.Sprintf("symlink %q", v.content)
+	case store.VersionMissed:
+		return "missed"
+	}
+	return fmt.Sprintf("kind %d", v.kind)
+}
+
+func captureOf(r *registry, id string) *wsCapture {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.captures[id]
+}
+
+// versionsOf returns the versions of rel in workspace id, in seq order,
+// read from its database and its running capture's object store.
+func versionsOf(t *testing.T, r *registry, id, rel string) []version {
+	t.Helper()
+	c := captureOf(r, id)
+	if c == nil {
+		return nil
+	}
+	path := filepath.Join(r.dataDir, workspacesDir, id, store.MetaFileName)
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.Query(`SELECT v.kind, v.object_id FROM versions v JOIN paths p ON p.id = v.path_id
+		WHERE p.rel_path = ? ORDER BY v.seq`, rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []version
+	for rows.Next() {
+		var v version
+		var obj []byte
+		if err := rows.Scan(&v.kind, &obj); err != nil {
+			t.Fatal(err)
+		}
+		if obj != nil {
+			b, err := c.objs.Get(context.Background(), [32]byte(obj))
+			if err != nil {
+				t.Fatalf("object of a version of %s: %v", rel, err)
+			}
+			v.content = string(b)
+		}
+		out = append(out, v)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// waitLatest waits until the latest version of rel is want.
+func waitLatest(t *testing.T, r *registry, id, rel string, want version) []version {
+	t.Helper()
+	deadline := time.Now().Add(captureTimeout)
+	for {
+		vs := versionsOf(t, r, id, rel)
+		if len(vs) > 0 && vs[len(vs)-1] == want {
+			return vs
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("versions of %s after %v: %v; want the latest to be %v", rel, captureTimeout, vs, want)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func content(s string) version { return version{kind: store.VersionContent, content: s} }
+
+// settle writes a new content to the sentinel file and waits until it is
+// captured, then a little more: a change made before it has had its turn.
+func settle(t *testing.T, r *registry, id, root string) {
+	t.Helper()
+	s := fmt.Sprintf("sentinel %d", time.Now().UnixNano())
+	writeFile(t, filepath.Join(root, "sentinel.txt"), s)
+	waitLatest(t, r, id, "sentinel.txt", content(s))
+	time.Sleep(500 * time.Millisecond)
+}
+
+func register(t *testing.T, r *registry, root string, protectSecrets bool) string {
+	t.Helper()
+	res, rerr := r.register(context.Background(), proto.WorkspaceRegisterParams{Root: root, ProtectSecrets: protectSecrets})
+	if rerr != nil {
+		t.Fatalf("register %s: %+v", root, rerr)
+	}
+	return res.WorkspaceID
+}
+
+func mustSet(t *testing.T, r *registry, id, key, value string) {
+	t.Helper()
+	if rerr := setSetting(r, id, key, value); rerr != nil {
+		t.Fatalf("settings.set %s %s: %+v", key, value, rerr)
+	}
+}
+
+// T1.2.12: a registered workspace is captured: what is there at
+// registration (the start scan, a placeholder for T1.2.8), and what
+// changes after it, with deletes as tombstones and links as symlink
+// versions. A restart goes on capturing into the same store.
+func TestCaptureWritesVersions(t *testing.T) {
+	r := testRegistry(t, rootExt4)
+	root := realTemp(t)
+	writeFile(t, filepath.Join(root, "old.txt"), "old")
+	if err := os.Symlink("old.txt", filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	id := register(t, r, root, false)
+	waitLatest(t, r, id, "old.txt", content("old"))
+	waitLatest(t, r, id, "link", version{kind: store.VersionSymlink, content: "old.txt"})
+
+	writeFile(t, filepath.Join(root, "dir/new.txt"), "new")
+	waitLatest(t, r, id, "dir/new.txt", content("new"))
+	writeFile(t, filepath.Join(root, "dir/new.txt"), "newer")
+	waitLatest(t, r, id, "dir/new.txt", content("newer"))
+	if err := os.Remove(filepath.Join(root, "old.txt")); err != nil {
+		t.Fatal(err)
+	}
+	waitLatest(t, r, id, "old.txt", version{kind: store.VersionTombstone})
+
+	n := restart(t, r)
+	writeFile(t, filepath.Join(root, "after.txt"), "after a restart")
+	waitLatest(t, n, id, "after.txt", content("after a restart"))
+	vs := waitLatest(t, n, id, "dir/new.txt", content("newer"))
+	if vs[0] != content("new") {
+		t.Errorf("versions of dir/new.txt after a restart: %v, want the earlier ones kept", vs)
+	}
+}
+
+// T1.2.12 Done when (P1-FR-04): a secret file is captured only while
+// protect_secrets is true; a re-register that turns it on captures an
+// existing secret file without a restart, and one that turns it off stops
+// capturing changes to it, its earlier versions kept.
+func TestCaptureProtectSecretsReRegister(t *testing.T) {
+	r := testRegistry(t, rootExt4)
+	root := realTemp(t)
+	writeFile(t, filepath.Join(root, ".env"), "TOKEN=1")
+	id := register(t, r, root, false)
+	settle(t, r, id, root)
+	if vs := versionsOf(t, r, id, ".env"); len(vs) != 0 {
+		t.Fatalf("versions of .env while protect_secrets is false: %v, want none", vs)
+	}
+
+	if got := register(t, r, root, true); got != id {
+		t.Fatalf("re-register gave id %s, want %s", got, id)
+	}
+	waitLatest(t, r, id, ".env", content("TOKEN=1"))
+	writeFile(t, filepath.Join(root, ".env"), "TOKEN=2")
+	waitLatest(t, r, id, ".env", content("TOKEN=2"))
+
+	register(t, r, root, false)
+	writeFile(t, filepath.Join(root, ".env"), "TOKEN=3")
+	settle(t, r, id, root)
+	vs := versionsOf(t, r, id, ".env")
+	if !slices.Equal(vs, []version{content("TOKEN=1"), content("TOKEN=2")}) {
+		t.Errorf("versions of .env after protect_secrets turned off and a change: %v, want the two earlier ones only", vs)
+	}
+}
+
+// T1.2.12 Done when (issue #90, PR #89): after a settings.set that removes
+// an exclude rule, a file in the folder it excluded is captured without a
+// restart; after one that adds the rule again, changes under that folder
+// are no longer captured.
+func TestCaptureSettingsExclude(t *testing.T) {
+	r := testRegistry(t, rootExt4)
+	root := realTemp(t)
+	id := register(t, r, root, false)
+	mustSet(t, r, id, "exclude", `["gen/"]`)
+	writeFile(t, filepath.Join(root, "gen/deep/x.txt"), "x1")
+	settle(t, r, id, root)
+	if vs := versionsOf(t, r, id, "gen/deep/x.txt"); len(vs) != 0 {
+		t.Fatalf("versions of gen/deep/x.txt while gen/ is excluded: %v, want none", vs)
+	}
+
+	mustSet(t, r, id, "exclude", `[]`)
+	waitLatest(t, r, id, "gen/deep/x.txt", content("x1"))
+	// Its folders are watched now: a change comes as an event.
+	writeFile(t, filepath.Join(root, "gen/deep/x.txt"), "x2")
+	waitLatest(t, r, id, "gen/deep/x.txt", content("x2"))
+
+	mustSet(t, r, id, "exclude", `["gen/"]`)
+	writeFile(t, filepath.Join(root, "gen/deep/x.txt"), "x3")
+	writeFile(t, filepath.Join(root, "gen/deep/y.txt"), "y")
+	settle(t, r, id, root)
+	if vs := versionsOf(t, r, id, "gen/deep/x.txt"); !slices.Equal(vs, []version{content("x1"), content("x2")}) {
+		t.Errorf("versions of gen/deep/x.txt after gen/ is excluded again: %v, want the two earlier ones only", vs)
+	}
+	if vs := versionsOf(t, r, id, "gen/deep/y.txt"); len(vs) != 0 {
+		t.Errorf("versions of a new file in the excluded folder: %v, want none", vs)
+	}
+}
+
+// T1.2.12 Done when (issue #90): after settings.set protectSecrets true, an
+// existing secret file is captured without a restart.
+func TestCaptureSettingsProtectSecrets(t *testing.T) {
+	r := testRegistry(t, rootExt4)
+	root := realTemp(t)
+	writeFile(t, filepath.Join(root, "conf/server.key"), "secret")
+	id := register(t, r, root, false)
+	settle(t, r, id, root)
+	if vs := versionsOf(t, r, id, "conf/server.key"); len(vs) != 0 {
+		t.Fatalf("versions of conf/server.key before protectSecrets: %v, want none", vs)
+	}
+	mustSet(t, r, id, "protectSecrets", "true")
+	waitLatest(t, r, id, "conf/server.key", content("secret"))
+}
+
+// T1.2.12 Done when (T1.2.14): after settings.set protectGitDir true, an
+// existing file of .git/ is captured without a restart.
+func TestCaptureSettingsProtectGitDir(t *testing.T) {
+	r := testRegistry(t, rootExt4)
+	root := realTemp(t)
+	id := register(t, r, root, false)
+	mustSet(t, r, id, "protectGitDir", "false")
+	writeFile(t, filepath.Join(root, ".git/config"), "[core]")
+	settle(t, r, id, root)
+	if vs := versionsOf(t, r, id, ".git/config"); len(vs) != 0 {
+		t.Fatalf("versions of .git/config while protectGitDir is false: %v, want none", vs)
+	}
+	mustSet(t, r, id, "protectGitDir", "true")
+	waitLatest(t, r, id, ".git/config", content("[core]"))
+}
+
+// T1.2.12 Done when (issue #74 option (b)): in an unwatched subtree, a
+// same-size write in place that is open across the first read, past the
+// settle delay, and ends before N is captured in its final form by the
+// second read N after the first. No event reports the end of the write,
+// and the unwatched loop scans only every 30 s. The child runs in a user
+// namespace with an inotify limit of one watch, the root's.
+func TestCaptureYoungFileSecondRead(t *testing.T) {
+	if root := os.Getenv("RWS_YOUNG_CHILD"); root != "" {
+		youngFileChild(t, root)
+		return
+	}
+	root := realTemp(t)
+	writeFile(t, filepath.Join(root, "u/f.txt"), "aaaaaaaaaaaa")
+	runInUserNS(t, "TestCaptureYoungFileSecondRead", "RWS_YOUNG_CHILD", root)
+}
+
+func youngFileChild(t *testing.T, root string) {
+	const limit = "/proc/sys/user/max_inotify_watches"
+	if err := os.WriteFile(limit, []byte("1\n"), 0o644); err != nil {
+		t.Skipf("cannot lower %s in the user namespace: %v", limit, err)
+	}
+	f, err := os.OpenFile(filepath.Join(root, "u/f.txt"), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	// The first half of the write, before the read: the file is young.
+	if _, err := f.WriteAt([]byte("bbbbbb"), 0); err != nil {
+		t.Fatal(err)
+	}
+	r := testRegistry(t, rootExt4)
+	id := register(t, r, root, false)
+	c := captureOf(r, id)
+	if c == nil {
+		t.Fatal("no capture runs for the registered workspace")
+	}
+	if got := c.watcher.UnwatchedDirs(); !slices.Equal(got, []string{"u"}) {
+		t.Fatalf("unwatched folders = %v, want [u]", got)
+	}
+	waitLatest(t, r, id, "u/f.txt", content("bbbbbbaaaaaa"))
+	read := time.Now()
+	time.Sleep(300 * time.Millisecond) // past the settle delay
+	if _, err := f.WriteAt([]byte("bbbbbb"), 6); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The second read is due N (2 s) after the first read ended, a moment
+	// before the version showed here.
+	if d := time.Since(read); d >= 1500*time.Millisecond {
+		t.Skipf("the write ended %v after the first read was seen: too close to N to test the second read", d)
+	}
+	vs := waitLatest(t, r, id, "u/f.txt", content("bbbbbbbbbbbb"))
+	if since := time.Since(read); since >= 30*time.Second {
+		t.Errorf("final content captured %v after the first read: by the unwatched loop, not the second read", since)
+	}
+	t.Logf("versions of u/f.txt: %v", vs)
+}
+
+// runInUserNS runs the test named test again in a child process in a new
+// user namespace, where the child is root and may set the namespace's own
+// inotify limits. The child finds root in the environment variable env.
+// It skips where unprivileged user namespaces are refused, and fails if
+// the child fails.
+func runInUserNS(t *testing.T, test, env, root string) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^"+test+"$", "-test.v", "-test.count=1")
+	cmd.Env = append(os.Environ(), env+"="+root)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:  syscall.CLONE_NEWUSER,
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+	}
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	switch {
+	case err != nil && !errors.As(err, &exit):
+		t.Skipf("cannot start a process in a new user namespace: %v", err)
+	case err != nil:
+		t.Fatalf("child: %v\n%s", err, out)
+	case strings.Contains(string(out), "--- SKIP"):
+		t.Skipf("child skipped:\n%s", out)
+	case !strings.Contains(string(out), "--- PASS: "+test):
+		t.Fatalf("child did not run the test:\n%s", out)
+	}
+	t.Logf("child:\n%s", out)
+}

@@ -69,6 +69,9 @@ type registry struct {
 	// cannot be read or gives no root. Their roots are unknown, so no new root registers
 	// while one is left (docs/02-architecture.md section 4, Lookup).
 	unreadable []string
+	// captures holds the running capture of each registered workspace,
+	// by id (capture.go).
+	captures map[string]*wsCapture
 }
 
 func newRegistry(dataDir string, kc store.Keychain, log *slog.Logger) *registry {
