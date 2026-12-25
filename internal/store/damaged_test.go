@@ -52,11 +52,14 @@ func reopen(t *testing.T, s *objStore) *ObjectStore {
 	return o
 }
 
-// checkDamaged checks the store after a hole was found in pack 1: the
-// pack is set aside unchanged, the objects in the hole (2, 3 and 4) are
-// marked corrupt and fail Get, and the others read back, by Get and by
-// offset.
-func checkDamaged(t *testing.T, s *objStore, o *ObjectStore, ids [][32]byte, contents [][]byte, damaged []byte) {
+// holeItems are the objects of holeStore whose records overlap the hole.
+var holeItems = []int{2, 3, 4}
+
+// checkDamaged checks the store after damage was found in pack 1: the
+// pack is set aside unchanged, the objects bad names (for holeStore,
+// holeItems) are marked corrupt and fail Get, and the others read back,
+// by Get and by offset.
+func checkDamaged(t *testing.T, s *objStore, o *ObjectStore, ids [][32]byte, contents [][]byte, damaged []byte, bad []int) {
 	t.Helper()
 	path := damagedPackPath(s.dir, 1)
 	if got := readFile(t, path); !bytes.Equal(got, damaged) {
@@ -73,9 +76,12 @@ func checkDamaged(t *testing.T, s *objStore, o *ObjectStore, ids [][32]byte, con
 	if name != packName(1, DamagedPackExt) || sealed != 0 {
 		t.Fatalf("packs row of pack 1: path %q, sealed %d; want the damaged name, not sealed", name, sealed)
 	}
-	want := map[[32]byte]bool{ids[2]: true, ids[3]: true, ids[4]: true}
+	want := map[[32]byte]bool{}
+	for _, i := range bad {
+		want[ids[i]] = true
+	}
 	if got := markedCorrupt(t, s.meta); !maps.Equal(got, want) {
-		t.Fatalf("%d objects marked corrupt, want the 3 that overlap the hole", len(got))
+		t.Fatalf("%d objects marked corrupt, want the %d damaged ones %v", len(got), len(want), bad)
 	}
 	r := mustReader(t, path)
 	defer r.Close()
@@ -83,7 +89,7 @@ func checkDamaged(t *testing.T, s *objStore, o *ObjectStore, ids [][32]byte, con
 		got, err := o.Get(t.Context(), id)
 		if want[id] {
 			if !errors.Is(err, ErrObjectCorrupt) {
-				t.Errorf("Get(object %d in the hole): %v, want ErrObjectCorrupt", i, err)
+				t.Errorf("Get(damaged object %d): %v, want ErrObjectCorrupt", i, err)
 			}
 			continue
 		}
@@ -109,7 +115,7 @@ func checkDamaged(t *testing.T, s *objStore, o *ObjectStore, ids [][32]byte, con
 func TestObjectOpenSetsAsideDamagedOpenPack(t *testing.T) {
 	s, ids, contents, damaged := holeStore(t)
 	o := reopen(t, s)
-	checkDamaged(t, s, o, ids, contents, damaged)
+	checkDamaged(t, s, o, ids, contents, damaged, holeItems)
 
 	extra := [][]byte{detBytes(90, 2000)}
 	newID, err := o.Put(t.Context(), extra[0])
@@ -125,7 +131,7 @@ func TestObjectOpenSetsAsideDamagedOpenPack(t *testing.T) {
 
 	// Close and reopen: still damaged, marks kept, appends go on in pack 2.
 	o = reopen(t, s)
-	checkDamaged(t, s, o, ids, contents, damaged)
+	checkDamaged(t, s, o, ids, contents, damaged, holeItems)
 	extra = append(extra, detBytes(91, 2000))
 	id2, err := o.Put(t.Context(), extra[1])
 	if err != nil {
@@ -173,7 +179,7 @@ func TestObjectOpenMarksDamagedPackAfterCrash(t *testing.T) {
 		t.Fatal(err)
 	}
 	o := reopen(t, s)
-	checkDamaged(t, s, o, ids, contents, damaged)
+	checkDamaged(t, s, o, ids, contents, damaged, holeItems)
 }
 
 // Fsck and Get on a store whose damaged pack row still has the open
@@ -454,5 +460,125 @@ func TestObjectOpenDamagedPackWithoutRowMarksOnlyHole(t *testing.T) {
 		t.Fatal(err)
 	}
 	o := reopen(t, s)
-	checkDamaged(t, s, o, ids, contents, damaged)
+	checkDamaged(t, s, o, ids, contents, damaged, holeItems)
+}
+
+// Issue #88 (owner decision of 2026-12-25, option a): a record of the open
+// pack damaged while the store was closed has a valid structure, so
+// recovery keeps it. The object store authenticates the records of the
+// pack when it reopens it: the record fails, so the pack is set aside as
+// damaged, unchanged, like a pack with a hole. Its object is marked
+// corrupt and fails Get, the other objects read back from the damaged
+// pack, new records go to a new open pack, and the damaged record is
+// never sealed in: sealing the new pack leaves pack 1 as it is, and Fsck
+// finds only the one corrupt object. A Put of the damaged content stores
+// it again.
+func TestObjectOpenSetsAsideOpenPackThatFailsAuthentication(t *testing.T) {
+	dir := t.TempDir()
+	s := openObjStore(t, dir, testKeys(1))
+	var ids [][32]byte
+	var contents [][]byte
+	for i := range 5 {
+		c := detBytes(uint64(60+i), 3000)
+		contents = append(contents, c)
+		ids = append(ids, mustPut(t, s, c))
+	}
+	if err := s.ObjectStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r2 := readObjectRow(t, s.meta, ids[2])
+	path := openPackPath(dir, r2)
+	flipByte(t, path, r2.offset+RecordHeaderSize+r2.storedLen) // its tag
+	damaged := readFile(t, path)
+
+	o := reopen(t, s)
+	if got := packFiles(t, dir); !slices.Equal(got, []string{packName(1, DamagedPackExt)}) {
+		t.Fatalf("pack files after reopen %q, want only the damaged pack 1", got)
+	}
+	checkDamaged(t, s, o, ids, contents, damaged, []int{2})
+
+	newID, err := o.Put(t.Context(), detBytes(99, 2000))
+	if err != nil {
+		t.Fatalf("Put after reopen: %v", err)
+	}
+	if r := readObjectRow(t, s.meta, newID); r.packID != 2 {
+		t.Fatalf("new record in pack %d, want the new open pack 2", r.packID)
+	}
+	o.mu.Lock()
+	err = o.w.Seal()
+	o.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := packFiles(t, dir); !slices.Equal(got, []string{packName(1, DamagedPackExt), PackFileName(2, true)}) {
+		t.Fatalf("pack files after the seal %q, want the damaged pack 1 and the sealed pack 2", got)
+	}
+	if got := readFile(t, damagedPackPath(dir, 1)); !bytes.Equal(got, damaged) {
+		t.Fatal("the damaged pack changed")
+	}
+	rep := runFsck(t, s)
+	if got := corruptIDs(t, rep); len(got) != 1 || got[ids[2]] == nil || len(rep.PackProblems) != 0 {
+		t.Fatalf("Fsck: %+v, want only object 2 corrupt", rep)
+	}
+
+	if id, err := o.Put(t.Context(), contents[2]); err != nil || id != ids[2] {
+		t.Fatalf("Put of the damaged content: %v", err)
+	}
+	if got, err := o.Get(t.Context(), ids[2]); err != nil || !bytes.Equal(got, contents[2]) {
+		t.Fatalf("Get after the content was stored again: %v", err)
+	}
+}
+
+// Issue #88: a torn tail is still only cut. A store whose open pack ends
+// in part of a record, and whose whole records all authenticate, opens
+// with the tail cut and the same open pack taking appends; nothing is set
+// aside or marked.
+func TestObjectOpenCutsTornTailWithoutSettingAside(t *testing.T) {
+	dir := t.TempDir()
+	s := openObjStore(t, dir, testKeys(1))
+	var ids [][32]byte
+	var contents [][]byte
+	for i := range 3 {
+		c := detBytes(uint64(70+i), 3000)
+		contents = append(contents, c)
+		ids = append(ids, mustPut(t, s, c))
+	}
+	if err := s.ObjectStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r2 := readObjectRow(t, s.meta, ids[2])
+	path := openPackPath(dir, r2)
+	whole := readFile(t, path)
+	rec := whole[r2.offset:]
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(rec[:len(rec)/2]); err != nil { // half a copy: a torn write
+		t.Fatal(err)
+	}
+	f.Close()
+
+	o := reopen(t, s)
+	if got := packFiles(t, dir); !slices.Equal(got, []string{PackFileName(1, false)}) {
+		t.Fatalf("pack files after reopen %q, want the open pack 1 only", got)
+	}
+	if got := readFile(t, path); !bytes.Equal(got, whole) {
+		t.Fatalf("open pack has %d bytes, want the %d before the torn write", len(got), len(whole))
+	}
+	if got := markedCorrupt(t, s.meta); len(got) != 0 {
+		t.Fatalf("%d objects marked corrupt, want none", len(got))
+	}
+	for i, id := range ids {
+		if got, err := o.Get(t.Context(), id); err != nil || !bytes.Equal(got, contents[i]) {
+			t.Errorf("Get(object %d): %v", i, err)
+		}
+	}
+	newID, err := o.Put(t.Context(), detBytes(98, 2000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := readObjectRow(t, s.meta, newID); r.packID != 1 {
+		t.Fatalf("new record in pack %d, want the open pack 1", r.packID)
+	}
 }

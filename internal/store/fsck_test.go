@@ -685,9 +685,12 @@ func TestFsckAuthenticatesOpenPackOrphans(t *testing.T) {
 	}
 }
 
-// PR #87 review: a record damaged while the open pack had no writer is
-// folded into the footer hash at the next seal, so Verify passes. Fsck
-// still authenticates it once its row is gone.
+// PR #87 review: a record damaged while the open pack had no writer was
+// folded into the footer hash at the next seal, so Verify passes. Since
+// issue #88 the object store sets such a pack aside instead, but a pack
+// sealed by an older binary, or sealed through the pack layer alone,
+// which has no key, can still hold one. Fsck authenticates it once its
+// row is gone.
 func TestFsckAuthenticatesSealedPackOrphans(t *testing.T) {
 	dir := t.TempDir()
 	keys := testKeys(1)
@@ -701,10 +704,14 @@ func TestFsckAuthenticatesSealedPackOrphans(t *testing.T) {
 	s.close()
 	flipByte(t, path, r1.offset+RecordHeaderSize+r1.storedLen) // its tag
 
-	s = openObjStore(t, dir, keys)
-	if err := s.w.Seal(); err != nil {
+	w, err := OpenPackWriter(path, testStoreID)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if err := w.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	s = openObjStore(t, dir, keys)
 	if p := packPath(t, dir, r1); !strings.HasSuffix(p, SealedPackExt) {
 		t.Fatalf("pack %s, want it sealed", p)
 	}
@@ -732,5 +739,63 @@ func TestReadIntegrityV2Database(t *testing.T) {
 	mustClose(t, m)
 	if got, err := ReadIntegrity(t.Context(), dir); err != nil || got.Packs != 0 {
 		t.Fatalf("ReadIntegrity of a version 2 database = %+v, %v; want no packs and no error", got, err)
+	}
+}
+
+// Issue #88 (PR #87 second review): a sealed pack that fails Verify still
+// has its unreferenced records checked one by one. A damaged one is
+// reported with its offset and is not an orphan; the intact ones are
+// orphans.
+func TestFsckChecksOrphansOfPackThatFailsVerify(t *testing.T) {
+	dir := t.TempDir()
+	keys := testKeys(1)
+	s := openObjStore(t, dir, keys)
+	var ids [][32]byte
+	for i := range 3 {
+		ids = append(ids, mustPut(t, s, detBytes(uint64(80+i), 3000)))
+	}
+	r1 := readObjectRow(t, s.meta, ids[1])
+	var intact int64
+	for _, i := range []int{0, 2} {
+		r := readObjectRow(t, s.meta, ids[i])
+		intact += RecordHeaderSize + r.storedLen + RecordTagSize
+	}
+	if err := s.w.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	s.close()
+	path := filepath.Join(objPacksDir(dir), PackFileName(1, true))
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	flipByte(t, path, r1.offset+RecordHeaderSize+r1.storedLen) // its tag, after the seal
+	s = openObjStore(t, dir, keys)
+	if _, err := s.meta.db.ExecContext(t.Context(), `DELETE FROM objects`); err != nil {
+		t.Fatal(err)
+	}
+
+	rep := runFsck(t, s)
+	if rep.OK() || len(rep.PackProblems) != 2 || rep.Orphans != 2 || rep.Records != 3 {
+		t.Fatalf("Fsck with a damaged record in a sealed pack that fails Verify: %+v, want 2 pack problems (Verify and the record), 2 orphans of 3 records", rep)
+	}
+	var verify, record int
+	for _, p := range rep.PackProblems {
+		msg := p.Err.Error()
+		switch {
+		case p.Seq != 1:
+			t.Errorf("problem in pack %d: %v, want pack 1", p.Seq, p.Err)
+		case strings.Contains(msg, "BLAKE3 mismatch"):
+			verify++
+		case strings.Contains(msg, fmt.Sprintf("offset %d", r1.offset)):
+			record++
+		default:
+			t.Errorf("unexpected problem: %v", p.Err)
+		}
+	}
+	if verify != 1 || record != 1 {
+		t.Errorf("%d Verify problems and %d record problems, want one of each: %+v", verify, record, rep.PackProblems)
+	}
+	if rep.OrphanBytes != intact {
+		t.Errorf("OrphanBytes %d, want the 2 intact records", rep.OrphanBytes)
 	}
 }
