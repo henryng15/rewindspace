@@ -28,7 +28,13 @@ var goldens = []struct {
 	{MethodStatus + ".result.json", func() any { return new(StatusResult) }},
 	{MethodShutdown + ".params.json", func() any { return new(ShutdownParams) }},
 	{MethodShutdown + ".result.json", func() any { return new(ShutdownResult) }},
+	{MethodWorkspaceProbe + ".params.json", func() any { return new(WorkspaceProbeParams) }},
+	{MethodWorkspaceProbe + ".result.json", func() any { return new(WorkspaceProbeResult) }},
+	{MethodWorkspaceRegister + ".params.json", func() any { return new(WorkspaceRegisterParams) }},
+	{MethodWorkspaceRegister + ".result.json", func() any { return new(WorkspaceRegisterResult) }},
 	{"error.protocol_mismatch.data.json", func() any { return new(ProtocolMismatchData) }},
+	{"error.unsupported_filesystem.data.json", func() any { return new(UnsupportedFilesystemData) }},
+	{"error.store_damaged.data.json", func() any { return new(StoreDamagedData) }},
 }
 
 func TestGoldenFiles(t *testing.T) {
@@ -87,8 +93,8 @@ func TestGoldenCheckRejectsMissingField(t *testing.T) {
 	}
 }
 
-// The protocol types have no nested structs yet, so the recursion of the
-// field check is tested on local types.
+// The recursion of the field check is tested on local types, which have
+// every shape it handles.
 type inner struct {
 	Name string `json:"name"`
 	Note string `json:"note,omitempty"`
@@ -155,7 +161,10 @@ func TestErrorCodes(t *testing.T) {
 		{"CodeInvalidRequest", CodeInvalidRequest, -32600},
 		{"CodeMethodNotFound", CodeMethodNotFound, -32601},
 		{"CodeInvalidParams", CodeInvalidParams, -32602},
+		{"CodeInternalError", CodeInternalError, -32603},
 		{"CodeProtocolMismatch", CodeProtocolMismatch, -32001},
+		{"CodeUnsupportedFilesystem", CodeUnsupportedFilesystem, -32004},
+		{"CodeStoreDamaged", CodeStoreDamaged, -32005},
 	}
 	for _, c := range codes {
 		if c.got != c.want {
@@ -163,7 +172,7 @@ func TestErrorCodes(t *testing.T) {
 		}
 	}
 	// Codes we define ourselves stay in the JSON-RPC server error range.
-	for _, code := range []int{CodeProtocolMismatch} {
+	for _, code := range []int{CodeProtocolMismatch, CodeUnsupportedFilesystem, CodeStoreDamaged} {
 		if code < -32099 || code > -32000 {
 			t.Errorf("custom code %d outside -32099..-32000", code)
 		}

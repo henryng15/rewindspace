@@ -1,7 +1,7 @@
 ---
 name: Rewindspace
 status: accepted
-updated: 2026-12-24
+updated: 2026-12-25
 sources:
   - ../00-product-overview.md
   - ../01-protection-guarantees.md
@@ -72,7 +72,7 @@ Honest, short, numeric. The UI states facts the daemon can prove and nothing mor
 | Interrupted restore found at start | information | `A restore was interrupted. It was resumed: 198 of 198 files restored.` (or `It was rolled back to 15:44:10.`) | `Show` |
 | **Degraded** | warning, once per cause per session | Per cause, see [status reasons](#status-reasons) | Per cause |
 | **Unprotected** | error, once per cause per session | Per cause, see [status reasons](#status-reasons) | Per cause |
-| Register folder | information | `Protect this folder? About 20,000 files, 340 MiB.` When the probe walk was cut (`partial`): `Protect this folder? More than 20,000 files, 340 MiB.` | `Protect`, `Not now`, `Never` |
+| Register folder | information | `Protect this folder? About 20,000 files, 340 MiB.` When the probe walk was cut, skipped a nested mount or could not read a folder (`partial`), both numbers are lower bounds: `Protect this folder? More than 20,000 files, 340 MiB so far.` | `Protect`, `Not now`, `Never` |
 | Secret files | information | `Protect secret files? They are stored encrypted on this machine only.` | `Yes`, `No` |
 | Unsupported filesystem | warning | `Rewindspace cannot protect {root}: {copy}`, with the copy of the refused class from [unsupported filesystems](#unsupported-filesystems), for example `Rewindspace cannot protect /mnt/c/work/app: WSL does not report file changes on Windows drives. Move the project into the Linux filesystem, for example ~/projects.` | `Learn more` |
 | Pause Protection | information | `Protection paused for app. New changes are not captured until you resume.` | `Resume` |
@@ -112,6 +112,7 @@ One row per cause. The daemon sends the cause ids in `workspace.status.reasons` 
 | Service not reachable or stopped (spec 7), extension only | Unprotected | `Background service not reachable` | `Rewindspace is not capturing changes: the background service stopped.` | `Restart`, `Show logs` |
 | Store disk full (spec 8), `store_disk_full` | Unprotected | `The disk holding the history is full` | `Rewindspace stopped capturing new changes: the disk holding its history is full. Existing history is kept.` | `Open Storage` |
 | Store deleted (spec 8), `store_deleted` | Unprotected | `The history store was deleted. Earlier history is gone` | none (state row below) | |
+| Store damaged: `store.toml` missing or not valid, or a workspace database that does not open (architecture section 4, issue #80, PR #81 review), `store_damaged` | Unprotected | `The history store is damaged: its store.toml or a workspace database cannot be read. Nothing in it was changed` | `Rewindspace is not capturing changes: its history store is damaged (its store.toml or a workspace database cannot be read). Nothing in it was changed.` | `Why` |
 | Folders on an unsupported filesystem inside the workspace (spec 6.3, T1.2.16), `unsupported_subtree` | Degraded | `2 folders are on a filesystem Rewindspace does not support and are not protected: data (tmpfs), win (drvfs)` (at most 3 names, then `and {n} more`) | `Rewindspace cannot protect 2 folders in this workspace because they are on a filesystem it does not support. Move them, or exclude them to accept that they are not protected.` | `Why` |
 | Unsupported filesystem (spec 6.3), `unsupported_fs` | Unprotected | Per class, see [unsupported filesystems](#unsupported-filesystems), for example `WSL does not report file changes on /mnt/c`, or for a type not tested `Rewindspace has not been tested on tmpfs at /scratch` | Unsupported filesystem row above | `Learn more` |
 | Folder not registered, extension only | Unprotected | `This folder is not protected` | Register folder row above | `Protect` |

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/henryng15/rewindspace/internal/proto"
+	"github.com/henryng15/rewindspace/internal/store"
 )
 
 // File names inside the state and log directories.
@@ -105,6 +106,9 @@ func Run(ctx context.Context, p Paths, version string) error {
 	defer logFile.Close()
 	log := slog.New(slog.NewJSONHandler(logFile, nil))
 
+	reg := newRegistry(p.DataDir, store.OSKeychain{}, log)
+	reg.start(ctx)
+
 	sockPath := filepath.Join(p.StateDir, SocketName)
 	ln, err := listen(sockPath)
 	if err != nil {
@@ -113,7 +117,7 @@ func Run(ctx context.Context, p Paths, version string) error {
 	}
 	log.Info("daemon started", "pid", os.Getpid(), "version", version,
 		"protocol", proto.ProtocolVersion, "socket", sockPath)
-	reason := newServer(version, log).serve(ctx, ln)
+	reason := newServer(version, log, reg).serve(ctx, ln)
 	log.Info("daemon stopped", "reason", reason)
 	return nil
 }

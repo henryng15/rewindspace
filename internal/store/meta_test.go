@@ -19,8 +19,9 @@ import (
 	"time"
 )
 
-// docSchema returns the SQL block of docs/02-architecture.md section 4.2,
-// the schema of record.
+// docSchema returns the schema of record, docs/02-architecture.md section
+// 4.2: its first SQL block, the version 1 schema, followed by every
+// migration block after it, in order.
 func docSchema(t *testing.T) string {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join("..", "..", "docs", "02-architecture.md"))
@@ -31,15 +32,24 @@ func docSchema(t *testing.T) string {
 	if !ok {
 		t.Fatal("docs/02-architecture.md has no section 4.2")
 	}
-	_, rest, ok = strings.Cut(rest, "```sql\n")
-	if !ok {
-		t.Fatal("section 4.2 has no sql block")
+	section, _, _ := strings.Cut(rest, "\n## ")
+	var blocks []string
+	for {
+		_, after, ok := strings.Cut(section, "```sql\n")
+		if !ok {
+			break
+		}
+		block, tail, ok := strings.Cut(after, "\n```")
+		if !ok {
+			t.Fatal("a section 4.2 sql block is not closed")
+		}
+		blocks = append(blocks, block)
+		section = tail
 	}
-	block, _, ok := strings.Cut(rest, "\n```")
-	if !ok {
-		t.Fatal("section 4.2 sql block is not closed")
+	if len(blocks) != SchemaVersion {
+		t.Fatalf("section 4.2 has %d sql blocks (schema and migrations), want one per schema version (%d)", len(blocks), SchemaVersion)
 	}
-	return block
+	return strings.Join(blocks, "\n")
 }
 
 // rawOpen opens a database file with no pragmas and no migrations, for
@@ -252,9 +262,9 @@ func mustClose(t *testing.T, m *Meta) {
 	}
 }
 
-func TestSchemaVersionIsOne(t *testing.T) {
-	if SchemaVersion != 1 {
-		t.Fatalf("SchemaVersion = %d, want 1", SchemaVersion)
+func TestSchemaVersionIsTwo(t *testing.T) {
+	if SchemaVersion != 2 {
+		t.Fatalf("SchemaVersion = %d, want 2", SchemaVersion)
 	}
 }
 
@@ -268,11 +278,16 @@ func TestOpenMetaFreshMatchesDocSchema(t *testing.T) {
 	db := rawOpen(t, filepath.Join(dir, MetaFileName))
 	assertSchemaMatchesDoc(t, db)
 	rows := migrationRows(t, db)
-	if len(rows) != 1 || rows[0].version != 1 {
-		t.Fatalf("schema_migrations = %+v, want one row for version 1", rows)
+	if len(rows) != SchemaVersion {
+		t.Fatalf("schema_migrations = %+v, want one row per version up to %d", rows, SchemaVersion)
 	}
-	if rows[0].appliedAt < before || rows[0].appliedAt > after {
-		t.Errorf("applied_at_ms = %d, want within [%d, %d]", rows[0].appliedAt, before, after)
+	for i, r := range rows {
+		if r.version != i+1 {
+			t.Errorf("schema_migrations row %d = %+v, want version %d", i, r, i+1)
+		}
+		if r.appliedAt < before || r.appliedAt > after {
+			t.Errorf("version %d applied_at_ms = %d, want within [%d, %d]", r.version, r.appliedAt, before, after)
+		}
 	}
 }
 
@@ -368,7 +383,7 @@ func TestOpenMetaRefusesNewerSchema(t *testing.T) {
 	if tooNew.Version != SchemaVersion+1 || tooNew.Known != SchemaVersion || tooNew.Path != path {
 		t.Errorf("SchemaTooNewError = %+v, want Version %d Known %d Path %s", tooNew, SchemaVersion+1, SchemaVersion, path)
 	}
-	if rows := migrationRows(t, rawOpen(t, path)); len(rows) != 2 {
+	if rows := migrationRows(t, rawOpen(t, path)); len(rows) != SchemaVersion+1 {
 		t.Errorf("schema_migrations changed: %+v", rows)
 	}
 }
@@ -473,34 +488,83 @@ func TestOpenMetaV1Fixture(t *testing.T) {
 	if err != nil || rel != "assets/big.bin" || size != 3145728 {
 		t.Errorf("fixture version 3: %q %d %v", rel, size, err)
 	}
+	// Migration 2 keeps the workspace row: root NULL, protect_secrets 0.
+	var paused, root sql.NullString
+	var protect int
+	err = db.QueryRow(`SELECT paused_at_ms, root, protect_secrets FROM workspace WHERE id = 1`).Scan(&paused, &root, &protect)
+	if err != nil || paused.Valid || root.Valid || protect != 0 {
+		t.Errorf("fixture workspace row after migration: paused %v root %v protect_secrets %d, %v; want NULL NULL 0", paused, root, protect, err)
+	}
+	m := mustOpen(t, dir)
+	defer mustClose(t, m)
+	if info, ok, err := m.Workspace(context.Background()); err != nil || ok {
+		t.Errorf("Workspace on a migrated v1 database = %+v, %v, %v; want not ok (root NULL)", info, ok, err)
+	}
 }
 
 func TestOpenMetaMigratesV1FixtureForward(t *testing.T) {
 	dir := copyFixture(t)
-	v2 := `ALTER TABLE packs ADD COLUMN note TEXT; CREATE TABLE extra(a INTEGER);`
-	m, err := openMeta(context.Background(), dir, []string{migrations[0], v2})
+	next := `ALTER TABLE packs ADD COLUMN note TEXT; CREATE TABLE extra(a INTEGER);`
+	migs := append(migrations[:len(migrations):len(migrations)], next)
+	m, err := openMeta(context.Background(), dir, migs)
 	if err != nil {
-		t.Fatalf("openMeta with a v2 migration: %v", err)
+		t.Fatalf("openMeta with a version %d migration: %v", len(migs), err)
 	}
 	mustClose(t, m)
 	db := rawOpen(t, filepath.Join(dir, MetaFileName))
 	rows := migrationRows(t, db)
-	if len(rows) != 2 || rows[0].version != 1 || rows[1].version != 2 {
-		t.Fatalf("schema_migrations = %+v, want versions 1 and 2", rows)
+	if len(rows) != len(migs) || rows[0].version != 1 || rows[len(rows)-1].version != len(migs) {
+		t.Fatalf("schema_migrations = %+v, want versions 1 to %d", rows, len(migs))
 	}
 	var n int
 	if err := db.QueryRow(`SELECT count(*) FROM packs WHERE note IS NULL`).Scan(&n); err != nil || n != 1 {
-		t.Errorf("packs after v2: %d rows, %v", n, err)
+		t.Errorf("packs after the new migration: %d rows, %v", n, err)
 	}
 	if !slices.Contains(tableNames(t, db), "extra") {
-		t.Error("v2 table missing")
+		t.Error("table of the new migration missing")
 	}
 
-	// The binary that only knows v1 now refuses the database.
+	// This binary does not know the new version and refuses the database.
 	_, err = OpenMeta(context.Background(), dir)
 	var tooNew *SchemaTooNewError
 	if !errors.As(err, &tooNew) {
-		t.Errorf("OpenMeta on a v2 database: err = %v, want *SchemaTooNewError", err)
+		t.Errorf("OpenMeta on a version %d database: err = %v, want *SchemaTooNewError", len(migs), err)
+	}
+}
+
+// Migration 2 (T1.2.13): registration writes root and protect_secrets
+// into the one workspace row; a second write replaces both, and the
+// values survive a reopen.
+func TestWorkspaceRow(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	m := mustOpen(t, dir)
+	if info, ok, err := m.Workspace(ctx); err != nil || ok {
+		t.Fatalf("Workspace on a new database = %+v, %v, %v; want not ok", info, ok, err)
+	}
+	if err := m.SetWorkspace(ctx, "/home/ana/app", false); err != nil {
+		t.Fatalf("SetWorkspace: %v", err)
+	}
+	if err := m.SetWorkspace(ctx, "/home/ana/app", true); err != nil {
+		t.Fatalf("SetWorkspace again: %v", err)
+	}
+	mustClose(t, m)
+
+	m = mustOpen(t, dir)
+	defer mustClose(t, m)
+	info, ok, err := m.Workspace(ctx)
+	if want := (WorkspaceInfo{Root: "/home/ana/app", ProtectSecrets: true}); err != nil || !ok || info != want {
+		t.Errorf("Workspace after reopen = %+v, %v, %v; want %+v", info, ok, err, want)
+	}
+	if err := m.SetWorkspace(ctx, "/home/ana/app", false); err != nil {
+		t.Fatal(err)
+	}
+	if info, _, _ := m.Workspace(ctx); info.ProtectSecrets {
+		t.Error("protect_secrets stayed true after it was turned off")
+	}
+	var rows int
+	if err := m.db.QueryRow(`SELECT count(*) FROM workspace`).Scan(&rows); err != nil || rows != 1 {
+		t.Errorf("workspace has %d rows, %v; want 1", rows, err)
 	}
 }
 
@@ -554,7 +618,11 @@ func TestOpenMetaFileModes(t *testing.T) {
 // deadlock and SQLite then fails one with SQLITE_BUSY without waiting.
 func TestOpenMetaConcurrentMigration(t *testing.T) {
 	dir := t.TempDir()
-	mustClose(t, mustOpen(t, dir))
+	m, err := openMeta(context.Background(), dir, migrations[:1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustClose(t, m)
 	migs := []string{migrations[0], `CREATE TABLE extra(a INTEGER);`}
 	var wg sync.WaitGroup
 	errs := make([]error, 4)
@@ -627,8 +695,8 @@ func TestOpenMetaRelativeDir(t *testing.T) {
 			}
 			mustClose(t, m)
 			db := rawOpen(t, filepath.Join(cwd, dir, MetaFileName))
-			if rows := migrationRows(t, db); len(rows) != 1 || rows[0].version != 1 {
-				t.Errorf("schema_migrations = %+v, want version 1", rows)
+			if rows := migrationRows(t, db); len(rows) != SchemaVersion || rows[len(rows)-1].version != SchemaVersion {
+				t.Errorf("schema_migrations = %+v, want versions 1 to %d", rows, SchemaVersion)
 			}
 			// Nothing was created anywhere else under the working directory.
 			var got []string

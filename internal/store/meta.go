@@ -24,6 +24,7 @@ const MetaFileName = "meta.sqlite3"
 // the list cannot be out of order.
 var migrations = [...]string{
 	schemaV1,
+	migrationV2,
 }
 
 // SchemaVersion is the newest metadata schema version this binary knows.
@@ -114,6 +115,13 @@ CREATE TABLE packs(
 );
 
 CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);
+`
+
+// migrationV2 adds the registration columns (T1.2.13), docs/02-architecture.md
+// section 4.2 "Migration 2".
+const migrationV2 = `
+ALTER TABLE workspace ADD COLUMN root TEXT;   -- absolute real path of the workspace root; NULL only in a v1 database
+ALTER TABLE workspace ADD COLUMN protect_secrets INTEGER NOT NULL DEFAULT 0;
 `
 
 // busyTimeoutMS is how long a connection waits for a lock before SQLITE_BUSY.
@@ -319,4 +327,41 @@ func schemaVersion(ctx context.Context, q queryer) (int, error) {
 // Close closes the database.
 func (m *Meta) Close() error {
 	return m.db.Close()
+}
+
+// WorkspaceInfo is the workspace row of a workspace database
+// (docs/02-architecture.md section 4.2, migration 2).
+type WorkspaceInfo struct {
+	Root           string // absolute real path of the workspace root
+	ProtectSecrets bool
+}
+
+// Workspace returns the workspace row. ok is false when there is no row or
+// its root is NULL (a schema v1 database).
+func (m *Meta) Workspace(ctx context.Context) (info WorkspaceInfo, ok bool, err error) {
+	var root sql.NullString
+	err = m.db.QueryRowContext(ctx, `SELECT root, protect_secrets FROM workspace WHERE id = 1`).Scan(&root, &info.ProtectSecrets)
+	if errors.Is(err, sql.ErrNoRows) {
+		return WorkspaceInfo{}, false, nil
+	}
+	if err != nil {
+		return WorkspaceInfo{}, false, fmt.Errorf("read workspace row: %w", err)
+	}
+	if !root.Valid {
+		return WorkspaceInfo{}, false, nil
+	}
+	info.Root = root.String
+	return info, true, nil
+}
+
+// SetWorkspace writes root and protectSecrets into the one workspace row,
+// inserting it when there is none. The row's other columns are kept.
+func (m *Meta) SetWorkspace(ctx context.Context, root string, protectSecrets bool) error {
+	_, err := m.db.ExecContext(ctx, `INSERT INTO workspace(id, root, protect_secrets) VALUES (1, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET root = excluded.root, protect_secrets = excluded.protect_secrets`,
+		root, protectSecrets)
+	if err != nil {
+		return fmt.Errorf("write workspace row: %w", err)
+	}
+	return nil
 }
