@@ -12,6 +12,7 @@ import {
   type SettingsSetResult,
   type ShutdownParams,
   type ShutdownResult,
+  type StatusChangedParams,
   type StatusParams,
   type StatusResult,
   type StoreDamagedData,
@@ -20,6 +21,9 @@ import {
   type WorkspaceProbeResult,
   type WorkspaceRegisterParams,
   type WorkspaceRegisterResult,
+  type WorkspaceStatusParams,
+  type WorkspaceStatusResult,
+  Notification,
 } from "./protocol";
 
 // Shared with the Go tests (internal/proto/proto_test.go).
@@ -81,6 +85,50 @@ const samples: Record<string, unknown> = {
     value: ["dist/", "*.log"],
   } satisfies DeepRequired<SettingsSetParams>,
   [`${Method.SettingsSet}.result.json`]: {} satisfies DeepRequired<SettingsSetResult>,
+  [`${Method.WorkspaceStatus}.params.json`]: {
+    workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
+  } satisfies DeepRequired<WorkspaceStatusParams>,
+  [`${Method.WorkspaceStatus}.result.json`]: {
+    state: "paused",
+    reasons: [
+      {
+        cause: "unsupported_subtree",
+        count: 2,
+        items: [
+          { path: "data", detail: "tmpfs" },
+          { path: "win", detail: "drvfs" },
+        ],
+      },
+    ],
+    paused_at: 1766677320000,
+    lag_ms_p99: 210,
+    queue_depth: 3,
+    store_bytes: 4939212390,
+    quota_bytes: 5368709120,
+    unprotected: { excluded: 2, oversize: 0, unwatched_dirs: 0 },
+    gaps_recent: 1,
+  } satisfies DeepRequired<WorkspaceStatusResult>,
+  [`${Notification.StatusChanged}.params.json`]: {
+    workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
+    state: "paused",
+    reasons: [
+      {
+        cause: "unsupported_subtree",
+        count: 2,
+        items: [
+          { path: "data", detail: "tmpfs" },
+          { path: "win", detail: "drvfs" },
+        ],
+      },
+    ],
+    paused_at: 1766677320000,
+    lag_ms_p99: 210,
+    queue_depth: 3,
+    store_bytes: 4939212390,
+    quota_bytes: 5368709120,
+    unprotected: { excluded: 2, oversize: 0, unwatched_dirs: 0 },
+    gaps_recent: 1,
+  } satisfies DeepRequired<StatusChangedParams>,
   "error.protocol_mismatch.data.json": {
     daemon_protocol: 1,
     client_protocol: 2,

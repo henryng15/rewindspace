@@ -132,6 +132,12 @@ const (
 	// version of an in-scope file was lost, so it records no missed
 	// marker (spec 2.1).
 	OutcomeNotFile
+	// OutcomeStoreFailed is content read but not stored: a write to the
+	// store failed. The path is read again every storeRetry, without
+	// using up tries, and counts in Stats.StoreFailed until it is stored,
+	// deleted, moved (the new path takes it over) or out of scope. A
+	// WorkRename with this outcome counts its target.
+	OutcomeStoreFailed
 )
 
 // Result is what Complete reports.
@@ -143,6 +149,8 @@ type Result struct {
 	// less than RecheckDelay before the read started. The scheduler then
 	// reads it once more RecheckDelay after this read (issue #74).
 	Recheck bool
+	// DiskFull, with OutcomeStoreFailed, says the store's disk is full.
+	DiskFull bool
 }
 
 // RecheckDelay is N of the young-file second read (issue #74 option (b),
@@ -168,6 +176,9 @@ const (
 	// quietDelay is how long an unstable path must see no event before
 	// it is read again.
 	quietDelay = 2 * time.Second
+	// storeRetry is how soon a path whose write to the store failed is
+	// read again.
+	storeRetry = 2 * time.Second
 	// tornReads is the number of reads with a changing stat after which
 	// a path is unstable.
 	tornReads = 3
@@ -220,8 +231,11 @@ type item struct {
 	tries     int   // reads in a row whose stat changed
 	size      int64 // last known size, for the pending bytes
 	reconcile bool
-	ready     bool // in the ready queue of its prio, else in the timer heap
-	index     int
+	// tried says the reads of the change ran out of tries (tornReads):
+	// it is still retried, and no longer counts as reconciling.
+	tried bool
+	ready bool // in the ready queue of its prio, else in the timer heap
+	index int
 }
 
 // itemHeap orders items by due time, then by path.
@@ -257,6 +271,7 @@ type flight struct {
 	last      time.Time
 	tries     int
 	reconcile bool
+	tried     bool // as item.tried
 	// dirtied says a change came during the read, gone that the path
 	// was deleted or moved away after its last change. moved says it was
 	// renamed to an in-scope path, which is read: its content is not
@@ -265,6 +280,8 @@ type flight struct {
 	// byScan says a scan, not an event, dirtied the path or found it
 	// gone: the re-read or the tombstone is reconcile work (P1-FR-19).
 	byScan bool
+	// recheck marks the second read of a young file.
+	recheck bool
 	// lost is the time of the change the read was for, set when the file
 	// was deleted or renamed over during the read: if the read then finds
 	// no file in scope (OutcomeNotFile), that change was never read and
@@ -289,9 +306,11 @@ type half struct {
 	at      time.Time
 	expire  time.Duration
 	// held are the known paths at or below a moved-from path; flown
-	// the paths being read there, which the reader finishes.
-	held  []held
-	flown []string
+	// the paths being read there, which the reader finishes; unstored
+	// the paths there whose write failed (Scheduler.unstored).
+	held     []held
+	flown    []string
+	unstored map[string]bool
 }
 
 // scanReq is a scan waiting to be offered.
@@ -325,6 +344,8 @@ type modeDir struct {
 	// yet, or 0: the next scan of the folder waits for its result, so
 	// one walk of the folder runs at a time (issue #62).
 	out int64
+	// from is when the folder entered scan mode.
+	from time.Time
 }
 
 // Scheduler schedules the capture of one workspace (phase 1 sections 5.2,
@@ -395,6 +416,21 @@ type Scheduler struct {
 	// refused says the worker refused work in the last pump.
 	refused bool
 	closed  bool
+	// lags are the times from the last event to the durable end of the
+	// event reads of the last minute, oldest first (Stats).
+	lags []lagSample
+	// ended are the periods of scan mode not reported yet
+	// (ScanModePeriods).
+	ended []ScanModePeriod
+	// unstored are the paths whose write to the store failed, with
+	// whether the disk was full. Each has a pending read or one out, or
+	// is the target of a rename to be offered.
+	unstored map[string]bool
+}
+
+// lagSample is the lag of one read, which ended at at.
+type lagSample struct {
+	at, lag time.Duration
 }
 
 // recheckReq is a second read waiting for its time. It goes out only if
@@ -437,6 +473,8 @@ func newScheduler(root string, scope *Scope, table *Table, worker Worker, now fu
 		flights: map[string]*flight{},
 		halves:  map[uint32]*half{},
 		modes:   map[string]*modeDir{},
+
+		unstored: map[string]bool{},
 
 		committing: map[Work]int64{},
 		busy:       map[string]int{},
@@ -603,14 +641,15 @@ func (s *Scheduler) modeScanned(w Work, res ScanResult, err error, now time.Time
 		s.modeScan(w.Path, t+retryWait(md.fails))
 		return
 	case failed:
-		s.rescan(w.Path, t)
+		s.rescan(w.Path, now)
 		return
 	case valid:
 		delete(s.modes, w.Path)
+		s.ended = append(s.ended, ScanModePeriod{Dir: w.Path, From: md.from, To: now})
 		s.scans = slices.DeleteFunc(s.scans, func(r scanReq) bool { return r.mode && r.dir == w.Path })
 	}
 	for _, u := range below {
-		s.rescan(u, t)
+		s.rescan(u, now)
 	}
 }
 
@@ -619,10 +658,11 @@ func (s *Scheduler) modeScanned(w Work, res ScanResult, err error, now time.Time
 // offered from now on can end it, since the scans offered so far may
 // have walked before the changes the failed scan missed. Its scan is due
 // after the first retry wait unless one is queued already.
-func (s *Scheduler) rescan(dir string, t time.Duration) {
+func (s *Scheduler) rescan(dir string, now time.Time) {
+	t := s.clock(now)
 	md := s.modes[dir]
 	if md == nil {
-		md = &modeDir{scanning: true, fails: 1}
+		md = &modeDir{scanning: true, fails: 1, from: now}
 		s.modes[dir] = md
 	}
 	md.valid = s.scanID + 1
@@ -719,13 +759,19 @@ func (s *Scheduler) Complete(w Work, r Result) {
 			}
 		}
 		if r.Outcome == OutcomeDurable {
+			if s.pending[w.Path] == nil && s.flights[w.Path] == nil {
+				delete(s.unstored, w.Path)
+			}
 			s.resolve(w.Path, ph, r.Version)
 			break
 		}
-		s.renameLost(w, ph, now)
+		s.renameLost(w, ph, now, r)
 	case WorkRead:
 		if f := s.flights[w.Path]; f != nil {
 			delete(s.flights, w.Path)
+			if r.Outcome == OutcomeDurable && !f.reconcile && !f.recheck {
+				s.addLag(now, now.Sub(f.last))
+			}
 			s.finish(w.Path, f, r, now)
 		}
 	}
@@ -734,7 +780,7 @@ func (s *Scheduler) Complete(w Work, r Result) {
 
 // renameLost handles the rename w with the placeholder ph that was not
 // stored (see Complete).
-func (s *Scheduler) renameLost(w Work, ph int64, now time.Time) {
+func (s *Scheduler) renameLost(w Work, ph int64, now time.Time, r Result) {
 	var chained []note
 	s.notes = slices.DeleteFunc(s.notes, func(n note) bool {
 		switch {
@@ -758,13 +804,29 @@ func (s *Scheduler) renameLost(w Work, ph int64, now time.Time) {
 		} else {
 			s.dirty(w.Path, now, settleDelay)
 		}
+		if r.Outcome == OutcomeStoreFailed {
+			// Also in scan mode: a scan may not find it.
+			s.keepUnstored(w.Path, r.DiskFull, now)
+		}
 	}
 	for _, n := range chained {
 		// The source of n has no version: there is nothing to copy and
 		// no tombstone to give.
 		x := n.w
 		x.Version = 0
-		s.renameLost(x, n.placeholder, now)
+		s.renameLost(x, n.placeholder, now, r)
+	}
+}
+
+// keepUnstored counts p as unstored and sees that it is read again.
+func (s *Scheduler) keepUnstored(p string, full bool, now time.Time) {
+	s.unstored[p] = full
+	if f := s.flights[p]; f != nil {
+		f.dirtied, f.last = true, now
+		return
+	}
+	if s.pending[p] == nil {
+		s.enqueue(p, prioLive, PathDirty, s.clock(now)+storeRetry, now, -1, false, 0)
 	}
 }
 
@@ -815,6 +877,21 @@ func (s *Scheduler) redirty(p string, f *flight) {
 
 // finish ends the read of p.
 func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
+	if r.Outcome == OutcomeStoreFailed && !f.gone {
+		s.unstored[p] = r.DiskFull
+		if f.dirtied {
+			s.redirty(p, f)
+			return
+		}
+		s.enqueue(p, prioLive, PathDirty, s.clock(now)+storeRetry, f.last, -1, f.reconcile, f.tries)
+		if it := s.pending[p]; it != nil {
+			it.tried = f.tried
+		}
+		return
+	}
+	if f.gone || r.Outcome != OutcomeChanged {
+		delete(s.unstored, p) // stored, or nothing left to store
+	}
 	switch r.Outcome {
 	case OutcomeDurable:
 		if f.gone {
@@ -868,11 +945,16 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 			}
 			return
 		}
+		tried := f.tried
 		if f.tries+1 < tornReads {
 			s.enqueue(p, prioLive, PathDirty, s.clock(now)+settleDelay, f.last, -1, f.reconcile, f.tries+1)
-			return
+		} else {
+			tried = true
+			s.enqueue(p, prioLive, PathUnstable, s.clock(now)+quietDelay, f.last, -1, f.reconcile, 0)
 		}
-		s.enqueue(p, prioLive, PathUnstable, s.clock(now)+quietDelay, f.last, -1, f.reconcile, 0)
+		if it := s.pending[p]; it != nil {
+			it.tried = tried
+		}
 	}
 }
 
@@ -970,6 +1052,11 @@ func (s *Scheduler) SetScope(scope *Scope) {
 		s.drop(it)
 		s.release(p)
 	}
+	for p := range s.unstored {
+		if !s.inScope(p, false) {
+			delete(s.unstored, p)
+		}
+	}
 	if !s.closed {
 		s.pump(s.now())
 	}
@@ -979,6 +1066,7 @@ func (s *Scheduler) SetScope(scope *Scope) {
 // again with its last durable stat, or forgotten if it has none, and its
 // earlier versions are kept.
 func (s *Scheduler) release(p string) {
+	delete(s.unstored, p)
 	if e, ok := s.table.Lookup(p); ok && e.Version != 0 {
 		_ = s.table.Upsert(p, func(e *Entry) { e.State, e.Deadline = PathClean, 0 })
 	} else {
@@ -1158,6 +1246,7 @@ func (s *Scheduler) scan(dir string, due time.Duration) {
 // no longer finds it): a missed marker if it had a change not read yet,
 // and a tombstone if it had a durable version.
 func (s *Scheduler) deleted(p string, reconcile bool) {
+	delete(s.unstored, p)
 	if f := s.flights[p]; f != nil {
 		f.gone, f.byScan = true, reconcile
 		f.keepLost()
@@ -1224,6 +1313,13 @@ func (s *Scheduler) detachMoved(h *half) {
 	if !h.inScope {
 		return
 	}
+	h.unstored = map[string]bool{}
+	for p, full := range s.unstored {
+		if p == h.path || h.dir && inSubtree(p, h.path) {
+			h.unstored[p] = full
+			delete(s.unstored, p)
+		}
+	}
 	if !h.dir {
 		if f := s.flights[h.path]; f != nil {
 			f.gone = true
@@ -1262,6 +1358,14 @@ func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
 		}
 		return
 	}
+	// What was not stored under the old name is not under the new one.
+	defer func() {
+		for p, full := range from.unstored {
+			if q := to + p[len(from.path):]; s.inScope(q, false) {
+				s.keepUnstored(q, full, now)
+			}
+		}
+	}()
 	if !from.dir {
 		if len(from.held) == 0 {
 			// Nothing known moved (or it is being read): a create.
@@ -1349,6 +1453,7 @@ func (s *Scheduler) replaced(p string) {
 		f.keepLost()
 		return
 	}
+	delete(s.unstored, p) // the content that was not stored is gone
 	if it := s.pending[p]; it != nil {
 		s.note(Work{Kind: WorkMissed, Path: p, LastEvent: it.last})
 		s.drop(it)
@@ -1403,9 +1508,19 @@ func (s *Scheduler) backpressure() {
 	if s.live-s.reconciling <= s.highPaths {
 		return
 	}
+	// The reads of unstored paths stay, as a scan may not find them.
+	kept := 0
+	for p := range s.unstored {
+		if it := s.pending[p]; it != nil && it.prio == prioLive && !it.reconcile {
+			kept++
+		}
+	}
+	if s.live-s.reconciling-kept <= s.highPaths {
+		return
+	}
 	groups := map[string][]*item{}
 	for _, it := range s.pending {
-		if it.prio == prioLive && !it.reconcile {
+		if _, keep := s.unstored[it.path]; it.prio == prioLive && !it.reconcile && !keep {
 			d := path.Dir(it.path)
 			groups[d] = append(groups[d], it)
 		}
@@ -1414,7 +1529,7 @@ func (s *Scheduler) backpressure() {
 	byCount := slices.Clone(dirs)
 	slices.SortStableFunc(byCount, func(a, b string) int { return len(groups[b]) - len(groups[a]) })
 	counted := map[string]bool{}
-	remaining := s.live - s.reconciling
+	remaining := s.live - s.reconciling - kept
 	var chosen []string
 	for _, d := range byCount {
 		if remaining <= s.lowPaths {
@@ -1455,7 +1570,7 @@ func (s *Scheduler) backpressure() {
 	for _, d := range chosen {
 		md := s.modes[d]
 		if md == nil {
-			md = &modeDir{}
+			md = &modeDir{from: s.now()}
 			s.modes[d] = md
 		}
 		// The scans offered so far may have run before the reads were
@@ -1582,7 +1697,7 @@ func (s *Scheduler) pump(now time.Time) {
 			}
 			s.rechecks = s.rechecks[1:]
 			_ = s.table.Upsert(r.path, func(e *Entry) { e.State, e.Deadline = PathReading, 0 })
-			s.flights[r.path] = &flight{version: r.version, last: now}
+			s.flights[r.path] = &flight{version: r.version, last: now, recheck: true}
 			progress = true
 		}
 		for p := range numPrio {
@@ -1607,7 +1722,7 @@ func (s *Scheduler) pump(now time.Time) {
 					return
 				}
 				s.drop(it)
-				f := &flight{last: it.last, tries: it.tries, reconcile: it.reconcile}
+				f := &flight{last: it.last, tries: it.tries, reconcile: it.reconcile, tried: it.tried}
 				_ = s.table.Upsert(it.path, func(e *Entry) {
 					f.version = e.Version
 					e.State, e.Deadline = PathReading, 0
@@ -1658,4 +1773,125 @@ func (s *Scheduler) lstatBeneath(rel string) (Stat, error) {
 		return Stat{}, err
 	}
 	return statOf(&st), nil
+}
+
+// Stats is a snapshot of the scheduler for the status engine (T1.2.12).
+type Stats struct {
+	// Pending counts the paths with a change waiting to be read or being
+	// read, and Reconciling those of them that a scan found and whose
+	// reads have not run out of tries.
+	Pending, Reconciling int
+	// StoreFailed counts the paths whose write to the store failed and
+	// that are not stored, deleted, moved or out of scope since.
+	// StoreFailedDiskFull counts those of them that found the disk full.
+	StoreFailed, StoreFailedDiskFull int
+	// LagP99 is the p99 of the time from the last event on a path to the
+	// end of its durable read, over the reads of events (not those of a
+	// scan, nor second reads) that ended in the last minute; 0 when there
+	// are none.
+	LagP99 time.Duration
+}
+
+// Stats returns a snapshot of the scheduler.
+func (s *Scheduler) Stats() Stats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := Stats{Pending: len(s.pending), StoreFailed: len(s.unstored)}
+	for _, full := range s.unstored {
+		if full {
+			st.StoreFailedDiskFull++
+		}
+	}
+	for _, it := range s.pending {
+		if it.reconcile && !it.tried {
+			st.Reconciling++
+		}
+	}
+	for _, f := range s.flights {
+		if f.recheck {
+			continue // the content is stored: the second read only checks it
+		}
+		st.Pending++
+		if f.reconcile && !f.tried || f.byScan {
+			st.Reconciling++
+		}
+	}
+	s.expireLags(s.clock(s.now()))
+	if n := len(s.lags); n > 0 {
+		lags := make([]time.Duration, n)
+		for i, l := range s.lags {
+			lags[i] = l.lag
+		}
+		slices.Sort(lags)
+		st.LagP99 = lags[(99*n+99)/100-1]
+	}
+	return st
+}
+
+// lagWindow is how long a read counts toward Stats.LagP99.
+const lagWindow = time.Minute
+
+func (s *Scheduler) addLag(now time.Time, lag time.Duration) {
+	t := s.clock(now)
+	s.expireLags(t)
+	s.lags = append(s.lags, lagSample{at: t, lag: lag})
+}
+
+// expireLags drops the lags of reads that ended lagWindow or more before t.
+func (s *Scheduler) expireLags(t time.Duration) {
+	i := 0
+	for i < len(s.lags) && t-s.lags[i].at >= lagWindow {
+		i++
+	}
+	s.lags = s.lags[i:]
+}
+
+// ScanModePeriod is a period a folder spent in scan mode: From is when it
+// entered, To when it left, zero while it is still in scan mode.
+type ScanModePeriod struct {
+	Dir      string
+	From, To time.Time
+}
+
+// ScanModePeriods returns the folders in scan mode now, sorted, each with
+// the time it entered, and the periods of scan mode that ended since the
+// last call, in the order they ended, so the status engine records a gap
+// for every period, also one that began and ended between two calls.
+func (s *Scheduler) ScanModePeriods() (open, ended []ScanModePeriod) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range slices.Sorted(maps.Keys(s.modes)) {
+		open = append(open, ScanModePeriod{Dir: d, From: s.modes[d].from})
+	}
+	ended, s.ended = s.ended, nil
+	return open, ended
+}
+
+// Unfinished returns, sorted and once each, the paths of the work not
+// done: the tombstones, renames and missed markers not offered yet, and
+// the reads and renames offered and not reported with Complete. After
+// Close it is empty once the shutdown drain is over; what it still holds
+// when the drain's bound runs out is what the daemon records a gap for.
+// Work handed to the worker that needs no report (a tombstone, a missed
+// marker) is the worker's to account for.
+func (s *Scheduler) Unfinished() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	paths := map[string]bool{}
+	add := func(w Work) {
+		paths[w.Path] = true
+		if w.Kind == WorkRename {
+			paths[w.From] = true
+		}
+	}
+	for _, n := range s.notes {
+		add(n.w)
+	}
+	for w := range s.committing {
+		add(w)
+	}
+	for p := range s.flights {
+		paths[p] = true
+	}
+	return slices.Sorted(maps.Keys(paths))
 }

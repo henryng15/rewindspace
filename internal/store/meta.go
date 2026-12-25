@@ -557,3 +557,92 @@ func (m *Meta) LastSeq(ctx context.Context) (int64, error) {
 	}
 	return n, nil
 }
+
+// Gap is a gaps row (docs/01-protection-guarantees.md section 7): a period
+// that was not protected. ToMS is 0 while the gap is open; Scope is empty
+// for the whole workspace, else a workspace-relative path.
+type Gap struct {
+	ID           int64
+	FromMS, ToMS int64
+	Scope        string
+	Reason       string
+}
+
+// OpenGap inserts a gap from fromMS with no end yet and returns its id.
+// toMS other than 0 inserts a closed gap. An empty scope is the whole
+// workspace (NULL).
+func (m *Meta) OpenGap(ctx context.Context, fromMS, toMS int64, scope, reason string) (int64, error) {
+	res, err := m.db.ExecContext(ctx, `INSERT INTO gaps(from_ms, to_ms, scope, reason) VALUES (?, ?, ?, ?)`,
+		fromMS, sql.NullInt64{Int64: toMS, Valid: toMS != 0}, sql.NullString{String: scope, Valid: scope != ""}, reason)
+	if err != nil {
+		return 0, fmt.Errorf("record gap: %w", err)
+	}
+	return res.LastInsertId()
+}
+
+// CloseGap ends the open gap id at toMS. A gap already closed is left as
+// it is.
+func (m *Meta) CloseGap(ctx context.Context, id, toMS int64) error {
+	if _, err := m.db.ExecContext(ctx, `UPDATE gaps SET to_ms = ? WHERE id = ? AND to_ms IS NULL`, toMS, id); err != nil {
+		return fmt.Errorf("close gap: %w", err)
+	}
+	return nil
+}
+
+// CloseOpenGaps ends every open gap at toMS and returns how many it
+// ended: at capture start, the gaps a stop or a crash left open end
+// there.
+func (m *Meta) CloseOpenGaps(ctx context.Context, toMS int64) (int64, error) {
+	res, err := m.db.ExecContext(ctx, `UPDATE gaps SET to_ms = ? WHERE to_ms IS NULL`, toMS)
+	if err != nil {
+		return 0, fmt.Errorf("close gaps: %w", err)
+	}
+	return res.RowsAffected()
+}
+
+// Gaps returns every gaps row, by id.
+func (m *Meta) Gaps(ctx context.Context) ([]Gap, error) {
+	rows, err := m.db.QueryContext(ctx, `SELECT id, from_ms, to_ms, scope, reason FROM gaps ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("read gaps: %w", err)
+	}
+	defer rows.Close()
+	var out []Gap
+	for rows.Next() {
+		var g Gap
+		var to sql.NullInt64
+		var scope sql.NullString
+		if err := rows.Scan(&g.ID, &g.FromMS, &to, &scope, &g.Reason); err != nil {
+			return nil, fmt.Errorf("read gaps: %w", err)
+		}
+		g.ToMS, g.Scope = to.Int64, scope.String
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+// RecentGaps counts the gaps open now or ended at or after sinceMS.
+func (m *Meta) RecentGaps(ctx context.Context, sinceMS int64) (int64, error) {
+	return m.count(ctx, `SELECT count(*) FROM gaps WHERE to_ms IS NULL OR to_ms >= ?`, sinceMS)
+}
+
+// CorruptObjects counts the objects rows marked corrupt: the stored copies
+// that failed verification (status cause scrub_corrupt).
+func (m *Meta) CorruptObjects(ctx context.Context) (int64, error) {
+	return m.count(ctx, `SELECT count(*) FROM objects WHERE corrupt <> 0`)
+}
+
+// LastCaptureMS is the captured_at_ms of the newest version, or 0 when
+// there is none.
+func (m *Meta) LastCaptureMS(ctx context.Context) (int64, error) {
+	return m.count(ctx, `SELECT coalesce(max(captured_at_ms), 0) FROM versions`)
+}
+
+// count runs a query that returns one number.
+func (m *Meta) count(ctx context.Context, query string, args ...any) (int64, error) {
+	var n int64
+	if err := m.db.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count: %w", err)
+	}
+	return n, nil
+}

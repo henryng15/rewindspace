@@ -1,0 +1,24 @@
+{
+  "state": "paused",
+  "reasons": [
+    {
+      "cause": "unsupported_subtree",
+      "count": 2,
+      "items": [
+        { "path": "data", "detail": "tmpfs" },
+        { "path": "win", "detail": "drvfs" }
+      ]
+    }
+  ],
+  "paused_at": 1766677320000,
+  "lag_ms_p99": 210,
+  "queue_depth": 3,
+  "store_bytes": 4939212390,
+  "quota_bytes": 5368709120,
+  "unprotected": {
+    "excluded": 2,
+    "oversize": 0,
+    "unwatched_dirs": 0
+  },
+  "gaps_recent": 1
+}
