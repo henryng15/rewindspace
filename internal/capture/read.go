@@ -43,6 +43,12 @@ const (
 	// stored; the read is tried again later and counts as a torn try,
 	// so the wiring maps it to the scheduler's OutcomeChanged.
 	ReadRacy
+	// ReadNotRegular is a path that is there but is not a regular file:
+	// ReadResult.Stat is its stat, taken without following a link, so
+	// the caller can tell a symlink, which ReadLink reads, from a FIFO, a
+	// socket, a device or a directory, which are not files in scope
+	// (spec 1.1). Nothing is opened for reading.
+	ReadNotRegular
 )
 
 // ReadResult is what ReadFile reports.

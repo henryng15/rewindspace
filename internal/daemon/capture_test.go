@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -170,6 +171,30 @@ func TestCaptureWritesVersions(t *testing.T) {
 	vs := waitLatest(t, n, id, "dir/new.txt", content("newer"))
 	if vs[0] != content("new") {
 		t.Errorf("versions of dir/new.txt after a restart: %v, want the earlier ones kept", vs)
+	}
+}
+
+// PR #99 review, finding 1: a FIFO or a socket in the workspace is not a
+// file in scope (spec 1.1), so it gets no version at all: no missed
+// marker, since no version of an in-scope file was lost (spec 2.1).
+func TestCaptureNotFile(t *testing.T) {
+	r := testRegistry(t, rootExt4)
+	root := realTemp(t)
+	id := register(t, r, root, false)
+	settle(t, r, id, root)
+	if err := syscall.Mkfifo(filepath.Join(root, "pipe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("unix", filepath.Join(root, "sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	settle(t, r, id, root)
+	for _, rel := range []string{"pipe", "sock"} {
+		if vs := versionsOf(t, r, id, rel); len(vs) != 0 {
+			t.Errorf("versions of %s: %v, want none", rel, vs)
+		}
 	}
 }
 

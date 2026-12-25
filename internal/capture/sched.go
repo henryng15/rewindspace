@@ -127,6 +127,9 @@ const (
 	OutcomeChanged
 	// OutcomeVanished is a read that found the file gone or replaced.
 	OutcomeVanished
+	// OutcomeNotFile is a read that found the path is not a file in
+	// scope: a FIFO, a socket, a device or a directory (spec 1.1).
+	OutcomeNotFile
 )
 
 // Result is what Complete reports.
