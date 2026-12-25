@@ -604,6 +604,15 @@ func TestRegisterWorkspaceDBWithoutRoot(t *testing.T) {
 		{"NULL root", func(t *testing.T, db string) {
 			sqlExec(t, db, `UPDATE workspace SET root = NULL`)
 		}},
+		{"empty root", func(t *testing.T, db string) {
+			sqlExec(t, db, `UPDATE workspace SET root = ''`)
+		}},
+		{"relative root", func(t *testing.T, db string) {
+			sqlExec(t, db, `UPDATE workspace SET root = 'app'`)
+		}},
+		{"root not clean", func(t *testing.T, db string) {
+			sqlExec(t, db, `UPDATE workspace SET root = root || '/'`)
+		}},
 		{"schema v1 database", func(t *testing.T, db string) {
 			if err := os.WriteFile(db, v1, 0o600); err != nil {
 				t.Fatal(err)

@@ -775,6 +775,20 @@ func TestReadWorkspace(t *testing.T) {
 		t.Errorf("database without a row = %+v, %v, %v; want not ok", info, ok, err)
 	}
 
+	// Registration writes only absolute clean roots, so any other root is
+	// damage, as a NULL root is.
+	for _, root := range []string{"", "app", "/home/ana/app/", "/home/ana/../app"} {
+		dir := t.TempDir()
+		m := mustOpen(t, dir)
+		if err := m.SetWorkspace(ctx, root, false); err != nil {
+			t.Fatal(err)
+		}
+		mustClose(t, m)
+		if info, ok, err := ReadWorkspace(ctx, dir); err != nil || ok {
+			t.Errorf("root %q = %+v, %v, %v; want not ok", root, info, ok, err)
+		}
+	}
+
 	newer := t.TempDir()
 	mustClose(t, mustOpen(t, newer))
 	db := rawOpen(t, filepath.Join(newer, MetaFileName))
