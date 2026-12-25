@@ -17,7 +17,7 @@ Local-first. No cloud. No AI API required.
 
 ## Build
 
-Needs the Go toolchain pinned in `go.mod`.
+Needs the Go toolchain pinned in `go.mod`. Prerequisites, the full set of CI checks and how to run the daemon: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```
 go build ./...
@@ -50,4 +50,4 @@ bin/rws doctor [path]  # OS, kernel, WSL, filesystem of path (default: .), drvfs
 | 3 | Context change feed (AI Infra) | update |
 | 4 | Safe execution (AI Infra + Data) | advanced |
 
-Contributor and agent rules live in a local `AGENTS.md` that is kept out of git. It is a symlink to `~/.config/rewindspace-dev/AGENTS.md`; a checkout of an old commit can replace or remove the link, so restore it with `ln -sfn ~/.config/rewindspace-dev/AGENTS.md AGENTS.md`.
+Start contributing with [CONTRIBUTING.md](CONTRIBUTING.md). Contributor and agent rules live in a local `AGENTS.md` that is kept out of git. It is a symlink to `~/.config/rewindspace-dev/AGENTS.md`; a checkout of an old commit can replace or remove the link, so restore it with `ln -sfn ~/.config/rewindspace-dev/AGENTS.md AGENTS.md`.
