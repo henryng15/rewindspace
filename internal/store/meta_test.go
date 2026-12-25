@@ -894,3 +894,45 @@ func TestMigrateV2RowToV3(t *testing.T) {
 		t.Errorf("Settings after migration 3 = %+v, %v; want the defaults", got, err)
 	}
 }
+
+// PR #89 review: OpenExistingMeta never creates the directory or the
+// database, and migrates one that exists.
+func TestOpenExistingMeta(t *testing.T) {
+	ctx := context.Background()
+	parent := t.TempDir()
+	missing := filepath.Join(parent, "gone")
+	if _, err := OpenExistingMeta(ctx, missing); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("OpenExistingMeta of a missing directory: %v, want fs.ErrNotExist", err)
+	}
+	if _, err := os.Stat(missing); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("OpenExistingMeta created %s: %v", missing, err)
+	}
+	empty := t.TempDir()
+	if _, err := OpenExistingMeta(ctx, empty); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("OpenExistingMeta of a directory without a database: %v, want fs.ErrNotExist", err)
+	}
+	if entries, err := os.ReadDir(empty); err != nil || len(entries) != 0 {
+		t.Errorf("OpenExistingMeta wrote into %s: %v, %v", empty, entries, err)
+	}
+
+	dir := t.TempDir()
+	m, err := openMeta(ctx, dir, migrations[:2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetWorkspace(ctx, "/home/ana/app", true); err != nil {
+		t.Fatal(err)
+	}
+	mustClose(t, m)
+	m, err = OpenExistingMeta(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mustClose(t, m)
+	if rows := migrationRows(t, m.db); len(rows) != SchemaVersion {
+		t.Errorf("schema_migrations = %+v, want versions 1 to %d", rows, SchemaVersion)
+	}
+	if got, err := m.Settings(ctx); err != nil || !reflect.DeepEqual(got, DefaultSettings()) {
+		t.Errorf("Settings after OpenExistingMeta = %+v, %v; want the defaults", got, err)
+	}
+}

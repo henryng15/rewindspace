@@ -167,6 +167,13 @@ func OpenMeta(ctx context.Context, dir string) (*Meta, error) {
 	return openMeta(ctx, dir, migrations[:])
 }
 
+// OpenExistingMeta opens dir/meta.sqlite3 for writing and migrates it to
+// SchemaVersion, as OpenMeta does, but never creates the directory or the
+// file: a missing one is an error matching fs.ErrNotExist (PR #89 review).
+func OpenExistingMeta(ctx context.Context, dir string) (*Meta, error) {
+	return nil, errors.New("not implemented")
+}
+
 func openMeta(ctx context.Context, dir string, migs []string) (*Meta, error) {
 	// metaDSN needs an absolute path: in a relative file URI SQLite reads the
 	// first segment as the authority.

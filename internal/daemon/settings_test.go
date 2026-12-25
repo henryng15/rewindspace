@@ -3,6 +3,9 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -222,5 +225,82 @@ func TestSettingsProtectSecretsRebuildsScope(t *testing.T) {
 	}
 	if c := class(); c != capture.ExcludedSecret || state(t, r, id).protectSecrets {
 		t.Errorf(".env after a re-register without protect_secrets: %v, want excluded as a secret", c)
+	}
+}
+
+// restart is a new registry on the data directory of r, started as the
+// daemon starts.
+func restart(r *registry) *registry {
+	n := newRegistry(r.dataDir, r.kc, r.log)
+	n.readMounts, n.procFS = r.readMounts, r.procFS
+	n.start(context.Background())
+	return n
+}
+
+// PR #89 review: a settings.set for a workspace whose directory or
+// database was removed while its state is cached must not create a new
+// database. It is rejected as not registered, the cached state is
+// dropped, and after a restart a new root still registers (an empty or
+// rowless database would make every new root store_damaged).
+func TestSettingsSetWorkspaceDatabaseGone(t *testing.T) {
+	for _, remove := range []string{"directory", "database"} {
+		for _, kv := range [][2]string{{"exclude", `["dist/"]`}, {"protectSecrets", "true"}} {
+			t.Run(remove+"/"+kv[0], func(t *testing.T) {
+				r, id, _ := registeredWorkspace(t)
+				state(t, r, id) // cache it
+				dir := filepath.Join(r.dataDir, workspacesDir, id)
+				gone := dir
+				if remove == "database" {
+					gone = filepath.Join(dir, store.MetaFileName)
+				}
+				if err := os.RemoveAll(gone); err != nil {
+					t.Fatal(err)
+				}
+				// The -wal and -shm files go with the database.
+				for _, ext := range []string{"-wal", "-shm"} {
+					os.Remove(filepath.Join(dir, store.MetaFileName+ext))
+				}
+
+				rerr := setSetting(r, id, kv[0], kv[1])
+				if rerr == nil || rerr.Code != proto.CodeInvalidParams {
+					t.Errorf("settings.set %s after the %s is gone = %+v, want -32602", kv[0], remove, rerr)
+				}
+				if _, err := os.Stat(gone); !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("settings.set recreated %s: %v", gone, err)
+				}
+				r.mu.Lock()
+				_, cached := r.states[id]
+				r.mu.Unlock()
+				if cached {
+					t.Errorf("the state of a workspace without a database is still cached")
+				}
+
+				restarted := restart(r)
+				if _, rerr := restarted.register(context.Background(), proto.WorkspaceRegisterParams{Root: realTemp(t)}); rerr != nil {
+					t.Errorf("register of a new root after a restart: %+v", rerr)
+				}
+			})
+		}
+	}
+}
+
+// PR #89 review: a cached state does not skip the store check. After
+// store.toml is removed, settings.set fails with store_damaged, as
+// workspace.register does, and writes nothing.
+func TestSettingsSetDamagedStoreWithCachedState(t *testing.T) {
+	r, id, _ := registeredWorkspace(t)
+	before := state(t, r, id).settings
+	if err := os.Remove(filepath.Join(r.dataDir, storeFileName)); err != nil {
+		t.Fatal(err)
+	}
+	rerr := setSetting(r, id, "retentionDays", "9")
+	if rerr == nil || rerr.Code != proto.CodeStoreDamaged {
+		t.Fatalf("settings.set on a store without store.toml = %+v, want store_damaged", rerr)
+	}
+	if d, ok := rerr.Data.(proto.StoreDamagedData); !ok || d.Reason != proto.StoreTOMLMissing {
+		t.Errorf("store_damaged data = %#v, want reason %s", rerr.Data, proto.StoreTOMLMissing)
+	}
+	if s, _ := stored(t, r, id); !reflect.DeepEqual(s, before) {
+		t.Errorf("a refused settings.set changed the database: %+v, want %+v", s, before)
 	}
 }
