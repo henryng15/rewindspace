@@ -33,6 +33,7 @@ type server struct {
 	version string
 	started time.Time
 	log     *slog.Logger
+	reg     *registry
 
 	// shutdownReq receives the reason of the first daemon.shutdown.
 	shutdownReq chan string
@@ -42,11 +43,12 @@ type server struct {
 	wg    sync.WaitGroup // one per connection goroutine
 }
 
-func newServer(version string, log *slog.Logger) *server {
+func newServer(version string, log *slog.Logger, reg *registry) *server {
 	return &server{
 		version:     version,
 		started:     time.Now(),
 		log:         log,
+		reg:         reg,
 		shutdownReq: make(chan string, 1),
 		conns:       make(map[net.Conn]struct{}),
 	}
@@ -266,6 +268,28 @@ func (s *server) dispatch(method string, params json.RawMessage) (any, *rpcError
 		default: // a shutdown is already on its way
 		}
 		return proto.ShutdownResult{}, nil
+
+	case proto.MethodWorkspaceProbe:
+		var p proto.WorkspaceProbeParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.probe(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
+
+	case proto.MethodWorkspaceRegister:
+		var p proto.WorkspaceRegisterParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.register(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
 	}
 	return nil, &rpcError{Code: proto.CodeMethodNotFound, Message: "Method not found"}
 }

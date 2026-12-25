@@ -56,7 +56,7 @@ git ───────┘                         │                        
 | Component | Responsibility | Key decisions |
 |---|---|---|
 | **Watcher** | OS notifications (inotify first) | One watch per directory; handles `ENOSPC` and `IN_Q_OVERFLOW` by degrading to scans |
-| **Reconcile Scanner** | Full or subtree stat scan comparing `(mode, size, mtime_ns, ctime_ns, inode)` with the Path State Table (phase 1 section 5.4) | Used for initial ingest, overflow recovery, unwatched subtrees, barriers |
+| **Reconcile Scanner** | Full or subtree stat scan comparing `(mode, size, mtime_ns, ctime_ns, inode)` with the Path State Table (phase 1 section 5.4) | Used for initial ingest, overflow recovery, unwatched subtrees (every 30 s, retrying their watches first), barriers |
 | **Path State Table** | In-memory map path → last known stat, last durable version, capture state, settle deadline (phase 1 section 5.2) | Rebuilt from SQLite on start (not yet: [issue #54](https://github.com/henryng15/rewindspace/issues/54)); bounded memory (paths interned as a component tree) |
 | **Ingest Queue** | Priority queue of paths to capture (the scheduler, phase 1 section 5.4) | Priority: deletions-pending first (tombstones, renames and missed markers: none to read), then reconcile scans, then live changes (events and scan candidates), then during initial ingest untracked/ignored-but-in-scope files, modified tracked files and clean tracked files |
 | **Reader + torn-read check** | Read file once, stat before and after | Retry 3 times with backoff; mark `unstable` |
@@ -105,8 +105,8 @@ Note: commands that Claude Code's Bash tool runs do **not** go through a VS Code
 ## 4. Storage layout
 
 ```
-$DATA_DIR/
-  store.toml                    # format version, store id, created_at
+$DATA_DIR/                      # 0700
+  store.toml                    # format, store id, created_at_ms; written once at store initialisation
   keys/                         # 0700; master.key (0600) if no keychain, else a `keychain` marker (Phase 1 section 5.9)
   workspaces/<workspace_id>/
     meta.sqlite3                # metadata journal (WAL)
@@ -116,7 +116,31 @@ $DATA_DIR/
       00/0000000002.pack.open   # current pack, append-only
     gitlinks/                   # hard links to .git immutable objects (section 1.5 of spec)
     drafts/<draft_id>/          # Phase 4
+  workspaces/.new-<workspace_id>/ # a registration in progress; removed at daemon start
 ```
+
+**Identifiers and initialisation** (`internal/daemon/register.go`, T1.2.13, issue #23):
+
+- **Store id:** 16 bytes from `crypto/rand`, written as 32 lowercase hex digits. The same 16 bytes are the `store_id` of every pack header (section 4.1.1), and the hex form is the keychain account (Phase 1 section 5.9).
+- **Workspace id:** 16 bytes from `crypto/rand`, written as 32 lowercase hex digits. It is the directory name under `workspaces/` and the protocol's `workspace_id`.
+- **`store.toml`** holds `format = 1`, `store_id = "<hex>"` and `created_at_ms`, mode `0600`. It is **valid** when `format` is `1` and `store_id` is 32 lowercase hex digits. A file that is not valid is refused and never rewritten: registration fails with `store_damaged`, reason `store_toml_invalid`, also when the store holds no data yet (issue #80).
+- **Store initialisation** runs in a `workspace.register` that finds no `store.toml`, and only when the store holds no data yet. The store holds data when `workspaces/` has any entry other than a `.new-*` one (an `<id>` directory, or anything else: the conservative reading), or when `keys/` exists and there is no valid `store.toml.new`. Then a lost `store.toml` is damage, not a new store: registration fails with `store_damaged`, reason `store_toml_missing` (Phase 1 section 6), and nothing is written, because a new store id would not match the old packs and the old key may be unreadable under it (spec section 8, "Store directory deleted"). The steps:
+  1. Create `$DATA_DIR` (`0700`) if it is missing, and every missing parent of it (`0700`), one level at a time, and `fsync` the parent of each directory created.
+  2. Remove a leftover temp file `store.toml.new.tmp`. Write a new store id to `store.toml.new` through that temp file, `fsync` it, rename it, then `fsync` `$DATA_DIR`, so the id is durable before any key exists. If a valid `store.toml.new` is already there, reuse its id. A torn or invalid one is replaced. Without this, a crash after step 3 would leave a key under an id that nothing names, and the keychain marker would make every retry fail with `ErrKeyUnavailable`.
+  3. `CreateMasterKey` with that id.
+  4. Rename `store.toml.new` to `store.toml`, then `fsync` `$DATA_DIR`.
+
+  `CreateMasterKey` therefore runs only before `store.toml` exists, and a retry after a crash at any step ends with one store id and one key.
+- **Store check** (issue #80): every `workspace.register` checks `store.toml` first, before the lookup in the map from root to id, so a registered root on a damaged store gets `store_damaged` too. The store is **damaged** when `store.toml` is not valid, or is missing while the store holds data. The `reason` of the error is `store_toml_invalid` or `store_toml_missing`. The third reason, `workspace_unreadable`, does **not** mean a damaged store: it is a refusal of new roots while a workspace database cannot be read (Lookup below). The store stays open, registered roots keep working, and the rules of daemon start on a damaged store below do not apply to it (issue #82).
+- **Daemon start on a damaged store:** the daemon does not open the store. It serves as usual, writes nothing under `$DATA_DIR` (no `.new-*` cleanup, no migration) and builds no map; every `workspace.register` fails with `store_damaged`, and status (T1.2.12) shows Unprotected with the cause `store_damaged` (EXPERIENCE). It is not `store_deleted`, whose copy says the history is gone: here the packs and databases may be intact and only `store.toml` is lost or unreadable. A registration that later finds a valid `store.toml` opens the store as daemon start does.
+- **Workspace creation** is atomic. Its steps:
+  1. Create `workspaces/.new-<id>/` (`0700`). When `workspaces/` itself is new, `fsync` `$DATA_DIR` after creating it.
+  2. Open its `meta.sqlite3` with `OpenMeta`, which migrates it to the newest schema.
+  3. Insert the `workspace` row with `root` and `protect_secrets`, then close the database.
+  4. Rename the directory to `workspaces/<id>/`, then `fsync` `workspaces/`.
+
+  A registration that fails with an error removes its own `.new-<id>` directory. A crash leaves at most one, which daemon start removes, and the client's retry registers again.
+- **Lookup:** at start, on a store that is not damaged, the daemon removes every `workspaces/.new-*` entry, then reads `workspace.root` from every `workspaces/<id>/meta.sqlite3` and keeps a map from root to id. Each database is opened **read-only** (issue #82), so start creates no schema and migrates nothing in it; SQLite may still create the `-shm` file and an empty `-wal` file of a WAL database, but the main file is not written. A workspace database is migrated when the daemon opens it to write, at a registration of its root and, from T1.2.12, by capture. A directory without `meta.sqlite3` is skipped with a log line and left as it is. Every other database that does not give a root is **unreadable**: one that does not open, an empty (0-byte) file, a schema older than version 2 (no `root` column), no `workspace` row, a root that is not an absolute clean path (NULL, empty, relative, or changed by cleaning, as `filepath.Clean` does), a row that cannot be read (a corrupt file, `EACCES`, `EIO`, a lock held past the busy timeout) and a schema newer than the binary. Registration always writes the row before the rename that makes a workspace directory, so none of these is a state the daemon leaves behind: each is damage, and its root is unknown. It is not skipped, because a registration of that root would otherwise get a second id (PR #81 review, issue #82), and nothing is written into it. The store stays loaded for the workspaces that open. While an unreadable workspace exists, `workspace.register` of a root that is not in the map fails with `store_damaged`, reason `workspace_unreadable`, and writes nothing; a root that is in the map registers as usual. Each registration first opens the unreadable workspaces again, so one that opens later joins the map, and the error stops once none is left. A registered root whose `workspaces/<id>/meta.sqlite3` is gone while the daemon runs is registered again under a new id, as the next start would do; the old directory is not recreated. Registrations run one at a time, so two calls for the same root get one id. Identity is by path (spec section 8): a new folder created at a registered root's path is that workspace, and its history is offered for restore. Unregistering takes a workspace out of the map for good. P1-FR-08 has no task yet (issue #79), and that task adds the column it needs with its own migration. Until it lands, nothing can unregister a workspace.
 
 ### 4.1 Pack record format (version 1)
 
@@ -196,7 +220,7 @@ Content of at least 1 MiB is cut into chunks by FastCDC (P1-FR-35, `internal/sto
 - **Memory:** `Put` and `Get` hold the whole content in memory, so they are for small content only; the per-file size limit (P1-FR-05) is configurable up to 1 GiB, so it does not bound their memory to the chunk size. Capture and restore use the streaming `PutReader` and `GetWriter` (T1.2.7, [issue #34](https://github.com/henryng15/rewindspace/issues/34)), which hold one chunk (at most 4 MiB) and its record at a time, so capture and restore stay under the RSS ceiling (P1-FR-73) for files of any size. `Fsck` still reads whole content with `get`; the scrubber verifies through `GetWriter` (T1.5.5, issue #39).
 - **Measured** ([stream memory](spikes/stream-memory.md), REF-WSL, every condition and figure there): with the zstd codec made first and the default GC, the peak heap growth levels off with the file size (about 52 to 56 MiB in `PutReader` and 42 to 45 MiB in `GetWriter` from 100 MiB to 400 MiB), and the T1.2.7 test checks that trend (owner decision of 2026-12-25 in PR #72). Most of that figure is the collector's headroom over the live heap, which is mostly the process's one zstd codec, made on first use with one encoder per CPU (36.7 MiB on 16 CPUs). At a GC percent of 10 the growth is about 11 to 14 MiB in `PutReader` (the 4 MiB read buffer, the zstd attempt and the record of one chunk) and 7 to 9 MiB in `GetWriter` (one record and its plaintext), a supplementary figure. Heap is not RSS: the daemon RSS, the codec cost and concurrent throughput are measured in T1.5.4.
 
-### 4.2 Metadata schema (SQLite, version 1)
+### 4.2 Metadata schema (SQLite, version 1 and migrations)
 
 ```sql
 CREATE TABLE workspace(                   -- one row: this database belongs to one workspace
@@ -284,6 +308,15 @@ CREATE TABLE packs(
 CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);
 ```
 
+Migration 2 (registration, T1.2.13, issue #23 item 1):
+
+```sql
+ALTER TABLE workspace ADD COLUMN root TEXT;   -- absolute real path of the workspace root; NULL only in a v1 database
+ALTER TABLE workspace ADD COLUMN protect_secrets INTEGER NOT NULL DEFAULT 0;
+```
+
+Registration inserts the one `workspace` row. A second `workspace.register` of the same root writes its `protect_secrets` over the stored value. Capture applies the value: T1.2.12, which wires capture into the daemon, passes it to the scope at start and rebuilds the scope with a rescan when a re-register changes it.
+
 Phase 2-4 tables (`sessions`, `tool_calls`, `read_receipts`, `drafts`) are specified in their phase documents.
 
 **Connection setup and migrations** (`internal/store/meta.go`, T1.1.3):
@@ -291,7 +324,7 @@ Phase 2-4 tables (`sessions`, `tool_calls`, `read_receipts`, `drafts`) are speci
 - Every connection runs `journal_mode=WAL`, `synchronous=FULL`, `busy_timeout=5000` and `foreign_keys=ON`; write transactions start with `BEGIN IMMEDIATE`.
 - A new `meta.sqlite3` gets mode `0600` (SQLite gives `-wal` and `-shm` the same mode), and a directory that `OpenMeta` creates gets `0700`. Existing modes are checked by P1-FR-81.
 - Migrations are forward-only (P1-FR-38): migration N moves the schema from version N-1 to N in one transaction and records N in `schema_migrations`. A database with a newer version than the binary knows is refused and left unchanged.
-- A test builds a database from the SQL block above and compares it with a new one, so code and this section cannot drift. A committed v1 fixture (`internal/store/testdata/meta_v1.sqlite3`) must keep opening and migrating.
+- A test builds a database from the SQL block above plus every migration block after it and compares it with a new one, so code and this section cannot drift. A committed v1 fixture (`internal/store/testdata/meta_v1.sqlite3`) must keep opening and migrating.
 
 **Object store** (`internal/store/object.go`, T1.1.4; chunking in `internal/store/chunk.go`, T1.1.5):
 
@@ -320,8 +353,15 @@ Phase 2-4 tables (`sessions`, `tool_calls`, `read_receipts`, `drafts`) are speci
 **Fsck and reindex** (`internal/store/fsck.go`, T1.1.8, P1-FR-36). Both need the store's keys and id, run only on a store no daemon writes, and never change a pack file, so a damaged open pack keeps every byte (T1.1.9).
 
 - **Scan:** `PackReader.Scan` reads the records of a pack in order like `Records`, but does not stop at a bad record: it reports the bad bytes up to the next structurally valid record header and goes on from there, so the records after a hole in the middle of a pack are found (issue #35). A bad region with a record header after it, and any bad region of a sealed pack, is `ErrPackCorrupt`; a torn tail of an open pack is not.
-- **Fsck:** checks that every `packs` row has its file, verifies every sealed pack (`Verify`), scans every pack, and reads every `objects` row back as `Get` does (authenticate, check against the row and the keyed BLAKE3, reassemble a manifest). Rows that fail are corrupt. A permission or other I/O error is not damage: fsck stops with that error and writes nothing, so no intact object is marked corrupt. Records that no row references are orphans: harmless records of failed commits, counted but not corruption, reclaimed by compaction. Pack files without a `packs` row are listed too, also not corruption: a crash can leave one, and the next open or `--reindex` adds the row. At the end one transaction sets `objects.corrupt` to the result of every row (a stale mark is cleared) and `packs.scrubbed_at_ms` for every pack read.
+- **Fsck:** checks that every `packs` row has its file, verifies every sealed pack (`Verify`), scans every pack, and reads every `objects` row back as `Get` does (authenticate, check against the row and the keyed BLAKE3, reassemble a manifest). Rows that fail are corrupt. A permission or other I/O error is not damage: fsck stops with that error and writes nothing, so no intact object is marked corrupt. After the rows, every record that no row references is read back and authenticated and checked as `Reindex` checks it (a blob or chunk must hash to its id and a manifest must decode), in every pack, sealed or not. `Verify` cannot stand in for this: the footer hash only proves the bytes did not change after the seal, and a record damaged while the open pack had no writer is folded into it at the next seal (PR #87 review). An unreferenced record that fails is a damaged pack in the report, not an orphan (issue #86). A record that a row references is checked once, through its row. A sealed pack that fails `Verify` is reported once, and its records are not checked one by one. Unreferenced records that pass are orphans: harmless records of failed commits, counted but not corruption, reclaimed by compaction. Pack files without a `packs` row are listed too, also not corruption: a crash can leave one, and the next open or `--reindex` adds the row. At the end one transaction sets `objects.corrupt` to the result of every row (a stale mark is cleared) and `packs.scrubbed_at_ms` for every pack read.
 - **Reindex:** rebuilds the `objects`, `chunks` and `packs` rows from the packs alone. Each record is authenticated, a blob or chunk must hash to its id and a manifest must decode; a record that fails is skipped and reported, and the scan resumes at the next record header after its start, since a damaged length that still parses can span intact records. Rows are added (the first record of an id wins); an existing row is kept unless its own record is damaged and an intact copy of the same id is found, which it is then repointed to. A stale `corrupt = 1` on a row whose own record reindex has just authenticated is cleared (issue #39), for a manifest only when none of its chunks is missing or marked. A row that points at an authenticated record but disagrees with it on `kind`, `plain_len` or `stored_len`, which `Get` rejects, is first set from the record (PR #41 review), so a cleared mark always means `Get` reads the object back. Every pack file gets its `packs` row and `live_bytes` is recomputed. Each pack is `fsync`ed before the transaction that indexes it (spec section 3).
+- **`rws fsck [--reindex]`** (`cmd/rws/fsck.go`, T1.2.13 part 2): checks every workspace store of `$DATA_DIR`; there is no flag to pick one.
+  1. It takes `$STATE_DIR/daemon.lock` as the daemon does and holds it to the end, so no daemon writes the store during the run and none starts (a daemon started meanwhile exits as already running). While another process holds the lock (the daemon, or a second `rws fsck`) it is refused with `the store is in use by pid N`.
+  2. It runs the store check above. No `store.toml` and no data prints `no store yet` and exits 0. A `store.toml` that is not valid, or missing while the store holds data, is `the store is damaged` and exits 1. Neither writes anything.
+  3. It opens the key with `OpenMasterKey` and never creates one. A key it cannot open stops the run.
+  4. For each `workspaces/<id>/` (32 lowercase hex digits; `.new-*` and other entries are skipped), it first reads the database as Lookup does. A database that Lookup calls unreadable is reported, left as it is and fails the run; a directory without `meta.sqlite3` is reported and skipped. Otherwise it opens the database with `OpenMeta` and, with `--reindex`, runs `Reindex` on `packs/00/` first, then `Fsck`.
+  5. It prints one line per workspace with its id and root: `clean` with its counts, or the damage, followed by one indented line per corrupt object and damaged pack, naming the pack and the offset. The verdict and the damage lines come from the `Fsck` that runs last: it checks every record of every pack (a referenced one through its row), so a record that `Reindex` could not restore fails the run (PR #85 review) and is printed once, as `Fsck` reports it (issue #86, PR #87 review). The `reindexed` line counts what `Reindex` skipped: damaged records and holes, not a torn tail of an open pack, which is harmless. Exit codes are those of `rws doctor`: 0 when every workspace is clean, 1 when one is not or the run fails, 2 for a usage error.
+  6. `Fsck` authenticates every record of every pack, orphans included, so a damaged record fails a plain `rws fsck` too, also after its row is lost and also after its pack was sealed (issue #86, PR #87 review, P1-FR-36).
 - **Integrity summary** (`rws doctor`, issue #23): built from `objects.corrupt` and `packs.scrubbed_at_ms` of every workspace store, opened read-only (no database is created or migrated; SQLite may create the `-shm` file of a WAL database): how many stored copies failed verification, the newest check time and how many packs were never checked. The scrubber (T1.5.5) writes the same two columns, so no table records fsck runs.
 
 ## 5. IPC protocol

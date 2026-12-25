@@ -10,6 +10,8 @@ export const Method = {
   Hello: "daemon.hello",
   Status: "daemon.status",
   Shutdown: "daemon.shutdown",
+  WorkspaceProbe: "workspace.probe",
+  WorkspaceRegister: "workspace.register",
 } as const;
 
 /**
@@ -22,8 +24,14 @@ export const ErrorCode = {
   InvalidRequest: -32600,
   MethodNotFound: -32601,
   InvalidParams: -32602,
+  /** A failure of the daemon itself, for example a failed disk write. */
+  InternalError: -32603,
   /** Error data is a ProtocolMismatchData. */
   ProtocolMismatch: -32001,
+  /** workspace.register on a refused filesystem; error data is an UnsupportedFilesystemData. */
+  UnsupportedFilesystem: -32004,
+  /** workspace.register on a damaged store; error data is a StoreDamagedData. */
+  StoreDamaged: -32005,
 } as const;
 
 export interface HelloParams {
@@ -65,4 +73,61 @@ export type ShutdownResult = Record<string, never>;
 export interface ProtocolMismatchData {
   daemon_protocol: number;
   client_protocol: number;
+}
+
+/** workspace.probe writes nothing. */
+export interface WorkspaceProbeParams {
+  root: string;
+}
+
+/** What the default scope keeps under root, secret files excluded. */
+export interface ProbeEstimate {
+  files: number;
+  bytes: number;
+  dirs: number;
+  /** The walk was cut short or skipped a part of the tree: the counts are lower bounds. */
+  partial: boolean;
+}
+
+/** The inotify watch budget check (Phase 1 section 5.4). */
+export interface ProbeWatches {
+  in_use: number;
+  max: number;
+  warn: boolean;
+}
+
+export interface WorkspaceProbeResult {
+  fs_type: string;
+  supported: boolean;
+  /** EXPERIENCE copy of a refused filesystem. */
+  reason?: string;
+  /** Set only on a supported filesystem. */
+  estimate?: ProbeEstimate;
+  /** Set only on a supported filesystem, and absent there too when the daemon cannot read /proc. */
+  watches?: ProbeWatches;
+}
+
+export interface WorkspaceRegisterParams {
+  root: string;
+  protect_secrets: boolean;
+}
+
+export interface WorkspaceRegisterResult {
+  /** 32 lowercase hex digits. */
+  workspace_id: string;
+}
+
+/** Error data of ErrorCode.UnsupportedFilesystem. */
+export interface UnsupportedFilesystemData {
+  /** The resolved real path. */
+  root: string;
+  fs_type: string;
+  reason: string;
+}
+
+export type StoreDamagedReason = "store_toml_missing" | "store_toml_invalid" | "workspace_unreadable";
+
+/** Error data of ErrorCode.StoreDamaged. */
+export interface StoreDamagedData {
+  reason: StoreDamagedReason;
 }

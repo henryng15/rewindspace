@@ -102,6 +102,11 @@ type ObjectStore struct {
 	syncPack func(*PackWriter) error
 }
 
+// PackDir is the pack directory of the workspace store directory
+// workspaceDir: packs/00/ in the layout of docs/02-architecture.md
+// section 4.
+func PackDir(workspaceDir string) string { return filepath.Join(workspaceDir, "packs", "00") }
+
 // OpenObjectStore opens the object store over the packs in dir and the
 // objects and packs tables of meta, which stays owned by the caller. keys
 // are the workspace store's derived keys (DeriveKeys).

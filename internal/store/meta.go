@@ -24,6 +24,7 @@ const MetaFileName = "meta.sqlite3"
 // the list cannot be out of order.
 var migrations = [...]string{
 	schemaV1,
+	migrationV2,
 }
 
 // SchemaVersion is the newest metadata schema version this binary knows.
@@ -114,6 +115,13 @@ CREATE TABLE packs(
 );
 
 CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);
+`
+
+// migrationV2 adds the registration columns (T1.2.13), docs/02-architecture.md
+// section 4.2 "Migration 2".
+const migrationV2 = `
+ALTER TABLE workspace ADD COLUMN root TEXT;   -- absolute real path of the workspace root; NULL only in a v1 database
+ALTER TABLE workspace ADD COLUMN protect_secrets INTEGER NOT NULL DEFAULT 0;
 `
 
 // busyTimeoutMS is how long a connection waits for a lock before SQLITE_BUSY.
@@ -215,9 +223,9 @@ func metaDSN(path string) string {
 
 // openMetaReadOnly opens dir/meta.sqlite3 for reading only: it never
 // creates the file (a missing one is an error matching fs.ErrNotExist)
-// and never migrates it. A schema newer than SchemaVersion is refused with
-// *SchemaTooNewError.
-func openMetaReadOnly(ctx context.Context, dir string) (*Meta, error) {
+// and never migrates it. A schema older than minVersion is an error, and
+// one newer than SchemaVersion is refused with *SchemaTooNewError.
+func openMetaReadOnly(ctx context.Context, dir string, minVersion int) (*Meta, error) {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve metadata directory: %w", err)
@@ -240,8 +248,8 @@ func openMetaReadOnly(ctx context.Context, dir string) (*Meta, error) {
 		err = fmt.Errorf("read schema version of %s: %w", path, err)
 	case v > SchemaVersion:
 		err = &SchemaTooNewError{Path: path, Version: v, Known: SchemaVersion}
-	case v < SchemaVersion:
-		err = fmt.Errorf("%s has schema version %d, older than version %d: open the store with the daemon first", path, v, SchemaVersion)
+	case v < minVersion:
+		err = fmt.Errorf("%s has schema version %d, older than version %d", path, v, minVersion)
 	}
 	if err != nil {
 		db.Close()
@@ -319,4 +327,69 @@ func schemaVersion(ctx context.Context, q queryer) (int, error) {
 // Close closes the database.
 func (m *Meta) Close() error {
 	return m.db.Close()
+}
+
+// WorkspaceInfo is the workspace row of a workspace database
+// (docs/02-architecture.md section 4.2, migration 2).
+type WorkspaceInfo struct {
+	Root           string // absolute real path of the workspace root
+	ProtectSecrets bool
+}
+
+// Workspace returns the workspace row. ok is false when there is no row or
+// its root is NULL (a schema v1 database).
+func (m *Meta) Workspace(ctx context.Context) (info WorkspaceInfo, ok bool, err error) {
+	var root sql.NullString
+	err = m.db.QueryRowContext(ctx, `SELECT root, protect_secrets FROM workspace WHERE id = 1`).Scan(&root, &info.ProtectSecrets)
+	if errors.Is(err, sql.ErrNoRows) {
+		return WorkspaceInfo{}, false, nil
+	}
+	if err != nil {
+		return WorkspaceInfo{}, false, fmt.Errorf("read workspace row: %w", err)
+	}
+	if !root.Valid {
+		return WorkspaceInfo{}, false, nil
+	}
+	info.Root = root.String
+	return info, true, nil
+}
+
+// rootVersion is the schema version that added workspace.root.
+const rootVersion = 2
+
+// ReadWorkspace reads the workspace row of dir/meta.sqlite3 without
+// creating or migrating anything: it opens the database read-only, and the
+// main file is never written (SQLite may still create the -shm file and an
+// empty -wal file of a WAL database). A missing database is an error
+// matching fs.ErrNotExist. A database too old to hold a root (an empty
+// file is version 0) is an error, and one newer than SchemaVersion is
+// refused with *SchemaTooNewError. ok is false when there is no row or its
+// root is not an absolute clean path (NULL, empty, relative or not clean):
+// registration writes only resolved roots, so any other root is damage.
+func ReadWorkspace(ctx context.Context, dir string) (info WorkspaceInfo, ok bool, err error) {
+	m, err := openMetaReadOnly(ctx, dir, rootVersion)
+	if err != nil {
+		return WorkspaceInfo{}, false, err
+	}
+	defer m.Close()
+	info, ok, err = m.Workspace(ctx)
+	if err != nil || !ok {
+		return WorkspaceInfo{}, false, err
+	}
+	if !filepath.IsAbs(info.Root) || filepath.Clean(info.Root) != info.Root {
+		return WorkspaceInfo{}, false, nil
+	}
+	return info, true, nil
+}
+
+// SetWorkspace writes root and protectSecrets into the one workspace row,
+// inserting it when there is none. The row's other columns are kept.
+func (m *Meta) SetWorkspace(ctx context.Context, root string, protectSecrets bool) error {
+	_, err := m.db.ExecContext(ctx, `INSERT INTO workspace(id, root, protect_secrets) VALUES (1, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET root = excluded.root, protect_secrets = excluded.protect_secrets`,
+		root, protectSecrets)
+	if err != nil {
+		return fmt.Errorf("write workspace row: %w", err)
+	}
+	return nil
 }

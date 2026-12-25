@@ -31,7 +31,8 @@ type rpcReply struct {
 }
 
 func testServer() *server {
-	return newServer("1.2.3-test", slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	log := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	return newServer("1.2.3-test", log, newRegistry("", nil, log))
 }
 
 func call(t *testing.T, s *server, line string) rpcReply {

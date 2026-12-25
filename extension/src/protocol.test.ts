@@ -12,6 +12,12 @@ import {
   type ShutdownResult,
   type StatusParams,
   type StatusResult,
+  type StoreDamagedData,
+  type UnsupportedFilesystemData,
+  type WorkspaceProbeParams,
+  type WorkspaceProbeResult,
+  type WorkspaceRegisterParams,
+  type WorkspaceRegisterResult,
 } from "./protocol";
 
 // Shared with the Go tests (internal/proto/proto_test.go).
@@ -50,10 +56,36 @@ const samples: Record<string, unknown> = {
     reason: "upgrade",
   } satisfies DeepRequired<ShutdownParams>,
   [`${Method.Shutdown}.result.json`]: {} satisfies DeepRequired<ShutdownResult>,
+  [`${Method.WorkspaceProbe}.params.json`]: {
+    root: "/home/ana/projects/app",
+  } satisfies DeepRequired<WorkspaceProbeParams>,
+  [`${Method.WorkspaceProbe}.result.json`]: {
+    fs_type: "ext4",
+    supported: true,
+    reason: "Set only when supported is false; a golden file sets every field.",
+    estimate: { files: 20000, bytes: 356515840, dirs: 1800, partial: false },
+    watches: { in_use: 14000, max: 524288, warn: false },
+  } satisfies DeepRequired<WorkspaceProbeResult>,
+  [`${Method.WorkspaceRegister}.params.json`]: {
+    root: "/home/ana/projects/app",
+    protect_secrets: false,
+  } satisfies DeepRequired<WorkspaceRegisterParams>,
+  [`${Method.WorkspaceRegister}.result.json`]: {
+    workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
+  } satisfies DeepRequired<WorkspaceRegisterResult>,
   "error.protocol_mismatch.data.json": {
     daemon_protocol: 1,
     client_protocol: 2,
   } satisfies DeepRequired<ProtocolMismatchData>,
+  "error.unsupported_filesystem.data.json": {
+    root: "/mnt/c/work/app",
+    fs_type: "9p",
+    reason:
+      "WSL does not report file changes on Windows drives. Move the project into the Linux filesystem, for example ~/projects.",
+  } satisfies DeepRequired<UnsupportedFilesystemData>,
+  "error.store_damaged.data.json": {
+    reason: "store_toml_missing",
+  } satisfies DeepRequired<StoreDamagedData>,
 };
 
 function readGolden(file: string): unknown {
@@ -108,7 +140,10 @@ describe("protocol constants", () => {
       InvalidRequest: -32600,
       MethodNotFound: -32601,
       InvalidParams: -32602,
+      InternalError: -32603,
       ProtocolMismatch: -32001,
+      UnsupportedFilesystem: -32004,
+      StoreDamaged: -32005,
     });
   });
 

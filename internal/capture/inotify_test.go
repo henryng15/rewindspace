@@ -306,9 +306,16 @@ func TestWatcherMoveOutDropsWatches(t *testing.T) {
 // already holds returns its descriptor and costs nothing, as in the
 // kernel. Removed watches are not given back.
 func budget(n int) addWatchFunc {
+	add, _ := raisableBudget(n)
+	return add
+}
+
+// raisableBudget is budget with a raise function that sets the limit to
+// a new n, as raising fs.inotify.max_user_watches does.
+func raisableBudget(n int) (addWatchFunc, func(n int)) {
 	var mu sync.Mutex
 	known := map[int]bool{}
-	return func(fd int, path string, mask uint32) (int, error) {
+	add := func(fd int, path string, mask uint32) (int, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		wd, err := unix.InotifyAddWatch(fd, path, mask)
@@ -322,6 +329,12 @@ func budget(n int) addWatchFunc {
 		known[wd] = true
 		return wd, nil
 	}
+	raise := func(m int) {
+		mu.Lock()
+		n = m
+		mu.Unlock()
+	}
+	return add, raise
 }
 
 // enospcTree is the tree of both ENOSPC tests. In lexical pre-order the
@@ -359,6 +372,42 @@ func TestWatcherENOSPC(t *testing.T) {
 	next(t, w, is(OpCloseWrite, "a/x/f"))
 }
 
+// T1.2.4, issue #52, spec 6.2: RetryWatches walks every unwatched
+// subtree again. While the limit holds, the directories stay unwatched,
+// but the registry learns a directory made in them and forgets one
+// removed from them, which no event reported. Once the limit is raised,
+// every directory is watched and leaves UnwatchedDirs, and changes in
+// them come as events.
+func TestWatcherRetryWatches(t *testing.T) {
+	root := t.TempDir()
+	mkdirs(t, root, enospcTree...)
+	add, raise := raisableBudget(3)
+	w := startWatcher(t, root, nil, add)
+	equal(t, "unwatched", w.UnwatchedDirs(), []string{"b", "b/y", "c"})
+
+	mkdirs(t, root, "b/z")
+	if err := os.Remove(filepath.Join(root, "b/y")); err != nil {
+		t.Fatal(err)
+	}
+	w.RetryWatches()
+	equal(t, "unwatched at the same limit", w.UnwatchedDirs(), []string{"b", "b/z", "c"})
+	if got := kernelWatches(t, w); got != 3 {
+		t.Errorf("kernel holds %d watches at the same limit, want 3", got)
+	}
+
+	raise(100)
+	w.RetryWatches()
+	equal(t, "unwatched after the limit is raised", w.UnwatchedDirs(), nil)
+	equal(t, "watched after the limit is raised", w.watchedDirs(), []string{".", "a", "a/x", "b", "b/z", "c"})
+	if got := kernelWatches(t, w); got != 6 {
+		t.Errorf("kernel holds %d watches after the limit is raised, want 6", got)
+	}
+	writeFile(t, filepath.Join(root, "b/z/f"))
+	next(t, w, is(OpCloseWrite, "b/z/f"))
+	writeFile(t, filepath.Join(root, "c/f"))
+	next(t, w, is(OpCloseWrite, "c/f"))
+}
+
 // T1.2.3, P1-FR-18, fault test with a lowered limit: the child runs in a
 // new user namespace where it lowers the per-namespace inotify watch limit
 // (/proc/sys/user/max_inotify_watches) to 3, so the kernel itself returns
@@ -371,8 +420,18 @@ func TestWatcherRealENOSPC(t *testing.T) {
 	}
 	root := t.TempDir()
 	mkdirs(t, root, enospcTree...)
-	cmd := exec.Command(os.Args[0], "-test.run=^TestWatcherRealENOSPC$", "-test.v", "-test.count=1")
-	cmd.Env = append(os.Environ(), "RWS_ENOSPC_CHILD="+root)
+	runInUserNS(t, "TestWatcherRealENOSPC", "RWS_ENOSPC_CHILD", root)
+}
+
+// runInUserNS runs the test named test again in a child process in a new
+// user namespace, where the child is root and may set the namespace's own
+// inotify limits. The child finds root in the environment variable env.
+// It skips where unprivileged user namespaces are refused, and fails if
+// the child fails.
+func runInUserNS(t *testing.T, test, env, root string) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^"+test+"$", "-test.v", "-test.count=1")
+	cmd.Env = append(os.Environ(), env+"="+root)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags:  syscall.CLONE_NEWUSER,
 		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
@@ -387,7 +446,7 @@ func TestWatcherRealENOSPC(t *testing.T) {
 		t.Fatalf("child: %v\n%s", err, out)
 	case strings.Contains(string(out), "--- SKIP"):
 		t.Skipf("child skipped:\n%s", out)
-	case !strings.Contains(string(out), "--- PASS: TestWatcherRealENOSPC"):
+	case !strings.Contains(string(out), "--- PASS: "+test):
 		t.Fatalf("child did not run the test:\n%s", out)
 	}
 }

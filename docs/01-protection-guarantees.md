@@ -257,7 +257,7 @@ Every period that was not **Protected** is stored as a **gap** with start, end a
 | Clock jumps | Ordering uses a per-workspace monotonic sequence number; wall-clock time is display-only |
 | Corrupt object | AEAD failure on read: mark corrupt, exclude from restore, report |
 | Store directory deleted | Detected on next access; status Unprotected; history is gone and the UI says so |
-| Workspace renamed or moved | Workspace identity is by root path plus a stored id file under the store (not inside the workspace); a moved root is re-registered and can be linked to the old history by user action |
+| Workspace renamed or moved | Workspace identity is by root path plus a workspace id, both recorded in the workspace's metadata database under the store, never inside the workspace (architecture section 4); a moved root is re-registered and can be linked to the old history by user action; a new folder created at a registered root's path is that same workspace |
 
 **Racy timestamps** (owner decision of 2026-12-25 in PR #72, issue #54). Before Linux 6.13 a file's ctime is taken from a coarse clock that advances once per tick (`CLOCK_REALTIME_COARSE`, 4 ms on REF-WSL). Two writes of the same size in one tick then leave size, mtime and ctime equal, so a stat comparison alone cannot see the second one, during a read or after it. Since 6.13, multigrain timestamps give a change after a stat a newer ctime, so the stat comparison sees it; REF-WSL (6.18) never showed equal stats after a second write in 2000 tries. The reader adds Git's racy-clean rule:
 

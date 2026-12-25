@@ -73,6 +73,12 @@ func newSched(t *testing.T, exclude ...string) *sched {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	return schedOn(t, root, exclude...)
+}
+
+// schedOn is newSched on the existing workspace root.
+func schedOn(t *testing.T, root string, exclude ...string) *sched {
+	t.Helper()
 	h := &sched{t: t, root: root, clock: &fakeClock{t: t0}, w: &fakeWorker{room: -1}, tab: NewTable()}
 	h.s = newScheduler(root, scopeFor(t, root, exclude...), h.tab, h.w, h.clock.now)
 	return h
@@ -1959,4 +1965,30 @@ func modelSequence(rt *rapid.T, base string, paths []string, scans bool) *modelS
 		}
 		return m
 	}
+}
+
+// TestSchedCloseOffersNoReadOrScan is issue #65 item 1: after Close the
+// scheduler offers notes only. A read, a scan and a scan-mode scan that
+// were queued at Close are never offered, so the shutdown order in the
+// Close doc (wait for the reads and renames taken before Close, then
+// drain the notes) cannot let a read run while the daemon exits.
+func TestSchedCloseOffersNoReadOrScan(t *testing.T) {
+	t.Run("read, scan and note queued", func(t *testing.T) {
+		h := newSched(t)
+		h.durable("b.txt", 1)
+		h.w.room = 0
+		h.ev(OpModify, "a.txt")
+		h.move(OpCreate, "d", true, 0)
+		h.ev(OpDelete, "b.txt")
+		h.s.Close()
+		h.w.room = -1
+		h.after(time.Hour)
+		h.want(tomb("b.txt", 1))
+	})
+	t.Run("scan-mode scan queued", func(t *testing.T) {
+		h := hotFolder(t)
+		h.s.Close()
+		h.after(time.Hour)
+		h.want()
+	})
 }
