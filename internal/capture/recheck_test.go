@@ -216,3 +216,31 @@ func TestWatcherSetScope(t *testing.T) {
 		}
 	}
 }
+
+// ReadLink records a link as its target (P1-FR-21) and never follows it;
+// a file that is not a link, and a missing path, have vanished for it.
+func TestReadLink(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "dir/file.txt", "x")
+	symlink(t, "dir/file.txt", filepath.Join(root, "link"))
+	symlink(t, "../outside", filepath.Join(root, "dir/up"))
+	symlink(t, "dir", filepath.Join(root, "dirlink"))
+	for _, tc := range []struct {
+		rel, target string
+		status      ReadStatus
+	}{
+		{"link", "dir/file.txt", ReadDone},
+		{"dir/up", "../outside", ReadDone},
+		{"dir/file.txt", "", ReadVanished},
+		{"missing", "", ReadVanished},
+		{"dirlink/file.txt", "", ReadVanished}, // a link above rel is not followed
+	} {
+		target, res, err := ReadLink(root, tc.rel)
+		if err != nil || res.Status != tc.status || target != tc.target {
+			t.Errorf("ReadLink(%s) = %q, %v, %v; want %q, %v", tc.rel, target, res.Status, err, tc.target, tc.status)
+		}
+		if tc.status == ReadDone && res.Stat != diskStat(t, root, tc.rel) {
+			t.Errorf("ReadLink(%s) stat %+v, want the link's own %+v", tc.rel, res.Stat, diskStat(t, root, tc.rel))
+		}
+	}
+}

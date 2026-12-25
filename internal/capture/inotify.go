@@ -300,7 +300,15 @@ func (w *Watcher) RetryWatches() {
 // gets its watch here reports no event for what it holds: the caller
 // scans what the new scope brings in after this call.
 func (w *Watcher) SetScope(scope *Scope) {
-	panic("not implemented")
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return
+	}
+	w.scope = scope
+	seen := map[*dirNode]bool{w.rootDir: true}
+	w.addTree(w.rootDir, ".", seen)
+	w.prune(w.rootDir, seen)
 }
 
 // currentScope returns the scope, which SetScope may replace.

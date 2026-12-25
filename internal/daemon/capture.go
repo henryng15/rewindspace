@@ -1,15 +1,618 @@
 package daemon
 
+// This file wires capture into the daemon (T1.2.12 part 1): per registered
+// workspace it runs the watcher (T1.2.3), the scheduler (T1.2.6), the
+// unwatched loop (T1.2.4) and the reader (T1.2.7), and writes the versions
+// the scheduler's work items ask for to the workspace store (T1.1.6).
+
 import (
+	"context"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
 	"github.com/henryng15/rewindspace/internal/capture"
 	"github.com/henryng15/rewindspace/internal/store"
 )
 
-// wsCapture runs the capture of one registered workspace (T1.2.12).
+const (
+	// captureWorkers is how many goroutines of one workspace carry out its
+	// work items: reads, scans, and the writes of tombstones, renames and
+	// missed markers.
+	captureWorkers = 2
+	// captureQueue is how many work items wait for a worker. The
+	// scheduler keeps what does not fit and offers it again (Offer).
+	captureQueue = 64
+)
+
+// wsCapture runs the capture of one registered workspace.
 type wsCapture struct {
+	id, root string
+	log      *slog.Logger
+
+	meta    *store.Meta
 	objs    *store.ObjectStore
+	commit  *store.Committer
+	table   *capture.Table
+	sched   *capture.Scheduler
 	watcher *capture.Watcher
+	loop    *capture.UnwatchedLoop
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup // every goroutine of the capture
+
+	work chan job      // work items the scheduler handed over
+	wake chan struct{} // the scheduler's next deadline may have moved
+	// rescan wakes the goroutine that applies scope changes and runs the
+	// scans they call for (rescanner).
+	rescan chan struct{}
+
+	// seq is the last workspace sequence number given out (versions.seq).
+	seq atomic.Int64
+
+	// protectSecrets is the protect_secrets of the scope asked for last.
+	// The registry reads and writes it with its lock held.
+	protectSecrets bool
+
+	mu sync.Mutex
+	// scope is the scope applied: the scheduler and the watcher have it.
+	scope *capture.Scope
+	// want is a scope not applied yet, or nil; full asks for a scan of
+	// the whole workspace once it is applied.
+	want *capture.Scope
+	full bool
+	// paths caches the paths row id of each path written.
+	paths map[string]int64
+}
+
+// job is a work item with the sequence number its versions take. The
+// number is given when the scheduler offers the item, so the versions of
+// one path are numbered in the order the scheduler hands its work out.
+type job struct {
+	w   capture.Work
+	seq int64
+}
+
+// startCapture starts the capture of workspace id with its state st. It
+// opens the workspace store, starts the watcher, the scheduler and their
+// goroutines, and queues a reconcile scan of the whole workspace: the
+// start behaviour until the initial ingest of T1.2.8 replaces it. The
+// caller holds r.mu.
+func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*wsCapture, error) {
+	storeID, reason, err := CheckStore(r.dataDir)
+	switch {
+	case err != nil:
+		return nil, err
+	case reason != "":
+		return nil, fmt.Errorf("store damaged: %s", reason)
+	case storeID == "":
+		return nil, errors.New("no store")
+	}
+	var sid [16]byte
+	if _, err := hex.Decode(sid[:], []byte(storeID)); err != nil {
+		return nil, fmt.Errorf("store id %q: %w", storeID, err)
+	}
+	master, _, err := store.OpenMasterKey(r.dataDir, storeID, r.kc)
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(r.dataDir, workspacesDir, id)
+	meta, err := store.OpenExistingMeta(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	c := &wsCapture{
+		id: id, root: st.root, log: r.log.With("workspace_id", id),
+		meta: meta, table: capture.NewTable(),
+		work:   make(chan job, captureQueue),
+		wake:   make(chan struct{}, 1),
+		rescan: make(chan struct{}, 1),
+		scope:  st.scope, protectSecrets: st.protectSecrets,
+		paths: map[string]int64{},
+	}
+	fail := func(err error) (*wsCapture, error) {
+		c.closeStore()
+		return nil, err
+	}
+	last, err := meta.LastSeq(ctx)
+	if err != nil {
+		return fail(err)
+	}
+	c.seq.Store(last)
+	if c.objs, err = store.OpenObjectStore(ctx, meta, store.PackDir(dir), sid, store.DeriveKeys(master)); err != nil {
+		return fail(err)
+	}
+	c.commit = store.NewCommitter(c.objs)
+	c.sched = capture.NewScheduler(c.root, c.scope, c.table, c)
+	if c.watcher, err = capture.NewWatcher(c.root, c.scope); err != nil {
+		return fail(err)
+	}
+	c.loop = capture.NewUnwatchedLoop(c.watcher, c.sched)
+	c.ctx, c.cancel = context.WithCancel(context.Background())
+	c.wg.Add(captureWorkers + 3)
+	for range captureWorkers {
+		go c.worker()
+	}
+	go c.run()
+	go c.rescanner()
+	go func() {
+		defer c.wg.Done()
+		c.loop.Run(c.ctx)
+	}()
+	// The watcher watches already, so a change after this scan's walk
+	// comes as an event.
+	c.request(nil, true)
+	c.log.Info("capture started", "root", c.root)
+	return c, nil
+}
+
+// stop stops the capture: no more work is offered or carried out, the
+// goroutines end and the store is closed. Work items still queued are
+// not carried out: the shutdown drain of the scheduler's notes is part 2
+// of T1.2.12.
+func (c *wsCapture) stop() {
+	c.sched.Close()
+	c.cancel()
+	if err := c.watcher.Close(); err != nil {
+		c.log.Warn("closing the watcher", "err", err)
+	}
+	c.wg.Wait()
+	c.closeStore()
+	c.log.Info("capture stopped")
+}
+
+// closeStore closes the committer, the object store and the database,
+// whichever are open.
+func (c *wsCapture) closeStore() {
+	if c.commit != nil {
+		if err := c.commit.Close(); err != nil {
+			c.log.Error("closing the committer", "err", err)
+		}
+	}
+	if c.objs != nil {
+		if err := c.objs.Close(); err != nil {
+			c.log.Error("closing the object store", "err", err)
+		}
+	}
+	if err := c.meta.Close(); err != nil {
+		c.log.Error("closing the workspace database", "err", err)
+	}
+}
+
+// request asks for scope (nil keeps the current one) to be applied, and,
+// with full, for a scan of the whole workspace after it. Requests made
+// before the last one was applied are merged: the scope is the newest
+// and the scan covers what every one of them called for.
+func (c *wsCapture) request(scope *capture.Scope, full bool) {
+	c.mu.Lock()
+	if scope != nil {
+		c.want = scope
+	}
+	c.full = c.full || full
+	c.mu.Unlock()
+	select {
+	case c.rescan <- struct{}{}:
+	default:
+	}
+}
+
+func (c *wsCapture) currentScope() *capture.Scope {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.scope
+}
+
+// rescanner applies the scopes that request asks for, one at a time and
+// in order, and runs the scans they call for (P1-FR-04, issue #90): the
+// scheduler first, so the events of the folders the new scope brings in
+// are kept, then the watcher, which watches those folders, then a scan of
+// each subtree the new scope brings in, which finds what is there from
+// before its watch. What the new scope takes out needs no scan: its
+// watches and pending reads are dropped, and its earlier versions stay.
+func (c *wsCapture) rescanner() {
+	defer c.wg.Done()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-c.rescan:
+		}
+		c.mu.Lock()
+		old, next, full := c.scope, c.want, c.full
+		c.want, c.full = nil, false
+		if next != nil {
+			c.scope = next
+		}
+		c.mu.Unlock()
+		var dirs []string
+		if next != nil {
+			c.sched.SetScope(next)
+			c.watcher.SetScope(next)
+			if !full {
+				dirs = gained(c.root, old, next)
+			}
+		}
+		if full {
+			dirs = []string{"."}
+		}
+		scope := c.currentScope()
+		for _, d := range dirs {
+			if c.ctx.Err() != nil {
+				return
+			}
+			res, err := capture.Scan(c.root, scope, d, c.table)
+			c.sched.Scanned(capture.Work{Kind: capture.WorkScan, Path: d}, res, err)
+			c.nudge()
+		}
+		if len(dirs) > 0 {
+			c.log.Info("rescanned", "dirs", len(dirs), "full", full)
+		}
+	}
+}
+
+// gained returns the subtrees that hold what next brings into scope and
+// old kept out: each folder in scope under next and not under old, and
+// each folder in scope under both that directly holds a file or link
+// that only next keeps. A subtree below one listed is not listed. It
+// walks only the folders in scope under both, without following links;
+// a folder it cannot read is left out, as its scan could not read it
+// either.
+func gained(root string, old, next *capture.Scope) []string {
+	fsys := os.DirFS(root)
+	var out []string
+	var walk func(dir string)
+	walk = func(dir string) {
+		entries, err := fs.ReadDir(fsys, dir)
+		if err != nil {
+			return
+		}
+		var dirs, both []string
+		for _, e := range entries {
+			rel := path.Join(dir, e.Name())
+			isDir := e.IsDir()
+			was := old.Decide(rel, isDir).Class == capture.InScope
+			is := next.Decide(rel, isDir).Class == capture.InScope
+			switch {
+			case is && !was && !isDir:
+				out = append(out, dir) // its scan covers the folders below
+				return
+			case is && !was:
+				dirs = append(dirs, rel)
+			case is && isDir:
+				both = append(both, rel)
+			}
+		}
+		out = append(out, dirs...)
+		for _, d := range both {
+			walk(d)
+		}
+	}
+	walk(".")
+	return out
+}
+
+// Offer implements capture.Worker. It never blocks: when the queue is
+// full the scheduler keeps the item and offers it again.
+func (c *wsCapture) Offer(w capture.Work) bool {
+	j := job{w: w}
+	if w.Kind != capture.WorkScan {
+		j.seq = c.seq.Add(1) // a refused item leaves a gap: seq is only monotonic
+	}
+	select {
+	case c.work <- j:
+		return true
+	default:
+		return false
+	}
+}
+
+// nudge tells run that the scheduler's next deadline may have moved.
+func (c *wsCapture) nudge() {
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+}
+
+// run hands the watcher's events to the scheduler and calls Advance at
+// its deadlines, after every event received so far (Scheduler.Advance).
+func (c *wsCapture) run() {
+	defer c.wg.Done()
+	events := c.watcher.Events()
+	timer := time.NewTimer(time.Hour)
+	defer timer.Stop()
+	for {
+		if d, ok := c.sched.NextDeadline(); ok {
+			timer.Reset(time.Until(d))
+		} else {
+			timer.Stop()
+		}
+		select {
+		case <-c.ctx.Done():
+			return
+		case ev, ok := <-events:
+			if !ok {
+				events = nil
+				if err := c.watcher.Err(); err != nil {
+					c.log.Error("the watcher stopped: changes are found by scans only", "err", err)
+				}
+				continue
+			}
+			c.event(ev)
+		case <-timer.C:
+			events = c.drain(events)
+			c.sched.Advance()
+		case <-c.wake:
+		}
+	}
+}
+
+// drain hands every event already in the channel to the scheduler. It
+// returns nil once the channel is closed.
+func (c *wsCapture) drain(events <-chan capture.Event) <-chan capture.Event {
+	for events != nil {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				return nil
+			}
+			c.event(ev)
+		default:
+			return events
+		}
+	}
+	return nil
+}
+
+func (c *wsCapture) event(ev capture.Event) {
+	switch ev.Op {
+	case capture.OpRootGone:
+		c.log.Warn("the workspace root is gone", "root", c.root)
+	case capture.OpOverflow:
+		c.log.Warn("inotify queue overflow: the workspace is scanned again")
+	}
+	c.sched.Event(ev)
+}
+
+// worker carries out work items until the capture stops.
+func (c *wsCapture) worker() {
+	defer c.wg.Done()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case j := <-c.work:
+			c.do(j)
+			c.nudge()
+		}
+	}
+}
+
+func (c *wsCapture) do(j job) {
+	w := j.w
+	switch w.Kind {
+	case capture.WorkScan:
+		res, err := capture.Scan(c.root, c.currentScope(), w.Path, c.table)
+		c.sched.Scanned(w, res, err)
+	case capture.WorkRead:
+		c.sched.Complete(w, c.read(j))
+	case capture.WorkRename:
+		c.sched.Complete(w, c.rename(j))
+	case capture.WorkTombstone:
+		c.mark(j, store.VersionTombstone, time.Now())
+	case capture.WorkMissed:
+		c.mark(j, store.VersionMissed, w.LastEvent)
+	}
+}
+
+// changed is the outcome of a read to try again: the file changed during
+// the read, or the read or its commit failed.
+var changed = capture.Result{Outcome: capture.OutcomeChanged}
+
+// read reads the file or link of a WorkRead and stores it as a new
+// version. A file whose ctime is less than capture.RecheckDelay before
+// the read started is young: the result asks for a second read (issue
+// #74). A second read stores a new version only if the content changed.
+func (c *wsCapture) read(j job) capture.Result {
+	w := j.w
+	start := time.Now()
+	res, err := capture.ReadFile(c.root, w.Path, func(r io.Reader) ([32]byte, error) {
+		return c.objs.PutReader(c.ctx, r)
+	})
+	if err == nil && res.Status == capture.ReadVanished {
+		// Not a regular file: a symlink is recorded as its target
+		// (P1-FR-21); anything else is gone for capture.
+		var target string
+		target, res, err = capture.ReadLink(c.root, w.Path)
+		if err == nil && res.Status == capture.ReadDone {
+			return c.commitRead(j, store.Write{Content: []byte(target), Version: c.version(store.VersionSymlink, j.seq, res.Stat)}, res.Stat, false)
+		}
+	}
+	if err != nil {
+		if c.ctx.Err() == nil { // else the capture stops
+			c.log.Error("read failed", "path", w.Path, "err", err)
+		}
+		return changed
+	}
+	switch res.Status {
+	case capture.ReadDone:
+	case capture.ReadVanished:
+		return capture.Result{Outcome: capture.OutcomeVanished}
+	case capture.ReadDenied:
+		// T1.2.9 adds the outcome that keeps such a file pending and
+		// lists it in the barrier's gaps; until then it is retried.
+		c.log.Debug("read refused", "path", w.Path, "err", res.Err)
+		return changed
+	default: // ReadChanged, ReadRacy
+		return changed
+	}
+	obj := res.ID
+	if w.Recheck {
+		v, ok, err := c.meta.Version(c.ctx, w.Version)
+		if err == nil && ok && v.HasObject && v.Object == obj {
+			return capture.Result{Outcome: capture.OutcomeDurable, Stat: res.Stat, Version: w.Version}
+		}
+	}
+	young := !w.Recheck && start.UnixNano()-res.Stat.CtimeNs < int64(capture.RecheckDelay)
+	return c.commitRead(j, store.Write{Object: &obj, Version: c.version(store.VersionContent, j.seq, res.Stat)}, res.Stat, young)
+}
+
+// commitRead stores the version of a read and returns its outcome.
+func (c *wsCapture) commitRead(j job, w store.Write, st capture.Stat, young bool) capture.Result {
+	p, err := c.submit(j.w.Path, j.seq, w)
+	var done store.Committed
+	if err == nil {
+		done, err = p.Wait(context.Background())
+	}
+	if err != nil {
+		c.log.Error("storing a version failed", "path", j.w.Path, "err", err)
+		return changed
+	}
+	return capture.Result{Outcome: capture.OutcomeDurable, Stat: st, Version: done.VersionID, Recheck: young}
+}
+
+// rename records the rename of w.From to w.Path: w.Path gets a version
+// with the object of w.Version, the last durable version of w.From, and
+// w.From a tombstone. The versions table has no renamed_to column, so
+// the tombstone does not name w.Path.
+func (c *wsCapture) rename(j job) capture.Result {
+	w := j.w
+	src, ok, err := c.meta.Version(c.ctx, w.Version)
+	if err == nil && (!ok || !src.HasObject) {
+		err = fmt.Errorf("version %d has no object", w.Version)
+	}
+	if err != nil {
+		c.log.Error("rename: cannot read the source version", "from", w.From, "to", w.Path, "err", err)
+		return changed
+	}
+	now := time.Now().UnixMilli()
+	to, err := c.submit(w.Path, j.seq, store.Write{Object: &src.Object, Version: &store.Version{
+		Seq: j.seq, Kind: src.Kind, Size: src.Size, Mode: src.Mode, MtimeNS: src.MtimeNS, CapturedAtMS: now}})
+	if err != nil {
+		c.log.Error("rename: storing the new path failed", "from", w.From, "to", w.Path, "err", err)
+		return changed
+	}
+	from, err := c.submit(w.From, j.seq, store.Write{Version: &store.Version{Seq: j.seq, Kind: store.VersionTombstone, CapturedAtMS: now}})
+	if err == nil {
+		_, err = from.Wait(context.Background())
+	}
+	if err != nil {
+		c.log.Error("rename: storing the tombstone of the old path failed", "from", w.From, "err", err)
+	}
+	done, err := to.Wait(context.Background())
+	if err != nil {
+		c.log.Error("rename: committing the new path failed", "from", w.From, "to", w.Path, "err", err)
+		return changed
+	}
+	return capture.Result{Outcome: capture.OutcomeDurable, Version: done.VersionID}
+}
+
+// mark stores a tombstone or a missed marker. One that cannot be stored
+// is logged; its gap record is the status engine's (part 2 of T1.2.12).
+func (c *wsCapture) mark(j job, kind int64, at time.Time) {
+	p, err := c.submit(j.w.Path, j.seq, store.Write{Version: &store.Version{Seq: j.seq, Kind: kind, CapturedAtMS: at.UnixMilli()}})
+	if err == nil {
+		_, err = p.Wait(context.Background())
+	}
+	if err != nil {
+		c.log.Error("storing a marker failed", "path", j.w.Path, "kind", kind, "err", err)
+	}
+}
+
+// version is the versions row of content read with the stat st.
+func (c *wsCapture) version(kind, seq int64, st capture.Stat) *store.Version {
+	n := func(v int64) sql.NullInt64 { return sql.NullInt64{Int64: v, Valid: true} }
+	return &store.Version{Seq: seq, Kind: kind, CapturedAtMS: time.Now().UnixMilli(),
+		Size: n(st.Size), Mode: n(int64(st.Mode)), MtimeNS: n(st.MtimeNs)}
+}
+
+// submit gives w's version the paths row of rel and submits it.
+func (c *wsCapture) submit(rel string, seq int64, w store.Write) (*store.Pending, error) {
+	c.mu.Lock()
+	id, ok := c.paths[rel]
+	c.mu.Unlock()
+	if !ok {
+		var err error
+		if id, err = c.meta.PathID(c.ctx, rel, seq); err != nil {
+			return nil, err
+		}
+		c.mu.Lock()
+		c.paths[rel] = id
+		c.mu.Unlock()
+	}
+	w.Version.PathID = id
+	return c.commit.Submit(c.ctx, w)
+}
+
+// captureRegistered starts the capture of the registered workspace id,
+// or, when it runs, applies a changed protect_secrets: the scope is
+// rebuilt and the whole workspace scanned again (P1-FR-04). A capture
+// that cannot start is logged; the workspace stays registered. The
+// caller holds r.mu.
+func (r *registry) captureRegistered(ctx context.Context, id string) {
+	st, rerr := r.stateLocked(ctx, id)
+	if rerr != nil {
+		r.log.Error("capture not started: cannot load the workspace state", "workspace_id", id, "err", rerr.Message)
+		return
+	}
+	if c := r.captures[id]; c != nil {
+		if c.protectSecrets != st.protectSecrets {
+			c.protectSecrets = st.protectSecrets
+			c.request(st.scope, true)
+		}
+		return
+	}
+	c, err := r.startCapture(ctx, id, st)
+	if err != nil {
+		r.log.Error("capture not started", "workspace_id", id, "root", st.root, "err", err)
+		return
+	}
+	if r.captures == nil {
+		r.captures = map[string]*wsCapture{}
+	}
+	r.captures[id] = c
+}
+
+// scopeChanged applies the scope of next to the running capture of
+// workspace id when its exclude, protect_secrets or protectGitDir differ
+// from cur: the subtrees it brings into scope are scanned (issue #90).
+// The caller holds r.mu.
+func (r *registry) scopeChanged(id string, cur, next *wsState) {
+	c := r.captures[id]
+	if c == nil || cur.protectSecrets == next.protectSecrets && cur.settings.ProtectGitDir == next.settings.ProtectGitDir &&
+		slices.Equal(cur.settings.Exclude, next.settings.Exclude) {
+		return
+	}
+	c.protectSecrets = next.protectSecrets
+	c.request(next.scope, false)
+}
+
+// stopCapture stops the capture of workspace id, if it runs. The caller
+// holds r.mu.
+func (r *registry) stopCapture(id string) {
+	if c := r.captures[id]; c != nil {
+		delete(r.captures, id)
+		c.stop()
+	}
 }
 
 // stop stops the capture of every workspace, as the daemon stops.
-func (r *registry) stop() {}
+func (r *registry) stop() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id := range r.captures {
+		r.stopCapture(id)
+	}
+}

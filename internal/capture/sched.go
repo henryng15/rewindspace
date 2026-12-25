@@ -378,9 +378,22 @@ type Scheduler struct {
 	busy       map[string]int
 	// placeholder is the last placeholder version handed out.
 	placeholder int64
+	// rechecks are the second reads of young files (issue #74) not
+	// offered yet, in due order: each is due RecheckDelay after the read
+	// it checks, and reads end in clock order.
+	rechecks []recheckReq
 	// refused says the worker refused work in the last pump.
 	refused bool
 	closed  bool
+}
+
+// recheckReq is a second read waiting for its time. It goes out only if
+// path is still clean at version: any later change makes a read of its
+// own, which supersedes it.
+type recheckReq struct {
+	path    string
+	version int64
+	due     time.Duration
 }
 
 // note is a work item that reads nothing: a tombstone, a rename or a
@@ -743,8 +756,11 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 			return
 		}
 		_ = s.table.Upsert(p, func(e *Entry) { *e = Entry{Stat: r.Stat, Version: r.Version, State: PathClean} })
-		if f.dirtied {
+		switch {
+		case f.dirtied:
 			s.redirty(p, f)
+		case r.Recheck:
+			s.rechecks = append(s.rechecks, recheckReq{path: p, version: r.Version, due: s.clock(now) + RecheckDelay})
 		}
 	case OutcomeVanished:
 		if !f.moved {
@@ -842,6 +858,9 @@ func (s *Scheduler) NextDeadline() (t time.Time, ok bool) {
 	for _, r := range s.scans {
 		consider(r.due)
 	}
+	if len(s.rechecks) > 0 {
+		consider(s.rechecks[0].due)
+	}
 	if !ok {
 		return time.Time{}, false
 	}
@@ -855,7 +874,23 @@ func (s *Scheduler) NextDeadline() (t time.Time, ok bool) {
 // none, and its earlier versions are kept. A read in progress finishes.
 // The caller scans what the new scope brings in.
 func (s *Scheduler) SetScope(scope *Scope) {
-	panic("not implemented")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.scope = scope
+	for p, it := range s.pending {
+		if s.inScope(p, false) {
+			continue
+		}
+		s.drop(it)
+		if e, ok := s.table.Lookup(p); ok && e.Version != 0 {
+			_ = s.table.Upsert(p, func(e *Entry) { e.State, e.Deadline = PathClean, 0 })
+		} else {
+			s.table.Delete(p)
+		}
+	}
+	if !s.closed {
+		s.pump(s.now())
+	}
 }
 
 // BackpressureDirs returns, sorted, the folders in scan mode (spec 5):
@@ -1408,6 +1443,24 @@ func (s *Scheduler) pump(now time.Time) {
 			// this one reports.
 			s.scanID, md.scanning, md.out = id, true, id
 			s.scans = slices.Delete(s.scans, i, i+1)
+			progress = true
+		}
+		// Second reads go out in every mode: neither the low bound nor
+		// scan mode holds them.
+		for len(s.rechecks) > 0 && s.rechecks[0].due <= t {
+			r := s.rechecks[0]
+			e, known := s.table.Lookup(r.path)
+			if !known || e.State != PathClean || e.Version != r.version || s.pending[r.path] != nil ||
+				s.flights[r.path] != nil || s.busy[r.path] > 0 || blocked[r.path] || !s.inScope(r.path, false) {
+				s.rechecks = s.rechecks[1:] // superseded by a later change
+				continue
+			}
+			if !s.worker.Offer(Work{Kind: WorkRead, Path: r.path, Recheck: true, Version: r.version}) {
+				return
+			}
+			s.rechecks = s.rechecks[1:]
+			_ = s.table.Upsert(r.path, func(e *Entry) { e.State, e.Deadline = PathReading, 0 })
+			s.flights[r.path] = &flight{version: r.version, last: now}
 			progress = true
 		}
 		for p := range numPrio {

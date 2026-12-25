@@ -138,6 +138,62 @@ func ReadFile(root, rel string, put func(io.Reader) ([32]byte, error)) (ReadResu
 	return ReadResult{Status: ReadDone, Stat: before, ID: id}, nil
 }
 
+// ReadLink reads the target of the symlink rel, relative to root, which
+// a version records instead of following the link (spec 1.1, P1-FR-21).
+// No link above rel is followed and rel never resolves outside root, as
+// for ReadFile. It ends ReadDone with the target and the link's stat
+// when the stat of rel is the same after readlink as before; ReadChanged
+// when it is not (the link was replaced meanwhile); ReadVanished when rel
+// is gone or not a symlink; ReadDenied for EACCES or EPERM. Other errors
+// are errors.
+func ReadLink(root, rel string) (string, ReadResult, error) {
+	rootFD, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return "", ReadResult{}, fmt.Errorf("open root %s: %w", root, err)
+	}
+	defer unix.Close(rootFD)
+	fd, err := unix.Openat2(rootFD, rel, &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if res, ok := fileEnd(err); ok {
+		return "", res, nil
+	}
+	if err != nil {
+		return "", ReadResult{}, fmt.Errorf("open %s: %w", rel, err)
+	}
+	defer unix.Close(fd)
+	var ust unix.Stat_t
+	if err := unix.Fstat(fd, &ust); err != nil {
+		return "", ReadResult{}, fmt.Errorf("stat %s: %w", rel, err)
+	}
+	before := readStat(&ust)
+	if before.Mode&unix.S_IFMT != unix.S_IFLNK {
+		return "", ReadResult{Status: ReadVanished}, nil
+	}
+	// One byte more than the size: a target that fills the buffer is
+	// longer than the stat said, so the link changed.
+	buf := make([]byte, before.Size+1)
+	n, err := unix.Readlinkat(fd, "", buf)
+	if res, ok := fileEnd(err); ok {
+		return "", res, nil
+	}
+	if err != nil {
+		return "", ReadResult{}, fmt.Errorf("readlink %s: %w", rel, err)
+	}
+	after, err := statBeneath(rootFD, rel)
+	if res, ok := fileEnd(err); ok {
+		return "", res, nil
+	}
+	if err != nil {
+		return "", ReadResult{}, fmt.Errorf("stat %s: %w", rel, err)
+	}
+	if after != before || int64(n) != before.Size {
+		return "", ReadResult{Status: ReadChanged}, nil
+	}
+	return string(buf[:n]), ReadResult{Status: ReadDone, Stat: before}, nil
+}
+
 // coarseNow is CLOCK_REALTIME_COARSE in nanoseconds, the clock that
 // file timestamps come from before Linux 6.13. A variable so a test can
 // simulate a coarse kernel.

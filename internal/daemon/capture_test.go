@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/henryng15/rewindspace/internal/capture"
 	"github.com/henryng15/rewindspace/internal/proto"
 	"github.com/henryng15/rewindspace/internal/store"
 )
@@ -353,4 +354,36 @@ func runInUserNS(t *testing.T, test, env, root string) {
 		t.Fatalf("child did not run the test:\n%s", out)
 	}
 	t.Logf("child:\n%s", out)
+}
+
+// gained lists the subtrees that hold what a new scope brings in, as
+// deep as it can: a folder brought in, or the folder that holds a file
+// brought in, and nothing below one listed.
+func TestGainedSubtrees(t *testing.T) {
+	root := realTemp(t)
+	for _, f := range []string{"keep/a.txt", "keep/deep/.env", "gen/x/y.txt", "src/lib/build/out.js", "src/main.go", ".git/config"} {
+		writeFile(t, filepath.Join(root, f), "x")
+	}
+	scope := func(exclude []string, secrets, gitDir bool) *capture.Scope {
+		s, err := capture.NewScope(os.DirFS(root), exclude, secrets, gitDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	for _, tc := range []struct {
+		name      string
+		old, next *capture.Scope
+		want      []string
+	}{
+		{"rules removed", scope([]string{"gen/", "build/"}, false, true), scope(nil, false, true), []string{"gen", "src/lib/build"}},
+		{"rules added", scope(nil, false, true), scope([]string{"gen/"}, false, true), nil},
+		{"protect secrets", scope(nil, false, true), scope(nil, true, true), []string{"keep/deep"}},
+		{"protect the git dir", scope(nil, false, false), scope(nil, false, true), []string{".git"}},
+		{"nothing changes", scope(nil, false, true), scope(nil, false, true), nil},
+	} {
+		if got := gained(root, tc.old, tc.next); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: gained = %v, want %v", tc.name, got, tc.want)
+		}
+	}
 }
