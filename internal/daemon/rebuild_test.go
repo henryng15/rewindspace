@@ -6,6 +6,7 @@ package daemon
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -416,4 +417,39 @@ func TestRebuild100k(t *testing.T) {
 	if table.Len() != n {
 		t.Errorf("table has %d entries, want %d", table.Len(), n)
 	}
+}
+
+// Second review of PR #120: the tombstones of files deleted while the
+// daemon was down do not wait for each other's commit, so they share group
+// commits and do not hold up file capture. A group here commits only when
+// it holds all of them (or after a window longer than the test waits), so
+// workers that each wait for their own tombstone never fill it.
+func TestDeletionsShareGroupCommits(t *testing.T) {
+	const n = 100
+	r := testRegistry(t, rootExt4)
+	root := realTemp(t)
+	name := func(i int) string { return fmt.Sprintf("d/f%03d", i) }
+	for i := range n {
+		writeFile(t, filepath.Join(root, name(i)), "x")
+	}
+	id := register(t, r, root, false)
+	db := metaDB(t, r, id)
+	count := func(kind int64) (k int) {
+		if err := db.QueryRow(`SELECT count(*) FROM versions WHERE kind = ?`, kind).Scan(&k); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	waitFor(t, "capture", func() bool { return count(store.VersionContent) == n })
+	waitConfirmed(t, r, id)
+	r.stop()
+	if err := os.RemoveAll(filepath.Join(root, "d")); err != nil {
+		t.Fatal(err)
+	}
+
+	window, maxWrites := store.GroupWindow, store.GroupMaxWrites
+	store.GroupWindow, store.GroupMaxWrites = 2*captureTimeout, n
+	t.Cleanup(func() { store.GroupWindow, store.GroupMaxWrites = window, maxWrites })
+	startAgain(t, r, id)
+	waitFor(t, "tombstone of every deleted file", func() bool { return count(store.VersionTombstone) == n })
 }
