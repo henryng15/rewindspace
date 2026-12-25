@@ -171,7 +171,25 @@ func OpenMeta(ctx context.Context, dir string) (*Meta, error) {
 // SchemaVersion, as OpenMeta does, but never creates the directory or the
 // file: a missing one is an error matching fs.ErrNotExist (PR #89 review).
 func OpenExistingMeta(ctx context.Context, dir string) (*Meta, error) {
-	return nil, errors.New("not implemented")
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve metadata directory: %w", err)
+	}
+	path := filepath.Join(dir, MetaFileName)
+	if _, err := os.Stat(path); err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	// metaDSN opens with mode=rw, so SQLite does not create the file
+	// either if it goes away after the Stat.
+	db, err := sql.Open("sqlite", metaDSN(path))
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	if err := migrate(ctx, db, path, migrations[:]); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Meta{db: db}, nil
 }
 
 func openMeta(ctx context.Context, dir string, migs []string) (*Meta, error) {

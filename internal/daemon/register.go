@@ -655,11 +655,7 @@ func (r *registry) readRoot(ctx context.Context, dir string) (string, error) {
 // update stores protect_secrets of a registered workspace. It fails with
 // fs.ErrNotExist when the workspace database is gone.
 func (r *registry) update(ctx context.Context, id, root string, protectSecrets bool) error {
-	dir := filepath.Join(r.dataDir, workspacesDir, id)
-	if _, err := os.Stat(filepath.Join(dir, store.MetaFileName)); err != nil {
-		return err
-	}
-	m, err := store.OpenMeta(ctx, dir)
+	m, err := store.OpenExistingMeta(ctx, filepath.Join(r.dataDir, workspacesDir, id))
 	if err != nil {
 		return err
 	}

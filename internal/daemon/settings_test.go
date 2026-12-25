@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -82,7 +83,7 @@ func TestSettingsSetEachKey(t *testing.T) {
 		{"exclude", `["dist/", "*.log"]`, func(s *store.Settings, _ *bool) { s.Exclude = []string{"dist/", "*.log"} }},
 		{"exclude", `[]`, func(s *store.Settings, _ *bool) { s.Exclude = []string{} }},
 		{"protectSecrets", "true", func(_ *store.Settings, p *bool) { *p = true }},
-		{"protectSecrets", "null", func(*store.Settings, *bool) {}}, // not answered yet: the registered answer stays
+		{"protectSecrets", "null", func(*store.Settings, *bool) {}}, // not answered yet: the stored answer (true) stays
 		{"protectGitDir", "false", func(s *store.Settings, _ *bool) { s.ProtectGitDir = false }},
 		{"riskyAction.minDeletedFiles", "5", func(s *store.Settings, _ *bool) { s.RiskyMinDeletedFiles = 5 }},
 		{"riskyAction.minChangedMiB", "1", func(s *store.Settings, _ *bool) { s.RiskyMinChangedMiB = 1 }},
@@ -94,6 +95,14 @@ func TestSettingsSetEachKey(t *testing.T) {
 				if rerr := setSetting(r, id, "quotaGiB", "7"); rerr != nil {
 					t.Fatal(rerr)
 				}
+			}
+			if tc.key == "protectSecrets" && tc.value == "null" {
+				// A stored true tells "keep the stored answer" apart from
+				// "set false" (PR #89 review).
+				if rerr := setSetting(r, id, "protectSecrets", "true"); rerr != nil {
+					t.Fatal(rerr)
+				}
+				protect = true
 			}
 			tc.want(&want, &protect)
 			if rerr := setSetting(r, id, tc.key, tc.value); rerr != nil {
@@ -302,5 +311,49 @@ func TestSettingsSetDamagedStoreWithCachedState(t *testing.T) {
 	}
 	if s, _ := stored(t, r, id); !reflect.DeepEqual(s, before) {
 		t.Errorf("a refused settings.set changed the database: %+v, want %+v", s, before)
+	}
+}
+
+// PR #89 review: the first settings.set on a version 2 database (written
+// by a daemon before T1.2.15) migrates it to version 3 and stores the
+// value, with the defaults for every other key.
+func TestSettingsSetMigratesV2Database(t *testing.T) {
+	r, id, _ := registeredWorkspace(t)
+	path := filepath.Join(r.dataDir, workspacesDir, id, store.MetaFileName)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		"ALTER TABLE workspace DROP COLUMN enabled",
+		"ALTER TABLE workspace DROP COLUMN max_file_size_mib",
+		"ALTER TABLE workspace DROP COLUMN quota_gib",
+		"ALTER TABLE workspace DROP COLUMN retention_days",
+		"ALTER TABLE workspace DROP COLUMN exclude",
+		"ALTER TABLE workspace DROP COLUMN protect_git_dir",
+		"ALTER TABLE workspace DROP COLUMN risky_min_deleted_files",
+		"ALTER TABLE workspace DROP COLUMN risky_min_changed_mib",
+		"DELETE FROM schema_migrations WHERE version = 3",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	var v int
+	if err := db.QueryRow("SELECT max(version) FROM schema_migrations").Scan(&v); err != nil || v != 2 {
+		t.Fatalf("schema version after the downgrade = %d, %v; want 2", v, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	n := restart(r) // no cached state: the first settings.set opens the v2 database
+	if rerr := setSetting(n, id, "retentionDays", "9"); rerr != nil {
+		t.Fatalf("settings.set on a version 2 database: %+v", rerr)
+	}
+	want := store.DefaultSettings()
+	want.RetentionDays = 9
+	if s, _ := stored(t, n, id); !reflect.DeepEqual(s, want) {
+		t.Errorf("settings after the first settings.set on a v2 database = %+v, want %+v", s, want)
 	}
 }

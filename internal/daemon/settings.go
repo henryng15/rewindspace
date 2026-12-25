@@ -159,7 +159,14 @@ func (r *registry) setSetting(ctx context.Context, p proto.SettingsSetParams) (p
 		return none, internalError(err)
 	}
 
-	m, err := store.OpenMeta(ctx, filepath.Join(r.dataDir, workspacesDir, p.WorkspaceID))
+	m, err := store.OpenExistingMeta(ctx, filepath.Join(r.dataDir, workspacesDir, p.WorkspaceID))
+	if errors.Is(err, fs.ErrNotExist) {
+		// The workspace directory or its database went away after its
+		// state was cached: never create a new one (PR #89 review).
+		// workspace.register registers such a root anew, under a new id.
+		delete(r.states, p.WorkspaceID)
+		return none, invalidParams(fmt.Errorf("workspace_id %s is not registered: its database is gone", p.WorkspaceID))
+	}
 	if err != nil {
 		return none, r.settingFailed(err)
 	}
@@ -202,12 +209,12 @@ func (r *registry) workspaceState(ctx context.Context, id string) (wsState, erro
 // its database the first time. An id that is not registered is invalid
 // params. r.mu must be held.
 func (r *registry) stateLocked(ctx context.Context, id string) (*wsState, *rpcError) {
-	if st, ok := r.states[id]; ok {
-		return st, nil
-	}
 	if r.dataDir == "" {
 		return nil, internalError(errors.New("cannot find the data directory: set HOME or XDG_DATA_HOME"))
 	}
+	// The store check runs on a cache hit too, so a store that lost its
+	// store.toml is refused as workspace.register refuses it (PR #89
+	// review).
 	present, reason, err := r.checkStore()
 	if err != nil {
 		return nil, r.settingFailed(err)
@@ -218,6 +225,9 @@ func (r *registry) stateLocked(ctx context.Context, id string) (*wsState, *rpcEr
 	notRegistered := invalidParams(fmt.Errorf("workspace_id %s is not registered", id))
 	if !present {
 		return nil, notRegistered
+	}
+	if st, ok := r.states[id]; ok {
+		return st, nil
 	}
 	if !r.loaded {
 		if err := r.load(ctx); err != nil {
@@ -237,15 +247,13 @@ func (r *registry) stateLocked(ctx context.Context, id string) (*wsState, *rpcEr
 	if root == "" {
 		return nil, notRegistered
 	}
-	dir := filepath.Join(r.dataDir, workspacesDir, id)
-	// OpenMeta would create a missing database. workspace.register
-	// registers such a root anew, under a new id.
-	if _, err := os.Stat(filepath.Join(dir, store.MetaFileName)); errors.Is(err, fs.ErrNotExist) {
+	// OpenExistingMeta never creates a missing database, and migrates a
+	// version 2 one. workspace.register registers a root whose database is
+	// gone anew, under a new id.
+	m, err := store.OpenExistingMeta(ctx, filepath.Join(r.dataDir, workspacesDir, id))
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil, notRegistered
-	} else if err != nil {
-		return nil, r.settingFailed(err)
 	}
-	m, err := store.OpenMeta(ctx, dir) // migrates a version 2 database
 	if err != nil {
 		return nil, r.settingFailed(err)
 	}
