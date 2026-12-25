@@ -41,6 +41,7 @@ In scope:
 - Agent-aware Timeline, session detail view, per-session metrics.
 - Pre-execution blast-radius check for shell commands (SHOULD).
 - Trace export to OpenTelemetry (MAY, off by default).
+- From Phase 1 (T1.2.14): the "copy Git objects" opt-in of spec section 1.5, which protects `.git/` objects by copy when the store is on another filesystem than the workspace (disk cost shown). Phase 1 reports them as `git_objects_unprotected` instead.
 
 Out of scope: MCP server (Phase 3), drafts and sandbox (Phase 4), Copilot or Cursor agent identity beyond what terminal and editor events show.
 
