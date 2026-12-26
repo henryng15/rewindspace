@@ -83,9 +83,12 @@ func purgeCommand(args []string, stdout, stderr io.Writer) int {
 	if *all {
 		fmt.Fprintf(stdout, "Delete all history for %d %s?\n", len(prep.Workspaces), plural(len(prep.Workspaces), "folder"))
 		for _, w := range prep.Workspaces {
-			if w.Root == "" {
+			switch {
+			case w.Root == "":
 				fmt.Fprintf(stdout, "  history %s, of no protected folder\n", w.WorkspaceID)
-			} else {
+			case w.Unregistered:
+				fmt.Fprintf(stdout, "  history of %s, no longer protected\n", w.Root)
+			default:
 				fmt.Fprintf(stdout, "  %s\n", w.Root)
 			}
 		}

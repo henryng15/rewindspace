@@ -36,6 +36,8 @@ import {
   type WorkspaceProbeResult,
   type WorkspaceRegisterParams,
   type WorkspaceRegisterResult,
+  type WorkspaceUnregisterParams,
+  type WorkspaceUnregisterResult,
   type WorkspaceStatusParams,
   type WorkspaceStatusResult,
   Notification,
@@ -104,6 +106,11 @@ const samples: Record<string, unknown> = {
   [`${Method.WorkspaceRegister}.result.json`]: {
     workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
   } satisfies DeepRequired<WorkspaceRegisterResult>,
+  [`${Method.WorkspaceUnregister}.params.json`]: {
+    workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
+    keep_history: true,
+  } satisfies DeepRequired<WorkspaceUnregisterParams>,
+  [`${Method.WorkspaceUnregister}.result.json`]: {} satisfies DeepRequired<WorkspaceUnregisterResult>,
   [`${Method.SettingsSet}.params.json`]: {
     workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
     key: "exclude",
@@ -179,7 +186,7 @@ const samples: Record<string, unknown> = {
   [`${Method.HistoryPurgePrepare}.params.json`]: { workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374", root: "/home/dev/app", all: true } satisfies DeepRequired<HistoryPurgePrepareParams>,
   [`${Method.HistoryPurgePrepare}.result.json`]: {
     confirm_token: "9b1c4f7a2e6d4a0bb3f8c5d1e7a90246",
-    workspaces: [{ workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374", root: "/home/dev/app" }],
+    workspaces: [{ workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374", root: "/home/dev/app", unregistered: false }],
     bytes: 1288490189,
   } satisfies DeepRequired<HistoryPurgePrepareResult>,
   [`${Method.HistoryPurge}.params.json`]: { workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374", all: true, confirm_token: "9b1c4f7a2e6d4a0bb3f8c5d1e7a90246" } satisfies DeepRequired<HistoryPurgeParams>,

@@ -442,3 +442,111 @@ func TestPurgeAllOrphans(t *testing.T) {
 		t.Errorf("left on disk: %v", l)
 	}
 }
+
+// T1.6.3 review (ee5d612), should-fix 1: a registered workspace whose
+// database is gone while the daemon runs is an orphan for --all: listed
+// with no root and removed, and its root leaves the map and its capture
+// stops, as register does on the same condition. A second purge does not
+// fail on it.
+func TestPurgeAllGoneDatabase(t *testing.T) {
+	r := testRegistry(t, rootExt4)
+	id, root := workspaceWithHistory(t, r)
+	other, otherRoot := workspaceWithHistory(t, r)
+	ws := filepath.Join(r.dataDir, workspacesDir)
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if err := os.Remove(filepath.Join(ws, id, store.MetaFileName+suffix)); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	res := prepare(t, r, proto.HistoryPurgePrepareParams{All: true})
+	got := map[string]string{}
+	for _, w := range res.Workspaces {
+		got[w.WorkspaceID] = w.Root
+	}
+	if len(got) != 2 || got[id] != "" || got[other] != otherRoot {
+		t.Fatalf("prepare all: %+v, want %s with no root and %s", res.Workspaces, id, other)
+	}
+	if rerr := purge(r, proto.HistoryPurgeParams{All: true, ConfirmToken: res.ConfirmToken}); rerr != nil {
+		t.Fatalf("purge all: %+v", rerr)
+	}
+	if _, err := os.Lstat(filepath.Join(ws, id)); !os.IsNotExist(err) {
+		t.Errorf("workspace folder without a database still on disk: %v", err)
+	}
+	if _, ok := r.roots[root]; ok || r.captures[id] != nil {
+		t.Errorf("the removed workspace is still registered (%v) or captured", ok)
+	}
+	if hasOld(t, r, other) {
+		t.Error("the other workspace still has its history")
+	}
+	res = prepare(t, r, proto.HistoryPurgePrepareParams{All: true})
+	if rerr := purge(r, proto.HistoryPurgeParams{All: true, ConfirmToken: res.ConfirmToken}); rerr != nil {
+		t.Fatalf("second purge all: %+v", rerr)
+	}
+	if got := register(t, r, root, true); got == id {
+		t.Errorf("register gave the removed id %s", id)
+	}
+	if l := leftovers(t, r); len(l) != 0 {
+		t.Errorf("left on disk: %v", l)
+	}
+}
+
+// T1.6.3 review (ee5d612), nit 1: a deleted folder named through a
+// symlinked parent is found: the nearest existing parent is resolved.
+func TestPurgeGoneRootSymlink(t *testing.T) {
+	r := testRegistry(t, rootExt4)
+	id, root := workspaceWithHistory(t, r)
+	link := filepath.Join(realTemp(t), "link")
+	if err := os.Symlink(filepath.Dir(root), link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	res := prepare(t, r, proto.HistoryPurgePrepareParams{Root: filepath.Join(link, filepath.Base(root))})
+	if len(res.Workspaces) != 1 || res.Workspaces[0] != (proto.PurgeWorkspace{WorkspaceID: id, Root: root}) {
+		t.Fatalf("prepare of a gone folder through a symlink: %+v", res)
+	}
+}
+
+// T1.2.17 review (f8d5990), should-fix 1: when the whole folder of a
+// workspace is gone, registered or unregistered with its history kept,
+// purge --all has nothing left to delete for it: it succeeds, the id
+// leaves the maps, and a second purge succeeds too.
+func TestPurgeAllGoneStoreFolder(t *testing.T) {
+	for _, keep := range []bool{false, true} {
+		name := map[bool]string{false: "registered", true: "unregistered with history kept"}[keep]
+		t.Run(name, func(t *testing.T) {
+			r := testRegistry(t, rootExt4)
+			id, root := workspaceWithHistory(t, r)
+			other, _ := workspaceWithHistory(t, r)
+			if keep {
+				mustUnregister(t, r, id, true)
+			} else {
+				r.mu.Lock()
+				r.stopCapture(id) // nothing writes into the folder once it is gone
+				r.mu.Unlock()
+			}
+			if err := os.RemoveAll(filepath.Join(r.dataDir, workspacesDir, id)); err != nil {
+				t.Fatal(err)
+			}
+			for round := 1; round <= 2; round++ {
+				res := prepare(t, r, proto.HistoryPurgePrepareParams{All: true})
+				if rerr := purge(r, proto.HistoryPurgeParams{All: true, ConfirmToken: res.ConfirmToken}); rerr != nil {
+					t.Fatalf("purge all, round %d: %+v", round, rerr)
+				}
+			}
+			if _, ok := r.roots[root]; ok {
+				t.Error("the gone workspace is still registered")
+			}
+			if _, ok := r.unregistered[id]; ok {
+				t.Error("the gone workspace is still listed as unregistered")
+			}
+			if hasOld(t, r, other) {
+				t.Error("the other workspace still has its history")
+			}
+			if l := leftovers(t, r); len(l) != 0 {
+				t.Errorf("left on disk: %v", l)
+			}
+		})
+	}
+}

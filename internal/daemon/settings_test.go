@@ -338,6 +338,7 @@ func TestSettingsSetMigratesV2Database(t *testing.T) {
 		"ALTER TABLE versions DROP COLUMN inode",
 		"ALTER TABLE versions DROP COLUMN young",
 		"DROP INDEX actions_started",
+		"ALTER TABLE workspace DROP COLUMN unregistered_at_ms",
 		"DELETE FROM schema_migrations WHERE version >= 3",
 	} {
 		if _, err := db.Exec(q); err != nil {

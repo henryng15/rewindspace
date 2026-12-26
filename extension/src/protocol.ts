@@ -12,6 +12,7 @@ export const Method = {
   Shutdown: "daemon.shutdown",
   WorkspaceProbe: "workspace.probe",
   WorkspaceRegister: "workspace.register",
+  WorkspaceUnregister: "workspace.unregister",
   SettingsSet: "settings.set",
   WorkspaceStatus: "workspace.status",
   CheckpointBarrier: "checkpoint.barrier",
@@ -136,6 +137,16 @@ export interface WorkspaceRegisterResult {
   workspace_id: string;
 }
 
+/** Stops protecting a workspace (P1-FR-08). */
+export interface WorkspaceUnregisterParams {
+  /** 32 lowercase hex digits. */
+  workspace_id: string;
+  /** Required: true keeps the history, false deletes it. */
+  keep_history: boolean;
+}
+
+export type WorkspaceUnregisterResult = Record<string, never>;
+
 /**
  * The Phase 1 settings of docs/02-architecture.md section 8, without the
  * "rewindspace." prefix.
@@ -209,7 +220,8 @@ export type StatusCause =
   | "store_damaged"
   | "workspace_unreadable"
   | "unsupported_subtree"
-  | "unsupported_fs";
+  | "unsupported_fs"
+  | "unregistered";
 
 /** A folder a status reason names. */
 export interface StatusItem {
@@ -334,6 +346,8 @@ export interface PurgeWorkspace {
   workspace_id: string;
   /** Empty for a workspace folder that no registered root uses; the purge removes it entirely. */
   root: string;
+  /** History kept by an unregister: root is no longer protected by it, and the purge removes it entirely. */
+  unregistered: boolean;
 }
 
 export interface HistoryPurgePrepareResult {

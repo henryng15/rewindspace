@@ -50,6 +50,7 @@ func TestEvaluateCauses(t *testing.T) {
 		{"workspace_unreadable", statusInput{unreadableDB: true}, proto.StateProtected, 0},
 		{"unsupported_subtree", statusInput{unsupported: items}, proto.StateDegraded, 4},
 		{"unsupported_fs", statusInput{unsupportedFS: true}, proto.StateUnprotected, 0},
+		{"unregistered", statusInput{unregistered: true}, proto.StateUnprotected, 0},
 	} {
 		t.Run(tc.cause, func(t *testing.T) {
 			state, reasons, _ := evaluate(tc.in)

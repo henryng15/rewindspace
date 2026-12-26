@@ -29,6 +29,7 @@ var migrations = [...]string{
 	migrationV3,
 	migrationV4,
 	migrationV5,
+	migrationV6,
 }
 
 // SchemaVersion is the newest metadata schema version this binary knows.
@@ -155,6 +156,16 @@ const migrationV5 = `
 CREATE INDEX actions_started ON actions(started_seq);  -- timeline.list pages, newest first (P1-NFR-11)
 `
 
+// migrationV6 adds the unregister time (T1.2.17, P1-FR-08),
+// docs/02-architecture.md section 4.2 "Migration 6".
+const migrationV6 = `
+ALTER TABLE workspace ADD COLUMN unregistered_at_ms INTEGER;  -- NULL: registered; set: unregistered with its history kept
+`
+
+// unregisteredVersion is the schema version that added
+// workspace.unregistered_at_ms.
+const unregisteredVersion = 6
+
 // busyTimeoutMS is how long a connection waits for a lock before SQLITE_BUSY.
 const busyTimeoutMS = 5000
 
@@ -171,7 +182,8 @@ func (e *SchemaTooNewError) Error() string {
 
 // Meta is an open workspace metadata database.
 type Meta struct {
-	db *sql.DB
+	db      *sql.DB
+	version int // the schema version of the database
 }
 
 // OpenMeta opens or creates dir/meta.sqlite3 and migrates it to
@@ -205,7 +217,7 @@ func OpenExistingMeta(ctx context.Context, dir string) (*Meta, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Meta{db: db}, nil
+	return &Meta{db: db, version: SchemaVersion}, nil
 }
 
 func openMeta(ctx context.Context, dir string, migs []string) (*Meta, error) {
@@ -230,7 +242,7 @@ func openMeta(ctx context.Context, dir string, migs []string) (*Meta, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Meta{db: db}, nil
+	return &Meta{db: db, version: len(migs)}, nil
 }
 
 // createFile creates path with mode 0600 unless it exists, and syncs the
@@ -311,7 +323,7 @@ func openMetaReadOnly(ctx context.Context, dir string, minVersion int) (*Meta, e
 		db.Close()
 		return nil, err
 	}
-	return &Meta{db: db}, nil
+	return &Meta{db: db, version: v}, nil
 }
 
 // migrate applies migs[v:] to a database at version v, one transaction per
@@ -390,13 +402,21 @@ func (m *Meta) Close() error {
 type WorkspaceInfo struct {
 	Root           string // absolute real path of the workspace root
 	ProtectSecrets bool
+	// UnregisteredAtMS is when the workspace was unregistered with its
+	// history kept (migration 6, T1.2.17), 0 while it is registered.
+	UnregisteredAtMS int64
 }
 
 // Workspace returns the workspace row. ok is false when there is no row or
 // its root is NULL (a schema v1 database).
 func (m *Meta) Workspace(ctx context.Context) (info WorkspaceInfo, ok bool, err error) {
 	var root sql.NullString
-	err = m.db.QueryRowContext(ctx, `SELECT root, protect_secrets FROM workspace WHERE id = 1`).Scan(&root, &info.ProtectSecrets)
+	var unregistered sql.NullInt64
+	q := `SELECT root, protect_secrets, NULL FROM workspace WHERE id = 1`
+	if m.version >= unregisteredVersion {
+		q = `SELECT root, protect_secrets, unregistered_at_ms FROM workspace WHERE id = 1`
+	}
+	err = m.db.QueryRowContext(ctx, q).Scan(&root, &info.ProtectSecrets, &unregistered)
 	if errors.Is(err, sql.ErrNoRows) {
 		return WorkspaceInfo{}, false, nil
 	}
@@ -406,7 +426,7 @@ func (m *Meta) Workspace(ctx context.Context) (info WorkspaceInfo, ok bool, err 
 	if !root.Valid {
 		return WorkspaceInfo{}, false, nil
 	}
-	info.Root = root.String
+	info.Root, info.UnregisteredAtMS = root.String, unregistered.Int64
 	return info, true, nil
 }
 
@@ -688,11 +708,11 @@ func (m *Meta) CloseGap(ctx context.Context, id, toMS int64) error {
 	return nil
 }
 
-// CloseOpenGaps ends every open gap but that of a pause at toMS and
-// returns how many it ended: at capture start, the gaps a stop or a crash
-// left open end there.
+// CloseOpenGaps ends every open gap but that of a pause or an unregister
+// at toMS and returns how many it ended: at capture start, the gaps a stop
+// or a crash left open end there.
 func (m *Meta) CloseOpenGaps(ctx context.Context, toMS int64) (int64, error) {
-	res, err := m.db.ExecContext(ctx, `UPDATE gaps SET to_ms = ? WHERE to_ms IS NULL AND reason <> ?`, toMS, GapPaused)
+	res, err := m.db.ExecContext(ctx, `UPDATE gaps SET to_ms = ? WHERE to_ms IS NULL AND reason NOT IN (?, ?)`, toMS, GapPaused, GapUnregistered)
 	if err != nil {
 		return 0, fmt.Errorf("close gaps: %w", err)
 	}
@@ -723,6 +743,37 @@ func (m *Meta) Gaps(ctx context.Context) ([]Gap, error) {
 // RecentGaps counts the gaps open now or ended at or after sinceMS.
 func (m *Meta) RecentGaps(ctx context.Context, sinceMS int64) (int64, error) {
 	return m.count(ctx, `SELECT count(*) FROM gaps WHERE to_ms IS NULL OR to_ms >= ?`, sinceMS)
+}
+
+// GapUnregistered is the reason of the gap of a workspace unregistered
+// with its history kept (T1.2.17). It stays open for good.
+const GapUnregistered = "unregistered"
+
+// Unregister records that the workspace was unregistered at atMS with its
+// history kept (T1.2.17): it sets workspace.unregistered_at_ms, ends every
+// open gap there, and opens the unregistered gap, in one transaction.
+func (m *Meta) Unregister(ctx context.Context, atMS int64) error {
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("record the unregister: %w", err)
+	}
+	defer tx.Rollback()
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`UPDATE gaps SET to_ms = ? WHERE to_ms IS NULL`, []any{atMS}},
+		{`UPDATE workspace SET unregistered_at_ms = ? WHERE id = 1`, []any{atMS}},
+		{`INSERT INTO gaps(from_ms, reason) VALUES (?, ?)`, []any{atMS, GapUnregistered}},
+	} {
+		if _, err := tx.ExecContext(ctx, q.sql, q.args...); err != nil {
+			return fmt.Errorf("record the unregister: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("record the unregister: %w", err)
+	}
+	return nil
 }
 
 // GapPaused is the reason of the gap of a paused workspace. Unlike the

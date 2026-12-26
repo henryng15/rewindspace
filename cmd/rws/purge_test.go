@@ -1,9 +1,15 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/json"
+	"net"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/henryng15/rewindspace/internal/proto"
 )
 
 // purgeWith runs rws purge in this process against the daemon of e, with
@@ -55,5 +61,51 @@ func TestPurge(t *testing.T) {
 	r = purgeWith(t, e, "yes\n", "--workspace", t.TempDir())
 	if r.code != 1 || !strings.Contains(r.stderr, "not a protected folder") {
 		t.Errorf("rws purge of another folder: %+v", r)
+	}
+}
+
+// unregisterKeep unregisters workspace id with its history kept.
+func unregisterKeep(t *testing.T, e env, id string) {
+	t.Helper()
+	c, err := net.Dial("unix", e.sock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	keep := true
+	req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": proto.MethodWorkspaceUnregister,
+		"params": proto.WorkspaceUnregisterParams{WorkspaceID: id, KeepHistory: &keep}})
+	if _, err := c.Write(append(req, '\n')); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(c).ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(line, &resp); err != nil || resp.Error != nil {
+		t.Fatalf("unregister %s: %s (%v)", id, line, err)
+	}
+}
+
+// T1.2.17 review (f8d5990), nit 3: history kept by an unregister is
+// labelled in the purge --all confirmation, so a root registered again
+// is not listed twice the same way.
+func TestPurgeAllListsKeptHistory(t *testing.T) {
+	e := newEnv(t)
+	startDaemon(t, e)
+	root := fsckRoot(t)
+	unregisterKeep(t, e, registerRoot(t, e, root))
+	registerRoot(t, e, root)
+
+	r := purgeWith(t, e, "no\n", "--all")
+	if r.code != 1 || !strings.Contains(r.stdout, "Delete all history for 2 folders?") {
+		t.Fatalf("rws purge --all: %+v", r)
+	}
+	if !strings.Contains(r.stdout, "\n  "+root+"\n") || !strings.Contains(r.stdout, "\n  history of "+root+", no longer protected\n") {
+		t.Errorf("rws purge --all does not tell the protected folder from its kept history:\n%s", r.stdout)
 	}
 }

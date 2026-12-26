@@ -57,6 +57,7 @@ const (
 	causeRetentionShortened  = "retention_shortened"
 	causeKeyFile             = "key_file"
 	causeWorkspaceUnreadable = "workspace_unreadable"
+	causeUnregistered        = "unregistered" // T1.2.17
 )
 
 // Gap reasons that are not cause ids.
@@ -112,6 +113,7 @@ type statusInput struct {
 	rootGone, notCapturing, writeFailed             bool
 	unsupported                                     []proto.StatusItem // T1.2.16
 	unsupportedFS                                   bool
+	unregistered                                    bool // T1.2.17
 }
 
 // onceUnwatched returns the folders without a watch that are not in scan
@@ -145,6 +147,7 @@ func evaluate(in statusInput) (string, []proto.StatusReason, proto.UnprotectedCo
 		add(in.storeDamaged, causeStoreDamaged, 0),
 		add(in.unsupportedFS, causeUnsupportedFS, 0),
 		add(in.quotaReached > 0, causeQuotaReached, in.quotaReached),
+		add(in.unregistered, causeUnregistered, 0),
 	} {
 		unprotected = unprotected || on
 	}
@@ -634,7 +637,12 @@ func (r *registry) statusLocked(wsID string) (proto.WorkspaceStatusResult, *rpcE
 	}
 	in := statusInput{notCapturing: true, unreadableDB: len(r.unreadable) > 0}
 	dir := ""
-	if root != "" {
+	if _, ok := r.unregistered[wsID]; ok && root == "" {
+		// Unregistered with its history kept (T1.2.17): nothing is
+		// captured, by choice.
+		in.unregistered = true
+		dir = filepath.Join(r.dataDir, workspacesDir, wsID)
+	} else if root != "" {
 		dir = filepath.Join(r.dataDir, workspacesDir, wsID)
 		m, _, rerr := r.mountFor(root)
 		in.unsupportedFS = rerr == nil && m.Class().Refused()
@@ -644,7 +652,7 @@ func (r *registry) statusLocked(wsID string) (proto.WorkspaceStatusResult, *rpcE
 	}
 	// A store that was damaged or refused at start was not opened, so its
 	// workspaces are not known.
-	if root == "" && !slices.Contains(r.unreadable, wsID) && !((in.storeDamaged || r.refused != nil) && !r.loaded) {
+	if root == "" && !in.unregistered && !slices.Contains(r.unreadable, wsID) && !((in.storeDamaged || r.refused != nil) && !r.loaded) {
 		return none, invalidParams(fmt.Errorf("workspace_id %s is not registered", wsID))
 	}
 	err := r.captureErrs[wsID]
