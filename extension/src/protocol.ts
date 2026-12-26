@@ -49,6 +49,8 @@ export const ErrorCode = {
   UnsupportedFilesystem: -32004,
   /** workspace.register on a damaged store; error data is a StoreDamagedData. */
   StoreDamaged: -32005,
+  /** The store is open to other users and not used (P1-FR-81); error data is a StorePermissionsData. */
+  StorePermissions: -32006,
 } as const;
 
 export interface HelloParams {
@@ -172,6 +174,12 @@ export type StoreDamagedReason = "store_toml_missing" | "store_toml_invalid" | "
 /** Error data of ErrorCode.StoreDamaged. */
 export interface StoreDamagedData {
   reason: StoreDamagedReason;
+}
+
+/** Error data of ErrorCode.StorePermissions. */
+export interface StorePermissionsData {
+  /** The first entry of the store found too open. */
+  path: string;
 }
 
 export interface WorkspaceStatusParams {

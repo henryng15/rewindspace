@@ -123,6 +123,9 @@ func (r *registry) openStore(ctx context.Context) (present bool, rerr *rpcError)
 	if r.dataDir == "" {
 		return false, internalError(errors.New("cannot find the data directory: set HOME or XDG_DATA_HOME"))
 	}
+	if r.refused != nil {
+		return false, storePermissionsError(r.refused) // not loaded, nothing deleted (P1-FR-81)
+	}
 	present, reason, err := r.checkStore()
 	switch {
 	case err != nil:

@@ -52,6 +52,7 @@ var goldens = []struct {
 	{"error.protocol_mismatch.data.json", func() any { return new(ProtocolMismatchData) }},
 	{"error.unsupported_filesystem.data.json", func() any { return new(UnsupportedFilesystemData) }},
 	{"error.store_damaged.data.json", func() any { return new(StoreDamagedData) }},
+	{"error.store_permissions.data.json", func() any { return new(StorePermissionsData) }},
 	{"error.workspace_paused.data.json", func() any { return new(WorkspacePausedData) }},
 	{"error.restore_applying.data.json", func() any { return new(RestoreApplyingData) }},
 }

@@ -233,7 +233,7 @@ func TestPurgeAllUnreadable(t *testing.T) {
 	id, _ := workspaceWithHistory(t, r)
 	bad := newID()
 	dir := filepath.Join(r.dataDir, workspacesDir, bad)
-	writeFile(t, filepath.Join(dir, store.MetaFileName), "not a database")
+	writeStoreFile(t, filepath.Join(dir, store.MetaFileName), "not a database")
 	n := restart(t, r)
 	res := prepare(t, n, proto.HistoryPurgePrepareParams{All: true})
 	if len(res.Workspaces) != 2 {
@@ -282,7 +282,7 @@ func TestPurgeRemovalFails(t *testing.T) {
 	r := testRegistry(t, rootExt4)
 	id, root := workspaceWithHistory(t, r)
 	stuck := filepath.Join(r.dataDir, workspacesDir, id, "stuck")
-	writeFile(t, filepath.Join(stuck, "file"), "x")
+	writeStoreFile(t, filepath.Join(stuck, "file"), "x")
 	if err := os.Chmod(stuck, 0o500); err != nil {
 		t.Fatal(err)
 	}
@@ -391,7 +391,7 @@ func TestPurgeAllOrphans(t *testing.T) {
 	id, root := workspaceWithHistory(t, r)
 	ws := filepath.Join(r.dataDir, workspacesDir)
 	noDB := newID()
-	writeFile(t, filepath.Join(ws, noDB, "packs", "00", "0000000001.pack"), "old pack")
+	writeStoreFile(t, filepath.Join(ws, noDB, "packs", "00", "0000000001.pack"), "old pack")
 	r.stop()
 	dup := newID()
 	for _, name := range []string{store.MetaFileName, store.MetaFileName + "-wal"} {
@@ -402,9 +402,9 @@ func TestPurgeAllOrphans(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		writeFile(t, filepath.Join(ws, dup, name), string(b))
+		writeStoreFile(t, filepath.Join(ws, dup, name), string(b))
 	}
-	writeFile(t, filepath.Join(ws, "not-a-workspace", "file"), "x")
+	writeStoreFile(t, filepath.Join(ws, "not-a-workspace", "file"), "x")
 	n := restart(t, r)
 	used := register(t, n, root, true)
 	extra := map[string]string{id: dup, dup: id}[used]

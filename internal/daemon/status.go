@@ -615,33 +615,40 @@ func (r *registry) status(ctx context.Context, p proto.WorkspaceStatusParams) (p
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if c := r.captures[p.WorkspaceID]; c != nil {
+	return r.statusLocked(p.WorkspaceID)
+}
+
+// statusLocked is workspace.status of the workspace id, a valid id. r.mu
+// must be held.
+func (r *registry) statusLocked(wsID string) (proto.WorkspaceStatusResult, *rpcError) {
+	var none proto.WorkspaceStatusResult
+	if c := r.captures[wsID]; c != nil {
 		return c.refresh(), nil
 	}
 	// No capture runs: the workspace is Unprotected.
 	var root string
 	for dir, id := range r.roots {
-		if id == p.WorkspaceID {
+		if id == wsID {
 			root = dir
 		}
 	}
 	in := statusInput{notCapturing: true, unreadableDB: len(r.unreadable) > 0}
 	dir := ""
 	if root != "" {
-		dir = filepath.Join(r.dataDir, workspacesDir, p.WorkspaceID)
+		dir = filepath.Join(r.dataDir, workspacesDir, wsID)
 		m, _, rerr := r.mountFor(root)
 		in.unsupportedFS = rerr == nil && m.Class().Refused()
 	}
 	if r.dataDir != "" {
 		r.storeCauses(dir, &in)
 	}
-	// A store that was damaged at start was not opened, so its
+	// A store that was damaged or refused at start was not opened, so its
 	// workspaces are not known.
-	if root == "" && !slices.Contains(r.unreadable, p.WorkspaceID) && !(in.storeDamaged && !r.loaded) {
-		return none, invalidParams(fmt.Errorf("workspace_id %s is not registered", p.WorkspaceID))
+	if root == "" && !slices.Contains(r.unreadable, wsID) && !((in.storeDamaged || r.refused != nil) && !r.loaded) {
+		return none, invalidParams(fmt.Errorf("workspace_id %s is not registered", wsID))
 	}
-	err := r.captureErrs[p.WorkspaceID]
-	in.storePermissions = errors.Is(err, store.ErrKeyPermissions)
+	err := r.captureErrs[wsID]
+	in.storePermissions = r.refused != nil || errors.Is(err, store.ErrKeyPermissions)
 	in.diskFull = errors.Is(err, syscall.ENOSPC)
 	state, reasons, counts := evaluate(in)
 	return proto.WorkspaceStatusResult{State: state, Reasons: reasons, Unprotected: counts}, nil

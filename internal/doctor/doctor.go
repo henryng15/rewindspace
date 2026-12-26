@@ -240,8 +240,8 @@ func Keychain(probe error) Item {
 
 // StoreDir checks dir, the store directory ($DATA_DIR): a store that does
 // not exist yet is fine; one that exists must be a directory owned by uid
-// with no group or other permission bits (P1-FR-81). The problem copy
-// follows the store_permissions row of docs/design/EXPERIENCE.md.
+// with no group or other permission bits (P1-FR-81). It checks this one
+// folder; the daemon checks the whole store (T1.6.1).
 func StoreDir(dir string, uid int) Item {
 	item := func(value string, problem bool) Item {
 		return Item{Name: "store", Value: value, Problem: problem}
