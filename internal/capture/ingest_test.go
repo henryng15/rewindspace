@@ -200,6 +200,11 @@ func TestClassifyIngestFetchesNothing(t *testing.T) {
 			}
 			return map[string]string{"remote.origin.url": "git://h/x", "core.gitProxy": proxy, "protocol.git.allow": "always"}
 		},
+		// A transport named like a word for "none": git runs
+		// remote-none, which the repository defines as an alias.
+		"transport named none": func(_, command string) map[string]string {
+			return map[string]string{"remote.origin.url": "none::x", "alias.remote-none": "!" + command + ";:"}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := dirtyRepo(t, "")
