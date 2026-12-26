@@ -2748,7 +2748,7 @@ func TestSchedBarrierFromMark(t *testing.T) {
 		put(h.t, h.root, p, p)
 		h.ev(OpModify, p)
 	}
-	t.Run("deleted deleted after the mark", func(t *testing.T) {
+	t.Run("deleted after the mark", func(t *testing.T) {
 		h := newSched(t)
 		h.w.room = 0
 		create(h, "a")
@@ -3210,4 +3210,167 @@ func TestSchedBarrierMovedOutMarker(t *testing.T) {
 	h.move(OpMovedFrom, "a", false, 7)
 	h.s.Complete(read("a"), durableResult(beforeCall, 1))
 	h.offered(missed("a", at))
+}
+
+// A file deleted while its read is out, whose write to the store then
+// fails, still gets a missed marker: nothing else records the content.
+func TestSchedDeletedStoreFailed(t *testing.T) {
+	h := newSched(t)
+	h.reading("a")
+	at := h.clock.now()
+	h.remove("a")
+	h.s.Complete(read("a"), Result{Outcome: OutcomeStoreFailed})
+	h.offered(missed("a", at))
+}
+
+// folderSwap has a change of dir/x from before a barrier, its read out,
+// and a folder of the same shape ready to take the place of top.
+type folderSwap struct {
+	*sched
+	p, top string
+	mark   int64
+}
+
+func newFolderSwap(t *testing.T, top string) folderSwap {
+	t.Helper()
+	h := newSched(t)
+	p := path.Join(top, "b/x")
+	put(t, h.root, path.Join("new.tmp", "b/x"), "new")
+	h.reading(p)
+	time.Sleep(20 * time.Millisecond) // past the tick of the ctimes
+	mark, _ := h.s.Begin(CoarseNow())
+	return folderSwap{sched: h, p: p, top: top, mark: mark}
+}
+
+func (h folderSwap) rename(from, to string) {
+	h.t.Helper()
+	if err := os.Rename(filepath.Join(h.root, from), filepath.Join(h.root, to)); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// PR 128: a folder above a file keeps the ctime of the file, so content
+// with an old ctime does not prove that the old file was read.
+func TestSchedBarrierFolderSwap(t *testing.T) {
+	// Each way takes the folder away on disk and returns its events.
+	for name, way := range map[string]func(h folderSwap) func(){
+		"moved out": func(h folderSwap) func() {
+			h.rename(h.top, "../out")
+			h.rename("new.tmp", h.top)
+			return func() {
+				h.move(OpMovedFrom, h.top, true, 1)
+				h.move(OpMovedFrom, "new.tmp", true, 2)
+				h.move(OpMovedTo, h.top, true, 2)
+			}
+		},
+		"kept inside": func(h folderSwap) func() {
+			h.rename(h.top, "old")
+			h.rename("new.tmp", h.top)
+			return func() {
+				h.move(OpMovedFrom, h.top, true, 1)
+				h.move(OpMovedTo, "old", true, 1)
+				h.move(OpMovedFrom, "new.tmp", true, 2)
+				h.move(OpMovedTo, h.top, true, 2)
+			}
+		},
+		"removed": func(h folderSwap) func() {
+			if err := os.RemoveAll(filepath.Join(h.root, h.top)); err != nil {
+				h.t.Fatal(err)
+			}
+			h.rename("new.tmp", h.top)
+			return func() {
+				h.ev(OpDelete, h.p)
+				h.move(OpMovedFrom, "new.tmp", true, 2)
+				h.move(OpMovedTo, h.top, true, 2)
+			}
+		},
+	} {
+		for _, top := range []string{"dist", "a"} {
+			for _, readFirst := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s %s read first %v", name, top, readFirst), func(t *testing.T) {
+					h := newFolderSwap(t, top)
+					events := way(h)
+					done := func() {
+						h.s.Complete(read(h.p), durableResult(diskStat(t, h.root, h.p), 1))
+					}
+					if readFirst {
+						done()
+						events()
+					} else {
+						events()
+						done()
+					}
+					h.after(movePairWindow)
+					h.wantLost(h.mark, true)
+				})
+			}
+		}
+	}
+}
+
+// A folder renamed or moved out during a barrier, after its files were
+// read, loses nothing.
+func TestSchedBarrierFolderMoved(t *testing.T) {
+	for name, to := range map[string]string{"renamed": "moved", "moved out": "../out"} {
+		for _, readFirst := range []bool{true, false} {
+			if !readFirst && name == "moved out" {
+				continue // the read finds no file there
+			}
+			t.Run(fmt.Sprintf("%s read first %v", name, readFirst), func(t *testing.T) {
+				h := newFolderSwap(t, "dist")
+				st := diskStat(t, h.root, h.p)
+				done := func() { h.s.Complete(read(h.p), durableResult(st, 1)) }
+				if readFirst {
+					done()
+				}
+				h.rename("dist", to)
+				h.move(OpMovedFrom, "dist", true, 1)
+				if name == "renamed" {
+					h.move(OpMovedTo, to, true, 1)
+				}
+				if !readFirst {
+					done()
+				}
+				h.after(movePairWindow)
+				h.wantLost(h.mark, false)
+			})
+		}
+	}
+}
+
+// replaceSilently puts another file at p, with no event.
+func (h *sched) replaceSilently(p, content string) Stat {
+	h.t.Helper()
+	put(h.t, h.root, p+".new", content)
+	if err := os.Rename(filepath.Join(h.root, p+".new"), filepath.Join(h.root, p)); err != nil {
+		h.t.Fatal(err)
+	}
+	return diskStat(h.t, h.root, p)
+}
+
+// In a folder with no watch the inode of a find is all that says which
+// file a read saw.
+func TestSchedBarrierReplacedSilently(t *testing.T) {
+	t.Run("found while the older file is read", func(t *testing.T) {
+		h := newSched(t)
+		h.s.watched = func(string) bool { return false }
+		h.reading("a")
+		a := diskStat(t, h.root, "a")
+		mark := h.begin()
+		b := h.replaceSilently("a", "bb")
+		h.s.Scanned(h.s.TrackScanAt(".", 1), found("a", b), nil)
+		c := h.replaceSilently("a", "ccc")
+		h.s.Complete(read("a"), durableResult(a, 1))
+		h.after(settleDelay)
+		h.offered(reconcile("a"))
+		h.s.Complete(reconcile("a"), durableResult(c, 2))
+		h.wantLost(mark, true)
+	})
+	t.Run("found while the second read waits", func(t *testing.T) {
+		h := exposedRecheck(t)
+		mark := h.begin()
+		b := h.replaceSilently("a", "bb")
+		h.s.Scanned(h.s.TrackScanAt(".", 1), found("a", b), nil)
+		h.wantLost(mark, true)
+	})
 }

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -894,6 +895,96 @@ func TestBarrierTempFiles(t *testing.T) {
 			}
 		}
 		if res := barrier(t, r, id, 10*time.Second); !res.BarrierOK {
+			t.Fatalf("round %d: barrier = %+v, want ok", round, res)
+		}
+	}
+}
+
+// buildFolder rewrites the files of the folder dir with round's content.
+func buildFolder(t *testing.T, dir, what string, round int) {
+	t.Helper()
+	for i := range 40 {
+		writeFile(t, filepath.Join(dir, fmt.Sprintf("x%d", i)), fmt.Sprintf("%s %d %d", what, round, i))
+	}
+}
+
+func renameAll(t *testing.T, pairs ...string) {
+	t.Helper()
+	for i := 0; i < len(pairs); i += 2 {
+		if err := os.Rename(pairs[i], pairs[i+1]); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// unstored counts the files of rel whose change of round has no version.
+func unstored(t *testing.T, r *registry, id, rel string, round int) (n int) {
+	t.Helper()
+	for i := range 40 {
+		want := content(fmt.Sprintf("changed %d %d", round, i))
+		if !slices.Contains(versionsOf(t, r, id, fmt.Sprintf("%s/x%d", rel, i)), want) {
+			n++
+		}
+	}
+	return n
+}
+
+// A folder swapped for another one during a barrier: it is ok only if
+// every change of the old folder was stored.
+func TestBarrierFolderSwap(t *testing.T) {
+	const rounds = 10
+	for name, top := range map[string]string{"the folder": "dist", "a grandparent": "a"} {
+		t.Run(name, func(t *testing.T) {
+			r, id, root := idle(t)
+			rel := path.Join(top, "b/c")
+			if top == "dist" {
+				rel = "dist"
+			}
+			out := realTemp(t)
+			var falseOK int
+			for round := range rounds {
+				tmp := filepath.Join(root, "new.tmp")
+				buildFolder(t, filepath.Join(tmp, strings.TrimPrefix(rel, top)), "next", round)
+				buildFolder(t, filepath.Join(root, rel), "old", round)
+				wantOK(t, barrier(t, r, id, 10*time.Second))
+				buildFolder(t, filepath.Join(root, rel), "changed", round)
+				away := filepath.Join(out, fmt.Sprint(round))
+				r.holdMarked = func() {
+					renameAll(t, filepath.Join(root, top), away, tmp, filepath.Join(root, top))
+				}
+				res := barrier(t, r, id, 10*time.Second)
+				r.holdMarked = nil
+				if res.BarrierOK && unstored(t, r, id, rel, round) != 0 {
+					falseOK++
+				}
+				if err := os.RemoveAll(filepath.Join(root, top)); err != nil {
+					t.Fatal(err)
+				}
+				barrier(t, r, id, 10*time.Second)
+			}
+			if falseOK != 0 {
+				t.Errorf("%d of %d rounds: ok with a change not stored", falseOK, rounds)
+			}
+		})
+	}
+}
+
+// A folder renamed during a barrier, after its files were read, does not
+// fail it.
+func TestBarrierFolderRename(t *testing.T) {
+	r, id, root := idle(t)
+	for round := range 10 {
+		from, to := filepath.Join(root, fmt.Sprintf("d%d", round)), filepath.Join(root, fmt.Sprintf("e%d", round))
+		buildFolder(t, from, "changed", round)
+		r.holdMarked = func() {
+			for i := range 40 { // read, then renamed
+				waitLatest(t, r, id, fmt.Sprintf("d%d/x%d", round, i), content(fmt.Sprintf("changed %d %d", round, i)))
+			}
+			renameAll(t, from, to)
+		}
+		res := barrier(t, r, id, 10*time.Second)
+		r.holdMarked = nil
+		if !res.BarrierOK {
 			t.Fatalf("round %d: barrier = %+v, want ok", round, res)
 		}
 	}
