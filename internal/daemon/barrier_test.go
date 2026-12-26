@@ -754,6 +754,14 @@ func TestBarrierNestedScanMode(t *testing.T) {
 	chmod(t, inner, 0)
 	wantGaps(t, barrier(t, r, id, 10*time.Second), proto.BarrierGap{Path: "a/b", Reason: proto.BarrierPermissionDenied})
 	chmod(t, outer, 0)
+	// Both in scan mode before the barrier takes its mark.
+	c := captureOf(r, id)
+	for deadline := time.Now().Add(captureTimeout); !slices.Equal(c.sched.BackpressureDirs(), []string{"a", "a/b"}); {
+		if time.Now().After(deadline) {
+			t.Fatalf("folders in scan mode = %q, want a and a/b", c.sched.BackpressureDirs())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	res := barrier(t, r, id, 10*time.Second)
 	wantGaps(t, res, proto.BarrierGap{Path: "a", Reason: proto.BarrierPermissionDenied})
 	if res.DurationMS > 5_000 {
