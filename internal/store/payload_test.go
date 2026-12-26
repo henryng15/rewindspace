@@ -30,11 +30,7 @@ func newPayloadCipher(t *testing.T, key [MasterKeySize]byte, ws [16]byte) *Paylo
 
 func sealPayload(t *testing.T, c *PayloadCipher, plain string) []byte {
 	t.Helper()
-	sealed, err := c.Seal(payloadRow, []byte(plain))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return sealed
+	return c.Seal(payloadRow, []byte(plain))
 }
 
 // P1-FR-82: what reaches the database files is not the plaintext.
