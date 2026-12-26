@@ -101,6 +101,19 @@ dev=$(mktemp -d); echo $dev      # second terminal: dev=<the printed path>
 export XDG_RUNTIME_DIR=$dev/run XDG_STATE_HOME=$dev/state XDG_DATA_HOME=$dev/data
 ```
 
+## Package the VSIX
+
+The manual [release.yml](.github/workflows/release.yml) workflow builds an unsigned `linux-x64` VSIX and uploads it as a workflow artifact; it publishes nothing. The same build locally, from the repository root:
+
+```sh
+cd extension && npm ci && npm run build && cd ..
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=0.0.0" \
+  -o extension/bin/linux-x64/ ./cmd/rewindspaced ./cmd/rws
+cd extension && npm run package    # writes rewindspace-linux-x64.vsix
+```
+
+To try it, run `code --install-extension rewindspace-linux-x64.vsix` from a terminal of a Remote - WSL window, then reload the window: the status bar shows `Rewindspace: connected`.
+
 ## Rebuild the meta_v1 fixture
 
 `internal/store/testdata/meta_v1.sqlite3` is a database written at schema version 1. Its source is `meta_v1.sql` next to it. Rebuild it only after a fix to `meta_v1.sql`, never from newer code: it stands for a database an old release wrote.

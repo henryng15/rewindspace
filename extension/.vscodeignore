@@ -1,0 +1,5 @@
+# Allowlist: only what the installed extension runs goes into the VSIX.
+**
+!package.json
+!dist/extension.js
+!bin/linux-x64/**
