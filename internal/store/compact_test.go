@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -346,4 +347,111 @@ func TestCompactWithConcurrentGets(t *testing.T) {
 		<-started
 	}
 	compact(t, s.ObjectStore)
+}
+
+// A pack that cannot be read is kept and reported; the others are still
+// compacted.
+func TestCompactGoesOnPastAnUnreadablePack(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a file of mode 0")
+	}
+	smallPacks(t)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	ids := putBlobs(t, s, 16) // packs 1 to 3 sealed, pack 4 open
+	sweptRows(t, s, ids[1:15]...)
+	path := filepath.Join(objPacksDir(s.dir), PackFileName(1, true))
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.Compact(t.Context())
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("Compact: %v, want the permission error", err)
+	}
+	if r.Packs != 2 || r.Kept != 1 {
+		t.Fatalf("Compact = %+v, want packs 2 and 3 removed and pack 1 kept", r)
+	}
+	if !packExists(s, 1, SealedPackExt) || packExists(s, 2, SealedPackExt) || packExists(s, 3, SealedPackExt) {
+		t.Fatalf("pack files %v, want pack 1 and not packs 2 and 3", packFiles(t, s.dir))
+	}
+}
+
+// A pack that another call removed is nothing to do.
+func TestCompactPackAlreadyRemoved(t *testing.T) {
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	var rep CompactReport
+	if err := s.compactPack(t.Context(), 7, PackFileName(7, true), &rep); err != nil || rep != (CompactReport{}) {
+		t.Fatalf("compactPack of a missing pack = %+v, %v; want nothing", rep, err)
+	}
+}
+
+// expireChunkedContent stores chunked content in one pack per record, puts
+// a live blob beside the manifest, then lets GC expire the content.
+func expireChunkedContent(t *testing.T) (g *gcStore, manifest [32]byte) {
+	t.Helper()
+	old := MaxPackSize
+	t.Cleanup(func() { MaxPackSize = old })
+	g = newGCStore(t)
+	MaxPackSize = 1 // a pack per record
+	manifest = g.content(t, "a", detBytes(7, 3<<20), ago(40)).ObjectID
+	MaxPackSize = 64 << 20 // the live blob joins the manifest's pack
+	g.content(t, "b", detBytes(8, 500_000), ago(0))
+	MaxPackSize = 1
+	g.content(t, "a", blob(1), ago(30))
+	g.content(t, "a", blob(2), ago(0))
+	g.gc(t, 7*day)
+	return g, manifest
+}
+
+// Reindex finds the record of a swept manifest whose chunks compaction
+// removed: it is not content the user has, so it gets no row.
+func TestReindexAfterCompactSkipsDeadManifest(t *testing.T) {
+	g, manifest := expireChunkedContent(t)
+	if r := compact(t, g.ObjectStore); r.Packs == 0 {
+		t.Fatalf("Compact = %+v, want the chunk packs removed", r)
+	}
+	if err := g.ObjectStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dir := objPacksDir(g.dir)
+	for range 2 {
+		if _, err := Reindex(t.Context(), g.meta, dir, testStoreID, g.keys); err != nil {
+			t.Fatalf("Reindex: %v", err)
+		}
+		rep, err := Fsck(t.Context(), g.meta, dir, testStoreID, g.keys, gcNow)
+		if err != nil || !rep.OK() {
+			t.Fatalf("Fsck after Reindex: corrupt %v, pack problems %v, %v", rep.Corrupt, rep.PackProblems, err)
+		}
+		if n := queryInt(t, g.meta, `SELECT count(*) FROM objects WHERE id = ?`, manifest[:]) +
+			queryInt(t, g.meta, `SELECT count(*) FROM chunks WHERE object_id = ?`, manifest[:]); n != 0 {
+			t.Fatalf("%d rows of the dead manifest", n)
+		}
+	}
+}
+
+// A manifest that a version names is indexed with its chunks missing, so
+// Fsck reports the content as damaged.
+func TestReindexKeepsReferencedManifestWithoutChunks(t *testing.T) {
+	old := MaxPackSize
+	t.Cleanup(func() { MaxPackSize = old })
+	MaxPackSize = 1
+	g := newGCStore(t)
+	manifest := g.content(t, "a", detBytes(7, 3<<20), ago(0)).ObjectID
+	if err := g.ObjectStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dir := objPacksDir(g.dir)
+	if err := os.Remove(filepath.Join(dir, PackFileName(1, true))); err != nil {
+		t.Fatal(err)
+	}
+	g.exec(t, `DELETE FROM chunks`)
+	g.exec(t, `PRAGMA foreign_keys = OFF`)
+	g.exec(t, `DELETE FROM objects`)
+	g.exec(t, `DELETE FROM packs`)
+	if _, err := Reindex(t.Context(), g.meta, dir, testStoreID, g.keys); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	rep, err := Fsck(t.Context(), g.meta, dir, testStoreID, g.keys, gcNow)
+	if err != nil || len(rep.Corrupt) != 1 || rep.Corrupt[0].ID != manifest {
+		t.Fatalf("Fsck: corrupt %v, %v; want the manifest", rep.Corrupt, err)
+	}
 }
