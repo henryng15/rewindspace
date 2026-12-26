@@ -1,0 +1,270 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"io"
+	"math"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"testing"
+	"time"
+
+	"github.com/zeebo/blake3"
+)
+
+var scrubNow = time.UnixMilli(1_766_600_000_000)
+
+const week = 7 * 24 * time.Hour
+
+func scrub(t *testing.T, s *objStore, now time.Time, maxAge time.Duration) ScrubReport {
+	t.Helper()
+	r, err := s.Scrub(t.Context(), now, maxAge)
+	if err != nil {
+		t.Fatalf("Scrub: %v", err)
+	}
+	return r
+}
+
+func stamped(t *testing.T, m *Meta, now time.Time) int64 {
+	t.Helper()
+	return queryInt(t, m, `SELECT count(*) FROM packs WHERE scrubbed_at_ms = ?`, now.UnixMilli())
+}
+
+func wantMarked(t *testing.T, m *Meta, ids ...[32]byte) {
+	t.Helper()
+	got := markedCorrupt(t, m)
+	if len(got) != len(ids) {
+		t.Errorf("%d rows marked corrupt, want %d", len(got), len(ids))
+	}
+	for _, id := range ids {
+		if !got[id] {
+			t.Errorf("row %x not marked corrupt", id[:4])
+		}
+	}
+}
+
+// flipRecord damages the record of id in whichever pack holds it.
+func flipRecord(t *testing.T, s *objStore, id [32]byte) {
+	t.Helper()
+	r := readObjectRow(t, s.meta, id)
+	path := filepath.Join(objPacksDir(s.dir), PackFileName(uint64(r.packID), true))
+	if _, err := os.Stat(path); err != nil {
+		path = openPackPath(s.dir, r)
+	} else if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	flipByte(t, path, r.offset+RecordHeaderSize+5)
+}
+
+// T1.5.5 Done when: injected corruption.
+func TestScrubInjectedCorruption(t *testing.T) {
+	smallPacks(t)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	ids := putBlobs(t, s, 12) // packs 1 and 2 sealed, pack 3 open
+	flipRecord(t, s, ids[1])  // sealed
+	flipRecord(t, s, ids[11]) // open
+	r := scrub(t, s, scrubNow, week)
+	if r.Packs != 3 || r.Objects != 12 || len(r.Corrupt) != 2 {
+		t.Errorf("Scrub = %+v, want 3 packs, 12 objects, 2 corrupt", r)
+	}
+	// The sealed pack fails Verify as well.
+	if len(r.PackProblems) != 1 || r.PackProblems[0].Seq != 1 || !errors.Is(r.PackProblems[0].Err, ErrPackCorrupt) {
+		t.Errorf("pack problems %v, want pack 1 corrupt", r.PackProblems)
+	}
+	wantMarked(t, s.meta, ids[1], ids[11])
+	if n := stamped(t, s.meta, scrubNow); n != 3 {
+		t.Errorf("%d packs stamped, want 3", n)
+	}
+}
+
+func TestScrubMarksManifestOfDamagedChunk(t *testing.T) {
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	id := mustPut(t, s, goldenInput(6<<20))
+	c := chunkRows(t, s.meta, id)[1]
+	flipRecord(t, s, c)
+	scrub(t, s, scrubNow, week)
+	wantMarked(t, s.meta, id, c)
+}
+
+func TestScrubClearsStaleMark(t *testing.T) {
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	id := mustPut(t, s, goldenInput(6<<20))
+	markCorrupt(t, s, id, chunkRows(t, s.meta, id)[1])
+	scrub(t, s, scrubNow, week)
+	wantMarked(t, s.meta)
+}
+
+func TestScrubChecksOnlyDuePacks(t *testing.T) {
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	mustPut(t, s, blob(0))
+	for _, c := range []struct {
+		name  string
+		after time.Duration
+		packs int
+	}{
+		{"never checked", 0, 1},
+		{"checked a day ago", 24 * time.Hour, 0},
+		{"checked a week ago", week, 1},
+		{"clock set back", -time.Hour, 1},
+	} {
+		if r := scrub(t, s, scrubNow.Add(c.after), week); r.Packs != c.packs {
+			t.Errorf("%s: %d packs checked, want %d", c.name, r.Packs, c.packs)
+		}
+	}
+}
+
+// A read error says nothing about the bytes: the pack it hits gets no mark
+// and no check time, and the run goes on (issue #39 item 3). The pack file
+// is replaced with a directory, whose reads fail with EISDIR.
+func TestScrubReadErrorMarksNothing(t *testing.T) {
+	smallPacks(t)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	ids := putBlobs(t, s, 12)
+	markCorrupt(t, s, ids[0]) // stale: not cleared without a read
+	flipRecord(t, s, ids[7])  // pack 2
+	path := filepath.Join(objPacksDir(s.dir), PackFileName(1, true))
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.Scrub(t.Context(), scrubNow, week)
+	if !ioFailure(err) {
+		t.Errorf("Scrub error = %v, want an I/O failure", err)
+	}
+	if r.Packs != 2 {
+		t.Errorf("%d packs checked, want 2", r.Packs)
+	}
+	wantMarked(t, s.meta, ids[0], ids[7])
+	if n := queryInt(t, s.meta, `SELECT count(*) FROM packs WHERE id = 1 AND scrubbed_at_ms IS NULL`); n != 1 {
+		t.Errorf("the unread pack was stamped")
+	}
+}
+
+// cancelWriter cancels a context at its first Write.
+type cancelWriter struct{ cancel context.CancelFunc }
+
+func (w cancelWriter) Write(p []byte) (int, error) {
+	w.cancel()
+	return len(p), nil
+}
+
+// A cancelled read of a chunk is not damage: GetWriter reported it as
+// ErrObjectCorrupt.
+func TestGetWriterCancelledIsNotCorrupt(t *testing.T) {
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	id := mustPut(t, s, goldenInput(6<<20))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err := s.GetWriter(ctx, id, cancelWriter{cancel})
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrObjectCorrupt) {
+		t.Fatalf("GetWriter = %v, want context.Canceled and not ErrObjectCorrupt", err)
+	}
+}
+
+func TestScrubCancelledMarksNothing(t *testing.T) {
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	mustPut(t, s, goldenInput(6<<20))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.scrubSink = cancelWriter{cancel}
+	if _, err := s.Scrub(ctx, scrubNow, week); !errors.Is(err, context.Canceled) {
+		t.Errorf("Scrub = %v, want context.Canceled", err)
+	}
+	wantMarked(t, s.meta)
+	if n := stamped(t, s.meta, scrubNow); n != 0 {
+		t.Errorf("%d packs stamped", n)
+	}
+}
+
+// Writes, sweeps and compaction run alongside without a mark.
+func TestScrubAlongsideGCAndCompact(t *testing.T) {
+	smallPacks(t)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	ids := putBlobs(t, s, 30)
+	done := make(chan error, 1)
+	go func() {
+		defer close(done)
+		for i := range ids {
+			if i%5 == 0 {
+				continue
+			}
+			if _, err := s.meta.db.ExecContext(context.Background(), `DELETE FROM objects WHERE id = ?`, ids[i][:]); err != nil {
+				done <- err
+				return
+			}
+		}
+		_, err := s.Compact(context.Background())
+		done <- err
+	}()
+	for range 5 {
+		if r := scrub(t, s, scrubNow, 0); len(r.Corrupt) != 0 {
+			t.Errorf("corrupt %v", r.Corrupt)
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	wantMarked(t, s.meta)
+}
+
+// scrubRun stores one object of size bytes and returns the peak heap growth
+// of scrubbing the store, collected as in streamRun.
+func scrubRun(t *testing.T, size int, seed byte) int64 {
+	t.Helper()
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	defer s.close()
+	h := &heapSampler{}
+	src := &sampledReader{src: rand.NewChaCha8([32]byte(seqBytes(seed, 32))), n: size, hash: blake3.New(), h: h}
+	if _, err := s.PutReader(t.Context(), src); err != nil {
+		t.Fatal(err)
+	}
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	runtime.GC()
+	runtime.GC()
+	base := heapNow()
+	h = startHeapSampler(true)
+	dst := &sampledWriter{hash: blake3.New(), h: h}
+	s.scrubSink = dst
+	r, err := s.Scrub(t.Context(), scrubNow, week)
+	peak := h.end()
+	if err != nil || len(r.Corrupt) != 0 {
+		t.Fatalf("Scrub = %+v, %v", r, err)
+	}
+	// The chunks once each and once more through the manifest.
+	if dst.n != 2*size {
+		t.Fatalf("Scrub streamed %d bytes of a %d byte object", dst.n, size)
+	}
+	return int64(peak) - int64(base)
+}
+
+// T1.5.5 Done when: the T1.2.7 trend check for the scrubber's GetWriter
+// path (docs/spikes/stream-memory.md).
+func TestScrubMemoryTrend(t *testing.T) {
+	if testing.Short() {
+		t.Skip("400 MiB memory test skipped in -short mode")
+	}
+	const mib, limit = 1 << 20, 16 << 20
+	warm := openObjStore(t, t.TempDir(), testKeys(1))
+	if err := warm.GetWriter(t.Context(), mustPut(t, warm, compressible(chunkMax)), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	low := func(size int, seed byte) int64 {
+		m := int64(math.MaxInt64)
+		for i := range byte(2) {
+			m = min(m, scrubRun(t, size, seed+i))
+		}
+		return m
+	}
+	g100, g400 := low(100<<20, 0x71), low(400<<20, 0x73)
+	t.Logf("Scrub peak heap growth: 100 MiB %.1f, 400 MiB %.1f, rise %.1f MiB (limit %d)",
+		float64(g100)/mib, float64(g400)/mib, float64(g400-g100)/mib, limit/mib)
+	if g400-g100 >= limit {
+		t.Errorf("Scrub peak heap growth rose by %.1f MiB from a 100 MiB to a 400 MiB object", float64(g400-g100)/mib)
+	}
+}

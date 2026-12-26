@@ -107,6 +107,9 @@ type ObjectStore struct {
 	// syncPack syncs a pack before its rows commit; nil is
 	// (*PackWriter).Sync. Tests wrap it to check the durability order.
 	syncPack func(*PackWriter) error
+	// scrubSink takes the content Scrub streams; nil is io.Discard. Tests
+	// sample the heap in it.
+	scrubSink io.Writer
 }
 
 // PackDir is the pack directory of the workspace store directory

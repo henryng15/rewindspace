@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/henryng15/rewindspace/internal/store"
 )
@@ -101,6 +102,35 @@ func TestIntegrity(t *testing.T) {
 			t.Errorf("Integrity with a broken database = %+v, want an unknown problem", got)
 		}
 	})
+}
+
+// T1.5.5 Done when: the result and time of a scrub are in the integrity
+// line.
+func TestIntegrityAfterScrub(t *testing.T) {
+	data := t.TempDir()
+	dir := filepath.Join(data, "workspaces", "w1")
+	m, err := store.OpenMeta(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	s, err := store.OpenObjectStore(t.Context(), m, store.PackDir(dir), [16]byte{1},
+		store.DeriveKeys([store.MasterKeySize]byte{1}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.Put(t.Context(), []byte("content")); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	if _, err := s.Scrub(t.Context(), now, 0); err != nil {
+		t.Fatal(err)
+	}
+	want := Item{Name: "integrity", Value: "no stored copy failed verification; last check 2026-12-26T10:00:00Z"}
+	if got := Integrity(t.Context(), data); got != want {
+		t.Errorf("Integrity = %+v, want %+v", got, want)
+	}
 }
 
 // The daemon version match (engineering standards section 6).
