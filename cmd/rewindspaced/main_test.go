@@ -29,6 +29,7 @@ const testVersion = "1.2.3-test"
 var bin string
 
 func TestMain(m *testing.M) {
+	noNetworkChild() // returns at once except in a child of nonetwork_test.go
 	dir, err := os.MkdirTemp("", "rwsbin")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -115,7 +116,13 @@ type proc struct {
 // start runs a daemon and waits until its socket accepts connections.
 func start(t *testing.T, e env) *proc {
 	t.Helper()
-	p := &proc{cmd: e.command(), stderr: new(bytes.Buffer), done: make(chan struct{})}
+	return startCmd(t, e, e.command())
+}
+
+// startCmd is start with a command made from e.command.
+func startCmd(t *testing.T, e env, cmd *exec.Cmd) *proc {
+	t.Helper()
+	p := &proc{cmd: cmd, stderr: new(bytes.Buffer), done: make(chan struct{})}
 	p.cmd.Stderr = p.stderr
 	if err := p.cmd.Start(); err != nil {
 		t.Fatal(err)
