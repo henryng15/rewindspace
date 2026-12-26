@@ -28,6 +28,7 @@ var migrations = [...]string{
 	migrationV2,
 	migrationV3,
 	migrationV4,
+	migrationV5,
 }
 
 // SchemaVersion is the newest metadata schema version this binary knows.
@@ -146,6 +147,12 @@ const migrationV4 = `
 ALTER TABLE versions ADD COLUMN ctime_ns INTEGER;                  -- NULL: no stat taken (marker, rename, older row)
 ALTER TABLE versions ADD COLUMN inode INTEGER;                     -- NULL as ctime_ns
 ALTER TABLE versions ADD COLUMN young INTEGER NOT NULL DEFAULT 0;  -- 1: a young read that no later read confirmed
+`
+
+// migrationV5 adds the index of the Timeline order (T1.3.6),
+// docs/02-architecture.md section 4.2 "Migration 5".
+const migrationV5 = `
+CREATE INDEX actions_started ON actions(started_seq);  -- timeline.list pages, newest first (P1-NFR-11)
 `
 
 // busyTimeoutMS is how long a connection waits for a lock before SQLITE_BUSY.

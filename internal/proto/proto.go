@@ -398,3 +398,82 @@ type HistoryPurgeParams struct {
 
 // HistoryPurgeResult is empty.
 type HistoryPurgeResult struct{}
+
+// Timeline (T1.3.6). Kept in a block of its own.
+
+// MethodTimelineList lists the actions of a workspace, newest first, one
+// page at a time.
+const MethodTimelineList = "timeline.list"
+
+// TimelineMaxLimit is the largest TimelineListParams.Limit.
+const TimelineMaxLimit = 500
+
+// TimelineListParams asks for one page of the Timeline (docs/phases/
+// phase-1-workspace-protection.md section 6).
+type TimelineListParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	// BeforeSeq, when set, lists only the actions that started before this
+	// seq: pass the NextBeforeSeq of the previous page. Absent for the
+	// first page.
+	BeforeSeq *int64 `json:"before_seq,omitempty"`
+	Limit     int    `json:"limit"` // 1 to TimelineMaxLimit
+	// Filter, when set, lists only the actions that match every field it
+	// sets.
+	Filter *TimelineFilter `json:"filter,omitempty"`
+}
+
+// TimelineFilter narrows the Timeline (P1-FR-43). An unset field does not
+// filter.
+type TimelineFilter struct {
+	// Path keeps the actions that changed a file whose workspace-relative
+	// path matches this glob: "*" matches any run of characters, "/"
+	// included, "?" one character and "[...]" one of a set, case
+	// sensitive (SQLite GLOB).
+	Path string `json:"path,omitempty"`
+	// Kinds keeps the actions of these kinds, TimelineAction.Kind values.
+	Kinds []string `json:"kinds,omitempty"`
+	// SinceMS and UntilMS keep the actions that started in [SinceMS,
+	// UntilMS), Unix milliseconds.
+	SinceMS int64 `json:"since_ms,omitempty"`
+	UntilMS int64 `json:"until_ms,omitempty"`
+}
+
+// TimelineListResult is one page of actions, newest first.
+type TimelineListResult struct {
+	Actions []TimelineAction `json:"actions"` // empty, not null, when none
+	// NextBeforeSeq is the BeforeSeq of the next page, absent on the last
+	// page.
+	NextBeforeSeq *int64 `json:"next_before_seq,omitempty"`
+}
+
+// TimelineAction is one action of the Timeline (P1-FR-41).
+type TimelineAction struct {
+	ActionID int64 `json:"action_id"`
+	// Kind is one of terminal_command, git_op, editor_session,
+	// external_burst, restore, manual_checkpoint (docs/02-architecture.md
+	// section 4.2 lists the Phase 2 kinds after them).
+	Kind string `json:"kind"`
+	// Label is the command line, the reflog line or the checkpoint label,
+	// with known token patterns masked; empty when the action has none.
+	Label      string `json:"label"`
+	StartedSeq int64  `json:"started_seq"`
+	// EndedSeq and EndedAtMS are absent while the action is open.
+	EndedSeq    int64 `json:"ended_seq,omitempty"`
+	StartedAtMS int64 `json:"started_at_ms"`
+	EndedAtMS   int64 `json:"ended_at_ms,omitempty"`
+	// Files counts the files the action changed; Path names the file when
+	// it is one.
+	Files int64  `json:"files"`
+	Path  string `json:"path,omitempty"`
+	// Created, Modified and Deleted count the files by their state before
+	// and after the action; a file created and deleted inside it is in
+	// none of them.
+	Created  int64 `json:"created"`
+	Modified int64 `json:"modified"`
+	Deleted  int64 `json:"deleted"`
+	// BytesChanged adds the size after the action of each created or
+	// modified file and the size before it of each deleted one.
+	BytesChanged int64 `json:"bytes_changed"`
+	// Paused says the action started while protection was paused.
+	Paused bool `json:"paused"`
+}

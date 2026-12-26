@@ -49,8 +49,8 @@ func TestMigrationV4Interrupted(t *testing.T) {
 	}
 	m := mustOpen(t, dir)
 	defer mustClose(t, m)
-	if rows := migrationRows(t, m.db); len(rows) != 4 {
-		t.Fatalf("schema_migrations = %+v, want versions 1 to 4", rows)
+	if rows := migrationRows(t, m.db); len(rows) != SchemaVersion {
+		t.Fatalf("schema_migrations = %+v, want versions 1 to %d", rows, SchemaVersion)
 	}
 	if _, err := m.db.Exec(`SELECT ctime_ns, inode, young FROM versions`); err != nil {
 		t.Error(err)

@@ -1,0 +1,21 @@
+{
+  "actions": [
+    {
+      "action_id": 17,
+      "kind": "terminal_command",
+      "label": "rm -rf dist/ data/",
+      "started_seq": 1180,
+      "ended_seq": 1199,
+      "started_at_ms": 1766677200000,
+      "ended_at_ms": 1766677201500,
+      "files": 1,
+      "path": "data/users.csv",
+      "created": 0,
+      "modified": 0,
+      "deleted": 1,
+      "bytes_changed": 40055,
+      "paused": false
+    }
+  ],
+  "next_before_seq": 1180
+}
