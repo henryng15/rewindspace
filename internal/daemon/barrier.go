@@ -1,7 +1,10 @@
 package daemon
 
 // This file is checkpoint.barrier (T1.2.9, spec section 2.2). It does not
-// hold the registry's lock while it waits, so the other methods go on.
+// hold the registry's lock while it waits, so the requests of other
+// connections go on. The server handles one request of a connection at a
+// time, so a barrier holds the later requests of its own: a client uses
+// a connection of its own for barriers.
 
 import (
 	"cmp"
@@ -68,7 +71,7 @@ func (r *registry) barrier(ctx context.Context, p proto.CheckpointBarrierParams)
 	}
 	defer c.barriers.Done()
 
-	gaps := c.barrier(ctx, timeout)
+	gaps, marksFailed := c.barrier(ctx, timeout)
 	if c.ctx.Err() != nil {
 		return none, internalError(errCaptureStopped)
 	}
@@ -87,6 +90,9 @@ func (r *registry) barrier(ctx context.Context, p proto.CheckpointBarrierParams)
 		c.log.Error("barrier: cannot store the checkpoint", "err", err)
 		return none, internalError(err)
 	}
+	// This barrier reported what had failed until now.
+	c.markReported.Store(marksFailed)
+	c.noteStore(nil)
 	return proto.CheckpointBarrierResult{
 		CheckpointID: id, BarrierOK: len(gaps) == 0, DurationMS: time.Since(start).Milliseconds(), Gaps: gaps,
 	}, nil
@@ -97,6 +103,11 @@ func (r *registry) barrier(ctx context.Context, p proto.CheckpointBarrierParams)
 func (c *wsCapture) syncEvents() <-chan struct{} {
 	done := make(chan struct{})
 	c.mu.Lock()
+	if c.watcherFailed.Load() {
+		c.mu.Unlock()
+		close(done)
+		return done
+	}
 	c.syncID++
 	id := c.syncID
 	c.syncs[id] = done
@@ -114,9 +125,24 @@ func (c *wsCapture) synced(id uint32) {
 	}
 }
 
+// endSyncs releases the barriers that wait for a drain that will not come.
+func (c *wsCapture) endSyncs() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, done := range c.syncs {
+		close(done)
+	}
+	clear(c.syncs)
+}
+
+// stopped reports whether changes are no longer seen: the watcher stopped
+// or the root is gone.
+func (c *wsCapture) stopped() bool { return c.rootGone.Load() || c.watcherFailed.Load() }
+
 // barrier runs steps 1 to 4 of spec 2.2 within timeout and returns what is
-// not covered, sorted by path, empty when everything is durable.
-func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) []proto.BarrierGap {
+// not covered, sorted by path, empty when everything is durable, and the
+// marks that failed so far.
+func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto.BarrierGap, int64) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	defer context.AfterFunc(c.ctx, cancel)() // the capture stops
@@ -128,6 +154,10 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) []proto.
 		case <-time.After(barrierPoll):
 			return true
 		}
+	}
+
+	if c.stopped() {
+		return []proto.BarrierGap{{Path: ".", Reason: proto.BarrierScanFailed}}, c.markReported.Load()
 	}
 
 	// Step 1: the events the OS delivered, and the scans of a start or a
@@ -143,16 +173,18 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) []proto.
 		defer c.mu.Unlock()
 		return !c.rescanPending && !c.rescanBusy
 	}
-	for drained && !caughtUp() && wait() {
+	for drained && !c.stopped() && !caughtUp() && wait() {
 	}
 	rescanned := caughtUp()
 
-	mark, modes := c.sched.Mark()
+	// Once, and before the mark: the scan of a folder that gets its watch
+	// after this was tracked before the mark, and one that loses its
+	// watch from here on is new since the mark.
+	unwatched := c.watcher.UnwatchedDirs()
 	if hook := c.reg.holdMark; hook != nil {
 		hook()
 	}
-	// Once: a folder that loses its watch from here on is new since the mark.
-	unwatched := c.watcher.UnwatchedDirs()
+	mark, modes := c.sched.Mark()
 	defer c.sched.Unmark(mark)
 	c.nudge()
 	// The .git/ folders without a watch are walked now, not at the next
@@ -164,16 +196,15 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) []proto.
 	c.unsupportedMounts(gaps)
 
 	scanned := map[string]bool{}
-	failed := c.markFailed.Load()
-	var marksUpTo int64
+	marksUpTo := int64(-1) // not taken yet
 	var owed capture.Owed
-	var complete, broken bool
+	var complete, broken, pendingModes bool
 	unscanned := false // a scan did not end in time
 	for {
 		// Step 2: the folders without a watch and in scan mode. A folder
 		// may enter scan mode later for a change from before the mark.
-		dirs := slices.Concat(unwatched, modes, c.sched.ModesOwed(mark))
-		unwatched, modes = nil, nil
+		dirs := slices.Concat(unwatched, modes)
+		unwatched = nil
 		slices.Sort(dirs)
 		dirs = slices.DeleteFunc(topmost(slices.Compact(dirs)), func(d string) bool { return scanned[d] })
 		for _, d := range dirs {
@@ -186,21 +217,29 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) []proto.
 			c.log.Warn("barrier: commit failed", "err", err)
 		}
 		owed = c.sched.Owed(mark)
-		if !owed.Work && marksUpTo == 0 {
+		modes = owed.Modes
+		pendingModes = slices.ContainsFunc(modes, func(d string) bool { return !scanned[d] })
+		if !owed.Work && marksUpTo < 0 {
 			marksUpTo = c.seq.Load() // every note from before the mark is offered
 		}
-		stored := marksUpTo != 0 && !c.marksOwed(marksUpTo)
-		broken = c.writeFailed.Load() || c.diskFull.Load() || c.sched.Stats().StoreFailed > 0
-		complete = drained && rescanned && !owed.Work && len(owed.Young) == 0 && len(dirs) == 0 &&
-			c.links.reached(linked) && stored && !broken
-		if complete || c.rootGone.Load() || c.watcherFailed.Load() || !wait() {
+		stored := marksUpTo >= 0 && !c.marksOwed(marksUpTo)
+		unstored := c.sched.Stats().StoreFailed > 0
+		broken = c.writeFailed.Load() || c.diskFull.Load() || unstored
+		// Nothing left to wait for, unless an unstored path is retried.
+		settled := drained && rescanned && !owed.Work && len(owed.Young) == 0 && len(dirs) == 0 && !pendingModes &&
+			c.links.reached(linked) && stored
+		complete = settled && !broken && !owed.Lost
+		if settled && !unstored || c.stopped() || !wait() {
 			break
 		}
 	}
 
+	if c.stopped() {
+		return []proto.BarrierGap{{Path: ".", Reason: proto.BarrierScanFailed}}, c.markReported.Load()
+	}
 	if !complete {
-		onlyYoung := drained && rescanned && !owed.Work && !unscanned && c.links.reached(linked) &&
-			marksUpTo != 0 && !c.marksOwed(marksUpTo) && !broken
+		onlyYoung := drained && rescanned && !owed.Work && !owed.Lost && !pendingModes && !unscanned &&
+			c.links.reached(linked) && marksUpTo >= 0 && !c.marksOwed(marksUpTo) && !broken
 		for _, p := range owed.Young {
 			gaps[proto.BarrierGap{Path: p, Reason: proto.BarrierYoung}] = true
 		}
@@ -208,11 +247,11 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) []proto.
 			gaps[proto.BarrierGap{Reason: proto.BarrierTimeout}] = true
 		}
 	}
-	if c.markFailed.Load() != failed {
-		gaps[proto.BarrierGap{Reason: proto.BarrierTimeout}] = true // step 4 did not complete
-	}
-	if c.rootGone.Load() || c.watcherFailed.Load() {
-		gaps[proto.BarrierGap{Path: ".", Reason: proto.BarrierScanFailed}] = true
+	// A tombstone or missed marker that could not be stored, during this
+	// barrier or before it and not reported yet.
+	failed := c.markFailed.Load()
+	if failed != c.markReported.Load() {
+		gaps[proto.BarrierGap{Reason: proto.BarrierTimeout}] = true
 	}
 	for _, p := range c.sched.Denied() {
 		gaps[proto.BarrierGap{Path: p, Reason: proto.BarrierPermissionDenied}] = true
@@ -225,7 +264,7 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) []proto.
 	slices.SortFunc(out, func(a, b proto.BarrierGap) int {
 		return cmp.Or(strings.Compare(a.Path, b.Path), strings.Compare(a.Reason, b.Reason))
 	})
-	return out
+	return out, failed
 }
 
 // barrierScan scans dir for the barrier of mark and adds the gaps of what

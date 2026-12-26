@@ -71,6 +71,8 @@ type wsCapture struct {
 	barriers sync.WaitGroup
 	// markFailed counts the tombstones and missed markers not stored.
 	markFailed atomic.Int64
+	// markReported is markFailed as the last barrier reported it.
+	markReported atomic.Int64
 
 	work chan job      // work items the scheduler handed over
 	wake chan struct{} // the scheduler's next deadline may have moved
@@ -368,10 +370,16 @@ func (c *wsCapture) rescanner() {
 		c.rescanPending, c.rescanBusy = false, true
 		c.mu.Unlock()
 		var dirs []string
+		var unwatched []capture.Work
 		if next != nil {
-			// The walk may give a folder its watch (spec 2.2 step 3).
-			for _, d := range c.watcher.UnwatchedDirs() {
-				c.sched.Expose(d)
+			// The walk may give a folder its watch: what is below it is
+			// read by the scan here (spec 2.2 step 3), which a barrier
+			// waits for from before the watch, as for the unwatched loop.
+			for _, d := range topmost(c.watcher.UnwatchedDirs()) {
+				if next.Decide(d, true).Class == capture.InScope {
+					c.sched.Expose(d)
+					unwatched = append(unwatched, c.sched.TrackScan(d))
+				}
 			}
 			c.watcher.SetScope(next)
 			if !full {
@@ -386,15 +394,19 @@ func (c *wsCapture) rescanner() {
 			dirs = []string{"."}
 		}
 		scope := c.currentScope()
+		scans := make([]capture.Work, 0, len(dirs)+len(unwatched))
 		for _, d := range dirs {
+			scans = append(scans, capture.Work{Kind: capture.WorkScan, Path: d})
+		}
+		for _, w := range append(scans, unwatched...) {
 			if c.ctx.Err() != nil {
 				return
 			}
-			res, err := capture.Scan(c.root, scope, d, c.table)
-			if d == "." && c.ingesting.Load() {
+			res, err := capture.Scan(c.root, scope, w.Path, c.table)
+			if w.Path == "." && c.ingesting.Load() {
 				c.ingest(&res, err)
 			}
-			c.sched.Scanned(capture.Work{Kind: capture.WorkScan, Path: d}, res, err)
+			c.sched.Scanned(w, res, err)
 			c.nudge()
 		}
 		if len(dirs) > 0 {
@@ -595,6 +607,7 @@ func (c *wsCapture) watcherStopped() {
 		return
 	}
 	c.watcherFailed.Store(true)
+	c.endSyncs()
 	c.log.Error("the watcher stopped: changes are not reported", "err", c.watcher.Err())
 }
 

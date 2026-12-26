@@ -40,6 +40,45 @@ func (s *Scheduler) owed(gen int64) bool {
 	return false
 }
 
+// lose records for every barrier that waits for work of gen that it is
+// lost: deleted or replaced before it was read.
+func (s *Scheduler) lose(gen int64) {
+	for g := range s.barriers {
+		if gen < g {
+			s.barriers[g] = true
+		}
+	}
+}
+
+// loseFlight is lose for the changes the read f was for.
+func (s *Scheduler) loseFlight(f *flight) {
+	if !f.recheck || f.exposed {
+		s.lose(f.gen)
+	}
+	if f.nextGen != 0 {
+		s.lose(f.nextGen)
+	}
+}
+
+// loseDenied is lose for the content of p, whose read was refused, to
+// every barrier that runs: it reported p as pending.
+func (s *Scheduler) loseDenied(p string) {
+	if s.denied[p] {
+		s.lose(0)
+	}
+}
+
+// youngGen returns the generation of an exposed second read that waits
+// for p, or 0.
+func (s *Scheduler) youngGen(p string) int64 {
+	for _, r := range s.rechecks {
+		if r.exposed && r.path == p {
+			return r.gen
+		}
+	}
+	return 0
+}
+
 // hurry moves it ahead of the queue, due now.
 func (s *Scheduler) hurry(it *item, now time.Duration) {
 	s.unqueue(it)
@@ -61,7 +100,7 @@ func (s *Scheduler) Mark() (mark int64, modes []string) {
 	now := s.now()
 	t := s.clock(now)
 	s.gen++
-	s.barriers[s.gen] = true
+	s.barriers[s.gen] = false
 	for _, it := range s.pending {
 		s.hurry(it, t)
 	}
@@ -94,11 +133,9 @@ func (s *Scheduler) Unmark(mark int64) {
 	}
 }
 
-// ModesOwed returns the folders in scan mode whose scan has to find
+// modesOwed returns the folders in scan mode whose scan has to find
 // changes from before mark.
-func (s *Scheduler) ModesOwed(mark int64) []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Scheduler) modesOwed(mark int64) []string {
 	var out []string
 	for d, md := range s.modes {
 		if md.gen < mark {
@@ -149,8 +186,7 @@ type Owed struct {
 	// replaced before it was read.
 	Lost bool
 	// Modes lists, sorted, the folders in scan mode whose scan has to
-	// find changes from before the mark, as ModesOwed, of the same
-	// moment as Work.
+	// find changes from before the mark, of the same moment as Work.
 	Modes []string
 }
 
@@ -160,7 +196,7 @@ type Owed struct {
 func (s *Scheduler) Owed(mark int64) Owed {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	o := Owed{Work: s.closed}
+	o := Owed{Work: s.closed, Lost: s.barriers[mark], Modes: s.modesOwed(mark)}
 	for _, it := range s.pending {
 		o.Work = o.Work || it.gen < mark
 	}
@@ -196,6 +232,7 @@ func (s *Scheduler) Owed(mark int64) Owed {
 		}
 	}
 	slices.Sort(o.Young)
+	o.Young = slices.Compact(o.Young)
 	return o
 }
 

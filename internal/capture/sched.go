@@ -349,6 +349,9 @@ type held struct {
 	path  string
 	entry Entry
 	item  *item
+	// young is the generation of the exposed second read that waited for
+	// the path, 0 when none.
+	young int64
 }
 
 // half is one half of a rename waiting for the other.
@@ -517,6 +520,7 @@ type Scheduler struct {
 	// run. stamp, when not 0, is the generation of the work that is being
 	// handled, which what it makes inherits, and forced says it is a
 	// barrier's scan.
+	// A mark's value in barriers says that a change it waits for is lost.
 	gen, stamp int64
 	forced     bool
 	barriers   map[int64]bool
@@ -695,6 +699,11 @@ func (s *Scheduler) Scanned(w Work, res ScanResult, err error) {
 		s.outScans = slices.Delete(s.outScans, i, i+1)
 		s.stamp, s.forced = o.gen, o.barrier
 		defer func() { s.stamp, s.forced = 0, false }()
+	} else if md := s.modes[w.Path]; md != nil && w.Version != 0 {
+		// What the scan of a folder in scan mode finds is what the folder
+		// has to find.
+		s.stamp = md.gen
+		defer func() { s.stamp = 0 }()
 	}
 	s.modeScanned(w, res, err, now)
 	for _, c := range res.Changes {
@@ -970,6 +979,10 @@ func (s *Scheduler) Complete(w Work, r Result) {
 				s.addLag(now, now.Sub(f.event))
 			}
 			s.stamp = f.gen
+			// A deletion found by a scan from before a mark.
+			if f.gone && f.nextGen != 0 {
+				s.stamp = min(f.gen, f.nextGen)
+			}
 			s.finish(w.Path, f, r, now)
 		}
 	}
@@ -992,11 +1005,14 @@ func (s *Scheduler) renameLost(w Work, ph int64, now time.Time, r Result) {
 		return n.w.Kind == WorkTombstone && n.w.Path == w.Path
 	})
 	s.resolve(w.Path, ph, 0)
+	if _, known := s.table.Lookup(w.Path); !known {
+		s.lose(s.cur()) // gone before its content was stored
+	}
 	if w.Version != 0 {
 		s.notes = slices.Insert(s.notes, 0, note{w: Work{Kind: WorkTombstone, Path: w.From, Version: w.Version}, gen: s.cur()})
 	}
 	if _, known := s.table.Lookup(w.Path); known {
-		if s.dropping(w.Path) {
+		if s.leftToScan(w.Path) {
 			// No event queues a read in scan mode, and the entry has the
 			// stat on disk: the folder's scan finds an unknown path new.
 			s.table.Delete(w.Path)
@@ -1099,6 +1115,11 @@ func earliest(a, b time.Time) time.Time {
 func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 	// What a read that stored nothing was for is still not covered.
 	uncovered := earliest(f.since, f.next)
+	// The file was deleted or replaced, and nothing stored what was read
+	// for.
+	if !f.moved && (r.Outcome == OutcomeVanished || r.Outcome != OutcomeDurable && (f.gone || !f.lost.IsZero())) {
+		s.loseFlight(f)
+	}
 	if r.Outcome != OutcomeChanged || f.gone {
 		if r.Outcome != OutcomeStoreFailed || f.gone {
 			delete(s.denied, p)
@@ -1124,6 +1145,7 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 		if f.gone {
 			s.table.Delete(p)
 			if f.dirtied && !f.moved {
+				s.lose(f.nextGen) // the change after the read
 				s.note(Work{Kind: WorkMissed, Path: p, LastEvent: f.last})
 			}
 			s.note(Work{Kind: WorkTombstone, Path: p, Version: r.Version, Reconcile: f.byScan})
@@ -1270,8 +1292,12 @@ func (s *Scheduler) NextDeadline() (t time.Time, ok bool) {
 	for _, r := range s.scans {
 		consider(r.due)
 	}
-	if len(s.rechecks) > 0 {
-		consider(s.rechecks[0].due)
+	// Those due already wait for a read of their path, not for a time.
+	for _, r := range s.rechecks {
+		if r.due > now {
+			consider(r.due)
+			break
+		}
 	}
 	if !ok {
 		return time.Time{}, false
@@ -1397,7 +1423,7 @@ func (s *Scheduler) dirty(p string, at time.Time, delay time.Duration) {
 		}
 		return
 	}
-	if s.dropping(p) {
+	if s.leftToScan(p) {
 		return
 	}
 	due := s.clock(at) + delay
@@ -1427,7 +1453,7 @@ func (s *Scheduler) dirty(p string, at time.Time, delay time.Duration) {
 
 // candidate queues the read of p, a change a scan found, at once.
 func (s *Scheduler) candidate(p string, size int64, now time.Time) {
-	if s.dropping(p) {
+	if s.leftToScan(p) {
 		return
 	}
 	if it := s.pending[p]; it != nil {
@@ -1527,6 +1553,7 @@ func (s *Scheduler) scan(dir string, due time.Duration) {
 // no longer finds it): a missed marker if it had a change not read yet,
 // and a tombstone if it had a durable version.
 func (s *Scheduler) deleted(p string, reconcile bool) {
+	s.loseDenied(p)
 	delete(s.unstored, p)
 	delete(s.denied, p)
 	if f := s.flights[p]; f != nil {
@@ -1547,7 +1574,7 @@ func (s *Scheduler) detach(p string) (held, bool) {
 	if !ok {
 		return held{}, false
 	}
-	h := held{path: p, entry: e, item: s.pending[p]}
+	h := held{path: p, entry: e, item: s.pending[p], young: s.youngGen(p)}
 	if h.item != nil {
 		s.drop(h.item)
 	}
@@ -1556,7 +1583,11 @@ func (s *Scheduler) detach(p string) (held, bool) {
 
 // gone records the end of a path taken out of the table.
 func (s *Scheduler) gone(h held, reconcile bool) {
+	if h.young != 0 {
+		s.lose(h.young)
+	}
 	if h.item != nil {
+		s.lose(h.item.gen)
 		s.note(Work{Kind: WorkMissed, Path: h.path, LastEvent: h.item.last})
 	}
 	if h.entry.Version != 0 {
@@ -1659,7 +1690,7 @@ func (s *Scheduler) detachMoved(h *half) {
 	}
 	s.table.DeleteSubtree(h.path, func(p string, e Entry) {
 		if s.flights[p] == nil {
-			h.held = append(h.held, held{path: p, entry: e})
+			h.held = append(h.held, held{path: p, entry: e, young: s.youngGen(p)})
 		}
 	})
 	for i := range h.held {
@@ -1728,6 +1759,9 @@ func (s *Scheduler) landIngest(from *half, to string) {
 func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
 	if !toInScope {
 		// Moved to an excluded name: out of scope, as a delete.
+		if len(from.denied) > 0 {
+			s.lose(0)
+		}
 		for _, h := range from.held {
 			s.gone(h, false)
 		}
@@ -1821,8 +1855,7 @@ func (s *Scheduler) landFile(h held, q string, now time.Time, checkStat bool) {
 	}
 	// A second read that no event may replace is lost with the old name:
 	// the new one is read instead.
-	st, changed := h.entry.Stat, h.item != nil ||
-		slices.ContainsFunc(s.rechecks, func(r recheckReq) bool { return r.exposed && r.path == h.path })
+	st, changed := h.entry.Stat, h.item != nil || h.young != 0
 	if checkStat {
 		cur, err := s.lstat(q)
 		if err == nil && cur.Mode == st.Mode && cur.Size == st.Size && cur.MtimeNs == st.MtimeNs && cur.Inode == st.Inode {
@@ -1852,9 +1885,14 @@ func (s *Scheduler) replaced(p string) {
 		f.keepLost()
 		return
 	}
+	s.loseDenied(p)
+	if g := s.youngGen(p); g != 0 {
+		s.lose(g)
+	}
 	delete(s.unstored, p) // the content that was not stored is gone
 	delete(s.denied, p)
 	if it := s.pending[p]; it != nil {
+		s.lose(it.gen)
 		s.note(Work{Kind: WorkMissed, Path: p, LastEvent: it.last})
 		s.drop(it)
 	}
@@ -1885,6 +1923,9 @@ func (f *flight) keepLost() {
 func (s *Scheduler) unpaired(h *half) {
 	defer s.stamped(h.gen)()
 	if h.op == OpMovedFrom {
+		if len(h.denied) > 0 {
+			s.lose(0) // as loseDenied
+		}
 		for _, x := range h.held {
 			s.gone(x, false)
 		}
@@ -2010,6 +2051,14 @@ func (s *Scheduler) dropping(p string) bool {
 	return false
 }
 
+// leftToScan reports whether a change of p is dropped, for the scan of
+// its folder to find: not one a barrier waits for, which a scan from
+// before its mark may have passed, and not one of a path that is not
+// stored or was refused.
+func (s *Scheduler) leftToScan(p string) bool {
+	return s.dropping(p) && !s.owed(s.cur()) && !s.mustKeep(p)
+}
+
 // inScanMode reports whether p is at or below a folder in scan mode,
 // whether or not its scan is out.
 func (s *Scheduler) inScanMode(p string) bool {
@@ -2117,15 +2166,23 @@ func (s *Scheduler) pump(now time.Time) {
 		}
 		// Second reads go out in every mode: neither the low bound nor
 		// scan mode holds them.
+		// An exposed one whose path has a read or rename waiting stays, as
+		// a barrier waits for it, until that stores a new version.
+		var stay []recheckReq
 		for len(s.rechecks) > 0 && s.rechecks[0].due <= t {
 			r := s.rechecks[0]
 			e, known := s.table.Lookup(r.path)
-			if !known || e.State != PathClean || e.Version != r.version || s.pending[r.path] != nil ||
-				s.flights[r.path] != nil || s.busy[r.path] > 0 || blocked[r.path] || !s.inScope(r.path, false) {
+			current := known && e.Version == r.version && s.inScope(r.path, false)
+			if !current || e.State != PathClean || s.pending[r.path] != nil ||
+				s.flights[r.path] != nil || s.busy[r.path] > 0 || blocked[r.path] {
+				if current && r.exposed {
+					stay = append(stay, r)
+				}
 				s.rechecks = s.rechecks[1:] // superseded by a later change
 				continue
 			}
 			if !s.worker.Offer(Work{Kind: WorkRead, Path: r.path, Recheck: true, Version: r.version}) {
+				s.rechecks = append(stay, s.rechecks...)
 				return
 			}
 			s.rechecks = s.rechecks[1:]
@@ -2133,6 +2190,7 @@ func (s *Scheduler) pump(now time.Time) {
 			s.flights[r.path] = &flight{version: r.version, last: now, recheck: true, gen: r.gen, exposed: r.exposed}
 			progress = true
 		}
+		s.rechecks = append(stay, s.rechecks...)
 		for p := range numPrio {
 			if p > prioLive && s.paused() {
 				break
@@ -2159,6 +2217,11 @@ func (s *Scheduler) pump(now time.Time) {
 					last: it.last, tries: it.tries, reconcile: it.reconcile, tried: it.tried,
 					since: it.since, denied: it.denied, gen: it.gen,
 					exposed: it.exposed || s.inScanMode(it.path) || s.overflowOpen(),
+				}
+				// A second read that waits for this one: a barrier waits
+				// for this read as it would for that one.
+				if g := s.youngGen(it.path); g != 0 {
+					f.gen, f.exposed = min(f.gen, g), true
 				}
 				if !it.since.IsZero() {
 					f.event = it.last
