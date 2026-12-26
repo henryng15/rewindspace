@@ -193,7 +193,8 @@ func (s *ObjectStore) openPacks(ctx context.Context) error {
 		default:
 			f.open = true
 		}
-		// Damaged packs count too: their sequence is never used again.
+		// Damaged packs count too. Compact may remove the newest pack, and
+		// then its sequence is used again: no row names it by then.
 		newest = max(newest, seq)
 	}
 

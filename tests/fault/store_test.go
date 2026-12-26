@@ -116,6 +116,7 @@ var failpoints = []fpCase{
 	{"pack-finish-seal-syncdir", wSeal, []int{1}},
 	{"reindex-sync", wReindex, []int{1}},
 	{"reindex-commit", wReindex, []int{1}},
+	{"reindex-prune-commit", wReindex, []int{1}},
 	{"reindex-clear-commit", wReindex, []int{1}},
 	{"pack-append", wCompact, []int{1, 4}},
 	{"pack-sync", wCompact, []int{1, 3}},

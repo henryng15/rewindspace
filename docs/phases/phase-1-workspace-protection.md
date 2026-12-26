@@ -474,11 +474,13 @@ stateDiagram-v2
    `ObjectStore.Compact` (`internal/store/compact.go`, T1.5.2) does step 4. The live ratio is the bytes of the records `objects` rows name over the bytes of the records in the file. A second writable pack is never created, since opening the store refuses one. Where there is a doubt the pack is kept:
    - A pack with a record of a write that has not committed, and the pack taking appends, are left for a later run.
    - A sealed pack where a record its rows name does not read back is kept.
+   - A pack that cannot be read is kept; the run goes on to the next one and returns the error at the end.
    - A damaged pack in which no record authenticates is kept: that is what a wrong key looks like.
-   - Nothing is removed while a version or a manifest names an object with no `objects` row; `rws fsck --reindex` comes first.
+   - Nothing is removed while a version or a manifest names an object with no `objects` row; `rws fsck --reindex` comes first. GC runs before compaction, so dead content has lost its rows.
    - An intact copy of an object whose own record is corrupt is copied too and takes its place.
    - A corrupt object of a removed damaged pack stays marked `corrupt = 1` with no location, so storing its content again repairs it.
    - The store lock is held for one pack at a time, so writes wait for it. Low priority and the read rate limit are T1.5.4; nothing runs compaction until T1.5.3 wires it into the daemon.
+   - Open item for T1.5.3: `Reindex` keeps a `packs` row whose file is gone, so a copy of `meta.sqlite3` older than a compaction does not open, and `rws fsck --reindex` does not repair that. Dropping such a row when no `objects` row needs it would.
 5. **Quota pressure:** when over quota after GC, shorten effective retention step by step (7 d → 3 d → 1 d) and notify. Never below "newest version" rule.
 
 ### 5.9 Keys

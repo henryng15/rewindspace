@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -29,6 +30,12 @@ type CompactReport struct {
 // objects row. Its record may be in any pack, so none is removed.
 var errIndexIncomplete = errors.New("compact: the index misses referenced objects; run rws fsck --reindex")
 
+// sourceError is a failure to read the pack being compacted: that pack is
+// kept and the run goes on.
+type sourceError struct{ error }
+
+func (e sourceError) Unwrap() error { return e.error }
+
 // Compact removes every sealed pack whose records are less than half live,
 // and every damaged pack whatever its live ratio, after copying the records
 // that objects rows name into the open pack. It handles one pack at a time,
@@ -45,21 +52,34 @@ var errIndexIncomplete = errors.New("compact: the index misses referenced object
 // a damaged pack when no record of it authenticates, which is what a wrong
 // key looks like. The corrupt objects of a removed damaged pack stay marked
 // corrupt, without a location.
+//
+// A pack that cannot be read is kept, counted in Kept, and the run goes on;
+// those errors are returned joined at the end. Any other error stops the
+// run.
 func (s *ObjectStore) Compact(ctx context.Context) (CompactReport, error) {
 	var rep CompactReport
 	files, err := listPackFiles(s.dir)
 	if err != nil {
 		return rep, fmt.Errorf("compact: %w", err)
 	}
+	var unreadable []error
 	for _, seq := range slices.Sorted(maps.Keys(files)) {
 		if err := ctx.Err(); err != nil {
-			return rep, err
+			return rep, errors.Join(append(unreadable, err)...)
 		}
-		if err := s.compactPack(ctx, seq, files[seq], &rep); err != nil {
-			return rep, fmt.Errorf("compact pack %d: %w", seq, err)
+		err := s.compactPack(ctx, seq, files[seq], &rep)
+		if err == nil {
+			continue
 		}
+		err = fmt.Errorf("compact pack %d: %w", seq, err)
+		var source sourceError
+		if !errors.As(err, &source) {
+			return rep, errors.Join(append(unreadable, err)...)
+		}
+		rep.Kept++
+		unreadable = append(unreadable, err)
 	}
-	return rep, nil
+	return rep, errors.Join(unreadable...)
 }
 
 // copyRecord is a record compactPack copies out of its pack.
@@ -81,8 +101,11 @@ func (s *ObjectStore) compactPack(ctx context.Context, seq uint64, name string, 
 	}
 	path := filepath.Join(s.dir, name)
 	fi, err := os.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // another call removed it
+	}
 	if err != nil {
-		return err
+		return sourceError{err}
 	}
 	ids, rows, err := s.packObjects(ctx, seq)
 	if err != nil {
@@ -108,7 +131,7 @@ func (s *ObjectStore) compactPack(ctx context.Context, seq uint64, name string, 
 	}
 	r, err := OpenPackReader(path, s.storeID)
 	if ioFailure(err) {
-		return err
+		return sourceError{err}
 	}
 	if err != nil {
 		rep.Kept++
@@ -131,7 +154,7 @@ func (s *ObjectStore) compactPack(ctx context.Context, seq uint64, name string, 
 			moves = append(moves, copyRecord{off: rows[i].offset.Int64, p: placedRecord{id: id, kind: k, plainLen: plainLen,
 				storedLen: rows[i].storedLen.Int64, size: rows[i].storedLen.Int64 + RecordHeaderSize + RecordTagSize}})
 		case !damaged(err):
-			return err
+			return sourceError{err}
 		case !isDamaged:
 			rep.Kept++
 			return nil
@@ -152,7 +175,7 @@ func (s *ObjectStore) compactPack(ctx context.Context, seq uint64, name string, 
 		for i := range list {
 			rec, err := r.ReadRecord(list[i].off)
 			if err != nil {
-				return err
+				return sourceError{err}
 			}
 			if list[i].p.w, list[i].p.off, err = s.append(ctx, rec); err != nil {
 				return err
@@ -251,7 +274,7 @@ func (s *ObjectStore) intactCopies(ctx context.Context, seq uint64, r *PackReade
 	}
 	for _, err := range r.scan(check) {
 		if ioFailure(err) {
-			return nil, false, err
+			return nil, false, sourceError{err}
 		}
 	}
 	return repairs, intact, nil
