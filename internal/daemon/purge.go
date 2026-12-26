@@ -53,11 +53,12 @@ type purgeToken struct {
 }
 
 // purgeTarget is one workspace a purge deletes the history of, with the
-// workspace row its new store keeps. unreadable is set for a workspace
-// folder that no registered root uses: its store is removed entirely.
+// workspace row its new store keeps. remove is set for a workspace folder
+// that no registered root uses, or that was unregistered with its history
+// kept: its store is removed entirely.
 type purgeTarget struct {
 	id, root       string
-	unreadable     bool
+	remove         bool
 	protectSecrets bool
 	settings       store.Settings
 	pausedAt       int64
@@ -82,11 +83,12 @@ func (r *registry) purgePrepare(ctx context.Context, p proto.HistoryPurgePrepare
 		root, rerr := resolveRoot(p.Root)
 		if rerr != nil {
 			// A folder that was deleted keeps its history: its path is
-			// looked up as given, cleaned (roots are clean absolute paths).
+			// looked up cleaned, with the symlinks of its nearest existing
+			// parent resolved (roots are clean real paths).
 			if _, err := os.Lstat(p.Root); !filepath.IsAbs(p.Root) || !errors.Is(err, fs.ErrNotExist) {
 				return none, rerr
 			}
-			root = filepath.Clean(p.Root)
+			root = goneRoot(p.Root)
 		}
 		present, rerr := r.openStore(ctx)
 		if rerr != nil {
@@ -116,6 +118,25 @@ func (r *registry) purgePrepare(ctx context.Context, p proto.HistoryPurgePrepare
 	return res, nil
 }
 
+// goneRoot is the path p of a folder that does not exist, as a registered
+// root would hold it: clean, with the symlinks of its nearest existing
+// parent resolved.
+func goneRoot(p string) string {
+	p = filepath.Clean(p)
+	tail := ""
+	for dir := p; ; {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return p
+		}
+		tail = filepath.Join(filepath.Base(dir), tail)
+		if real, err := filepath.EvalSymlinks(parent); err == nil {
+			return filepath.Join(real, tail)
+		}
+		dir = parent
+	}
+}
+
 // openStore checks the store and loads it, as a registration does.
 // present is false when there is no store yet, so no workspace. r.mu
 // must be held.
@@ -141,10 +162,12 @@ func (r *registry) openStore(ctx context.Context) (present bool, rerr *rpcError)
 }
 
 // purgeScope returns the workspaces a purge of id, or of all, deletes,
-// sorted by id. For all, that is every registered workspace, and with an
-// empty root every other workspace folder: one whose database cannot be
-// read, one without a database, and the second folder of a root that two
-// databases give. r.mu must be held.
+// sorted by id. For all, that is every registered workspace and every
+// unregistered one (T1.2.17), and with an empty root every other
+// workspace folder: one whose database cannot be read, one without a
+// database (also of a registered root, whose database went away while the
+// daemon runs), and the second folder of a root that two databases give.
+// r.mu must be held.
 func (r *registry) purgeScope(ctx context.Context, id string, all bool) ([]proto.PurgeWorkspace, *rpcError) {
 	if !all && !ValidHexID(id) {
 		return nil, invalidParams(fmt.Errorf("workspace_id %q is not a workspace id", id))
@@ -162,12 +185,18 @@ func (r *registry) purgeScope(ctx context.Context, id string, all bool) ([]proto
 		if len(r.unreadable) > 0 {
 			r.retryUnreadable(ctx)
 		}
+		known := map[string]bool{}
 		for root, id := range r.roots {
+			known[id] = true
+			_, err := os.Lstat(filepath.Join(r.dataDir, workspacesDir, id, store.MetaFileName))
+			if errors.Is(err, fs.ErrNotExist) {
+				root = "" // no history to keep a workspace row of: removed
+			}
 			ws = append(ws, proto.PurgeWorkspace{WorkspaceID: id, Root: root})
 		}
-		known := map[string]bool{}
-		for _, id := range r.roots {
+		for id, root := range r.unregistered {
 			known[id] = true
+			ws = append(ws, proto.PurgeWorkspace{WorkspaceID: id, Root: root, Unregistered: true})
 		}
 		entries, err := os.ReadDir(filepath.Join(r.dataDir, workspacesDir))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -179,6 +208,9 @@ func (r *registry) purgeScope(ctx context.Context, id string, all bool) ([]proto
 			}
 		}
 	default:
+		if root, ok := r.unregistered[id]; ok {
+			ws = append(ws, proto.PurgeWorkspace{WorkspaceID: id, Root: root, Unregistered: true})
+		}
 		for root, wid := range r.roots {
 			if wid == id {
 				ws = append(ws, proto.PurgeWorkspace{WorkspaceID: id, Root: root})
@@ -242,8 +274,8 @@ func (r *registry) purge(ctx context.Context, p proto.HistoryPurgeParams) (proto
 	// Every target is checked before anything is deleted.
 	targets := make([]purgeTarget, 0, len(ws))
 	for _, w := range ws {
-		t := purgeTarget{id: w.WorkspaceID, root: w.Root, unreadable: w.Root == ""}
-		if !t.unreadable {
+		t := purgeTarget{id: w.WorkspaceID, root: w.Root, remove: w.Root == "" || w.Unregistered}
+		if !t.remove {
 			if rerr := r.readTarget(ctx, &t); rerr != nil {
 				return none, rerr
 			}
@@ -253,8 +285,8 @@ func (r *registry) purge(ctx context.Context, p proto.HistoryPurgeParams) (proto
 	var errs []error
 	for _, t := range targets {
 		var err error
-		if t.unreadable {
-			err = r.removeStore(t.id)
+		if t.remove {
+			_, err = r.removeStore(t.id)
 		} else {
 			err = r.purgeWorkspace(ctx, t)
 		}
@@ -404,27 +436,56 @@ func (r *registry) emptyStore(ctx context.Context, t purgeTarget) (dir string, e
 	return dir, syncDir(dir)
 }
 
-// removeStore removes entirely the store of workspace id, which no
-// registered root uses: its database cannot be read or is missing, or it
-// gives a root another workspace has. It is renamed to a .new-* name first, so a crash leaves
-// it either whole or for the next start to remove. r.mu must be held.
-func (r *registry) removeStore(id string) error {
+// removeStore removes entirely the store of workspace id: one no
+// registered root uses (its database cannot be read or is missing, or it
+// gives a root another workspace has), one unregistered with its history
+// kept, or that of a workspace being unregistered without it (T1.2.17).
+// Its capture stops, and it is renamed to a .new-* name first, so a crash
+// leaves it either whole or for the next start to remove. moved reports
+// that the store is no longer at its name (renamed, or gone already): the
+// workspace is then out of every map. r.mu must be held.
+func (r *registry) removeStore(id string) (moved bool, err error) {
 	dir, err := r.storeDir(id)
 	if err != nil {
-		return err
+		return false, err
 	}
+	r.stopCapture(id)
 	tmp := filepath.Join(r.dataDir, workspacesDir, newPrefix+newID())
-	if err := os.Rename(dir, tmp); err != nil {
-		return fmt.Errorf("remove the history %s: nothing was deleted: %w", id, err)
+	err = os.Rename(dir, tmp)
+	if errors.Is(err, fs.ErrNotExist) {
+		// The folder is gone already: nothing is left to delete (T1.2.17
+		// review).
+		r.forget(id)
+		return true, nil
 	}
-	r.unreadable = slices.DeleteFunc(r.unreadable, func(u string) bool { return u == id })
-	r.unreadableCount.Store(int32(len(r.unreadable)))
+	if err != nil {
+		return false, fmt.Errorf("remove the history %s: nothing was deleted: %w", id, err)
+	}
+	r.forget(id)
 	syncErr := syncDir(filepath.Dir(dir))
+	if err := failpoint.Inject("remove-store"); err != nil {
+		return true, fmt.Errorf("the history %s is still on disk in %s, which the next daemon start removes: %w", id, tmp, err)
+	}
 	if err := os.RemoveAll(tmp); err != nil {
-		return fmt.Errorf("the history %s of no protected folder is still on disk in %s, which the next daemon start removes: %w", id, tmp, err)
+		return true, fmt.Errorf("the history %s is still on disk in %s, which the next daemon start removes: %w", id, tmp, err)
 	}
 	if syncErr != nil {
-		return fmt.Errorf("remove the history %s: the removal may not survive a crash: %w", id, syncErr)
+		return true, fmt.Errorf("remove the history %s: the removal may not survive a crash: %w", id, syncErr)
 	}
-	return nil
+	return true, nil
+}
+
+// forget takes workspace id out of every map of the registry, once its
+// store is gone. r.mu must be held.
+func (r *registry) forget(id string) {
+	r.unreadable = slices.DeleteFunc(r.unreadable, func(u string) bool { return u == id })
+	r.unreadableCount.Store(int32(len(r.unreadable)))
+	for root, wid := range r.roots {
+		if wid == id {
+			delete(r.roots, root)
+		}
+	}
+	delete(r.unregistered, id)
+	delete(r.states, id)
+	delete(r.captureErrs, id)
 }

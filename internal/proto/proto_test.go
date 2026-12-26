@@ -38,6 +38,8 @@ var goldens = []struct {
 	{MethodWorkspaceStatus + ".result.json", func() any { return new(WorkspaceStatusResult) }},
 	{MethodCheckpointBarrier + ".params.json", func() any { return new(CheckpointBarrierParams) }},
 	{MethodCheckpointBarrier + ".result.json", func() any { return new(CheckpointBarrierResult) }},
+	{MethodWorkspaceUnregister + ".params.json", func() any { return new(WorkspaceUnregisterParams) }},
+	{MethodWorkspaceUnregister + ".result.json", func() any { return new(WorkspaceUnregisterResult) }},
 	{MethodWorkspacePause + ".params.json", func() any { return new(WorkspacePauseParams) }},
 	{MethodWorkspacePause + ".result.json", func() any { return new(WorkspacePauseResult) }},
 	{MethodWorkspaceResume + ".params.json", func() any { return new(WorkspaceResumeParams) }},

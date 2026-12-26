@@ -819,9 +819,87 @@ func TestReadWorkspace(t *testing.T) {
 	}
 }
 
-func TestSchemaVersionIsFive(t *testing.T) {
-	if SchemaVersion != 5 {
-		t.Fatalf("SchemaVersion = %d, want 5", SchemaVersion)
+func TestSchemaVersionIsSix(t *testing.T) {
+	if SchemaVersion != 6 {
+		t.Fatalf("SchemaVersion = %d, want 6", SchemaVersion)
+	}
+}
+
+// T1.2.17: Unregister sets unregistered_at_ms, ends the gaps open then
+// (a pause's among them), and opens the unregistered gap, which a later
+// CloseOpenGaps leaves open. ReadWorkspace and Workspace both give the
+// time.
+func TestUnregisterRow(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	m := mustOpen(t, dir)
+	if err := m.SetWorkspace(ctx, "/home/ana/app", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Pause(ctx, 1000); err != nil {
+		t.Fatal(err)
+	}
+	stopped, err := m.OpenGap(ctx, 1100, 0, "", "daemon_stopped")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Unregister(ctx, 2000); err != nil {
+		t.Fatalf("Unregister: %v", err)
+	}
+	if n, err := m.CloseOpenGaps(ctx, 3000); err != nil || n != 0 {
+		t.Errorf("CloseOpenGaps after Unregister = %d, %v; want 0", n, err)
+	}
+	gaps, err := m.Gaps(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var open []Gap
+	for _, g := range gaps {
+		if g.ToMS == 0 {
+			open = append(open, g)
+		}
+		if g.ID == stopped && g.ToMS != 2000 {
+			t.Errorf("daemon_stopped gap = %+v, want it ended at 2000", g)
+		}
+	}
+	if len(open) != 1 || open[0].Reason != GapUnregistered || open[0].FromMS != 2000 || open[0].Scope != "" {
+		t.Errorf("open gaps = %+v, want one unregistered gap from 2000", open)
+	}
+	want := WorkspaceInfo{Root: "/home/ana/app", ProtectSecrets: true, UnregisteredAtMS: 2000}
+	if info, ok, err := m.Workspace(ctx); err != nil || !ok || info != want {
+		t.Errorf("Workspace = %+v, %v, %v; want %+v", info, ok, err, want)
+	}
+	mustClose(t, m)
+	if info, ok, err := ReadWorkspace(ctx, dir); err != nil || !ok || info != want {
+		t.Errorf("ReadWorkspace = %+v, %v, %v; want %+v", info, ok, err, want)
+	}
+}
+
+// Migration 6 keeps a v5 row, which is registered. ReadWorkspace reads a
+// v5 database, which has no unregistered_at_ms, without migrating it.
+func TestMigrateV5RowToV6(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	m, err := openMeta(ctx, dir, migrations[:5])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetWorkspace(ctx, "/home/ana/app", true); err != nil {
+		t.Fatal(err)
+	}
+	mustClose(t, m)
+	want := WorkspaceInfo{Root: "/home/ana/app", ProtectSecrets: true}
+	if info, ok, err := ReadWorkspace(ctx, dir); err != nil || !ok || info != want {
+		t.Errorf("ReadWorkspace of a v5 database = %+v, %v, %v; want %+v", info, ok, err, want)
+	}
+
+	m = mustOpen(t, dir)
+	defer mustClose(t, m)
+	if rows := migrationRows(t, m.db); len(rows) != 6 || rows[5].version != 6 {
+		t.Fatalf("schema_migrations = %+v, want versions 1 to 6", rows)
+	}
+	if info, ok, err := m.Workspace(ctx); err != nil || !ok || info != want {
+		t.Errorf("workspace row after migration 6 = %+v, %v, %v; want %+v", info, ok, err, want)
 	}
 }
 

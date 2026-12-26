@@ -403,6 +403,17 @@ func (s *server) dispatch(method string, params json.RawMessage) (any, *rpcError
 		}
 		return res, nil
 
+	case proto.MethodWorkspaceUnregister:
+		var p proto.WorkspaceUnregisterParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.unregister(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
+
 	case proto.MethodSettingsSet:
 		var p proto.SettingsSetParams
 		if err := decodeParams(params, &p); err != nil {

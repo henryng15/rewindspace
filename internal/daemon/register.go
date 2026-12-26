@@ -76,6 +76,9 @@ type registry struct {
 	// cannot be read or gives no root. Their roots are unknown, so no new root registers
 	// while one is left (docs/02-architecture.md section 4, Lookup).
 	unreadable []string
+	// unregistered holds the workspaces unregistered with their history
+	// kept (T1.2.17), id -> root. They are out of roots for good.
+	unregistered map[string]string
 	// captures holds the running capture of each registered workspace,
 	// by id (capture.go).
 	captures map[string]*wsCapture
@@ -653,6 +656,7 @@ func (r *registry) load(ctx context.Context) error {
 		return err
 	}
 	roots := map[string]string{}
+	unregistered := map[string]string{}
 	var unreadable []string
 	removed := false
 	for _, e := range entries {
@@ -672,10 +676,14 @@ func (r *registry) load(ctx context.Context) error {
 			r.log.Warn("skipping an entry that is not a workspace", "path", p)
 			continue
 		}
-		root, err := r.readRoot(ctx, p)
+		root, gone, err := r.readRoot(ctx, p)
 		if err != nil {
 			r.log.Error("workspace database cannot be read: new roots are refused until it can", "dir", p, "err", err)
 			unreadable = append(unreadable, name)
+			continue
+		}
+		if gone {
+			unregistered[name] = root
 			continue
 		}
 		r.addRoot(roots, root, name)
@@ -685,7 +693,7 @@ func (r *registry) load(ctx context.Context) error {
 			return err
 		}
 	}
-	r.roots, r.unreadable, r.loaded = roots, unreadable, true
+	r.roots, r.unregistered, r.unreadable, r.loaded = roots, unregistered, unreadable, true
 	r.unreadableCount.Store(int32(len(unreadable)))
 	return nil
 }
@@ -709,12 +717,16 @@ func (r *registry) retryUnreadable(ctx context.Context) {
 	var still []string
 	for _, id := range r.unreadable {
 		dir := filepath.Join(r.dataDir, workspacesDir, id)
-		root, err := r.readRoot(ctx, dir)
+		root, gone, err := r.readRoot(ctx, dir)
 		if err != nil {
 			still = append(still, id)
 			continue
 		}
 		r.log.Info("workspace database opens again", "dir", dir)
+		if gone {
+			r.unregistered[id] = root
+			continue
+		}
 		r.addRoot(r.roots, root, id)
 	}
 	r.unreadable = still
@@ -729,20 +741,21 @@ func (r *registry) retryUnreadable(ctx context.Context) {
 // binary, or has no workspace row or a root that is not an absolute clean
 // path (store.ReadWorkspace). Registration writes the
 // row before the workspace directory gets its name, so such a database is
-// damaged, not new.
-func (r *registry) readRoot(ctx context.Context, dir string) (string, error) {
+// damaged, not new. unregistered is set for a workspace unregistered with
+// its history kept (T1.2.17), which never joins the map.
+func (r *registry) readRoot(ctx context.Context, dir string) (root string, unregistered bool, err error) {
 	info, ok, err := store.ReadWorkspace(ctx, dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		r.log.Warn("skipping a workspace without a database", "dir", dir)
-		return "", nil
+		return "", false, nil
 	}
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if !ok {
-		return "", errors.New("workspace database has no workspace row, or its root is not an absolute clean path")
+		return "", false, errors.New("workspace database has no workspace row, or its root is not an absolute clean path")
 	}
-	return info.Root, nil
+	return info.Root, info.UnregisteredAtMS != 0, nil
 }
 
 // update stores protect_secrets of a registered workspace. It fails with

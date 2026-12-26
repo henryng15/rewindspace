@@ -21,6 +21,8 @@ const (
 
 	MethodWorkspaceProbe    = "workspace.probe"
 	MethodWorkspaceRegister = "workspace.register"
+	// MethodWorkspaceUnregister stops protecting a workspace (P1-FR-08).
+	MethodWorkspaceUnregister = "workspace.unregister"
 
 	MethodSettingsSet = "settings.set"
 
@@ -180,6 +182,17 @@ type WorkspaceRegisterParams struct {
 type WorkspaceRegisterResult struct {
 	WorkspaceID string `json:"workspace_id"` // 32 lowercase hex digits
 }
+
+// WorkspaceUnregisterParams stops protecting one workspace (P1-FR-08,
+// T1.2.17). KeepHistory is required: true keeps the history, which stays
+// readable by id, and false deletes it.
+type WorkspaceUnregisterParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	KeepHistory *bool  `json:"keep_history"`
+}
+
+// WorkspaceUnregisterResult is empty.
+type WorkspaceUnregisterResult struct{}
 
 // UnsupportedFilesystemData is the error data of CodeUnsupportedFilesystem.
 type UnsupportedFilesystemData struct {
@@ -397,6 +410,10 @@ type PurgeWorkspace struct {
 	// (its database cannot be read or is missing, or it gives a root
 	// another workspace has): the purge then removes it entirely.
 	Root string `json:"root"`
+	// Unregistered is set for the history kept by an unregister
+	// (T1.2.17): Root is no longer protected by it, and the purge removes
+	// it entirely.
+	Unregistered bool `json:"unregistered"`
 }
 
 // HistoryPurgeParams deletes history. Exactly one of WorkspaceID and All

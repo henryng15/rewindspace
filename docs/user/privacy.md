@@ -66,7 +66,7 @@ Files that often hold secrets (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `i
 
 ## Deleting history
 
-- **Purge** deletes the history (stored versions and the timeline) of one folder or of all folders, after you confirm. It cannot be undone. In VS Code, run **Rewindspace: Purge History**; it asks first, for example "Delete all history for app? 1.2 GiB of versions will be deleted. This cannot be undone." On the command line, run `rws purge --workspace <folder>` or `rws purge --all` in a terminal and type `yes` to confirm; `--workspace` also works for a folder you already deleted. `--all` also removes the leftover history of folders that are no longer protected. Your workspace files are never changed. The folder stays protected with its settings, so unless protection is paused, the files that are in it now are stored again right after the purge.
+- **Purge** deletes the history (stored versions and the timeline) of one folder or of all folders, after you confirm. It cannot be undone. In VS Code, run **Rewindspace: Purge History**; it asks first, for example "Delete all history for app? 1.2 GiB of versions will be deleted. This cannot be undone." On the command line, run `rws purge --workspace <folder>` or `rws purge --all` in a terminal and type `yes` to confirm; `--workspace` also works for a folder you already deleted. `--all` also removes the leftover history of folders that are no longer protected, including the history you kept when you stopped protecting a folder. Your workspace files are never changed. The folder stays protected with its settings, so unless protection is paused, the files that are in it now are stored again right after the purge.
 - **Stop Protecting** a folder lets you keep its history or delete it, and stops storing new versions.
 
 Purge cannot remove copies that a backup or sync tool made before, and Rewindspace does not promise a secure wipe of the disk.
@@ -86,7 +86,7 @@ Purge cannot remove copies that a backup or sync tool made before, and Rewindspa
 This page describes the design of Phase 1. On the current development version:
 
 - Terminal commands, editor saves and Git events are not recorded yet, so no command lines are stored. Terminal commands and editor saves come with task T1.3.1. Git operations are detected (task T1.3.3) but not stored: no task stores them yet (Phase 1 section 5.6, "Not in T1.3.3").
-- The VS Code extension shows a basic status bar item and the Purge History command only. Protecting a folder with the secret-file question (task T1.7.1), Reveal diff (T1.7.3), the status tooltip and the key-file warning (T1.7.5, T1.7.6) and Stop Protecting (T1.2.17) are not in it yet.
+- The VS Code extension shows a basic status bar item and the Purge History command only. Protecting a folder with the secret-file question (task T1.7.1), Reveal diff (T1.7.3), the status tooltip and the key-file warning (T1.7.5, T1.7.6) and Stop Protecting (the daemon side, `workspace.unregister`, is T1.2.17) are not in it yet.
 - There is no way yet to export the key, so a lost key cannot be recovered.
 - The daemon does not rotate or shorten its log yet (task T1.8.8).
 - Retention and the quota are not enforced by the daemon yet (task T1.5.3): no history expires.

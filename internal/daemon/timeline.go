@@ -35,9 +35,10 @@ func (r *registry) timeline(ctx context.Context, p proto.TimelineListParams) (pr
 	}
 
 	// The registry lock covers the check that the workspace is registered,
-	// not the read, so a long read holds up no other call.
+	// or unregistered with its history kept (T1.2.17), not the read, so a
+	// long read holds up no other call.
 	r.mu.Lock()
-	meta, rerr := r.openRegistered(ctx, p.WorkspaceID)
+	meta, rerr := r.openReadable(ctx, p.WorkspaceID)
 	r.mu.Unlock()
 	if rerr != nil {
 		return none, rerr
