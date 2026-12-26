@@ -456,6 +456,120 @@ func TestReindexKeepsReferencedManifestWithoutChunks(t *testing.T) {
 	}
 }
 
+// copyMeta writes a copy of the metadata database of s to a new file and
+// returns its path, as a backup taken at that moment would.
+func copyMeta(t *testing.T, s *objStore) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), MetaFileName)
+	s.exec(t, `VACUUM INTO ?`, path)
+	return path
+}
+
+// restoreMeta closes s, puts the copy at path in place of its metadata
+// database and opens that again. s has no object store afterwards.
+func restoreMeta(t *testing.T, s *objStore, path string) {
+	t.Helper()
+	s.close()
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.Remove(filepath.Join(s.dir, MetaFileName+suffix)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(s.dir, MetaFileName), readFile(t, path), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := mustOpen(t, s.dir)
+	t.Cleanup(func() { mustClose(t, m) })
+	s.meta, s.ObjectStore = m, nil
+}
+
+// A copy of meta.sqlite3 taken after GC and before a compaction names the
+// packs compaction removed. Reindex repoints the moved object to its copy
+// and drops the packs rows no objects row needs any more, so the store
+// opens again (T1.5.6).
+func TestReindexDropsGonePackRows(t *testing.T) {
+	smallPacks(t)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	ids := putBlobs(t, s, 17)     // packs 1 to 3 sealed, pack 4 open
+	sweptRows(t, s, ids[1:10]...) // pack 1 keeps object 0, pack 2 nothing
+	backup := copyMeta(t, s)
+	if r := compact(t, s.ObjectStore); r.Packs != 2 || r.Moved != 1 {
+		t.Fatalf("Compact = %+v, want packs 1 and 2 removed and one object moved", r)
+	}
+	restoreMeta(t, s, backup)
+	dir := objPacksDir(s.dir)
+	if o, err := OpenObjectStore(t.Context(), s.meta, dir, testStoreID, s.keys); !errors.Is(err, fs.ErrNotExist) {
+		if o != nil {
+			o.Close()
+		}
+		t.Fatalf("OpenObjectStore over the old copy: %v, want a missing pack", err)
+	}
+
+	rep := runReindex(t, s)
+	if rep.Dropped != 2 || rep.Repaired != 1 {
+		t.Fatalf("Reindex = %+v, want 2 packs rows dropped and object 0 repaired", rep)
+	}
+	if n := queryInt(t, s.meta, `SELECT count(*) FROM packs WHERE id IN (1, 2)`); n != 0 {
+		t.Fatalf("%d packs rows of removed packs", n)
+	}
+	checkLiveBytes(t, s.meta)
+	if f := runFsck(t, s); !f.OK() {
+		t.Fatalf("Fsck after Reindex: corrupt %v, pack problems %v", f.Corrupt, f.PackProblems)
+	}
+	o := reopen(t, s)
+	for _, i := range []int{0, 10, 11, 12, 13, 14, 15, 16} {
+		if got, err := o.Get(t.Context(), ids[i]); err != nil || !bytes.Equal(got, blob(i)) {
+			t.Fatalf("Get object %d after Reindex: %v", i, err)
+		}
+	}
+	if again := runReindex(t, s); again.Dropped != 0 {
+		t.Fatalf("second Reindex dropped %d packs rows", again.Dropped)
+	}
+}
+
+// A packs row whose file is gone is kept while an objects row names its
+// pack: dropping it would hide the loss. Here the copy of meta.sqlite3 is
+// older than the GC of pack 1's objects too, so it still has their rows,
+// and compaction kept no copy of them. Fsck reports the missing pack and
+// its objects.
+func TestReindexKeepsNeededGonePackRow(t *testing.T) {
+	smallPacks(t)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	ids := putBlobs(t, s, 17) // packs 1 to 3 sealed, pack 4 open
+	sweptRows(t, s, ids[5:10]...)
+	backup := copyMeta(t, s) // pack 1 all live, pack 2 nothing
+	sweptRows(t, s, ids[1:5]...)
+	if r := compact(t, s.ObjectStore); r.Packs != 2 || r.Moved != 1 {
+		t.Fatalf("Compact = %+v, want packs 1 and 2 removed and one object moved", r)
+	}
+	restoreMeta(t, s, backup)
+
+	rep := runReindex(t, s)
+	if rep.Dropped != 1 || rep.Repaired != 1 {
+		t.Fatalf("Reindex = %+v, want the packs row of pack 2 dropped and object 0 repaired", rep)
+	}
+	if queryInt(t, s.meta, `SELECT count(*) FROM packs WHERE id = 1`) != 1 ||
+		queryInt(t, s.meta, `SELECT count(*) FROM packs WHERE id = 2`) != 0 {
+		t.Fatalf("packs rows of removed packs: %v, want only pack 1", tableText(t, s.meta, packsDump))
+	}
+	f := runFsck(t, s)
+	if len(f.PackProblems) != 1 || f.PackProblems[0].Seq != 1 || !errors.Is(f.PackProblems[0].Err, fs.ErrNotExist) {
+		t.Fatalf("PackProblems = %+v, want pack 1 missing", f.PackProblems)
+	}
+	bad := corruptIDs(t, f)
+	if len(bad) != 4 {
+		t.Fatalf("%d corrupt objects, want objects 1 to 4", len(bad))
+	}
+	for _, id := range ids[1:5] {
+		if bad[id] == nil {
+			t.Fatalf("object %x is not reported corrupt", id[:4])
+		}
+	}
+	if _, err := OpenObjectStore(t.Context(), s.meta, objPacksDir(s.dir), testStoreID, s.keys); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("OpenObjectStore with a needed pack missing: %v, want a missing pack", err)
+	}
+}
+
 // Every copy is synced before the rows that name the old pack change, and a
 // failed sync changes nothing.
 func TestCompactSyncsCopiesBeforeRetiring(t *testing.T) {
