@@ -547,11 +547,12 @@ func (c *wsCapture) drainOwed(deadline time.Time) []string {
 	}
 }
 
-// stopGaps records, at a stop, the work that was not stored and the gap
+// stopGaps records, at a stop, the work that was not stored (one gap for
+// the workspace for left, and for the lost paths when they are many) and the gap
 // from now to the next start, unless another capture takes over at once
 // (registry.swapping). The gaps of folders in scan mode stay open
 // until then; the others end here.
-func (c *wsCapture) stopGaps(lost []string) {
+func (c *wsCapture) stopGaps(lost []string, left unstored) {
 	st := &c.status
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -561,9 +562,21 @@ func (c *wsCapture) stopGaps(lost []string) {
 			c.closeGap(k, now)
 		}
 	}
+	if len(lost) > maxLostGaps {
+		left.n += len(lost)
+		lost = nil
+	}
 	for _, p := range lost {
 		c.log.Warn("not stored before the stop", "path", p)
 		st.backlog = append(st.backlog, store.Gap{FromMS: now, ToMS: now, Scope: p, Reason: gapUnrecorded})
+	}
+	if left.n > 0 {
+		c.log.Warn("not stored before the stop", "paths", left.n)
+		from := now
+		if left.fromMS > 0 {
+			from = min(from, left.fromMS)
+		}
+		st.backlog = append(st.backlog, store.Gap{FromMS: from, ToMS: now, Reason: gapUnrecorded})
 	}
 	c.flushGaps()
 	if !c.reg.swapping {

@@ -1134,9 +1134,6 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 		missed = f.lost
 	case r.Outcome == OutcomeDurable && f.gone && f.dirtied:
 		missed = f.last // a change after the read, gone with the file
-	case s.closed && r.Outcome != OutcomeNotFile && (f.dirtied || r.Outcome != OutcomeDurable) &&
-		(!uncovered.IsZero() || f.reconcile):
-		missed = f.last // nothing is read again
 	}
 	mark := func() {
 		if !missed.IsZero() {
@@ -1385,9 +1382,8 @@ func (s *Scheduler) BackpressureDirs() []string {
 
 // Close stops the scheduler, at daemon stop or a pause. The events, scan
 // results and ingest paths that follow are ignored, and no read or scan is
-// offered after it, so a scan that ends after Close ends no scan mode. A
-// change still to be read, or one a read that is out does not store, gets
-// a missed marker (spec 2.1). The
+// offered after it, so a scan that ends after Close ends no scan mode. The
+// changes that are then left unread are the ones Missed lists. The
 // tombstones, renames and missed markers are still offered (issue #62):
 // those queued, those a later Complete makes and those of the rename
 // halves still waiting for their pair, which end at Close (a moved-from
@@ -1418,11 +1414,6 @@ func (s *Scheduler) Close() []string {
 				s.unpaired(h)
 			}
 		}
-		for _, p := range slices.Sorted(maps.Keys(s.pending)) {
-			if it := s.pending[p]; !it.since.IsZero() || it.reconcile {
-				s.note(Work{Kind: WorkMissed, Path: p, LastEvent: it.last})
-			}
-		}
 		s.pump(s.now())
 	}
 	return slices.Sorted(maps.Keys(s.modes))
@@ -1439,7 +1430,19 @@ type MissedChange struct {
 // path, and how many changes found only by a scan were not read. A file
 // whose read was refused is in neither.
 func (s *Scheduler) Missed() (events []MissedChange, scanned int) {
-	return nil, 0
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for p, it := range s.pending {
+		switch {
+		case it.denied || s.denied[p]:
+		case !it.since.IsZero():
+			events = append(events, MissedChange{Path: p, At: it.last})
+		case it.reconcile:
+			scanned++
+		}
+	}
+	slices.SortFunc(events, func(a, b MissedChange) int { return strings.Compare(a.Path, b.Path) })
+	return events, scanned
 }
 
 // Unread reports whether a change seen so far is still to be read or

@@ -567,6 +567,43 @@ func (m *Meta) LastSeq(ctx context.Context) (int64, error) {
 	return n, nil
 }
 
+// Missed is a missed-version marker to add (spec 2.1).
+type Missed struct {
+	Path      string // workspace-relative
+	Seq, AtMS int64
+}
+
+// AddMissed adds the markers in one transaction.
+func (m *Meta) AddMissed(ctx context.Context, rows []Missed) error {
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("record missed versions: %w", err)
+	}
+	defer tx.Rollback()
+	path, err := tx.PrepareContext(ctx, `INSERT INTO paths(rel_path, first_seen_seq) VALUES (?, ?)
+		ON CONFLICT(rel_path) DO NOTHING`)
+	if err != nil {
+		return fmt.Errorf("record missed versions: %w", err)
+	}
+	version, err := tx.PrepareContext(ctx, `INSERT INTO versions(path_id, seq, kind, captured_at_ms)
+		SELECT id, ?, ?, ? FROM paths WHERE rel_path = ?`)
+	if err != nil {
+		return fmt.Errorf("record missed versions: %w", err)
+	}
+	for _, r := range rows {
+		if _, err := path.ExecContext(ctx, r.Path, r.Seq); err != nil {
+			return fmt.Errorf("record missed versions: %w", err)
+		}
+		if _, err := version.ExecContext(ctx, r.Seq, VersionMissed, r.AtMS, r.Path); err != nil {
+			return fmt.Errorf("record missed versions: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("record missed versions: %w", err)
+	}
+	return nil
+}
+
 // Gap is a gaps row (docs/01-protection-guarantees.md section 7): a period
 // that was not protected. ToMS is 0 while the gap is open; Scope is empty
 // for the whole workspace, else a workspace-relative path.

@@ -40,6 +40,10 @@ const (
 	// marksInFlight bounds the tombstones and missed markers that are
 	// submitted and not handled yet. It is one full commit group.
 	marksInFlight = 256
+	// missedBatch is how many missed markers one transaction of a stop
+	// adds, and maxLostGaps how many paths left at a stop get a gap each.
+	missedBatch = 1000
+	maxLostGaps = 100
 )
 
 // ingestedName is the file in the workspace store that says the initial
@@ -336,8 +340,9 @@ func (c *wsCapture) settle() {
 }
 
 // stop stops the capture. The scheduler offers no more reads or scans;
-// the work its notes need is carried out until deadline, and what is left
-// then gets a gap record. Then the goroutines end and the store is closed.
+// the work its notes need is carried out until deadline, and then the
+// goroutines end. The changes left unread get missed markers until
+// deadline, what is left gets a gap record, and the store is closed.
 // Changes not read yet are found by the reconcile scan of the next start.
 func (c *wsCapture) stop(deadline time.Time) {
 	close(c.statusStop)
@@ -351,9 +356,45 @@ func (c *wsCapture) stop(deadline time.Time) {
 		c.log.Warn("closing the watcher", "err", err)
 	}
 	c.wg.Wait()
-	c.stopGaps(lost)
+	// Every read has reported now.
+	c.stopGaps(lost, c.storeMissed(deadline))
 	c.closeStore()
 	c.log.Info("capture stopped")
+}
+
+// unstored is what a stop could not record path by path.
+type unstored struct {
+	n      int
+	fromMS int64 // the earliest of them
+}
+
+// storeMissed records, after Close, a missed marker for each change of an
+// event that was not read (spec 2.1), in batches until deadline. It
+// returns the changes without one: those that did not fit, and those only
+// a scan found, which get no marker each, as the next start finds them
+// again.
+func (c *wsCapture) storeMissed(deadline time.Time) unstored {
+	events, scanned := c.sched.Missed()
+	left := unstored{n: scanned, fromMS: time.Now().UnixMilli()}
+	for len(events) > 0 && time.Now().Before(deadline) {
+		batch := events[:min(missedBatch, len(events))]
+		rows := make([]store.Missed, len(batch))
+		for i, m := range batch {
+			rows[i] = store.Missed{Path: m.Path, Seq: c.seq.Add(1), AtMS: m.At.UnixMilli()}
+		}
+		err := c.meta.AddMissed(context.Background(), rows)
+		c.noteStore(err)
+		if err != nil {
+			c.log.Error("storing missed markers failed", "err", err)
+			break
+		}
+		events = events[len(batch):]
+	}
+	for _, m := range events {
+		left.n++
+		left.fromMS = min(left.fromMS, m.At.UnixMilli())
+	}
+	return left
 }
 
 // closeStore closes the committer, the object store and the database,
