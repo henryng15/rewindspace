@@ -28,12 +28,19 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
+	e := openEnv(t, t.TempDir(), t.TempDir())
+	e.must(e.meta.SetWorkspace(context.Background(), e.root, false))
+	return e
+}
+
+// openEnv opens the store in dir, for the workspace root.
+func openEnv(t *testing.T, root, dir string) *env {
+	t.Helper()
 	ctx := context.Background()
-	e := &env{t: t, root: t.TempDir(), dir: t.TempDir()}
+	e := &env{t: t, root: root, dir: dir}
 	meta, err := store.OpenMeta(ctx, e.dir)
 	e.must(err)
 	t.Cleanup(func() { meta.Close() })
-	e.must(meta.SetWorkspace(ctx, e.root, false))
 	objs, err := store.OpenObjectStore(ctx, meta, store.PackDir(e.dir), [16]byte{1}, store.DeriveKeys([store.MasterKeySize]byte{2}))
 	e.must(err)
 	t.Cleanup(func() { objs.Close() })

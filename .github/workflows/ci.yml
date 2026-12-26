@@ -85,7 +85,7 @@ jobs:
 
       - name: fault tests (failpoint tag)
         shell: bash
-        run: go test -v -tags failpoint ./internal/failpoint/... ./tests/fault/... ./internal/daemon/... 2>&1 | tee "$RUNNER_TEMP/test-failpoint.log"
+        run: go test -v -tags failpoint ./internal/failpoint/... ./tests/fault/... ./internal/daemon/... ./internal/restore/... 2>&1 | tee "$RUNNER_TEMP/test-failpoint.log"
 
       - name: go build (cgo off, as in release)
         run: CGO_ENABLED=0 go build ./...

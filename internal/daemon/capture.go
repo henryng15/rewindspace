@@ -240,6 +240,9 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	if err := c.recoverGaps(ctx, r.swapping); err != nil {
 		return fail(err)
 	}
+	if r.starting {
+		c.recoverRestores(ctx)
+	}
 	if !c.idle {
 		if c.young, err = rebuildTable(ctx, meta, c.table, c.log); err != nil {
 			return fail(err)
