@@ -51,6 +51,7 @@ func (w *fakeWorker) Offer(x Work) bool {
 		w.room--
 	}
 	x.Ingest = false // TestSchedIngest checks it
+	x.Scan = 0       // the scheduler's own token
 	w.got = append(w.got, x)
 	return true
 }
@@ -2411,4 +2412,32 @@ func TestSchedIngestRenameAndTried(t *testing.T) {
 			t.Errorf("holding = %d, want 0", st.IngestHolding)
 		}
 	})
+}
+
+// T1.2.9: a barrier takes the reads it is owed ahead of the queue and
+// waits for them only; after it they go back to their queues.
+func TestSchedBarrierMark(t *testing.T) {
+	h := newSched(t)
+	h.w.room = 0
+	put(t, h.root, "i", "i")
+	h.s.Ingest("i", IngestClean, Stat{Size: 1})
+	put(t, h.root, "a", "a")
+	h.ev(OpModify, "a")
+	mark, _ := h.s.Mark()
+	put(t, h.root, "b", "b")
+	h.ev(OpModify, "b")
+	if !h.s.Owed(mark).Work {
+		t.Fatal("nothing is owed with two reads waiting")
+	}
+	h.w.room = -1
+	h.s.Advance()
+	h.want(read("a"), read("i")) // both due at the mark
+	h.s.Complete(read("i"), durableResult(Stat{Size: 1}, 1))
+	h.s.Complete(read("a"), durableResult(Stat{Size: 1}, 2))
+	if h.s.Owed(mark).Work {
+		t.Error("the barrier waits for a change made after its mark")
+	}
+	h.s.Unmark(mark)
+	h.after(settleDelay)
+	h.want(read("b"))
 }

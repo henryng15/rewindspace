@@ -67,6 +67,10 @@ type wsCapture struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup // every goroutine of the capture
+	// barriers are the barriers that run, and their scans.
+	barriers sync.WaitGroup
+	// markFailed counts the tombstones and missed markers not stored.
+	markFailed atomic.Int64
 
 	work chan job      // work items the scheduler handed over
 	wake chan struct{} // the scheduler's next deadline may have moved
@@ -141,6 +145,9 @@ type wsCapture struct {
 	// young holds the versions found young at the start and not
 	// confirmed or replaced since.
 	young map[string]unconfirmed
+	// syncs holds, by id, the drains of the watcher that barriers wait for.
+	syncs  map[uint32]chan struct{}
+	syncID uint32
 }
 
 // job is a work item with the sequence number its versions take. The
@@ -189,7 +196,8 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		marks:  make(chan struct{}, marksInFlight),
 		scope:  st.scope, watched: st.scope, protectSecrets: st.protectSecrets,
 		paths: map[string]int64{}, owed: map[int64]string{}, denied: map[string]int64{},
-		reg: r, dir: dir, keyInFile: keySrc == store.KeyInFile, defaultQuota: quotaFor(dir),
+		syncs: map[uint32]chan struct{}{},
+		reg:   r, dir: dir, keyInFile: keySrc == store.KeyInFile, defaultQuota: quotaFor(dir),
 		quotaGiB: st.settings.QuotaGiB, protectGitDir: st.settings.ProtectGitDir,
 		status:     wsStatus{open: map[gapKey]*openGap{}},
 		statusStop: make(chan struct{}), statusDone: make(chan struct{}),
@@ -266,6 +274,7 @@ func (c *wsCapture) stop(deadline time.Time) {
 	c.sched.Close()
 	lost := c.drainOwed(deadline)
 	c.cancel()
+	c.barriers.Wait()
 	if err := c.watcher.Close(); err != nil {
 		c.log.Warn("closing the watcher", "err", err)
 	}
@@ -360,6 +369,10 @@ func (c *wsCapture) rescanner() {
 		c.mu.Unlock()
 		var dirs []string
 		if next != nil {
+			// The walk may give a folder its watch (spec 2.2 step 3).
+			for _, d := range c.watcher.UnwatchedDirs() {
+				c.sched.Expose(d)
+			}
 			c.watcher.SetScope(next)
 			if !full {
 				dirs = gained(c.root, c.watched, next)
@@ -587,6 +600,9 @@ func (c *wsCapture) watcherStopped() {
 
 func (c *wsCapture) event(ev capture.Event) {
 	switch ev.Op {
+	case capture.OpSync:
+		c.synced(ev.Cookie)
+		return
 	case capture.OpRootGone:
 		c.log.Warn("the workspace root is gone", "root", c.root)
 		c.rootGone.Store(true)
@@ -705,11 +721,12 @@ func (c *wsCapture) read(j job) capture.Result {
 	case capture.ReadVanished:
 		return capture.Result{Outcome: capture.OutcomeVanished}
 	case capture.ReadDenied:
-		// T1.2.9 adds the outcome that keeps such a file pending and
-		// lists it in the barrier's gaps; until then it is retried.
+		// The scheduler keeps it pending and lists it for barriers.
 		c.log.Debug("read refused", "path", w.Path, "err", res.Err)
 		return capture.Result{Outcome: capture.OutcomeChanged, Denied: true}
-	default: // ReadChanged, ReadRacy
+	case capture.ReadRacy:
+		return capture.Result{Outcome: capture.OutcomeChanged, Racy: true}
+	default: // ReadChanged
 		return changed
 	}
 	obj := res.ID
@@ -880,6 +897,7 @@ func (c *wsCapture) mark(j job, kind int64, at time.Time) {
 func (c *wsCapture) marked(j job, kind int64, at time.Time, err error) {
 	c.noteStore(err)
 	if err != nil {
+		c.markFailed.Add(1)
 		c.log.Error("storing a marker failed", "path", j.w.Path, "kind", kind, "err", err)
 		c.addGap(store.Gap{FromMS: at.UnixMilli(), ToMS: time.Now().UnixMilli(), Scope: j.w.Path, Reason: gapUnrecorded})
 	}

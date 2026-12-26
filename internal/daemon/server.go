@@ -414,6 +414,17 @@ func (s *server) dispatch(method string, params json.RawMessage) (any, *rpcError
 		}
 		return res, nil
 
+	case proto.MethodCheckpointBarrier:
+		var p proto.CheckpointBarrierParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.barrier(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
+
 	case proto.MethodWorkspaceStatus:
 		var p proto.WorkspaceStatusParams
 		if err := decodeParams(params, &p); err != nil {

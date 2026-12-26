@@ -48,6 +48,9 @@ const (
 	// (IN_DELETE_SELF, IN_MOVE_SELF or IN_UNMOUNT on the root). It comes
 	// once; Path is empty.
 	OpRootGone
+	// OpSync answers Sync: every event that was queued when it was asked
+	// for has been delivered before it. Cookie is the id given to Sync.
+	OpSync
 )
 
 // String returns the name of the op.
@@ -71,6 +74,8 @@ func (o Op) String() string {
 		return "overflow"
 	case OpRootGone:
 		return "root_gone"
+	case OpSync:
+		return "sync"
 	}
 	return fmt.Sprintf("op(%d)", int(o))
 }
@@ -161,6 +166,16 @@ type Watcher struct {
 	byWD     map[int]*dirNode
 	pending  map[uint32]*pendingMove // directories moved away, by cookie
 	rootGone bool
+	syncs    []*syncReq
+}
+
+// syncReq is a Sync not answered yet. The reader counts, then, the bytes
+// queued and the directory moves waiting for their pair.
+type syncReq struct {
+	id      uint32
+	counted bool
+	left    int
+	moves   []uint32
 }
 
 // dirNode is one directory of the registry.
@@ -234,6 +249,64 @@ func newWatcher(root string, scope *Scope, add addWatchFunc) (*Watcher, error) {
 // Events returns the event stream. It is closed after Close, or after a
 // read error that Err returns.
 func (w *Watcher) Events() <-chan Event { return w.events }
+
+// Sync asks for an OpSync event with id after every event that the kernel
+// has queued by now, so that a barrier drains them (spec 2.2 step 1).
+func (w *Watcher) Sync(id uint32) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return
+	}
+	w.syncs = append(w.syncs, &syncReq{id: id})
+	// Wakes the reader, which is waiting for events.
+	_ = w.file.SetReadDeadline(time.Unix(1, 0))
+}
+
+// Watched reports whether the directory rel has a live watch.
+func (w *Watcher) Watched(rel string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n := w.rootDir
+	if rel != "." {
+		for _, name := range strings.Split(rel, "/") {
+			if n = n.children[name]; n == nil {
+				return false
+			}
+		}
+	}
+	return n.wd >= 0
+}
+
+// queued is the number of bytes of events in the kernel queue, 0 when it
+// cannot be told. It runs with w.mu held.
+func (w *Watcher) queued() int {
+	n, err := unix.IoctlGetInt(w.fd, unix.TIOCINQ)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+// answered counts the syncs not counted yet and returns the OpSync events
+// of those that are done. It runs with w.mu held.
+func (w *Watcher) answered() []Event {
+	var out []Event
+	w.syncs = slices.DeleteFunc(w.syncs, func(r *syncReq) bool {
+		if !r.counted {
+			r.counted, r.left = true, w.queued()
+			for cookie := range w.pending {
+				r.moves = append(r.moves, cookie)
+			}
+		}
+		done := r.left <= 0 && !slices.ContainsFunc(r.moves, func(c uint32) bool { return w.pending[c] != nil })
+		if done {
+			out = append(out, Event{Op: OpSync, Cookie: r.id})
+		}
+		return done
+	})
+	return out
+}
 
 // UnwatchedDirs lists the directories that have no live watch, sorted,
 // as paths relative to the root ("." for the root itself). The root .git/
@@ -370,8 +443,14 @@ func (w *Watcher) run() {
 	buf := make([]byte, readBuffer)
 	for {
 		w.mu.Lock()
+		if synced := w.answered(); len(synced) > 0 {
+			w.mu.Unlock()
+			if !w.send(synced) {
+				return
+			}
+			continue
+		}
 		deadline := w.nextDeadline()
-		w.mu.Unlock()
 		if !deadline.IsZero() {
 			// A deadline already past would fail the read without trying
 			// it; queued events come first.
@@ -380,6 +459,8 @@ func (w *Watcher) run() {
 		// Setting a deadline fails only once the file is closed, which
 		// the read reports.
 		_ = w.file.SetReadDeadline(deadline)
+		// Unlocked only now, so that a Sync wakes the read.
+		w.mu.Unlock()
 		n, err := w.file.Read(buf)
 
 		w.mu.Lock()
@@ -387,7 +468,12 @@ func (w *Watcher) run() {
 			w.mu.Unlock()
 			return
 		}
-		out, err := w.step(buf[:n], err, time.Now())
+		for _, r := range w.syncs {
+			if r.counted {
+				r.left -= n
+			}
+		}
+		out, err := w.step(buf[:max(n, 0)], err, time.Now())
 		if err != nil {
 			w.err = err
 			w.mu.Unlock()
@@ -395,14 +481,22 @@ func (w *Watcher) run() {
 		}
 		w.mu.Unlock()
 
-		for _, ev := range out {
-			select {
-			case w.events <- ev:
-			case <-w.done:
-				return
-			}
+		if !w.send(out) {
+			return
 		}
 	}
+}
+
+// send delivers out, and reports false once the watcher is closed.
+func (w *Watcher) send(out []Event) bool {
+	for _, ev := range out {
+		select {
+		case w.events <- ev:
+		case <-w.done:
+			return false
+		}
+	}
+	return true
 }
 
 // step handles the result of one read: raw holds the events read, err
@@ -420,7 +514,8 @@ func (w *Watcher) step(raw []byte, err error, now time.Time) ([]Event, error) {
 		out = w.handle(raw, out)
 		drained = len(raw) <= readBuffer-maxEventSize
 	case errors.Is(err, os.ErrDeadlineExceeded):
-		drained = true
+		// A Sync wakes the reader with events still queued.
+		drained = w.queued() == 0
 	default:
 		return nil, fmt.Errorf("capture: read inotify events: %w", err)
 	}

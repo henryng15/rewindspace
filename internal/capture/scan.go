@@ -415,6 +415,9 @@ type UnwatchedLoop struct {
 // NewUnwatchedLoop returns the loop of the workspace that w watches and
 // s schedules. The scans compare with the Path State Table of s.
 func NewUnwatchedLoop(w *Watcher, s *Scheduler) *UnwatchedLoop {
+	s.mu.Lock()
+	s.watched = w.Watched
+	s.mu.Unlock()
 	return &UnwatchedLoop{w: w, s: s, ticker: newTicker}
 }
 
@@ -452,17 +455,24 @@ func (l *UnwatchedLoop) Tick() {
 	if len(dirs) == 0 && !l.w.anyUnwatched() {
 		return
 	}
-	l.w.RetryWatches()
 	listed := make(map[string]bool, len(dirs))
 	for _, d := range dirs {
 		listed[d] = true
 	}
-	for _, d := range dirs {
-		if hasAncestorIn(d, listed) {
-			continue // the scan of the ancestor covers d
-		}
+	tops := slices.DeleteFunc(slices.Clone(dirs), func(d string) bool {
+		return hasAncestorIn(d, listed) // the scan of the ancestor covers d
+	})
+	// Before the retry gives a folder its watch: a barrier still counts it
+	// as unwatched until its scan has reported (spec 2.2).
+	works := make(map[string]Work, len(tops))
+	for _, d := range tops {
+		l.s.Expose(d)
+		works[d] = l.s.TrackScan(d)
+	}
+	l.w.RetryWatches()
+	for _, d := range tops {
 		res, err := Scan(l.w.root, l.w.currentScope(), d, l.s.table)
-		l.s.Scanned(Work{Kind: WorkScan, Path: d}, res, err)
+		l.s.Scanned(works[d], res, err)
 	}
 }
 

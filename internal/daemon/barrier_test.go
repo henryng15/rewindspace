@@ -121,7 +121,7 @@ func scanModeFolder(t *testing.T) (r *registry, id, root string) {
 	held := make(chan struct{})
 	var hold atomic.Bool
 	r.holdWork = func(ctx context.Context, w capture.Work) {
-		if w.Kind == capture.WorkScan && w.Version != 0 && hold.Load() {
+		if w.Kind == capture.WorkScan && w.Version != 0 && hold.CompareAndSwap(true, false) {
 			select {
 			case <-held:
 			case <-ctx.Done():
@@ -323,8 +323,12 @@ func TestBarrierTimeout(t *testing.T) {
 // mount is called.
 func mounted(t *testing.T) (r *registry, id string, mount func()) {
 	t.Helper()
-	r, id, root := idle(t, "t")
+	fastStatus(t)
+	root := realTemp(t)
+	writeFile(t, filepath.Join(root, "t/seed"), "seed")
 	var on atomic.Bool
+	r = testRegistry(t, rootExt4)
+	// Replaced before the capture starts, which reads it from then on.
 	r.readMounts = func() ([]mounts.Mount, error) {
 		if !on.Load() {
 			return rootExt4, nil
@@ -332,6 +336,8 @@ func mounted(t *testing.T) (r *registry, id string, mount func()) {
 		return append(slices.Clone(rootExt4),
 			mounts.Mount{Device: "tmpfs", Dir: filepath.Join(root, "t"), Type: "tmpfs", Options: "rw"}), nil
 	}
+	id = register(t, r, root, false)
+	waitStatus(t, r, id, inState(proto.StateProtected))
 	return r, id, func() { on.Store(true) }
 }
 

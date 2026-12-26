@@ -589,6 +589,35 @@ func (m *Meta) OpenGap(ctx context.Context, fromMS, toMS int64, scope, reason st
 	return res.LastInsertId()
 }
 
+// AddCheckpoint inserts a checkpoint and the gaps of what it does not
+// cover in one transaction, and returns its id.
+func (m *Meta) AddCheckpoint(ctx context.Context, seq, atMS int64, reason string, barrierOK bool, gaps []Gap) (int64, error) {
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("record checkpoint: %w", err)
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `INSERT INTO checkpoints(seq, at_ms, reason, barrier_ok) VALUES (?, ?, ?, ?)`,
+		seq, atMS, reason, barrierOK)
+	if err != nil {
+		return 0, fmt.Errorf("record checkpoint: %w", err)
+	}
+	for _, g := range gaps {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO gaps(from_ms, to_ms, scope, reason) VALUES (?, ?, ?, ?)`,
+			g.FromMS, g.ToMS, sql.NullString{String: g.Scope, Valid: g.Scope != ""}, g.Reason); err != nil {
+			return 0, fmt.Errorf("record checkpoint gap: %w", err)
+		}
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, fmt.Errorf("record checkpoint: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("record checkpoint: %w", err)
+	}
+	return id, nil
+}
+
 // CloseGap ends the open gap id at toMS. A gap already closed is left as
 // it is.
 func (m *Meta) CloseGap(ctx context.Context, id, toMS int64) error {
