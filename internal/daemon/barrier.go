@@ -55,8 +55,12 @@ func (r *registry) barrier(ctx context.Context, p proto.CheckpointBarrierParams)
 
 	r.mu.Lock()
 	c := r.captures[p.WorkspaceID]
+	var pausedAt int64
 	if c != nil {
 		c.barriers.Add(1) // stop waits for it before it closes the store
+		pausedAt = c.pausedAt.Load()
+	} else {
+		pausedAt = r.storedPause(ctx, p.WorkspaceID)
 	}
 	registered := slices.Contains(r.unreadable, p.WorkspaceID)
 	for _, id := range r.roots {
@@ -64,6 +68,11 @@ func (r *registry) barrier(ctx context.Context, p proto.CheckpointBarrierParams)
 	}
 	r.mu.Unlock()
 	switch {
+	case pausedAt > 0:
+		if c != nil {
+			c.barriers.Done()
+		}
+		return none, pausedError(p.WorkspaceID, pausedAt)
 	case c == nil && registered:
 		return none, internalError(errors.New("no capture runs for the workspace"))
 	case c == nil:
@@ -72,6 +81,11 @@ func (r *registry) barrier(ctx context.Context, p proto.CheckpointBarrierParams)
 	defer c.barriers.Done()
 
 	gaps, marksFailed := c.barrier(ctx, timeout)
+	// Paused while it waited: its checkpoint would promise what the pause
+	// ended.
+	if at := c.pausedAt.Load(); at > 0 {
+		return none, pausedError(p.WorkspaceID, at)
+	}
 	if c.ctx.Err() != nil {
 		return none, internalError(errCaptureStopped)
 	}

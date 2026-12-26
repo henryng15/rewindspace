@@ -425,6 +425,28 @@ func (s *server) dispatch(method string, params json.RawMessage) (any, *rpcError
 		}
 		return res, nil
 
+	case proto.MethodWorkspacePause:
+		var p proto.WorkspacePauseParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.pause(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
+
+	case proto.MethodWorkspaceResume:
+		var p proto.WorkspaceResumeParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.resume(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
+
 	case proto.MethodWorkspaceStatus:
 		var p proto.WorkspaceStatusParams
 		if err := decodeParams(params, &p); err != nil {

@@ -567,6 +567,43 @@ func (m *Meta) LastSeq(ctx context.Context) (int64, error) {
 	return n, nil
 }
 
+// Missed is a missed-version marker to add (spec 2.1).
+type Missed struct {
+	Path      string // workspace-relative
+	Seq, AtMS int64
+}
+
+// AddMissed adds the markers in one transaction.
+func (m *Meta) AddMissed(ctx context.Context, rows []Missed) error {
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("record missed versions: %w", err)
+	}
+	defer tx.Rollback()
+	path, err := tx.PrepareContext(ctx, `INSERT INTO paths(rel_path, first_seen_seq) VALUES (?, ?)
+		ON CONFLICT(rel_path) DO NOTHING`)
+	if err != nil {
+		return fmt.Errorf("record missed versions: %w", err)
+	}
+	version, err := tx.PrepareContext(ctx, `INSERT INTO versions(path_id, seq, kind, captured_at_ms)
+		SELECT id, ?, ?, ? FROM paths WHERE rel_path = ?`)
+	if err != nil {
+		return fmt.Errorf("record missed versions: %w", err)
+	}
+	for _, r := range rows {
+		if _, err := path.ExecContext(ctx, r.Path, r.Seq); err != nil {
+			return fmt.Errorf("record missed versions: %w", err)
+		}
+		if _, err := version.ExecContext(ctx, r.Seq, VersionMissed, r.AtMS, r.Path); err != nil {
+			return fmt.Errorf("record missed versions: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("record missed versions: %w", err)
+	}
+	return nil
+}
+
 // Gap is a gaps row (docs/01-protection-guarantees.md section 7): a period
 // that was not protected. ToMS is 0 while the gap is open; Scope is empty
 // for the whole workspace, else a workspace-relative path.
@@ -627,11 +664,11 @@ func (m *Meta) CloseGap(ctx context.Context, id, toMS int64) error {
 	return nil
 }
 
-// CloseOpenGaps ends every open gap at toMS and returns how many it
-// ended: at capture start, the gaps a stop or a crash left open end
-// there.
+// CloseOpenGaps ends every open gap but that of a pause at toMS and
+// returns how many it ended: at capture start, the gaps a stop or a crash
+// left open end there.
 func (m *Meta) CloseOpenGaps(ctx context.Context, toMS int64) (int64, error) {
-	res, err := m.db.ExecContext(ctx, `UPDATE gaps SET to_ms = ? WHERE to_ms IS NULL`, toMS)
+	res, err := m.db.ExecContext(ctx, `UPDATE gaps SET to_ms = ? WHERE to_ms IS NULL AND reason <> ?`, toMS, GapPaused)
 	if err != nil {
 		return 0, fmt.Errorf("close gaps: %w", err)
 	}
@@ -662,6 +699,73 @@ func (m *Meta) Gaps(ctx context.Context) ([]Gap, error) {
 // RecentGaps counts the gaps open now or ended at or after sinceMS.
 func (m *Meta) RecentGaps(ctx context.Context, sinceMS int64) (int64, error) {
 	return m.count(ctx, `SELECT count(*) FROM gaps WHERE to_ms IS NULL OR to_ms >= ?`, sinceMS)
+}
+
+// GapPaused is the reason of the gap of a paused workspace. Unlike the
+// other gaps it stays open across daemon restarts, until EndPauseGap.
+const GapPaused = "paused"
+
+// PausedAt returns when the workspace was paused in Unix milliseconds, 0
+// when it is not paused (P1-FR-93).
+func (m *Meta) PausedAt(ctx context.Context) (int64, error) {
+	var at sql.NullInt64
+	err := m.db.QueryRowContext(ctx, `SELECT paused_at_ms FROM workspace WHERE id = 1`).Scan(&at)
+	if err != nil {
+		return 0, fmt.Errorf("read the pause: %w", err)
+	}
+	return at.Int64, nil
+}
+
+// Pause records the pause at atMS and opens its gap, in one transaction.
+// A pause gap still open, after a resume whose capture did not start, is
+// kept instead of a second one.
+func (m *Meta) Pause(ctx context.Context, atMS int64) error {
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("record the pause: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE workspace SET paused_at_ms = ? WHERE id = 1`, atMS); err != nil {
+		return fmt.Errorf("record the pause: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO gaps(from_ms, reason) SELECT ?, ?
+		WHERE NOT EXISTS (SELECT 1 FROM gaps WHERE reason = ? AND to_ms IS NULL)`, atMS, GapPaused, GapPaused); err != nil {
+		return fmt.Errorf("record the pause gap: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("record the pause: %w", err)
+	}
+	return nil
+}
+
+// Resume clears the pause. Its gap stays open until EndPauseGap.
+func (m *Meta) Resume(ctx context.Context) error {
+	if _, err := m.db.ExecContext(ctx, `UPDATE workspace SET paused_at_ms = NULL WHERE id = 1`); err != nil {
+		return fmt.Errorf("clear the pause: %w", err)
+	}
+	return nil
+}
+
+// EndPauseGap ends the open gap of a pause, if there is one, at toMS. It
+// leaves the gap of a workspace that is paused.
+func (m *Meta) EndPauseGap(ctx context.Context, toMS int64) error {
+	if _, err := m.db.ExecContext(ctx, `UPDATE gaps SET to_ms = ? WHERE reason = ? AND to_ms IS NULL
+		AND EXISTS (SELECT 1 FROM workspace WHERE id = 1 AND paused_at_ms IS NULL)`, toMS, GapPaused); err != nil {
+		return fmt.Errorf("close the pause gap: %w", err)
+	}
+	return nil
+}
+
+// ApplyingRestore returns the id of a restore that is being applied.
+func (m *Meta) ApplyingRestore(ctx context.Context) (id int64, ok bool, err error) {
+	err = m.db.QueryRowContext(ctx, `SELECT id FROM restores WHERE state = ? ORDER BY id LIMIT 1`, restoreApplying).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("read restores: %w", err)
+	}
+	return id, true, nil
 }
 
 // CorruptObjects counts the objects rows marked corrupt: the stored copies

@@ -73,6 +73,9 @@ type registry struct {
 	// captures holds the running capture of each registered workspace,
 	// by id (capture.go).
 	captures map[string]*wsCapture
+	// swapping is set, under mu, while a pause or a resume replaces a
+	// running capture: the daemon does not stop, and records no gap for it.
+	swapping bool
 	// captureErrs holds why the last start of a capture failed, by id.
 	captureErrs map[string]error
 	// unreadableCount is len(unreadable), for the status of the captures,

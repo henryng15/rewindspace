@@ -38,10 +38,16 @@ var goldens = []struct {
 	{MethodWorkspaceStatus + ".result.json", func() any { return new(WorkspaceStatusResult) }},
 	{MethodCheckpointBarrier + ".params.json", func() any { return new(CheckpointBarrierParams) }},
 	{MethodCheckpointBarrier + ".result.json", func() any { return new(CheckpointBarrierResult) }},
+	{MethodWorkspacePause + ".params.json", func() any { return new(WorkspacePauseParams) }},
+	{MethodWorkspacePause + ".result.json", func() any { return new(WorkspacePauseResult) }},
+	{MethodWorkspaceResume + ".params.json", func() any { return new(WorkspaceResumeParams) }},
+	{MethodWorkspaceResume + ".result.json", func() any { return new(WorkspaceResumeResult) }},
 	{NotifyStatusChanged + ".params.json", func() any { return new(StatusChangedParams) }},
 	{"error.protocol_mismatch.data.json", func() any { return new(ProtocolMismatchData) }},
 	{"error.unsupported_filesystem.data.json", func() any { return new(UnsupportedFilesystemData) }},
 	{"error.store_damaged.data.json", func() any { return new(StoreDamagedData) }},
+	{"error.workspace_paused.data.json", func() any { return new(WorkspacePausedData) }},
+	{"error.restore_applying.data.json", func() any { return new(RestoreApplyingData) }},
 }
 
 func TestGoldenFiles(t *testing.T) {
@@ -207,6 +213,8 @@ func TestErrorCodes(t *testing.T) {
 		{"CodeProtocolMismatch", CodeProtocolMismatch, -32001},
 		{"CodeUnsupportedFilesystem", CodeUnsupportedFilesystem, -32004},
 		{"CodeStoreDamaged", CodeStoreDamaged, -32005},
+		{"CodeWorkspacePaused", CodeWorkspacePaused, -32002},
+		{"CodeRestoreApplying", CodeRestoreApplying, -32003},
 	}
 	for _, c := range codes {
 		if c.got != c.want {
@@ -214,7 +222,7 @@ func TestErrorCodes(t *testing.T) {
 		}
 	}
 	// Codes we define ourselves stay in the JSON-RPC server error range.
-	for _, code := range []int{CodeProtocolMismatch, CodeUnsupportedFilesystem, CodeStoreDamaged} {
+	for _, code := range []int{CodeProtocolMismatch, CodeUnsupportedFilesystem, CodeStoreDamaged, CodeWorkspacePaused, CodeRestoreApplying} {
 		if code < -32099 || code > -32000 {
 			t.Errorf("custom code %d outside -32099..-32000", code)
 		}

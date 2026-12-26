@@ -27,6 +27,9 @@ const (
 	MethodWorkspaceStatus = "workspace.status"
 
 	MethodCheckpointBarrier = "checkpoint.barrier"
+
+	MethodWorkspacePause  = "workspace.pause"
+	MethodWorkspaceResume = "workspace.resume"
 )
 
 // Notification names: the daemon sends these, with no id, to every
@@ -50,6 +53,13 @@ const (
 	// CodeProtocolMismatch: the client's protocol major version differs
 	// from the daemon's. The error data is a ProtocolMismatchData.
 	CodeProtocolMismatch = -32001
+	// CodeWorkspacePaused: a call that needs protection on a paused
+	// workspace (P1-FR-93). The error data is a WorkspacePausedData.
+	CodeWorkspacePaused = -32002
+	// CodeRestoreApplying: workspace.pause while a restore of the
+	// workspace is Applying (P1-FR-93). The error data is a
+	// RestoreApplyingData.
+	CodeRestoreApplying = -32003
 	// CodeUnsupportedFilesystem: workspace.register on a path the mount
 	// classifier refuses (P1-FR-02). The error data is an
 	// UnsupportedFilesystemData.
@@ -314,4 +324,36 @@ type BarrierGap struct {
 	Path   string `json:"path,omitempty"`
 	Reason string `json:"reason"`            // one of the Barrier constants
 	FSType string `json:"fs_type,omitempty"` // for unsupported_filesystem
+}
+
+// WorkspacePauseParams pauses the protection of one workspace (P1-FR-93).
+type WorkspacePauseParams struct {
+	WorkspaceID string `json:"workspace_id"`
+}
+
+// WorkspacePauseResult is the state of the workspace after the pause.
+type WorkspacePauseResult struct {
+	State string `json:"state"` // one of the State constants
+}
+
+// WorkspaceResumeParams resumes the protection of one workspace.
+type WorkspaceResumeParams struct {
+	WorkspaceID string `json:"workspace_id"`
+}
+
+// WorkspaceResumeResult is the state of the workspace after the resume.
+type WorkspaceResumeResult struct {
+	State string `json:"state"` // one of the State constants
+}
+
+// WorkspacePausedData is the error data of CodeWorkspacePaused.
+type WorkspacePausedData struct {
+	WorkspaceID string `json:"workspace_id"`
+	PausedAt    int64  `json:"paused_at"` // Unix milliseconds
+}
+
+// RestoreApplyingData is the error data of CodeRestoreApplying.
+type RestoreApplyingData struct {
+	WorkspaceID string `json:"workspace_id"`
+	RestoreID   int64  `json:"restore_id"`
 }

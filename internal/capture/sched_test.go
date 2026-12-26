@@ -2010,6 +2010,28 @@ func TestSchedCloseOffersNoReadOrScan(t *testing.T) {
 	})
 }
 
+// After Close, Missed lists the changes seen by an event that no read
+// stored, also those of a read that was out, and only counts what a scan
+// found. No note is made for them.
+func TestSchedCloseListsMissed(t *testing.T) {
+	h := newSched(t)
+	h.ev(OpModify, "a.txt")
+	at := h.clock.now()
+	h.after(time.Second)
+	h.want(read("a.txt"))
+	h.w.room = 0
+	h.ev(OpModify, "b.txt")
+	h.s.Close()
+	h.s.Complete(read("a.txt"), Result{Outcome: OutcomeChanged})
+	h.w.room = -1
+	h.after(time.Second)
+	h.want()
+	got, scanned := h.s.Missed()
+	if want := []MissedChange{{"a.txt", at}, {"b.txt", at.Add(time.Second)}}; !slices.Equal(got, want) || scanned != 0 {
+		t.Errorf("Missed = %v, %d; want %v", got, scanned, want)
+	}
+}
+
 // T1.2.12: the status engine's snapshot. Pending counts the paths waiting
 // to be read, Reconciling those a scan found, and the lag is the p99 time
 // from the last event to the end of a durable read, over the event reads
