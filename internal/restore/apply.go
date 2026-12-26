@@ -65,6 +65,10 @@ type Result struct {
 type Snapshot struct {
 	State  State  // what was captured
 	Reason Reason // why nothing was captured, "" when State was
+	// Copy is the stored copy of State, with its mode and mtime: what a
+	// rollback writes back (T1.4.3). Nil when State is Absent or nothing
+	// was captured; a captured state without it fails the rollback.
+	Copy *Version
 }
 
 // Snapshotter takes the pre-restore checkpoint (T1.4.4).
@@ -76,18 +80,40 @@ type Snapshotter interface {
 	Snapshot(ctx context.Context, paths []string) ([]Snapshot, error)
 }
 
-// Journal records a restore (T1.4.3).
+// Journal records a restore (T1.4.3, journal.go).
 type Journal interface {
 	// Begin records the plan and the checkpoint as applying, before any
 	// workspace file changes. The id, unique to the restore, names its
 	// temporary files.
 	Begin(ctx context.Context, p Plan, policy ConflictPolicy, pre []Snapshot) (id int64, err error)
-	// BatchDone records that the first n items are done with.
+	// BatchDone records that the first n items are done with. A pending
+	// redo stays until the restore ends.
 	BatchDone(ctx context.Context, id int64, n int) error
-	// Failed records that a batch failed.
+	// Failed records that a batch failed, and with e.Redo that a resume
+	// writes it again in full, with every later batch (a lower redo
+	// already pending stays).
 	Failed(ctx context.Context, id int64, e *BatchError) error
 	// Committed records that the last batch is done.
 	Committed(ctx context.Context, id int64) error
+	// Load reads restore id.
+	Load(ctx context.Context, id int64) (Record, error)
+	// Restart records that restore id, failed, is applied again. It
+	// fails with ErrNotFailed when the restore is not failed.
+	Restart(ctx context.Context, id int64) error
+	// RollingBack records that a rollback of restore id starts: its
+	// progress goes back to 0, so a resume after it checks every item
+	// again; redo >= 0 is the first item of a batch to write again in
+	// full, as in Failed.
+	RollingBack(ctx context.Context, id int64, redo int) error
+	// Redo records that a resume writes again in full the batch that
+	// begins at item start, and every later one, as in Failed, and leaves
+	// the state as it is.
+	Redo(ctx context.Context, id int64, start int) error
+	// RolledBack records that the rollback of restore id is done.
+	RolledBack(ctx context.Context, id int64) error
+	// Unfinished returns the ids of the restores that are applying or
+	// failed.
+	Unfinished(ctx context.Context) ([]int64, error)
 }
 
 // BatchError is a restore that stopped in the batch of the items
@@ -117,11 +143,11 @@ type Applier struct {
 	Journal     Journal
 }
 
-// The limits of one batch (spike S4).
-const (
-	batchItems = 1000
-	batchBytes = 256 << 20
-)
+// The limits of one batch (spike S4). batchItems is a variable so that a
+// test can make small batches.
+var batchItems = 1000
+
+const batchBytes = 256 << 20
 
 // Variables so that a test can count the calls, fail them, or change the
 // workspace between the two phases of a batch.
@@ -129,6 +155,7 @@ var (
 	syncfs   = unix.Syncfs
 	fsync    = unix.Fsync
 	renameat = unix.Renameat
+	unlinkat = unix.Unlinkat // of an item, not of a temporary file
 )
 
 // run is one apply in the making.
@@ -139,8 +166,11 @@ type run struct {
 	uncovered map[string]bool
 	overwrite bool
 	single    bool // one item: fsync, no syncfs (spec section 4.1)
-	id        int64
-	results   []Result
+	// redo is set during a batch that a resume writes again in full after
+	// a sync error: an item already done is written or unlinked again.
+	redo    bool
+	id      int64
+	results []Result
 }
 
 // Apply restores the items of plan and reports each one. It stops at the
@@ -168,46 +198,81 @@ func (a *Applier) Apply(ctx context.Context, plan Plan, policy ConflictPolicy) (
 	if len(pre) != len(items) {
 		return nil, fmt.Errorf("restore apply: pre-restore checkpoint has %d of %d paths", len(pre), len(items))
 	}
-	r := &run{a: a, items: items, pre: pre, uncovered: map[string]bool{}, overwrite: policy == PolicyOverwrite,
-		single: len(items) == 1, results: make([]Result, len(items))}
-	for _, e := range plan.Uncovered {
-		r.uncovered[e.Path] = true
-	}
+	r := a.newRun(plan, policy, pre)
 	if r.id, err = a.Journal.Begin(ctx, plan, policy, pre); err != nil {
 		return nil, fmt.Errorf("restore apply: journal: %w", err)
 	}
-	for start := 0; start < len(items); {
+	return r.forward(ctx, 0, -1, true)
+}
+
+// newRun is an apply of the items of plan, sorted by path, with the
+// pre-restore checkpoint pre.
+func (a *Applier) newRun(plan Plan, policy ConflictPolicy, pre []Snapshot) *run {
+	r := &run{a: a, items: plan.Items, pre: pre, uncovered: map[string]bool{}, overwrite: policy == PolicyOverwrite,
+		single: len(plan.Items) == 1, results: make([]Result, len(plan.Items))}
+	for _, e := range plan.Uncovered {
+		r.uncovered[e.Path] = true
+	}
+	return r
+}
+
+// forward applies the batches from the item start on and records each one
+// in the journal, then the commit. Every batch that begins at item redo or
+// later is written again in full; -1 is none. With record, a batch that fails is
+// recorded as failed; without, the caller decides (a resume at daemon
+// start rolls back). A canceled ctx records nothing.
+func (r *run) forward(ctx context.Context, start, redo int, record bool) ([]Result, error) {
+	err := r.batches(ctx, start, redo, func(end int) error { return r.a.Journal.BatchDone(ctx, r.id, end) })
+	var be *BatchError
+	if errors.As(err, &be) && record {
+		return r.handled(), errors.Join(be, r.a.Journal.Failed(context.WithoutCancel(ctx), r.id, be))
+	}
+	if err != nil {
+		return r.handled(), err
+	}
+	if err := r.a.Journal.Committed(ctx, r.id); err != nil {
+		return r.handled(), fmt.Errorf("restore apply: journal: %w", err)
+	}
+	return r.handled(), nil
+}
+
+// batches applies the batches from the item start on, calling done with
+// the end of each one. A batch that fails returns a *BatchError, unless
+// ctx was canceled and no sync failed.
+func (r *run) batches(ctx context.Context, start, redo int, done func(end int) error) error {
+	for start < len(r.items) {
 		end, size := start, int64(0)
-		for ; end < len(items) && end-start < batchItems; end++ {
-			if t := items[end].Target; t != nil {
+		for ; end < len(r.items) && end-start < batchItems; end++ {
+			if t := r.items[end].Target; t != nil {
 				if size += t.Size; size > batchBytes && end > start {
 					break
 				}
 			}
 		}
+		// The journal keeps only the lowest batch whose sync failed, so
+		// every batch that holds or follows it is written again in full.
+		// The batch bounds may differ from the run that recorded it.
+		r.redo = redo >= 0 && end > redo
 		if err := r.batch(ctx, start, end); err != nil {
 			// A failed sync is recorded even when ctx is canceled too: the
 			// resume must not trust what is in the page cache.
 			var be *BatchError
 			synced := errors.As(err, &be)
 			if !synced && ctx.Err() != nil {
-				return r.handled(), ctx.Err()
+				return ctx.Err()
 			}
 			if !synced {
-				be = &BatchError{Start: start, End: end, Err: err}
+				be = &BatchError{Err: err}
 			}
 			be.Start, be.End = start, end
-			return r.handled(), errors.Join(be, a.Journal.Failed(context.WithoutCancel(ctx), r.id, be))
+			return be
 		}
-		if err := a.Journal.BatchDone(ctx, r.id, end); err != nil {
-			return r.handled(), fmt.Errorf("restore apply: journal: %w", err)
+		if err := done(end); err != nil {
+			return fmt.Errorf("restore apply: journal: %w", err)
 		}
 		start = end
 	}
-	if err := a.Journal.Committed(ctx, r.id); err != nil {
-		return r.handled(), fmt.Errorf("restore apply: journal: %w", err)
-	}
-	return r.results, nil
+	return nil
 }
 
 func (r *run) handled() []Result {
@@ -463,6 +528,12 @@ func (r *run) prepare(ctx context.Context, i int, devs map[uint64]int, temps map
 		return "", err
 	}
 	if err := r.writeTemp(ctx, fd, r.tempName(i), *it.Target); err != nil {
+		// A failed sync in the cleanup of the temporary file fails the
+		// batch, whatever else went wrong.
+		var be *BatchError
+		if errors.As(err, &be) {
+			return "", err
+		}
 		if errors.Is(err, errStore) {
 			damaged := errors.Is(err, store.ErrObjectCorrupt) && !store.IOFailure(err)
 			if damaged || errors.Is(err, store.ErrObjectNotFound) {
@@ -654,7 +725,11 @@ func (r *run) replace(ctx context.Context, i int, devs map[uint64]int, temps map
 		}
 	}
 	blocked, pre := r.blocked(i), r.pre[i]
-	if cur == want {
+	done := cur == want
+	// A done item of a batch written again after a sync error is renamed
+	// or unlinked again (spec section 4.3 step 3).
+	rewrite := done && r.redo && fd >= 0 && blocked == ""
+	if done && !rewrite {
 		if fd >= 0 && it.Target != nil && blocked == "" {
 			if err := r.setMeta(fd, name, *it.Target); err != nil {
 				return skip(err)
@@ -662,19 +737,24 @@ func (r *run) replace(ctx context.Context, i int, devs map[uint64]int, temps map
 		}
 		return Done, "", nil
 	}
-	if blocked != "" {
-		return Skipped, blocked, nil
-	}
-	captured := pre.Reason == ""
-	if captured && cur != pre.State || (!captured || !r.overwrite) && cur != it.Expected || fd < 0 {
-		return Skipped, Conflict, nil
+	if !done {
+		if blocked != "" {
+			return Skipped, blocked, nil
+		}
+		captured := pre.Reason == ""
+		if captured && cur != pre.State || (!captured || !r.overwrite) && cur != it.Expected || fd < 0 {
+			return Skipped, Conflict, nil
+		}
 	}
 	if err := failpoint.Inject("restore.replace"); err != nil {
 		return "", "", err
 	}
 	switch {
 	case it.Target == nil:
-		err = unix.Unlinkat(fd, name, 0)
+		err = unlinkat(fd, name, 0)
+		if rewrite && errors.Is(err, unix.ENOENT) {
+			return Done, "", nil
+		}
 	case cur.Absent:
 		// Never over a file created since the check.
 		err = unix.Renameat2(fd, r.tempName(i), fd, name, unix.RENAME_NOREPLACE)

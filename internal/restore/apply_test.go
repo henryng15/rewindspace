@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"pgregory.net/rapid"
@@ -41,8 +42,11 @@ func (e *env) stateAt(rel string) State {
 	return State{Symlink: link, Object: id}
 }
 
-// fake is the checkpoint and the journal of a test apply.
+// fake is the checkpoint and the journal of a test apply. Apply calls
+// only the journal methods it defines; the others are those of a nil
+// Journal.
 type fake struct {
+	Journal
 	e        *env
 	fail     map[string]Reason // paths the checkpoint cannot capture
 	captured func()            // called once the checkpoint is taken
@@ -680,4 +684,83 @@ func TestApplyOneItemSyncsNewFolders(t *testing.T) {
 	if syncs != 4 {
 		t.Errorf("fsync calls = %d, want 4", syncs)
 	}
+}
+
+// cancelAfter is a context canceled from the n-th call of Err on.
+type cancelAfter struct {
+	context.Context
+	calls, n int
+}
+
+func (c *cancelAfter) Err() error {
+	if c.calls++; c.calls >= c.n {
+		return context.Canceled
+	}
+	return nil
+}
+
+// rchar is the number of bytes this process has read so far.
+func rchar(t *testing.T) int64 {
+	t.Helper()
+	b, err := os.ReadFile("/proc/self/io")
+	if err != nil {
+		t.Skip(err)
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(l, "rchar: "); ok {
+			var n int64
+			fmt.Sscan(v, &n)
+			return n
+		}
+	}
+	t.Skip("no rchar in /proc/self/io")
+	return 0
+}
+
+// T1.4.2 review: a cancel during the hash of the current content stops
+// the read of the file, not only the check after it.
+func TestApplyCancelDuringTheHashStopsTheRead(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.applier()
+	const size = 64 << 20
+	f, err := os.Create(filepath.Join(e.root, "big"))
+	e.must(err)
+	e.must(f.Truncate(size))
+	e.must(f.Close())
+	time.Sleep(50 * time.Millisecond) // past the racy tick of the change
+	dir, err := os.Open(e.root)
+	e.must(err)
+	defer dir.Close()
+	ctx := &cancelAfter{Context: context.Background(), n: 2} // the first read passes
+	before := rchar(t)
+	_, why, err := (&run{a: a}).current(ctx, int(dir.Fd()), "big")
+	read := rchar(t) - before
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("reason %q, err %v, want canceled", why, err)
+	}
+	if read >= size/2 {
+		t.Errorf("read %d bytes of %d after the cancel", read, size)
+	}
+}
+
+// T1.4.2 review: in a one-item restore whose stored copy is gone, a failed
+// folder sync in the cleanup of the temporary file fails the batch; it is
+// not lost behind the skip of the item as corrupt.
+func TestApplyOneItemFolderSyncFailsWithMissingObject(t *testing.T) {
+	e := newEnv(t)
+	a, f := e.applier()
+	it := e.write("gone", "old", "new")
+	it.Target = &Version{Object: [32]byte{9}, Mode: 0o100644}
+	old := fsync
+	t.Cleanup(func() { fsync = old })
+	fsync = func(int) error { return unix.EIO }
+	_, err := a.Apply(context.Background(), Plan{Items: []Item{it}}, PolicySkip)
+	var be *BatchError
+	if !errors.As(err, &be) || !be.Redo || !errors.Is(err, unix.EIO) || f.failed != be || f.done {
+		t.Fatalf("err %v, journal %+v", err, f)
+	}
+	if e.read("gone") != "old" {
+		t.Errorf("gone = %q", e.read("gone"))
+	}
+	e.noTemps()
 }

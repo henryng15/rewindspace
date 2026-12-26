@@ -774,7 +774,7 @@ func (m *Meta) EndPauseGap(ctx context.Context, toMS int64) error {
 
 // ApplyingRestore returns the id of a restore that is being applied.
 func (m *Meta) ApplyingRestore(ctx context.Context) (id int64, ok bool, err error) {
-	err = m.db.QueryRowContext(ctx, `SELECT id FROM restores WHERE state = ? ORDER BY id LIMIT 1`, restoreApplying).Scan(&id)
+	err = m.db.QueryRowContext(ctx, `SELECT id FROM restores WHERE state = ? ORDER BY id LIMIT 1`, RestoreApplying).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, nil
 	}

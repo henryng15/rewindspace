@@ -16,14 +16,6 @@ import (
 // checkpointRetention is how long the state at a checkpoint is kept.
 const checkpointRetention = 30 * 24 * time.Hour
 
-// restores.state values (docs/02-architecture.md section 4.2): committed
-// and rolled back restores are over, any other value is an unfinished one.
-const (
-	restoreApplying   = 1
-	restoreCommitted  = 2
-	restoreRolledBack = 3
-)
-
 // GCReport is what one GC run removed.
 type GCReport struct {
 	Versions int   // versions rows expired
@@ -70,7 +62,7 @@ func (s *ObjectStore) GC(ctx context.Context, now time.Time, retention time.Dura
 
 	var unfinished int
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM restores WHERE state NOT IN (?, ?)`,
-		restoreCommitted, restoreRolledBack).Scan(&unfinished); err != nil {
+		RestoreCommitted, RestoreRolledBack).Scan(&unfinished); err != nil {
 		return rep, fmt.Errorf("gc: read restores: %w", err)
 	}
 	if unfinished > 0 {

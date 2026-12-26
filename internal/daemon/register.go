@@ -82,6 +82,10 @@ type registry struct {
 	// swapping is set, under mu, while a pause or a resume replaces a
 	// running capture: the daemon does not stop, and records no gap for it.
 	swapping bool
+	// starting is set, under mu, while the daemon starts the captures of
+	// the registered workspaces: only then are interrupted restores
+	// resumed (restore.go).
+	starting bool
 	// captureErrs holds why the last start of a capture failed, by id.
 	captureErrs map[string]error
 	// unreadableCount is len(unreadable), for the status of the captures,
@@ -163,9 +167,11 @@ func (r *registry) start(ctx context.Context) {
 			r.log.Error("cannot open the store", "data_dir", r.dataDir, "err", err)
 			return
 		}
+		r.starting = true
 		for _, id := range r.roots {
 			r.captureRegistered(ctx, id)
 		}
+		r.starting = false
 	}
 }
 
