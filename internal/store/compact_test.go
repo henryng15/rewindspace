@@ -281,8 +281,8 @@ func TestCompactRefusesIncompleteIndex(t *testing.T) {
 	}
 	sweptRows(t, g.objStore, ids[:4]...) // pack 1 is due
 	before := len(packFiles(t, g.dir))
-	if _, err := g.Compact(t.Context()); err == nil {
-		t.Fatal("Compact of an incomplete index succeeded")
+	if _, err := g.Compact(t.Context()); !errors.Is(err, errIndexIncomplete) {
+		t.Fatalf("Compact of an incomplete index: %v, want errIndexIncomplete", err)
 	}
 	if len(packFiles(t, g.dir)) != before {
 		t.Fatal("pack files changed")
@@ -453,5 +453,133 @@ func TestReindexKeepsReferencedManifestWithoutChunks(t *testing.T) {
 	rep, err := Fsck(t.Context(), g.meta, dir, testStoreID, g.keys, gcNow)
 	if err != nil || len(rep.Corrupt) != 1 || rep.Corrupt[0].ID != manifest {
 		t.Fatalf("Fsck: corrupt %v, %v; want the manifest", rep.Corrupt, err)
+	}
+}
+
+// Every copy is synced before the rows that name the old pack change, and a
+// failed sync changes nothing.
+func TestCompactSyncsCopiesBeforeRetiring(t *testing.T) {
+	smallPacks(t)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	ids := putBlobs(t, s, 16) // packs 1 to 3 sealed, pack 4 open
+	sweptRows(t, s, ids[1:5]...)
+	old := readObjectRow(t, s.meta, ids[0])
+	path := filepath.Join(objPacksDir(s.dir), PackFileName(1, true))
+	want := readFile(t, path)
+
+	failed := errors.New("sync failed")
+	s.syncPack = func(*PackWriter) error { return failed }
+	if _, err := s.Compact(t.Context()); !errors.Is(err, failed) {
+		t.Fatalf("Compact with a failed sync: %v", err)
+	}
+	if readObjectRow(t, s.meta, ids[0]) != old || !bytes.Equal(readFile(t, path), want) ||
+		queryInt(t, s.meta, `SELECT count(*) FROM packs WHERE id = 1`) != 1 {
+		t.Fatal("a failed sync changed the old pack or its rows")
+	}
+
+	synced := map[uint64]bool{}
+	s.syncPack = func(w *PackWriter) error {
+		if queryInt(t, s.meta, `SELECT count(*) FROM packs WHERE id = 1`) != 1 || !packExists(s, 1, SealedPackExt) {
+			t.Error("a copy was synced after pack 1 was retired")
+		}
+		synced[w.Seq()] = true
+		return w.Sync()
+	}
+	compact(t, s.ObjectStore)
+	if to := readObjectRow(t, s.meta, ids[0]).packID; to == 1 || !synced[uint64(to)] {
+		t.Fatalf("object 0 went to pack %d, synced packs %v", to, synced)
+	}
+}
+
+// A sealed pack under half live is compacted, one over half is kept.
+func TestCompactLiveRatioLimit(t *testing.T) {
+	smallPacks(t)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	ids := putBlobs(t, s, 11)    // packs 1 and 2 sealed, five blobs each
+	sweptRows(t, s, ids[:3]...)  // pack 1: two of five live
+	sweptRows(t, s, ids[5:7]...) // pack 2: three of five live
+	compact(t, s.ObjectStore)
+	if packExists(s, 1, SealedPackExt) || !packExists(s, 2, SealedPackExt) {
+		t.Fatalf("pack files %v, want pack 1 removed and pack 2 kept", packFiles(t, s.dir))
+	}
+}
+
+// exec runs one statement on the metadata database of s.
+func (s *objStore) exec(t *testing.T, q string, args ...any) {
+	t.Helper()
+	if _, err := s.meta.db.ExecContext(t.Context(), q, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func isCorrupt(t *testing.T, s *objStore, id [32]byte) bool {
+	t.Helper()
+	return queryInt(t, s.meta, `SELECT corrupt FROM objects WHERE id = ?`, id[:]) != 0
+}
+
+// flipPayload damages the record of id in the pack file at path.
+func flipPayload(t *testing.T, s *objStore, path string, id [32]byte) {
+	t.Helper()
+	zeroBytes(t, path, readObjectRow(t, s.meta, id).offset+RecordHeaderSize+10, 20)
+}
+
+// A chunk lost with a damaged pack marks the manifests that list it.
+func TestCompactMarksManifestOfLostChunk(t *testing.T) {
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	other := mustPut(t, s, blob(0))
+	manifest := mustPut(t, s, detBytes(7, 3<<20))
+	chunk := chunkRows(t, s.meta, manifest)[0]
+	if err := s.ObjectStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	flipPayload(t, s, filepath.Join(objPacksDir(s.dir), PackFileName(1, false)), other)
+	o := reopen(t, s) // sets pack 1 aside
+	if isCorrupt(t, s, manifest) {
+		t.Fatal("the manifest is marked before its chunk is damaged")
+	}
+	flipPayload(t, s, damagedPackPath(s.dir, 1), chunk)
+	if r := compact(t, o); r.Lost != 2 {
+		t.Fatalf("Compact = %+v, want the blob and the chunk lost", r)
+	}
+	if !isCorrupt(t, s, chunk) || !isCorrupt(t, s, manifest) {
+		t.Fatal("the lost chunk or its manifest is not marked corrupt")
+	}
+}
+
+// A manifest repaired from another copy stays marked while a chunk is.
+func TestCompactRepairedManifestKeepsMarkOfCorruptChunk(t *testing.T) {
+	old := MaxPackSize
+	t.Cleanup(func() { MaxPackSize = old })
+	MaxPackSize = 1 // a pack per record
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	manifest := mustPut(t, s, detBytes(7, 3<<20))
+	chunk := chunkRows(t, s.meta, manifest)[0]
+	seq := uint64(readObjectRow(t, s.meta, manifest).packID)
+	mustPut(t, s, blob(0)) // seals the manifest's pack
+	s.exec(t, `UPDATE objects SET corrupt = 1 WHERE id = ?`, chunk[:])
+	s.exec(t, `UPDATE objects SET corrupt = 1, pack_id = NULL, offset = NULL, stored_len = NULL WHERE id = ?`, manifest[:])
+	compact(t, s.ObjectStore)
+	if packExists(s, seq, SealedPackExt) {
+		t.Fatal("the pack with the copy of the manifest is still there")
+	}
+	if n := queryInt(t, s.meta, `SELECT count(*) FROM objects WHERE id = ? AND pack_id IS NOT NULL AND corrupt = 1`, manifest[:]); n != 1 {
+		t.Fatal("the manifest is not repointed and still marked")
+	}
+}
+
+// A manifest that names a chunk with no objects row stops compaction.
+func TestCompactRefusesMissingChunk(t *testing.T) {
+	old := MaxPackSize
+	t.Cleanup(func() { MaxPackSize = old })
+	MaxPackSize = 1 // a pack per record
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	manifest := mustPut(t, s, detBytes(7, 3<<20))
+	sweptRows(t, s, chunkRows(t, s.meta, manifest)[0]) // its pack is due
+	before := len(packFiles(t, s.dir))
+	if _, err := s.Compact(t.Context()); !errors.Is(err, errIndexIncomplete) {
+		t.Fatalf("Compact: %v, want errIndexIncomplete", err)
+	}
+	if len(packFiles(t, s.dir)) != before {
+		t.Fatal("pack files changed")
 	}
 }
