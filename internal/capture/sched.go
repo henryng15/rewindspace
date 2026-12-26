@@ -486,6 +486,9 @@ type Scheduler struct {
 	// offered yet, in due order: each is due RecheckDelay after the read
 	// it checks, and reads end in clock order.
 	rechecks []*recheckReq
+	// pumped is the time of the last pump, which acted on all that was due
+	// then, except the rename halves.
+	pumped time.Duration
 	// refused says the worker refused work in the last pump.
 	refused bool
 	closed  bool
@@ -1257,7 +1260,8 @@ func (s *Scheduler) Advance() {
 
 // NextDeadline returns the next time Advance has something to do: a
 // settle deadline, the end of a pairing window, quiet period or delete
-// grace, or the retry of a failed scan. ok is false when nothing waits
+// grace, or the retry of a failed scan. It is in the past when that fell
+// due and no call has acted on it yet. ok is false when nothing waits
 // for a time. While work that is due waits because the worker refused
 // it, the deadline is at most 10 ms away, so the work is offered again
 // without a new event. After Close, ok is true only while tombstones,
@@ -1273,9 +1277,16 @@ func (s *Scheduler) NextDeadline() (t time.Time, ok bool) {
 	}
 	now := s.clock(s.now())
 	var next time.Duration
-	consider := func(d time.Duration) {
-		if d > now && (!ok || d < next) {
+	earliest := func(d time.Duration) {
+		if !ok || d < next {
 			next, ok = d, true
+		}
+	}
+	// What was due at the last pump and is still here waits for an event,
+	// not for a time.
+	consider := func(d time.Duration) {
+		if d > s.pumped {
+			earliest(d)
 		}
 	}
 	if len(s.timers) > 0 {
@@ -1284,15 +1295,15 @@ func (s *Scheduler) NextDeadline() (t time.Time, ok bool) {
 	if s.refused {
 		consider(now + retryDelay)
 	}
+	// Only Advance ends a half: pump leaves it, due or not.
 	for _, h := range s.halves {
-		consider(h.expire)
+		earliest(h.expire)
 	}
 	for _, r := range s.scans {
 		consider(r.due)
 	}
-	// Those due already wait for a read of their path, not for a time.
 	for _, r := range s.rechecks {
-		if r.due > now {
+		if r.due > s.pumped {
 			consider(r.due)
 			break
 		}
@@ -2246,6 +2257,7 @@ func (s *Scheduler) paused() bool {
 // nothing is left. After Close only notes go out.
 func (s *Scheduler) pump(now time.Time) {
 	t := s.clock(now)
+	s.pumped = t
 	s.refused = true // until the loop below ends without a refusal
 	for len(s.timers) > 0 && s.timers[0].due <= t {
 		it := heap.Pop(&s.timers).(*item)
