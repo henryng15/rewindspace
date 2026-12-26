@@ -1163,10 +1163,18 @@ func (r *registry) stopCapture(id string) {
 func (r *registry) stop() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.stopCaptures()
+}
+
+// stopCaptures stops every running capture at once, so one drain bound
+// covers them all, and returns their workspace ids. The caller holds r.mu.
+func (r *registry) stopCaptures() []string {
 	deadline := time.Now().Add(drainBound)
 	var wg sync.WaitGroup
+	var ids []string
 	for id, c := range r.captures {
 		delete(r.captures, id)
+		ids = append(ids, id)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1174,4 +1182,5 @@ func (r *registry) stop() {
 		}()
 	}
 	wg.Wait()
+	return ids
 }

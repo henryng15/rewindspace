@@ -71,6 +71,12 @@ const (
 	// while the store holds data, or is not valid. The error data is a
 	// StoreDamagedData.
 	CodeStoreDamaged = -32005
+	// CodeStorePermissions: the store has a directory or file open to
+	// other users, a symbolic link or an entry owned by another user, and
+	// the daemon does not use it (P1-FR-81). Returned by workspace.register,
+	// and by settings.set, workspace.pause and workspace.resume while the
+	// store is refused. The error data is a StorePermissionsData.
+	CodeStorePermissions = -32006
 )
 
 // Reasons of StoreDamagedData.
@@ -185,6 +191,11 @@ type UnsupportedFilesystemData struct {
 // StoreDamagedData is the error data of CodeStoreDamaged.
 type StoreDamagedData struct {
 	Reason string `json:"reason"` // StoreTOMLMissing, StoreTOMLInvalid or WorkspaceUnreadable
+}
+
+// StorePermissionsData is the error data of CodeStorePermissions.
+type StorePermissionsData struct {
+	Path string `json:"path"` // the first entry of the store found too open
 }
 
 // SettingsSetParams sets one setting of a workspace (T1.2.15). Key is a

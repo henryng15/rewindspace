@@ -26,6 +26,7 @@ Rewindspace stores nothing from outside the folders you protect.
 - The store keeps one folder per workspace with its metadata database and its pack files, which hold the stored content.
 - The daemon log can contain the paths of your protected folders and of files in them, and the values of settings such as `rewindspace.exclude`. The log file has mode `0600`. It is kept with no time limit, and Purge does not delete it; to remove it, delete `daemon.log` in the log folder above.
 - Only your user account can connect to the daemon: its socket has mode `0600`.
+- Only your user account can read the store: its folders have mode `0700` and its files `0600`. Git object files linked into it keep the mode Git gave them (normally `0444`), inside `0700` folders. Each time the daemon starts and each time a folder is registered, it checks the whole store. If a folder or file in it is open to other users, belongs to another user, is a symbolic link or is a folder the daemon cannot read, the daemon stops using the store and shows "The history store is not used: a folder or file in it is open to other users or cannot be checked" until it is fixed. It never changes the modes itself.
 
 ## Encryption at rest
 
@@ -89,4 +90,4 @@ This page describes the design of Phase 1. On the current development version:
 - There is no way yet to export the key, so a lost key cannot be recovered.
 - The daemon does not rotate or shorten its log yet (task T1.8.8).
 - Retention and the quota are not enforced by the daemon yet (task T1.5.3): no history expires.
-- The check that refuses a store with wider permissions covers the key folder and key file only; the check of the whole store is task T1.6.1.
+- `rws doctor` checks the mode of the store folder only, not of everything in it; the daemon checks the whole store (task T1.6.1).

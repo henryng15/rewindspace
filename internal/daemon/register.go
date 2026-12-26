@@ -58,10 +58,16 @@ type registry struct {
 	uid, pid   int
 
 	// mu makes registrations run one at a time, so two calls for one
-	// root get one id. It guards loaded, roots, unreadable and states.
+	// root get one id. It guards loaded, roots, refused, unreadable and
+	// states.
 	mu     sync.Mutex
 	loaded bool              // the store was opened: .new-* removed, roots read
 	roots  map[string]string // workspace root -> workspace id
+	// refused is set while the store is not used because it failed the
+	// permission check (P1-FR-81, permissions.go) at daemon start or at
+	// the last registration: no capture runs, and the methods that load a
+	// workspace state refuse with store_permissions.
+	refused error
 	// states holds the loaded state of workspaces, by id (settings.go).
 	// A re-register drops its entry, so the next use reads the new
 	// protect_secrets from the database.
@@ -132,12 +138,18 @@ func readMountTable() ([]mounts.Mount, error) {
 
 // start runs at daemon start, before the socket listens. On a store that
 // is not damaged it removes leftover .new-* directories and reads the map
-// from root to id. On a damaged store it writes nothing.
+// from root to id. On a damaged store, or one that fails the permission
+// check (P1-FR-81), it writes nothing.
 func (r *registry) start(ctx context.Context) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.dataDir == "" {
 		r.log.Warn("no data directory: workspace registration is not available")
+		return
+	}
+	// A store that cannot be checked is not opened either.
+	if err := checkStorePermissions(r.dataDir, r.uid); err != nil {
+		r.refuse(err)
 		return
 	}
 	_, reason, err := r.checkStore()
@@ -184,6 +196,22 @@ func (r *registry) register(ctx context.Context, p proto.WorkspaceRegisterParams
 	if r.dataDir == "" {
 		return none, internalError(errors.New("cannot find the data directory: set HOME or XDG_DATA_HOME"))
 	}
+	// The permission check runs at every registration (P1-FR-81): a store
+	// that fails it stops being used, and one that passes again is opened
+	// as at daemon start.
+	if err := checkStorePermissions(r.dataDir, r.uid); err != nil {
+		if !errors.Is(err, errStorePermissions) {
+			return none, r.failed("check the store permissions", err)
+		}
+		r.refuse(err)
+		r.log.Warn("registration refused: store permissions too open", "root", root, "err", err)
+		return none, storePermissionsError(err)
+	}
+	wasRefused := r.refused != nil
+	if wasRefused {
+		r.log.Info("store permissions fixed: the store is used again", "data_dir", r.dataDir)
+		r.refused = nil
+	}
 	// The store check comes before the lookup, so a registered root on a
 	// damaged store is refused too (issue #80).
 	present, reason, err := r.checkStore()
@@ -194,6 +222,7 @@ func (r *registry) register(ctx context.Context, p proto.WorkspaceRegisterParams
 		r.log.Warn("registration refused: store damaged", "root", root, "reason", reason)
 		return none, &rpcError{Code: proto.CodeStoreDamaged, Message: "store_damaged", Data: proto.StoreDamagedData{Reason: reason}}
 	}
+	wasLoaded := r.loaded
 	if !present {
 		if err := r.initStore(); err != nil {
 			return none, r.failed("initialise the store", err)
@@ -202,6 +231,13 @@ func (r *registry) register(ctx context.Context, p proto.WorkspaceRegisterParams
 	if !r.loaded {
 		if err := r.load(ctx); err != nil {
 			return none, r.failed("open the store", err)
+		}
+	}
+	if !wasLoaded || wasRefused {
+		// The store opens as at daemon start: every registered
+		// workspace is captured.
+		for _, id := range r.roots {
+			r.captureRegistered(ctx, id)
 		}
 	}
 

@@ -308,7 +308,11 @@ func TestGitObjectsCatchingUpUntilLinked(t *testing.T) {
 	if err := os.RemoveAll(linkPath(r, id, ".")); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, linkPath(r, id, "."), "") // no link can be made now
+	// No link can be made now. The file is 0600, as the store's own files
+	// are, so the permission check (P1-FR-81) passes.
+	if err := os.WriteFile(linkPath(r, id, "."), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	n := restart(t, r)
 	waitStatus(t, n, id, func(res proto.WorkspaceStatusResult) bool {
 		return res.State == proto.StateProtected && slices.Contains(causes(res), capture.GitObjectsUnprotected)

@@ -28,6 +28,7 @@ import {
   type StatusParams,
   type StatusResult,
   type StoreDamagedData,
+  type StorePermissionsData,
   type TimelineListParams,
   type TimelineListResult,
   type UnsupportedFilesystemData,
@@ -168,6 +169,9 @@ const samples: Record<string, unknown> = {
   "error.store_damaged.data.json": {
     reason: "store_toml_missing",
   } satisfies DeepRequired<StoreDamagedData>,
+  "error.store_permissions.data.json": {
+    path: "/home/user/.local/share/rewindspace/store.toml",
+  } satisfies DeepRequired<StorePermissionsData>,
   [`${Method.WorkspacePause}.params.json`]: { workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374" } satisfies DeepRequired<WorkspacePauseParams>,
   [`${Method.WorkspacePause}.result.json`]: { state: "paused" } satisfies DeepRequired<WorkspacePauseResult>,
   [`${Method.WorkspaceResume}.params.json`]: { workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374" } satisfies DeepRequired<WorkspaceResumeParams>,
@@ -269,6 +273,7 @@ describe("protocol constants", () => {
       RestoreApplying: -32003,
       UnsupportedFilesystem: -32004,
       StoreDamaged: -32005,
+      StorePermissions: -32006,
     });
   });
 

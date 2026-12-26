@@ -214,6 +214,9 @@ func (r *registry) stateLocked(ctx context.Context, id string) (*wsState, *rpcEr
 	if r.dataDir == "" {
 		return nil, internalError(errors.New("cannot find the data directory: set HOME or XDG_DATA_HOME"))
 	}
+	if r.refused != nil {
+		return nil, storePermissionsError(r.refused)
+	}
 	// The store check runs on a cache hit too, so a store that lost its
 	// store.toml is refused as workspace.register refuses it (PR #89
 	// review).
