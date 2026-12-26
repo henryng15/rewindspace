@@ -2251,3 +2251,54 @@ func TestSchedIngest(t *testing.T) {
 type workerFunc func(Work) bool
 
 func (f workerFunc) Offer(w Work) bool { return f(w) }
+
+// First review of PR #122, finding 1: a file renamed before its read stays
+// in the ingest in its class, also between the two halves of the rename,
+// and a file whose reads ran out of tries is still not done.
+func TestSchedIngestRenameAndTried(t *testing.T) {
+	queued := func(t *testing.T) *sched {
+		h := newSched(t)
+		h.w.room = 0
+		h.s.Ingest("u/a", IngestUntracked, Stat{Size: 1})
+		h.s.Ingest("u/b", IngestUntracked, Stat{Size: 1})
+		h.s.Ingest("c", IngestClean, Stat{Size: 1})
+		return h
+	}
+	want := func(t *testing.T, h *sched, left, gone int, untracked bool, when string) {
+		t.Helper()
+		if st := h.s.Stats(); st.IngestLeft != left || st.IngestGone != gone || st.IngestUntracked != untracked {
+			t.Errorf("%s: left %d, gone %d, untracked %v; want %d, %d, %v",
+				when, st.IngestLeft, st.IngestGone, st.IngestUntracked, left, gone, untracked)
+		}
+	}
+	for _, c := range []struct {
+		name, from, to string
+		dir            bool
+	}{{"folder", "u", "w", true}, {"file", "u/a", "u/z", false}} {
+		t.Run(c.name, func(t *testing.T) {
+			h := queued(t)
+			h.move(OpMovedFrom, c.from, c.dir, 1)
+			want(t, h, 3, 0, true, "between the halves")
+			h.move(OpMovedTo, c.to, c.dir, 1)
+			want(t, h, 3, 0, true, "after the rename")
+		})
+	}
+	t.Run("moved out", func(t *testing.T) {
+		h := queued(t)
+		h.move(OpMovedFrom, "u", true, 1)
+		h.after(time.Second)
+		want(t, h, 1, 2, false, "after the pairing window")
+	})
+	t.Run("out of tries", func(t *testing.T) {
+		h := newSched(t)
+		h.s.Ingest("u/a", IngestUntracked, Stat{Size: 1})
+		for range tornReads {
+			h.after(quietDelay)
+			h.s.Complete(read("u/a"), Result{Outcome: OutcomeChanged, Denied: true})
+		}
+		want(t, h, 1, 0, true, "out of tries")
+		if st := h.s.Stats(); st.IngestHolding != 0 {
+			t.Errorf("holding = %d, want 0", st.IngestHolding)
+		}
+	})
+}

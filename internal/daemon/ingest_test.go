@@ -4,6 +4,7 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -203,5 +204,131 @@ func TestIngestStatus(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(r.dataDir, workspacesDir, id, ingestedName)); err != nil {
 		t.Errorf("no record that the ingest is done: %v", err)
+	}
+}
+
+// untrackedFixture is a repository with one clean tracked file and ten
+// untracked files in u/.
+func untrackedFixture(t *testing.T) string {
+	t.Helper()
+	root := realTemp(t)
+	gitIn(t, root, "init", "-q")
+	writeFile(t, filepath.Join(root, "c.txt"), "clean")
+	gitIn(t, root, "add", ".")
+	gitIn(t, root, "commit", "-qm", "one")
+	for i := range 10 {
+		writeFile(t, filepath.Join(root, "u", fmt.Sprintf("f%d", i)), "untracked")
+	}
+	return root
+}
+
+// First review of PR #122, finding 1: a folder renamed before its files
+// are read stays in the ingest, and its untracked files are not done.
+func TestIngestStatusRenamedFolder(t *testing.T) {
+	r := testRegistry(t, rootExt4)
+	root := untrackedFixture(t)
+	release := holdReads(t, r, func(rel string) bool { return strings.HasPrefix(rel, "u/") })
+	id := register(t, r, root, false)
+	c := captureOf(r, id)
+	var before proto.WorkspaceStatusResult
+	waitFor(t, "the ingest to reach u/", func() bool {
+		before = statusOf(t, r, id)
+		return before.Ingest != nil && before.Ingest.FilesTotal-before.Ingest.FilesProtected == 11
+	})
+	if err := os.Rename(filepath.Join(root, "u"), filepath.Join(root, "w")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the rename", func() bool {
+		_, ok := c.table.Lookup("w/f9")
+		return ok
+	})
+	st := statusOf(t, r, id)
+	if st.Ingest == nil || st.Ingest.UntrackedDone || st.Ingest.FilesTotal != before.Ingest.FilesTotal {
+		t.Errorf("ingest after the rename = %+v, want %d files and untracked not done", st.Ingest, before.Ingest.FilesTotal)
+	}
+	release()
+	waitCaughtUp(t, r, id)
+	waitLatest(t, r, id, "w/f9", content("untracked"))
+}
+
+// First review of PR #122, finding 1: an untracked file that cannot be
+// read is not done.
+func TestIngestStatusUnreadable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	r := testRegistry(t, rootExt4)
+	root := untrackedFixture(t)
+	if err := os.Chmod(filepath.Join(root, "u/f0"), 0); err != nil {
+		t.Fatal(err)
+	}
+	release := holdReads(t, r, func(rel string) bool { return rel == "c.txt" })
+	id := register(t, r, root, false)
+	c := captureOf(r, id)
+	waitFor(t, "the reads of u/f0 to run out of tries", func() bool {
+		st := c.sched.Stats()
+		return st.IngestLeft == 2 && st.IngestHolding == 1
+	})
+	if st := statusOf(t, r, id); st.Ingest == nil || st.Ingest.UntrackedDone {
+		t.Errorf("ingest = %+v, want untracked not done", st.Ingest)
+	}
+	release()
+}
+
+// First review of PR #122, nit 6: a file the scope takes out between the
+// walk and its queueing is not part of the ingest.
+func TestIngestScopeChangedBeforeQueue(t *testing.T) {
+	r := testRegistry(t, rootExt4)
+	root := realTemp(t)
+	id := register(t, r, root, false)
+	waitCaughtUp(t, r, id)
+	mustSet(t, r, id, "exclude", `["out.txt"]`)
+	waitCaughtUp(t, r, id)
+	writeFile(t, filepath.Join(root, "out.txt"), "out")
+	c := captureOf(r, id)
+	st := capture.Stat{Mode: 0o100644, Size: 3}
+	c.ingest(&capture.ScanResult{
+		State:   map[string]capture.Stat{"out.txt": st},
+		Changes: []capture.Change{{Kind: capture.ChangeCreated, Path: "out.txt", Stat: st}},
+	}, nil)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ingestTotal != 0 {
+		t.Errorf("files of the ingest = %d, want 0", c.ingestTotal)
+	}
+}
+
+// First review of PR #122, nit 5: a start that cannot tell whether the
+// ingest is done leaves no watcher behind.
+func TestIngestRecordUnreadableLeavesNoWatcher(t *testing.T) {
+	r := testRegistry(t, rootExt4)
+	id := register(t, r, realTemp(t), false)
+	r.stop()
+	record := filepath.Join(r.dataDir, workspacesDir, id, ingestedName)
+	if err := os.RemoveAll(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(ingestedName, record); err != nil { // stat: ELOOP
+		t.Fatal(err)
+	}
+	inotify := func() (n int) {
+		fds, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, fd := range fds {
+			if l, _ := os.Readlink("/proc/self/fd/" + fd.Name()); l == "anon_inode:inotify" {
+				n++
+			}
+		}
+		return n
+	}
+	before := inotify()
+	n := restart(t, r)
+	if captureOf(n, id) != nil {
+		t.Fatal("the capture started")
+	}
+	if got := inotify(); got != before {
+		t.Errorf("%d inotify instances after the failed start, want %d", got, before)
 	}
 }
