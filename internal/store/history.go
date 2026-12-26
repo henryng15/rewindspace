@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"time"
 )
 
@@ -116,4 +117,9 @@ func (m *Meta) Checkpoint(ctx context.Context, id int64) (CheckpointRow, bool, e
 // checkpoint taken at atMS.
 func CheckpointKept(atMS int64, now time.Time) bool {
 	return atMS >= now.Add(-checkpointRetention).UnixMilli()
+}
+
+// ObjectID is the id that r's content would be stored under. Nothing is stored.
+func (s *ObjectStore) ObjectID(r io.Reader) ([32]byte, error) {
+	return [32]byte{}, errors.New("not implemented")
 }

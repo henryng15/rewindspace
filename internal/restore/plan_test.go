@@ -7,8 +7,11 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/henryng15/rewindspace/internal/store"
 )
@@ -18,6 +21,7 @@ type env struct {
 	root, dir string
 	meta      *store.Meta
 	commit    *store.Committer
+	objs      *store.ObjectStore
 	p         *Planner
 	seq       int64
 }
@@ -35,7 +39,7 @@ func newEnv(t *testing.T) *env {
 	t.Cleanup(func() { objs.Close() })
 	e.meta, e.commit = meta, store.NewCommitter(objs)
 	t.Cleanup(func() { e.commit.Close() })
-	e.p = &Planner{Meta: meta}
+	e.objs, e.p = objs, &Planner{Meta: meta, Objects: objs}
 	return e
 }
 
@@ -79,6 +83,18 @@ func (e *env) disk(rel, content string) {
 	full := filepath.Join(e.root, rel)
 	e.must(os.MkdirAll(filepath.Dir(full), 0o755))
 	e.must(os.WriteFile(full, []byte(content), 0o644))
+	e.must(os.Chmod(full, 0o644))
+	// The mtime that add records.
+	e.must(os.Chtimes(full, time.Unix(0, 7), time.Unix(0, 7)))
+}
+
+// id is the object id of content, taken by storing it.
+func (e *env) id(content string) [32]byte {
+	e.t.Helper()
+	id, err := e.objs.Put(context.Background(), []byte(content))
+	e.must(err)
+	e.objs.Release(id)
+	return id
 }
 
 func (e *env) object(id int64) [32]byte {
@@ -174,7 +190,8 @@ func TestUncovered(t *testing.T) {
 		e.gone(rel)
 		e.disk(rel, "now")
 	}
-	e.disk("big.bin", string(make([]byte, 1<<20+1)))
+	big := string(make([]byte, 1<<20+1))
+	e.disk("big.bin", big)
 	for i, want := range []Reason{OverSize, Excluded, SecretFile, ""} {
 		p, err := e.p.File(ctx, ids[i])
 		e.must(err)
@@ -185,6 +202,17 @@ func TestUncovered(t *testing.T) {
 			wantEntries(t, "uncovered", p.Uncovered)
 		} else {
 			wantEntries(t, "uncovered", p.Uncovered, Entry{p.Items[0].Path, want})
+		}
+		// What cannot be captured is expected as it is on disk; else the
+		// newest durable version, here a deletion, is expected.
+		expected := State{Absent: true}
+		if want == OverSize {
+			expected = State{Object: e.id(big)}
+		} else if want != "" {
+			expected = State{Object: e.id("now")}
+		}
+		if got := p.Items[0].Expected; got != expected {
+			t.Errorf("%s expects %+v, want %+v", p.Items[0].Path, got, expected)
 		}
 	}
 }
@@ -234,7 +262,7 @@ func TestUndoAction(t *testing.T) {
 	mod := e.file("mod", "1")
 	del := e.file("del", "1")
 	e.missed("lost")
-	e.p.BaselineSeq = e.seq
+	e.p.CompleteSince = e.seq
 	a := []int64{e.file("mod", "2")}
 	after := e.file("mod", "3")
 	a = append(a, after, e.gone("del"), e.file("new", "n"), e.file("lost", "l"))
@@ -264,7 +292,7 @@ func TestUndoAction(t *testing.T) {
 		t.Error("a path outside the action was accepted")
 	}
 
-	e.p.BaselineSeq = 0
+	e.p.CompleteSince = 0
 	p, err = e.p.UndoAction(ctx, a, []string{"new"})
 	e.wantTargets(p, err, map[string]int64{})
 	wantEntries(t, "not restorable", p.NotRestorable, Entry{"new", AbsenceUnknown})
@@ -290,7 +318,7 @@ func TestUndoActionNeverDeletesWhatItCannotProveNew(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
 	e.file("seed", "s")
-	e.p.BaselineSeq = e.seq
+	e.p.CompleteSince = e.seq
 
 	// A gap over the folder at the time of the action.
 	at := time.Now().UnixMilli()
@@ -318,7 +346,7 @@ func TestUndoPausedAction(t *testing.T) {
 	e := newEnv(t)
 	edited := e.file("edited", "before")
 	removed := e.file("removed", "before")
-	same := e.file("same", "before")
+	e.file("same", "before")
 	paused := e.seq
 	reconciled := e.file("edited", "after")
 	e.gone("removed")
@@ -329,15 +357,14 @@ func TestUndoPausedAction(t *testing.T) {
 	e.disk("same", "before")
 
 	p, err := e.p.UndoPausedAction(context.Background(), PausedAction{
-		Paths: []string{"edited", "removed", "same", "made"}, PausedSeq: paused, ResumedSeq: resumed,
-		StartedAtMS: time.Now().UnixMilli()})
-	e.wantTargets(p, err, map[string]int64{"edited": edited, "removed": removed, "same": same})
+		Paths: []string{"edited", "removed", "same", "made"}, PausedSeq: paused, ResumedSeq: resumed})
+	e.wantTargets(p, err, map[string]int64{"edited": edited, "removed": removed})
 	wantEntries(t, "not restorable", p.NotRestorable, Entry{"made", NoCopyBeforePause})
 	if !p.PausedAction || p.Kind != KindActionUndo {
 		t.Errorf("plan = %+v", p)
 	}
 	for path, want := range map[string]State{
-		"edited": {Object: e.object(reconciled)}, "removed": {Absent: true}, "same": {Object: e.object(same)},
+		"edited": {Object: e.object(reconciled)}, "removed": {Absent: true},
 	} {
 		if got := item(t, p, path).Expected; got != want {
 			t.Errorf("%s expects %+v, want %+v", path, got, want)
@@ -348,7 +375,8 @@ func TestUndoPausedAction(t *testing.T) {
 func TestCheckpoint(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
-	keep := e.file("keep", "1")
+	e.file("keep", "1")
+	e.file("dz", "1")
 	mod := e.file("d/mod", "1")
 	del := e.file("del", "1")
 	e.file("early", "1")
@@ -360,17 +388,26 @@ func TestCheckpoint(t *testing.T) {
 	e.gone("del")
 	e.file("again", "2")
 	e.file("d/new", "n")
-	for _, rel := range []string{"keep", "d/mod", "again", "d/new"} {
+	for _, rel := range []string{"d/mod", "again", "d/new"} {
 		e.disk(rel, "x")
 	}
+	e.disk("keep", "1")
+	e.disk("dz", "1")
+	p, err := e.p.Checkpoint(ctx, cp, CheckpointOptions{Exact: true})
+	e.wantTargets(p, err, map[string]int64{"d/mod": mod, "del": del})
+	wantEntries(t, "completeness unknown", p.NotRestorable, Entry{"again", AbsenceUnknown}, Entry{"d/new", AbsenceUnknown})
+	e.p.CompleteSince = 1
 
-	p, err := e.p.Checkpoint(ctx, cp, CheckpointOptions{})
-	e.wantTargets(p, err, map[string]int64{"keep": keep, "d/mod": mod, "del": del})
+	p, err = e.p.Checkpoint(ctx, cp, CheckpointOptions{})
+	e.wantTargets(p, err, map[string]int64{"d/mod": mod, "del": del})
+	if p.Files != 2 || p.Bytes != 2 {
+		t.Errorf("summary: %d files, %d bytes", p.Files, p.Bytes)
+	}
 	if p.Kind != KindCheckpoint || item(t, p, "del").Expected != (State{Absent: true}) {
 		t.Errorf("plan = %+v", p)
 	}
 	p, err = e.p.Checkpoint(ctx, cp, CheckpointOptions{Exact: true})
-	e.wantTargets(p, err, map[string]int64{"keep": keep, "d/mod": mod, "del": del, "again": 0, "d/new": 0})
+	e.wantTargets(p, err, map[string]int64{"d/mod": mod, "del": del, "again": 0, "d/new": 0})
 	p, err = e.p.Checkpoint(ctx, cp, CheckpointOptions{Exact: true, Subtree: "d"})
 	e.wantTargets(p, err, map[string]int64{"d/mod": mod, "d/new": 0})
 }
@@ -379,6 +416,7 @@ func TestCheckpointWithoutBarrier(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
 	ok := e.file("ok", "1")
+	e.p.CompleteSince = 1
 	e.file("d/stale", "1")
 	cp := e.checkpoint(false, "d")
 	e.file("new", "n")
@@ -406,4 +444,140 @@ func TestToCopy(t *testing.T) {
 	p, err = e.p.ToCopy(ctx, v, "a")
 	e.wantTargets(p, err, map[string]int64{})
 	wantEntries(t, "not restorable", p.NotRestorable, Entry{"a", DestinationExists})
+}
+
+func TestCheckpointFileRecreatedButNotCaptured(t *testing.T) {
+	e := newEnv(t)
+	e.p.CompleteSince = 1
+	e.file("a", "1")
+	e.gone("a")
+	cp := e.checkpoint(true)
+	e.missed("a")
+	e.disk("a", "not captured")
+	p, err := e.p.Checkpoint(context.Background(), cp, CheckpointOptions{Exact: true})
+	e.wantTargets(p, err, map[string]int64{})
+	wantEntries(t, "not restorable", p.NotRestorable, Entry{"a", MissedVersion})
+}
+
+func TestExpectedStateOfAnOverSizeFileAfterAMissedMarker(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	s := store.DefaultSettings()
+	s.MaxFileSizeMiB = 1
+	e.must(e.meta.SetSettings(ctx, s))
+	v := e.file("a", "1")
+	cp := e.checkpoint(true)
+	e.missed("a")
+	big := string(make([]byte, 1<<20+1))
+	e.disk("a", big)
+	want := State{Object: e.id(big)}
+	for _, plan := range []func() (Plan, error){
+		func() (Plan, error) { return e.p.File(ctx, v) },
+		func() (Plan, error) { return e.p.Checkpoint(ctx, cp, CheckpointOptions{}) },
+	} {
+		p, err := plan()
+		e.wantTargets(p, err, map[string]int64{"a": v})
+		wantEntries(t, "uncovered", p.Uncovered, Entry{"a", OverSize})
+		if got := item(t, p, "a").Expected; got != want {
+			t.Errorf("expects %+v, want what is on disk", got)
+		}
+	}
+}
+
+// An undo keeps the state of the action as the expected one: a newer change
+// that cannot be captured is never planned over.
+func TestUndoOfAChangeThatCannotBeCaptured(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	s := store.DefaultSettings()
+	s.MaxFileSizeMiB = 1
+	e.must(e.meta.SetSettings(ctx, s))
+	e.file("a", "1")
+	v := e.file("a", "2")
+	e.disk("a", string(make([]byte, 1<<20+1)))
+	p, err := e.p.UndoAction(ctx, []int64{v}, nil)
+	e.wantTargets(p, err, map[string]int64{})
+	wantEntries(t, "not restorable", p.NotRestorable, Entry{"a", ChangedSince})
+}
+
+func TestUndoDeleteAfterATombstone(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	e.file("seed", "s")
+	e.file("a", "1")
+	e.gone("a")
+	v := e.file("a", "2")
+	p, err := e.p.UndoAction(ctx, []int64{v}, nil)
+	e.must(err)
+	wantEntries(t, "completeness unknown", p.NotRestorable, Entry{"a", AbsenceUnknown})
+
+	e.p.CompleteSince = 1
+	p, err = e.p.UndoAction(ctx, []int64{v}, nil)
+	e.wantTargets(p, err, map[string]int64{"a": 0})
+
+	_, err = e.meta.OpenGap(ctx, time.Now().UnixMilli()-1000, 0, "", "watcher_failed")
+	e.must(err)
+	p, err = e.p.UndoAction(ctx, []int64{v}, nil)
+	e.wantTargets(p, err, map[string]int64{})
+	wantEntries(t, "under a gap", p.NotRestorable, Entry{"a", AbsenceUnknown})
+}
+
+// A file replaced by a folder, and a folder by a file: the deletes that go
+// with a path left as it is are left too.
+func TestUndoFileFolderSwap(t *testing.T) {
+	e := newEnv(t)
+	e.file("d/x", "1")
+	e.file("f", "1")
+	e.p.CompleteSince = e.seq
+	a := []int64{e.gone("d/x"), e.file("d", "file"), e.gone("f"), e.file("f/y", "n")}
+	e.disk("d", "file")
+	e.disk("f/y", "n")
+	p, err := e.p.UndoAction(context.Background(), a, nil)
+	e.wantTargets(p, err, map[string]int64{})
+	wantEntries(t, "not restorable", p.NotRestorable,
+		Entry{"d", FileFolderSwap}, Entry{"d/x", ParentNotDirectory},
+		Entry{"f", IsDirectory}, Entry{"f/y", FileFolderSwap})
+	if p.Files != 0 || p.Deletes != 0 || p.Bytes != 0 {
+		t.Errorf("summary: %+v", p)
+	}
+}
+
+func TestPausedActionPastRetention(t *testing.T) {
+	e := newEnv(t)
+	e.add("a", store.VersionContent, "1", 30*24*time.Hour)
+	paused := e.seq
+	e.add("a", store.VersionContent, "2", 8*24*time.Hour)
+	p, err := e.p.UndoPausedAction(context.Background(), PausedAction{Paths: []string{"a"}, PausedSeq: paused, ResumedSeq: e.seq})
+	e.must(err)
+	wantEntries(t, "not restorable", p.NotRestorable, Entry{"a", HistoryExpired})
+}
+
+func TestWhatIsAtThePath(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	long := strings.Repeat("n", 300)
+	e.must(unix.Mkfifo(filepath.Join(e.root, "pipe"), 0o644))
+	e.disk("plain", "x")
+	want := map[string]Reason{"pipe": NotAFile, long: CannotCheck}
+	if os.Geteuid() != 0 {
+		e.disk("locked", "x")
+		e.must(os.Chmod(filepath.Join(e.root, "locked"), 0))
+		want["locked"] = PermissionDenied
+	}
+	for rel, why := range want {
+		p, err := e.p.File(ctx, e.file(rel, "v"))
+		e.wantTargets(p, err, map[string]int64{})
+		wantEntries(t, rel, p.NotRestorable, Entry{rel, why})
+	}
+
+	p, err := e.p.ToCopy(ctx, e.file("src", "v"), "plain/copy")
+	e.wantTargets(p, err, map[string]int64{})
+	wantEntries(t, "to copy", p.NotRestorable, Entry{"plain/copy", ParentNotDirectory})
+
+	link := e.add("l", store.VersionSymlink, "target", 0)
+	p, err = e.p.File(ctx, link)
+	e.wantTargets(p, err, map[string]int64{"l": link})
+	if it := p.Items[0]; !it.Target.Symlink || it.Expected != (State{Symlink: true, Object: e.id("target")}) {
+		t.Errorf("symlink item = %+v", it)
+	}
 }

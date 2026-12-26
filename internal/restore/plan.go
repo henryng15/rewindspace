@@ -62,6 +62,8 @@ const (
 	CannotCheck           Reason = "cannot_check" // the current state cannot be read
 	BadPath               Reason = "bad_path"
 	DestinationExists     Reason = "destination_exists"
+	ChangedSince          Reason = "changed_since"    // changed, and what is there cannot be captured
+	FileFolderSwap        Reason = "file_folder_swap" // a delete that goes with a path left as it is
 )
 
 // Version is the content a plan item restores.
@@ -113,18 +115,23 @@ type Planner struct {
 	// Unsupported are the folders of the unsupported subtrees (spec 6.3),
 	// workspace-relative; nothing in them is ever a plan item.
 	Unsupported []string
-	// BaselineSeq is a seq by which the initial ingest had stored every
-	// in-scope file, 0 when unknown. Undo deletes a file that has no
-	// earlier version only for an action that started after it.
-	BaselineSeq int64
+	// Objects gives the id of what is on disk, for an item whose current
+	// content cannot be captured. It only hashes; nothing is stored.
+	Objects *store.ObjectStore
+	// CompleteSince is a seq since which every file of the workspace has
+	// been stored: the initial ingest had ended, and no exclude rule,
+	// secret answer or size limit has kept a file out since. The store
+	// keeps no record of that, so with 0, unknown, no plan deletes a file
+	// on the grounds that it did not exist. An undo needs an action that
+	// started after it, a checkpoint one taken at or after it.
+	CompleteSince int64
 }
 
 // PausedAction is an action taken while paused, which has no versions.
 type PausedAction struct {
-	Paths       []string // the files the action touched
-	PausedSeq   int64    // the last seq before the pause
-	ResumedSeq  int64    // the last seq when the reconcile scan at resume ended
-	StartedAtMS int64
+	Paths      []string // the files the action touched
+	PausedSeq  int64    // the last seq before the pause
+	ResumedSeq int64    // the last seq when the reconcile scan at resume ended
 }
 
 // CheckpointOptions narrow a restore to a checkpoint.
@@ -415,7 +422,7 @@ func (p *Planner) UndoAction(ctx context.Context, versionIDs []int64, paths []st
 			gap := slices.ContainsFunc(gaps, func(g store.Gap) bool {
 				return under(rel, g.Scope) && g.FromMS <= endMS && (g.ToMS == 0 || g.ToMS >= startMS)
 			})
-			if !intact(h) || p.BaselineSeq == 0 || startSeq <= p.BaselineSeq || gap {
+			if !intact(h) || p.CompleteSince == 0 || startSeq <= p.CompleteSince || gap {
 				why = AbsenceUnknown
 			}
 		case h.Rows[first].CapturedAtMS < b.cutoffMS:
