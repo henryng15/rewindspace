@@ -241,6 +241,33 @@ func TestGCKeepsObjectsInFlight(t *testing.T) {
 	mustGet(t, g.objStore, mustWait(t, late).ObjectID, detBytes(4, 100))
 }
 
+// Once its version committed, a streamed object is swept like any other.
+func TestGCSweepsStreamedContent(t *testing.T) {
+	g := newGCStore(t)
+	g.content(t, "a", detBytes(1, 100), ago(90))
+	pid := g.paths["a"]
+	// Twice: the second stream finds every chunk stored.
+	for i := range int64(2) {
+		id, err := g.PutReader(t.Context(), bytes.NewReader(detBytes(2, 6<<20)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := contentVersion(pid, 100+i, nil)
+		v.CapturedAtMS = ago(60)
+		p := mustSubmit(t, g.c, Write{Object: &id, Version: v})
+		if err := g.c.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		mustWait(t, p)
+	}
+	g.seq = 101
+	g.content(t, "a", detBytes(3, 100), ago(30))
+	g.gc(t, 7*day)
+	if n := objectRows(t, g.meta); n != 1 {
+		t.Fatalf("%d objects rows, want only the newest content", n)
+	}
+}
+
 // Objects that never got a version are swept once no writer of this
 // process holds them.
 func TestGCSweepsOrphansAfterReopen(t *testing.T) {

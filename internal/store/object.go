@@ -93,6 +93,7 @@ type ObjectStore struct {
 	nextSeq uint64      // sequence of the next pack to create
 	bloom   *bloomFilter
 	closed  bool
+	held    map[[32]byte]int // objects GC must keep, by hold count (gc.go)
 	// dirSynced: dir and its entry in its parent were synced since the
 	// store opened (mkdirAllSync), so new packs skip that step.
 	dirSynced bool
@@ -596,6 +597,12 @@ func (s *ObjectStore) stageStreamed(ctx context.Context, b *batch, r newRecord) 
 	s.mu.Lock()
 	known, corrupt, err := false, false, errStoreClosed
 	if !s.closed {
+		// A chunk is held until b commits, which puts it in the manifest's
+		// chunks rows; a whole content until its version commits.
+		s.hold(r.id)
+		if r.kind == KindChunk {
+			b.chunkHolds = append(b.chunkHolds, r.id)
+		}
 		known, corrupt, err = s.lookup(ctx, r.id)
 	}
 	s.mu.Unlock()
@@ -640,6 +647,8 @@ type batch struct {
 	versions  []batchVersion
 	confirms  []int64           // versions rows whose young mark is cleared
 	ids       map[[32]byte]bool // ids in placed: a batch stores an id once
+	// chunkHolds are the chunks held until the batch commits.
+	chunkHolds [][32]byte
 }
 
 // manifestRows are the chunks rows of manifest id.
@@ -666,6 +675,8 @@ func (s *ObjectStore) stage(ctx context.Context, b *batch, id [32]byte, content 
 	if s.closed {
 		return errStoreClosed
 	}
+	// Once per write, so that every versions row releases its own hold.
+	s.hold(id)
 	if b.ids[id] {
 		return nil
 	}
@@ -679,6 +690,11 @@ func (s *ObjectStore) stage(ctx context.Context, b *batch, id [32]byte, content 
 		if recs, entries, err = s.chunkRecords(ctx, b, id, content); err != nil {
 			return err
 		}
+	}
+	// Chunks stored already are needed until the manifest's rows commit.
+	for _, e := range entries {
+		s.hold(e.id)
+		b.chunkHolds = append(b.chunkHolds, e.id)
 	}
 	// The last record is id's own: a blob or the manifest. A row marked
 	// corrupt is not a dedup hit; the new record replaces it (issue #35).
@@ -708,6 +724,8 @@ func (s *ObjectStore) stage(ctx context.Context, b *batch, id [32]byte, content 
 // nothing. The caller holds s.mu.
 func (s *ObjectStore) commit(ctx context.Context, b *batch) error {
 	if len(b.placed) == 0 && len(b.versions) == 0 && len(b.confirms) == 0 {
+		// Everything is stored already, the manifest's chunks rows too.
+		s.releaseChunks(b)
 		return nil
 	}
 	if s.closed {
@@ -732,6 +750,12 @@ func (s *ObjectStore) commit(ctx context.Context, b *batch) error {
 	if err := s.insert(ctx, b); err != nil {
 		return err
 	}
+	for _, bv := range b.versions {
+		if bv.hasObj {
+			s.release(bv.obj)
+		}
+	}
+	s.releaseChunks(b)
 	if s.bloom.full() {
 		// The filter keeps no false negatives when full, only more false
 		// positives, so a failed rebuild keeps it and is tried again on
@@ -956,6 +980,13 @@ func (s *ObjectStore) insert(ctx context.Context, b *batch) error {
 		var obj any // NULL for a version without an object
 		if bv.hasObj {
 			obj = bv.obj[:]
+			var stored bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM objects WHERE id = ?)`, obj).Scan(&stored); err != nil {
+				return fmt.Errorf("object store: look up object: %w", err)
+			}
+			if !stored {
+				return fmt.Errorf("%w: %x", errObjectGone, bv.obj)
+			}
 		}
 		if err := insertVersion(ctx, tx, bv, obj); err != nil {
 			return err
