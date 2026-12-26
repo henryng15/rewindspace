@@ -218,6 +218,12 @@ export interface UnprotectedCounts {
   unwatched_dirs: number;
 }
 
+export interface IngestProgress {
+  files_total: number;
+  files_protected: number;
+  untracked_done: boolean;
+}
+
 export interface WorkspaceStatusResult {
   state: WorkspaceState;
   /** Worst state first. */
@@ -226,6 +232,7 @@ export interface WorkspaceStatusResult {
   paused_at?: number;
   lag_ms_p99: number;
   queue_depth: number;
+  ingest?: IngestProgress;
   store_bytes: number;
   quota_bytes: number;
   unprotected: UnprotectedCounts;

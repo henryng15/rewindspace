@@ -90,6 +90,10 @@ type Work struct {
 	// another object id, and otherwise reports Version back as durable.
 	// The worker never asks for a second read of a second read.
 	Recheck bool
+	// Ingest marks a read of the initial ingest (phase 1 section 5.3),
+	// which the worker may keep few of queued, so a live change does not
+	// wait behind them.
+	Ingest bool
 }
 
 // Worker carries out work items.
@@ -1889,6 +1893,13 @@ type Stats struct {
 	LagP99 time.Duration
 	// Slow says capture is running behind (`capture_slow`, spec 7).
 	Slow bool
+	// The paths handed to Ingest: IngestLeft of them have no durable
+	// version yet, IngestHolding of those are still to be tried, and
+	// IngestUntracked says one of the latter is untracked. IngestGone
+	// counts those that were deleted, moved or taken out of scope before
+	// they were read, in all.
+	IngestLeft, IngestHolding, IngestGone int
+	IngestUntracked                       bool
 }
 
 // Stats returns a snapshot of the scheduler.

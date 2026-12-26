@@ -41,6 +41,10 @@ const (
 	marksInFlight = 256
 )
 
+// ingestedName is the file in the workspace store that says the initial
+// ingest of the workspace is done.
+const ingestedName = "ingested"
+
 // youngAge is how recent a file's ctime makes its read young (issue
 // #74). A var so tests can raise it.
 var youngAge = capture.RecheckDelay
