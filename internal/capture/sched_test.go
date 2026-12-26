@@ -1193,6 +1193,316 @@ func TestSchedMoveOutCreate(t *testing.T) {
 	})
 }
 
+// TestSchedMoveInThenGone is the regression test of the move-in then
+// rename over loss found by the T1.2.10 model test (P1-FR-15): a file
+// moved into the workspace from outside it, or from an excluded folder
+// that has no watch (an IN_MOVED_TO with no pair), whose file is renamed
+// over, moved in over, deleted or moved away within its pairing window,
+// so before it is read. Its content was never read: it gets a missed
+// marker before the work of the file that takes its place, and a barrier
+// that began after the move-in hears of the loss. A file moved on inside
+// the workspace is read at its new name, with no marker.
+func TestSchedMoveInThenGone(t *testing.T) {
+	type from struct {
+		name string
+		src  func(h *sched) string // where the file comes from, on disk
+	}
+	// An excluded folder has no watch, so its moved-from does not come.
+	froms := []from{
+		{name: "outside", src: func(h *sched) string { return filepath.Join(h.t.TempDir(), "c") }},
+		{name: "excluded folder", src: func(h *sched) string { return filepath.Join(h.root, "node_modules", "c") }},
+	}
+	// in moves a new file to c from f, and returns the time of its event.
+	in := func(h *sched, f from) time.Time {
+		h.t.Helper()
+		src := f.src(h)
+		if err := os.MkdirAll(filepath.Dir(src), 0o700); err != nil {
+			h.t.Fatal(err)
+		}
+		if err := os.WriteFile(src, []byte("first"), 0o600); err != nil {
+			h.t.Fatal(err)
+		}
+		if err := os.Rename(src, filepath.Join(h.root, "c")); err != nil {
+			h.t.Fatal(err)
+		}
+		h.clock.add(5 * time.Millisecond)
+		h.move(OpMovedTo, "c", false, 1)
+		return h.clock.now()
+	}
+	// fromOutside moves another new file from outside to p.
+	fromOutside := func(h *sched, p string, cookie uint32) {
+		h.t.Helper()
+		src := filepath.Join(h.t.TempDir(), "x")
+		put(h.t, filepath.Dir(src), "x", "other")
+		if err := os.Rename(src, filepath.Join(h.root, p)); err != nil {
+			h.t.Fatal(err)
+		}
+		h.move(OpMovedTo, p, false, cookie)
+	}
+	// toOutside moves p out of the workspace.
+	toOutside := func(h *sched, p string, cookie uint32) {
+		h.t.Helper()
+		if err := os.Rename(filepath.Join(h.root, p), filepath.Join(h.t.TempDir(), "out")); err != nil {
+			h.t.Fatal(err)
+		}
+		h.move(OpMovedFrom, p, false, cookie)
+	}
+	create := func(h *sched, p string) {
+		h.t.Helper()
+		put(h.t, h.root, p, "new")
+		h.ev(OpCreate, p)
+		h.ev(OpCloseWrite, p)
+	}
+	for _, f := range froms {
+		t.Run(f.name+", renamed over", func(t *testing.T) {
+			h := newSched(t, "node_modules")
+			put(t, h.root, "a", "second")
+			h.durable("a", 1)
+			at := in(h, f)
+			mark := h.begin()
+			h.mv("a", "c", 2)
+			h.want(missed("c", at), renamed("a", "c", 1))
+			h.wantLost(mark, true)
+			h.after(time.Second)
+			h.want()
+		})
+		t.Run(f.name+", new file renamed over", func(t *testing.T) {
+			h := newSched(t, "node_modules")
+			create(h, "a.tmp")
+			at := in(h, f)
+			h.mv("a.tmp", "c", 2)
+			h.want(missed("c", at))
+			h.after(time.Second)
+			h.want(read("c"))
+		})
+		t.Run(f.name+", moved in over again", func(t *testing.T) {
+			h := newSched(t, "node_modules")
+			at := in(h, f)
+			mark := h.begin()
+			fromOutside(h, "c", 2)
+			h.want(missed("c", at))
+			h.wantLost(mark, true)
+			h.after(time.Second)
+			h.want(read("c"))
+		})
+		t.Run(f.name+", deleted and made again", func(t *testing.T) {
+			h := newSched(t, "node_modules")
+			at := in(h, f)
+			mark := h.begin()
+			h.rm("c")
+			create(h, "c")
+			h.after(time.Second)
+			h.want(missed("c", at), read("c"))
+			h.wantLost(mark, true)
+		})
+		t.Run(f.name+", moved out and made again", func(t *testing.T) {
+			h := newSched(t, "node_modules")
+			at := in(h, f)
+			mark := h.begin()
+			toOutside(h, "c", 2)
+			create(h, "c")
+			h.after(time.Second)
+			h.want(missed("c", at), read("c"))
+			h.wantLost(mark, true)
+		})
+		t.Run(f.name+", renamed in the workspace", func(t *testing.T) {
+			h := newSched(t, "node_modules")
+			in(h, f)
+			mark := h.begin()
+			h.mv("c", "d", 2)
+			h.after(time.Second)
+			h.want(read("d"))
+			h.wantLost(mark, false)
+		})
+	}
+}
+
+// TestSchedMoveInMarkerTime is the regression test of the marker time
+// found by the T1.2.10 model test on the move-in fix: a file moved in from
+// outside the workspace and written before its pairing window ends, then
+// deleted before it is read. The end of the window, or the delete that
+// ends it early, makes the moved-in file pending with the time of its
+// move-in, which must not take the place of the later write's time: the
+// missed marker carries the time of the last event before the loss
+// (P1-FR-15).
+func TestSchedMoveInMarkerTime(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		wait time.Duration // from the write to the delete
+	}{
+		{"deleted in the window", 5 * time.Millisecond},
+		{"deleted after the window", 90 * time.Millisecond},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newSched(t)
+			put(t, filepath.Dir(h.root), "x", "first")
+			if err := os.Rename(filepath.Join(filepath.Dir(h.root), "x"), filepath.Join(h.root, "c")); err != nil {
+				t.Fatal(err)
+			}
+			h.move(OpMovedTo, "c", false, 1)
+			h.clock.add(15 * time.Millisecond)
+			put(t, h.root, "c", "second")
+			h.ev(OpModify, "c")
+			at := h.clock.now()
+			h.after(c.wait)
+			h.rm("c")
+			h.after(time.Second)
+			h.want(missed("c", at))
+		})
+	}
+}
+
+// TestSchedMoveInReadOut: a file moved in from outside the workspace whose
+// read is out when its pairing window ends, early (a rename over it) or
+// on time. A read that went out for a write after the move-in reads the
+// moved-in file: it stores that content, so a rename over the file after
+// it gets no missed marker and tells no barrier of a loss (review of the
+// move-in fix). A read that went out before the move-in did not read the
+// moved-in file, and a change during it keeps its own time in the marker
+// it gets when the file is deleted (P1-FR-15).
+func TestSchedMoveInReadOut(t *testing.T) {
+	// moveIn moves a new file from outside to c.
+	moveIn := func(h *sched) {
+		h.t.Helper()
+		put(h.t, filepath.Dir(h.root), "x", "first")
+		if err := os.Rename(filepath.Join(filepath.Dir(h.root), "x"), filepath.Join(h.root, "c")); err != nil {
+			h.t.Fatal(err)
+		}
+		h.move(OpMovedTo, "c", false, 1)
+	}
+	// write writes c and tells the scheduler, closing it when closed.
+	write := func(h *sched, content string, closed bool) {
+		h.t.Helper()
+		put(h.t, h.root, "c", content)
+		h.ev(OpModify, "c")
+		if closed {
+			h.ev(OpCloseWrite, "c")
+		}
+	}
+	// readStat is the stat of the file c as the read out reads it, with a
+	// ctime from before any barrier of the test.
+	readStat := func(h *sched) Stat {
+		h.t.Helper()
+		st := diskStat(h.t, h.root, "c")
+		st.CtimeNs = beforeCall.CtimeNs
+		return st
+	}
+	for _, c := range []struct {
+		name string
+		wait time.Duration // from the read going out to the rename over
+	}{
+		{"renamed over in the window", 0},
+		{"renamed over after the window", 50 * time.Millisecond},
+	} {
+		t.Run(c.name+", read after the move-in", func(t *testing.T) {
+			h := newSched(t)
+			h.clock.add(5 * time.Millisecond)
+			moveIn(h)
+			h.clock.add(5 * time.Millisecond)
+			write(h, "second", true)
+			h.after(55 * time.Millisecond)
+			h.want(read("c"))
+			st := readStat(h)
+			h.after(c.wait)
+			h.want()
+			mark := h.begin()
+			put(t, h.root, "n", "third")
+			h.mv("n", "c", 2)
+			h.want()
+			h.s.Complete(read("c"), durableResult(st, 9))
+			h.want()
+			h.wantLost(mark, false)
+			h.after(settleDelay)
+			h.want(read("c"))
+		})
+	}
+	for _, c := range []struct {
+		name string
+		gone func(h *sched) // the file goes, inside the window
+		want []Work
+	}{
+		{"renamed over", func(h *sched) {
+			put(h.t, h.root, "n", "third")
+			h.mv("n", "c", 2)
+		}, nil},
+		{"deleted", func(h *sched) { h.rm("c") }, []Work{tomb("c", 9)}},
+	} {
+		t.Run("read done in the window, then "+c.name, func(t *testing.T) {
+			h := newSched(t)
+			h.clock.add(5 * time.Millisecond)
+			moveIn(h)
+			h.clock.add(5 * time.Millisecond)
+			write(h, "second", true)
+			h.after(55 * time.Millisecond)
+			h.want(read("c"))
+			mark := h.begin()
+			h.s.Complete(read("c"), durableResult(readStat(h), 9))
+			h.want()
+			h.clock.add(10 * time.Millisecond)
+			c.gone(h)
+			h.want(c.want...)
+			h.wantLost(mark, false)
+			h.after(time.Second)
+			if c.want == nil {
+				h.want(read("c"))
+			} else {
+				h.want()
+			}
+		})
+	}
+	t.Run("barrier from before the write waits for the read", func(t *testing.T) {
+		h := newSched(t)
+		moveIn(h)
+		mark := h.begin()
+		h.clock.add(5 * time.Millisecond)
+		write(h, "second", true)
+		h.after(55 * time.Millisecond)
+		h.want(read("c"))
+		st := readStat(h)
+		h.after(50 * time.Millisecond)
+		if !h.s.Owed(mark).Work {
+			t.Error("the barrier does not wait for the read of the moved-in file")
+		}
+		h.s.Complete(read("c"), durableResult(st, 9))
+		h.want()
+		h.wantLost(mark, false)
+	})
+	t.Run("written during the read, deleted after the window", func(t *testing.T) {
+		h := newSched(t)
+		moveIn(h)
+		h.clock.add(5 * time.Millisecond)
+		write(h, "second", true)
+		h.after(55 * time.Millisecond)
+		h.want(read("c"))
+		st := readStat(h)
+		h.clock.add(10 * time.Millisecond)
+		write(h, "third", false)
+		at := h.clock.now()
+		h.after(40 * time.Millisecond)
+		h.rm("c")
+		h.s.Complete(read("c"), durableResult(st, 9))
+		h.want(missed("c", at), tomb("c", 9))
+	})
+	t.Run("read before the move-in, written during it, deleted after the window", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "c", "old")
+		h.ev(OpModify, "c")
+		h.after(settleDelay)
+		h.want(read("c"))
+		st := readStat(h)
+		h.clock.add(5 * time.Millisecond)
+		moveIn(h)
+		h.clock.add(65 * time.Millisecond)
+		write(h, "second", false)
+		at := h.clock.now()
+		h.after(40 * time.Millisecond)
+		h.want()
+		h.rm("c")
+		h.s.Complete(read("c"), durableResult(st, 9))
+		h.want(missed("c", at), tomb("c", 9))
+	})
+}
+
 // TestSchedAtomicSave: an editor writes a temp file and renames it over
 // the target: a modify of the target, with no marker or tombstone for
 // the temp file (section 5.4).

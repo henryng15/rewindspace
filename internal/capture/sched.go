@@ -404,6 +404,9 @@ type half struct {
 	gen    int64
 	// recs are the debt records of the files there, which move with them.
 	recs map[string]*debt
+	// covered says, for a moved-to file, that a read of it went out for
+	// an event after it, so ending it adds no change (pump).
+	covered bool
 }
 
 // scanReq is a scan waiting to be offered.
@@ -689,6 +692,7 @@ func (s *Scheduler) Event(e Event) {
 			s.unpairedAt(e.Path, false, 0)
 			s.dirty(e.Path, now, settleDelay)
 		case OpDelete:
+			s.movedInEnds(e.Path, 0)
 			s.deleted(e.Path, false)
 		case OpAttrib:
 			st, err := s.lstat(e.Path)
@@ -1569,7 +1573,9 @@ func (s *Scheduler) dirty(p string, at time.Time, delay time.Duration) {
 	// A read in progress hears of the change even in scan mode: the
 	// folder's scan does not find a change that the read's stat missed.
 	if f := s.flights[p]; f != nil {
-		f.dirtied, f.gone, f.last, f.byScan = true, false, at, false
+		// at is in the past for a moved-in file whose window ended: a
+		// later event keeps its time.
+		f.dirtied, f.gone, f.last, f.byScan = true, false, later(f.last, at), false
 		s.owe(p)
 		if f.next.IsZero() {
 			f.next = at
@@ -1604,7 +1610,7 @@ func (s *Scheduler) queueRead(p string, at time.Time, delay time.Duration) {
 		pr, due = prioBarrier, it.due // a barrier waits: later events do not delay it
 	}
 	s.unqueue(it)
-	it.prio, it.base, it.due, it.last, it.reconcile = pr, prioLive, due, at, false
+	it.prio, it.base, it.due, it.last, it.reconcile = pr, prioLive, due, later(it.last, at), false
 	s.queue(it)
 	_ = s.table.Upsert(p, func(e *Entry) { e.Deadline = int64(due) })
 	s.backpressure()
@@ -1793,6 +1799,9 @@ func (s *Scheduler) moved(e Event, now time.Time) {
 	if e.Op == OpMovedTo && in {
 		s.unpairedAt(e.Path, e.Dir, e.Cookie)
 	}
+	if in && !e.Dir {
+		s.movedInEnds(e.Path, e.Cookie)
+	}
 	if other := s.halves[e.Cookie]; other != nil && other.op != e.Op {
 		delete(s.halves, e.Cookie)
 		defer s.stamped(other.gen)()
@@ -1845,6 +1854,28 @@ func (s *Scheduler) unpairedAt(to string, dir bool, cookie uint32) {
 		}
 		return strings.Compare(a.path, b.path)
 	})
+	for _, h := range ended {
+		s.unpaired(h)
+	}
+}
+
+// movedInEnds ends the moved-to halves of files at p, other than that of
+// cookie (0 for none), as Advance would, before an event that ends the
+// file at p: a delete, a moved-from or a moved-to onto p. Such a file came
+// from outside the workspace, or from a folder with no watch, and was not
+// read yet, as its read waits for the end of the pairing window. Ended,
+// its change is pending at p, so the event finds it: a delete or a rename
+// over p gives it a missed marker (P1-FR-15), and a rename inside the
+// workspace takes it to its new name.
+func (s *Scheduler) movedInEnds(p string, cookie uint32) {
+	var ended []*half
+	for c, h := range s.halves {
+		if c != cookie && h.op == OpMovedTo && !h.dir && h.path == p {
+			delete(s.halves, c)
+			ended = append(ended, h)
+		}
+	}
+	slices.SortFunc(ended, func(a, b *half) int { return cmp.Compare(a.expire, b.expire) })
 	for _, h := range ended {
 		s.unpaired(h)
 	}
@@ -2233,6 +2264,9 @@ func (s *Scheduler) unpaired(h *half) {
 		s.scan(h.path, s.clock(h.at))
 		return
 	}
+	if h.covered {
+		return
+	}
 	s.dirty(h.path, h.at, settleDelay)
 }
 
@@ -2446,6 +2480,34 @@ func (s *Scheduler) pump(now time.Time) {
 		}
 		return false
 	}
+	// A read that goes out for an event after a file was moved in, while
+	// the moved-to half still waits, reads the moved-in file: nothing
+	// replaced or deleted it since, as such an event ends the half
+	// (movedInEnds). The read takes the half's change, which a barrier
+	// then waits for, and the half adds none when it ends (unpaired). At
+	// an equal time the read may have gone out first: the half then ends
+	// as a change of its own.
+	var movedIn map[string][]*half
+	cover := func(p string, f *flight) {
+		if len(s.halves) == 0 {
+			return
+		}
+		if movedIn == nil {
+			movedIn = map[string][]*half{}
+			for _, h := range s.halves {
+				if h.op == OpMovedTo && !h.dir && h.inScope {
+					movedIn[h.path] = append(movedIn[h.path], h)
+				}
+			}
+		}
+		for _, h := range movedIn[p] {
+			if f.event.After(h.at) {
+				h.covered = true
+				f.took = older(f.took, h.gen)
+				f.d.out = older(f.d.out, h.gen)
+			}
+		}
+	}
 	for progress := true; progress; {
 		progress = false
 		// Notes in order, each after the earlier notes on its paths and
@@ -2585,6 +2647,7 @@ func (s *Scheduler) pump(now time.Time) {
 				}
 				if !it.since.IsZero() {
 					f.event = it.last
+					cover(it.path, f)
 				}
 				_ = s.table.Upsert(it.path, func(e *Entry) {
 					f.version = e.Version
