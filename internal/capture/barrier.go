@@ -216,6 +216,32 @@ func (s *Scheduler) swapped(to string, moved bool) {
 	}
 }
 
+// overflowed handles an IN_Q_OVERFLOW. The events it dropped may have said
+// that another file took the place of any file that owes or owed a change,
+// which no read can tell: all that a barrier waits for or was paid is lost.
+// Only a pending second read is kept, as it knows the inode of its file.
+func (s *Scheduler) overflowed() {
+	for _, l := range s.past {
+		s.lose(l.gen, l.at)
+	}
+	for _, d := range s.debts {
+		s.lose(d.unread, s.gen)
+		for _, l := range d.late {
+			s.lose(l.gen, s.gen)
+		}
+	}
+	for _, h := range s.halves {
+		for _, d := range h.recs {
+			s.lose(d.unread, s.gen)
+		}
+	}
+	for _, f := range s.flights {
+		if f.d != nil && !f.recheck {
+			s.lose(f.d.out, older(f.d.struck, s.gen))
+		}
+	}
+}
+
 // loseDebt loses everything d owes but the read out, which settle decides.
 func (s *Scheduler) loseDebt(d *debt, at int64) {
 	s.lose(d.unread, at)

@@ -606,6 +606,7 @@ func (s *Scheduler) Event(e Event) {
 	switch {
 	case e.Op == OpOverflow:
 		// The gap is the status engine's (T1.2.12).
+		s.overflowed()
 		// The second reads that wait and the reads out may cover a write
 		// whose end event was lost (spec 2.2 step 3).
 		s.expose(".")
