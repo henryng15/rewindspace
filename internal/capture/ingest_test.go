@@ -2,6 +2,7 @@ package capture
 
 import (
 	"context"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -180,7 +181,45 @@ func TestClassifyIngestFetchesNothing(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nunset GIT_NO_LAZY_FETCH\nexec "+real+" \"$@\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// A command git takes as a program, not a shell line.
+	script := func(t *testing.T, root, rel, command string) string {
+		p := filepath.Join(root, rel)
+		put(t, root, rel, "#!/bin/sh\n"+command+"\n")
+		if err := os.Chmod(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	// git fetch reads fetch.bundleURI before it opens a transport, and an
+	// https bundle goes through a proxy whose password git then asks for.
+	bundleProxy := map[string]string{"remote.origin.url": "x", "fetch.bundleURI": "https://h.invalid/x", "http.proxy": "http://u@127.0.0.1:1"}
 	for name, remote := range map[string]func(root, command string) map[string]string{
+		// The empty name is a transport too: git runs "remote-".
+		"transport with no name": func(_, command string) map[string]string {
+			return map[string]string{"remote.origin.url": "::x", "alias.remote-": "!" + command + ";:"}
+		},
+		"empty remote.vcs": func(_, command string) map[string]string {
+			return map[string]string{"remote.origin.url": "x", "remote.origin.vcs": "", "alias.remote-": "!" + command + ";:"}
+		},
+		"bundle credential.helper": func(_, command string) map[string]string {
+			conf := maps.Clone(bundleProxy)
+			conf["credential.helper"] = "!" + command + ";:"
+			return conf
+		},
+		"bundle core.askPass": func(root, command string) map[string]string {
+			conf := maps.Clone(bundleProxy)
+			conf["core.askPass"] = script(t, root, ".git/askpass", command)
+			return conf
+		},
+		// A local bundle makes git write refs, which runs a hook.
+		"bundle hook": func(root, command string) map[string]string {
+			src := dirtyRepo(t, "")
+			bundle := filepath.Join(root, ".git", "b.bundle")
+			gitIn(t, src, "commit", "-qam", "two")
+			gitIn(t, src, "bundle", "create", "-q", bundle, "HEAD", "--branches")
+			script(t, root, ".git/hooks/reference-transaction", command)
+			return map[string]string{"remote.origin.url": "x", "fetch.bundleURI": bundle}
+		},
 		"ext url": func(_, command string) map[string]string {
 			return map[string]string{"remote.origin.url": "ext::sh -c " + strings.ReplaceAll(command, " ", "% "), "protocol.ext.allow": "always"}
 		},

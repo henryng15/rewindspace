@@ -2323,6 +2323,43 @@ func TestSchedIngestBackpressure(t *testing.T) {
 		h.s.Scanned(modeScan("w", 1), ScanResult{}, nil) // nothing is there now
 		want(t, h, n, 0, "after the scan of the old name")
 	})
+	// Second review of PR #126: a scan offered before a rename may have
+	// passed the new name, so it does not end the scan mode there.
+	t.Run("renamed back while the scan is out", func(t *testing.T) {
+		h := queued(t)
+		rename(h, "u", "w", 1)
+		h.w.room = -1
+		h.s.Advance()
+		h.w.room = 0
+		rename(h, "w", "x", 2)
+		rename(h, "x", "w", 3)
+		h.s.Scanned(modeScan("w", 1), ScanResult{}, nil)
+		want(t, h, n, 0, "after the old scan")
+	})
+	t.Run("renamed inside a folder while its scan is out", func(t *testing.T) {
+		h := newSched(t)
+		h.s.lowPaths, h.s.highPaths = 5, 20
+		h.w.room = 0
+		for i := range n {
+			h.s.Ingest(fmt.Sprintf("u/a/f%02d", i), IngestUntracked, Stat{Size: 1})
+		}
+		rename(h, "u", "x", 1)
+		for i := range 21 { // x itself goes to scan mode too
+			h.ev(OpModify, fmt.Sprintf("x/g%02d", i))
+		}
+		h.wantModeDirs("x", "x/a")
+		h.w.room = -1
+		h.s.Advance()
+		out := h.w.got
+		h.w.room = 0
+		rename(h, "x/a", "x/b", 2)
+		for _, w := range out {
+			if w.Kind == WorkScan && w.Version != 0 {
+				h.s.Scanned(w, ScanResult{}, nil)
+			}
+		}
+		want(t, h, n, 0, "after the old scan")
+	})
 }
 
 // First review of PR #122, finding 1: a file renamed before its read stays
