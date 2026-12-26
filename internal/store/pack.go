@@ -801,7 +801,7 @@ func (r *PackReader) init(storeID [16]byte) error {
 	size := fi.Size()
 	hdr := make([]byte, PackHeaderSize)
 	if n, err := r.f.ReadAt(hdr, 0); n < PackHeaderSize {
-		return fmt.Errorf("%w: %d-byte file: %v", ErrPackHeader, n, err)
+		return fmt.Errorf("%w: %d-byte file: %w", ErrPackHeader, n, err)
 	}
 	if err := checkHeader(hdr, storeID, r.seq); err != nil {
 		return err

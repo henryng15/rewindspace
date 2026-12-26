@@ -107,6 +107,9 @@ type ObjectStore struct {
 	// syncPack syncs a pack before its rows commit; nil is
 	// (*PackWriter).Sync. Tests wrap it to check the durability order.
 	syncPack func(*PackWriter) error
+	// scrubSink takes the content Scrub streams; nil is io.Discard. Tests
+	// sample the heap in it.
+	scrubSink io.Writer
 }
 
 // PackDir is the pack directory of the workspace store directory
@@ -1212,13 +1215,17 @@ func (s *ObjectStore) each(ctx context.Context, id [32]byte, emit func(p []byte,
 		if errors.Is(err, ErrObjectNotFound) {
 			// A known id with a missing chunk is damaged, not unknown: it
 			// must not match ErrObjectNotFound.
-			return corrupt("chunk %d: %v", i, err)
+			return &chunkError{e, corrupt("chunk %d: %v", i, err)}
+		}
+		if errors.Is(err, ErrObjectCorrupt) {
+			return &chunkError{e, fmt.Errorf("%w: object %x: chunk %d: %w", ErrObjectCorrupt, id, i, err)}
 		}
 		if err != nil {
-			return fmt.Errorf("%w: object %x: chunk %d: %w", ErrObjectCorrupt, id, i, err)
+			// A failed lookup or a cancelled ctx, not damage.
+			return &chunkError{e, fmt.Errorf("object %x: chunk %d: %w", id, i, err)}
 		}
 		if len(c) != e.len {
-			return corrupt("chunk %d has %d bytes, manifest says %d", i, len(c), e.len)
+			return &chunkError{e, corrupt("chunk %d has %d bytes, manifest says %d", i, len(c), e.len)}
 		}
 		whole.Write(c)
 		if err := emit(c, plainLen); err != nil {
@@ -1230,6 +1237,16 @@ func (s *ObjectStore) each(ctx context.Context, id [32]byte, emit func(p []byte,
 	}
 	return nil
 }
+
+// chunkError is the failure of one chunk of a manifest: Scrub reads that
+// chunk again.
+type chunkError struct {
+	chunk manifestEntry
+	err   error
+}
+
+func (e *chunkError) Error() string { return e.err.Error() }
+func (e *chunkError) Unwrap() error { return e.err }
 
 // getRecord reads and checks the record that id's objects row points to,
 // as get does, and returns its kind, the row's plain_len and the record

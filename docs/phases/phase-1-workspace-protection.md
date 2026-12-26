@@ -494,6 +494,8 @@ stateDiagram-v2
    - Open item for T1.5.3: `Reindex` keeps a `packs` row whose file is gone, so a copy of `meta.sqlite3` older than a compaction does not open, and `rws fsck --reindex` does not repair that. Dropping such a row when no `objects` row needs it would.
 5. **Quota pressure:** when over quota after GC, shorten effective retention step by step (7 d → 3 d → 1 d) and notify. Never below "newest version" rule.
 
+**Scrubber** (`ObjectStore.Scrub`, `internal/store/scrub.go`, T1.5.5): [architecture section 4.2](../02-architecture.md#42-metadata-schema-sqlite-version-1-and-migrations). Where there is a doubt nothing is marked. Its handling of I/O errors (issue #39 item 3) is a provisional choice the owner can override. Open item: no task yet calls `Scrub` from the daemon, so the 7-day schedule of spec section 3 is not met until one does ([issue #143](https://github.com/henryng15/rewindspace/issues/143)).
+
 ### 5.9 Keys
 
 - At store initialisation (T1.2.13, [architecture section 4](../02-architecture.md#4-storage-layout)) generate a 32-byte **master key** (`crypto/rand`); store it in Secret Service (`go-keyring`) under service `rewindspace`, account = store id. Fallback: `$DATA_DIR/keys/master.key` with `0600` and a warning in status.
