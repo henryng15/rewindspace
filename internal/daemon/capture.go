@@ -961,10 +961,11 @@ func (c *wsCapture) setDenied(rel string, denied bool) {
 
 // commitRead stores the version of a read and returns its outcome.
 func (c *wsCapture) commitRead(j job, w store.Write, st capture.Stat, young bool) capture.Result {
-	p, err := c.submit(j.w.Path, j.seq, w)
+	p, err := c.submit(j.w.Path, w)
 	var done store.Committed
 	if err == nil {
 		done, err = p.Wait(context.Background())
+		c.knownPath(j.w.Path, done.PathID)
 	}
 	c.noteStore(err)
 	if err != nil {
@@ -993,7 +994,7 @@ func (c *wsCapture) rename(j job) capture.Result {
 	}
 	c.setDenied(w.From, false)
 	now := time.Now().UnixMilli()
-	to, err := c.submit(w.Path, j.seq, store.Write{Object: &src.Object, Version: &store.Version{
+	to, err := c.submit(w.Path, store.Write{Object: &src.Object, Version: &store.Version{
 		Seq: j.seq, Kind: src.Kind, Size: src.Size, Mode: src.Mode, MtimeNS: src.MtimeNS, CapturedAtMS: now}})
 	if err != nil {
 		c.noteStore(err)
@@ -1002,11 +1003,14 @@ func (c *wsCapture) rename(j job) capture.Result {
 		c.log.Error("rename: storing the new path failed", "from", w.From, "to", w.Path, "err", err)
 		return storeFailed(err)
 	}
-	from, ferr := c.submit(w.From, j.seq, store.Write{Version: &store.Version{Seq: j.seq, Kind: store.VersionTombstone, CapturedAtMS: now}})
+	from, ferr := c.submit(w.From, store.Write{Version: &store.Version{Seq: j.seq, Kind: store.VersionTombstone, CapturedAtMS: now}})
 	if ferr == nil {
-		_, ferr = from.Wait(context.Background())
+		var gone store.Committed
+		gone, ferr = from.Wait(context.Background())
+		c.knownPath(w.From, gone.PathID)
 	}
 	done, err := to.Wait(context.Background())
+	c.knownPath(w.Path, done.PathID)
 	c.noteStore(errors.Join(err, ferr))
 	if err != nil {
 		c.log.Error("rename: committing the new path failed", "from", w.From, "to", w.Path, "err", err)
@@ -1029,7 +1033,7 @@ func (c *wsCapture) rename(j job) capture.Result {
 func (c *wsCapture) mark(j job, kind int64, at time.Time) {
 	c.setDenied(j.w.Path, false)
 	c.marks <- struct{}{}
-	p, err := c.submit(j.w.Path, j.seq, store.Write{Version: &store.Version{Seq: j.seq, Kind: kind, CapturedAtMS: at.UnixMilli()}})
+	p, err := c.submit(j.w.Path, store.Write{Version: &store.Version{Seq: j.seq, Kind: kind, CapturedAtMS: at.UnixMilli()}})
 	if err != nil {
 		c.marked(j, kind, at, err)
 		return
@@ -1037,7 +1041,8 @@ func (c *wsCapture) mark(j job, kind int64, at time.Time) {
 	c.wg.Add(1) // the caller is counted in wg, so it cannot be at zero
 	go func() {
 		defer c.wg.Done()
-		_, err := p.Wait(context.Background())
+		done, err := p.Wait(context.Background())
+		c.knownPath(j.w.Path, done.PathID)
 		c.marked(j, kind, at, err)
 	}()
 }
@@ -1065,25 +1070,30 @@ func (c *wsCapture) version(kind, seq int64, st capture.Stat) *store.Version {
 		CtimeNS: n(st.CtimeNs), Inode: n(int64(st.Inode))}
 }
 
-// submit gives w's version the paths row of rel and submits it.
-func (c *wsCapture) submit(rel string, seq int64, w store.Write) (*store.Pending, error) {
+// submit gives w's version the paths row of rel and submits it. The row
+// of a path not known yet is found or made by the group's transaction, not
+// by one of its own: the markers of many temporary files share commits,
+// and a barrier does not wait for a transaction per file.
+func (c *wsCapture) submit(rel string, w store.Write) (*store.Pending, error) {
 	c.mu.Lock()
-	id, ok := c.paths[rel]
-	c.mu.Unlock()
-	if !ok {
-		var err error
-		if id, err = c.meta.PathID(c.ctx, rel, seq); err != nil {
-			return nil, err
-		}
-		c.mu.Lock()
-		c.paths[rel] = id
-		c.mu.Unlock()
+	if id, ok := c.paths[rel]; ok {
+		w.Version.PathID = id
+	} else {
+		w.Version.Rel = rel
 	}
-	w.Version.PathID = id
-	c.mu.Lock()
 	delete(c.young, rel) // a new version replaces the young one
 	c.mu.Unlock()
 	return c.commit.Submit(c.ctx, w)
+}
+
+// knownPath records the paths row id of rel, from a committed version.
+func (c *wsCapture) knownPath(rel string, id int64) {
+	if id == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.paths[rel] = id
+	c.mu.Unlock()
 }
 
 // captureRegistered starts the capture of the registered workspace id,

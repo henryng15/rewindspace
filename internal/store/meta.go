@@ -525,12 +525,21 @@ func (m *Meta) SetSettings(ctx context.Context, s Settings) error {
 // (T1.2.12: capture gives the paths rows, docs/02-architecture.md section
 // 4.2).
 func (m *Meta) PathID(ctx context.Context, rel string, seq int64) (int64, error) {
-	if _, err := m.db.ExecContext(ctx, `INSERT INTO paths(rel_path, first_seen_seq) VALUES (?, ?)
+	return pathID(ctx, m.db, rel, seq)
+}
+
+// pathID is Meta.PathID on db, or within the transaction of a group commit
+// (Version.Rel).
+func pathID(ctx context.Context, db interface {
+	execer
+	queryer
+}, rel string, seq int64) (int64, error) {
+	if _, err := db.ExecContext(ctx, `INSERT INTO paths(rel_path, first_seen_seq) VALUES (?, ?)
 		ON CONFLICT(rel_path) DO NOTHING`, rel, seq); err != nil {
 		return 0, fmt.Errorf("insert paths row: %w", err)
 	}
 	var id int64
-	if err := m.db.QueryRowContext(ctx, `SELECT id FROM paths WHERE rel_path = ?`, rel).Scan(&id); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT id FROM paths WHERE rel_path = ?`, rel).Scan(&id); err != nil {
 		return 0, fmt.Errorf("read paths row: %w", err)
 	}
 	return id, nil

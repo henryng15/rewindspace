@@ -34,7 +34,11 @@ const (
 // write's content. The caller gives every other field; PathID must name a
 // paths row.
 type Version struct {
-	PathID  int64
+	PathID int64
+	// Rel, when PathID is 0, is the workspace-relative path whose paths
+	// row the group's transaction finds, or inserts with first_seen_seq
+	// Seq: a write of a new path then takes no transaction of its own.
+	Rel     string
 	Seq     int64
 	Kind    int64 // VersionContent, VersionTombstone, VersionSymlink or VersionMissed
 	Size    sql.NullInt64
@@ -109,6 +113,7 @@ func (w Write) hasObject() (bool, error) {
 type Committed struct {
 	ObjectID  [32]byte // the content's id; zero for a version without an object
 	VersionID int64    // the versions row id; 0 for a write without a version
+	PathID    int64    // the paths row id of the version; 0 for a write without a version
 }
 
 // Committer is the group commit coordinator of one object store (P1-FR-32,
@@ -277,6 +282,7 @@ func (c *Committer) commitLocked() error {
 			p.err = err
 		case p.version >= 0:
 			p.res.VersionID = c.b.versions[p.version].rowID
+			p.res.PathID = c.b.versions[p.version].v.PathID
 		}
 		close(p.done)
 	}
