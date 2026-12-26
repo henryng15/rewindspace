@@ -117,9 +117,11 @@ func (m *Meta) Timeline(ctx context.Context, q TimelineQuery) (page []TimelineAc
 // is counted by its newest version in the action, "after", and its newest
 // version from before the action started, "before". A path whose earlier
 // rows GC removed (first seen before the action, no row before it) existed
-// before; until T1.5.8 that is wrong for a path whose rows GC removed after
-// an old delete, which counts as modified when it is recreated. A missed
-// marker counts as an existing file whose content is not known.
+// before: GC keeps the newest tombstone of a deleted path (T1.5.8). That
+// holds for actions within retention; for an older action the tombstone
+// just before it can be gone, so a file it recreated counts as modified
+// (phase 1 section 5.6, "Timeline queries"). A missed marker counts as an
+// existing file whose content is not known.
 const timelineQuery = `
 WITH page AS MATERIALIZED (
 	SELECT a.id, a.kind, a.label, a.started_seq, a.ended_seq, a.started_at_ms, a.ended_at_ms FROM actions a
