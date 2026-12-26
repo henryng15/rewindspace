@@ -5,6 +5,7 @@ package daemon
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -468,5 +469,118 @@ func TestPauseDatabaseGone(t *testing.T) {
 	}
 	if captureOf(r, id) != nil {
 		t.Error("the capture goes on")
+	}
+}
+
+func count(t *testing.T, r *registry, id, query string) (n int) {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(r.dataDir, workspacesDir, id, store.MetaFileName)+"?mode=ro&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.QueryRow(query).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+const (
+	missedRows     = `SELECT count(*) FROM versions WHERE kind = 3`
+	unrecordedGaps = `SELECT count(*) FROM gaps WHERE reason = 'unrecorded'`
+)
+
+// pauseWithHeldReads returns a registry whose capture holds its reads
+// once armed. The hook is set while no worker runs.
+func pauseWithHeldReads(t *testing.T) (r *registry, id, root string, armed *atomic.Bool) {
+	t.Helper()
+	r, id, root = idle(t, "d")
+	pause(t, r, id)
+	var c atomic.Pointer[wsCapture]
+	armed = new(atomic.Bool)
+	r.holdWork = func(ctx context.Context, w capture.Work) {
+		for w.Kind == capture.WorkRead && armed.Load() && c.Load().pausedAt.Load() == 0 && ctx.Err() == nil {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	resume(t, r, id)
+	waitStatus(t, r, id, inState(proto.StateProtected))
+	c.Store(captureOf(r, id))
+	return r, id, root, armed
+}
+
+func timedPause(t *testing.T, r *registry, id string) {
+	t.Helper()
+	start := time.Now()
+	pause(t, r, id)
+	// Twice the drain bound, and room for the swap of the capture.
+	if took, most := time.Since(start), 2*drainBound+5*time.Second; took > most {
+		t.Errorf("pause took %v, want at most %v", took, most)
+	}
+}
+
+// A pause with many unread changes of events marks each one, in bounded
+// time; what does not fit is covered by one gap (spec 2.1).
+func TestPauseManyUnreadEvents(t *testing.T) {
+	bound := drainBound
+	drainBound = 3 * time.Second
+	t.Cleanup(func() { drainBound = bound })
+	r, id, root, armed := pauseWithHeldReads(t)
+	armed.Store(true)
+	const n = 6000
+	for i := range n {
+		writeFile(t, filepath.Join(root, "d", fmt.Sprintf("f%05d", i)), "x")
+	}
+	timedPause(t, r, id)
+	marked, gaps := count(t, r, id, missedRows), count(t, r, id, unrecordedGaps)
+	t.Logf("%d markers, %d unrecorded gaps", marked, gaps)
+	if gaps > 1 || marked != n && gaps != 1 || marked == 0 {
+		t.Errorf("%d markers and %d unrecorded gaps for %d unread files, want a marker each, or one gap for the rest", marked, gaps, n)
+	}
+}
+
+// Changes found only by a scan get no marker each: one gap covers them.
+func TestPauseManyUnreadScanned(t *testing.T) {
+	shortDrain(t)
+	r, id, root, armed := pauseWithHeldReads(t)
+	pause(t, r, id)
+	const n = 6000
+	for i := range n {
+		writeFile(t, filepath.Join(root, "d", fmt.Sprintf("f%05d", i)), "x")
+	}
+	// Held from here: the resume scan finds the files.
+	armed.Store(true)
+	resume(t, r, id)
+	// Until the scan has queued them.
+	for deadline := time.Now().Add(captureTimeout); statusOf(t, r, id).QueueDepth < n-100; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the resume scan did not queue the files")
+		}
+	}
+	timedPause(t, r, id)
+	if marked, gaps := count(t, r, id, missedRows), count(t, r, id, unrecordedGaps); marked != 0 || gaps != 1 {
+		t.Errorf("%d markers and %d unrecorded gaps, want none and one gap for the scanned files", marked, gaps)
+	}
+}
+
+// An unreadable file gets no missed marker at a stop: nothing of it
+// changed, and its gap says it cannot be read.
+func TestStopMarksNoUnreadableFile(t *testing.T) {
+	skipRoot(t)
+	r, id, root := idle(t, "d")
+	deniedFile(t, root)
+	waitDenied(t, r, id, "locked")
+	for range 3 {
+		r.stop()
+		r2 := newRegistry(r.dataDir, r.kc, r.log)
+		r2.readMounts = r.readMounts
+		r2.start(context.Background())
+		t.Cleanup(r2.stop)
+		r = r2
+		waitDenied(t, r, id, "locked")
+	}
+	pause(t, r, id)
+	if marked := count(t, r, id, missedRows); marked != 0 {
+		t.Errorf("%d missed markers for an unreadable file, want none", marked)
 	}
 }

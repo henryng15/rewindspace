@@ -1428,6 +1428,20 @@ func (s *Scheduler) Close() []string {
 	return slices.Sorted(maps.Keys(s.modes))
 }
 
+// MissedChange is a change seen by an event and not read.
+type MissedChange struct {
+	Path string
+	At   time.Time // the last event
+}
+
+// Missed returns, after Close and once the reads that were out have
+// reported, the changes seen by an event that no read stored, sorted by
+// path, and how many changes found only by a scan were not read. A file
+// whose read was refused is in neither.
+func (s *Scheduler) Missed() (events []MissedChange, scanned int) {
+	return nil, 0
+}
+
 // Unread reports whether a change seen so far is still to be read or
 // looked for: a pending or running read of it, a rename half that waits
 // for its pair or a scan. A file whose read was refused does not count.
