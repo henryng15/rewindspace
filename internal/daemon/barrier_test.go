@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1005,6 +1006,101 @@ func swapFolder(root, from, away string) error {
 }
 
 func swapIn(root, out string) error { return swapFolder(root, "new.tmp", out) }
+
+// The event that says that a changed file was replaced is lost in an
+// overflow of the inotify queue, and the read finds the new file.
+func TestBarrierOverflow(t *testing.T) {
+	const rounds = 3
+	b, err := os.ReadFile("/proc/sys/fs/inotify/max_queued_events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queue > 1<<17 {
+		t.Skipf("max_queued_events is %d; overflowing it takes too long", queue)
+	}
+	// The new files come from outside the workspace: no path that the scan
+	// of the overflow misses says so.
+	for name, replace := range map[string]func(dist, from string) error{
+		"file": func(dist, from string) error { return os.Rename(from+"/x", dist+"/x") },
+		"folder": func(dist, from string) error {
+			return errors.Join(os.Rename(dist, from+"-old"), os.Rename(from, dist))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fastStatus(t)
+			r := testRegistry(t, rootExt4)
+			root, out := realTemp(t), realTemp(t)
+			var armed atomic.Bool
+			held, release := make(chan struct{}), make(chan struct{})
+			r.holdWork = func(_ context.Context, w capture.Work) {
+				if w.Kind == capture.WorkRead && w.Path == "dist/x" && armed.CompareAndSwap(true, false) {
+					held <- struct{}{}
+					<-release
+				}
+			}
+			flood := []string{filepath.Join(root, "f0"), filepath.Join(root, "f1")}
+			for _, f := range flood {
+				writeFile(t, f, "f")
+			}
+			id := register(t, r, root, false)
+			waitStatus(t, r, id, inState(proto.StateProtected))
+			c := captureOf(r, id)
+			falseOK, overflowed := 0, 0
+			for round := range rounds {
+				dist, from := filepath.Join(root, "dist"), filepath.Join(out, fmt.Sprint(round))
+				writeFile(t, filepath.Join(from, "x"), fmt.Sprintf("new %d", round))
+				if err := errors.Join(os.RemoveAll(dist), os.Mkdir(dist, 0o700)); err != nil {
+					t.Fatal(err)
+				}
+				barrier(t, r, id, 20*time.Second)
+				armed.Store(true)
+				changed := fmt.Sprintf("changed %d", round)
+				writeFile(t, filepath.Join(dist, "x"), changed)
+				c.mu.Lock()
+				before := c.overflows
+				c.mu.Unlock()
+				r.holdMarked = func() {
+					<-held
+					// The sync event stops the event loop at the lock.
+					c.mu.Lock()
+					c.watcher.Sync(1 << 31)
+					time.Sleep(20 * time.Millisecond)
+					for i := range queue + 3*4096 {
+						if err := os.Chmod(flood[i%2], 0o600|os.FileMode(i/2%2)<<3); err != nil {
+							t.Error(err)
+						}
+					}
+					if err := replace(dist, from); err != nil {
+						t.Error(err)
+					}
+					c.mu.Unlock()
+					release <- struct{}{}
+				}
+				res := barrier(t, r, id, 20*time.Second)
+				r.holdMarked = nil
+				c.mu.Lock()
+				if c.overflows != before {
+					overflowed++
+				}
+				c.mu.Unlock()
+				if res.BarrierOK && !slices.Contains(versionsOf(t, r, id, "dist/x"), content(changed)) {
+					falseOK++
+				}
+			}
+			t.Logf("%d rounds: overflowed %d, false ok %d", rounds, overflowed, falseOK)
+			if overflowed != rounds {
+				t.Errorf("the queue overflowed in %d of %d rounds", overflowed, rounds)
+			}
+			if falseOK != 0 {
+				t.Errorf("%d of %d rounds: ok with a change not stored", falseOK, rounds)
+			}
+		})
+	}
+}
 
 // A folder renamed during a barrier, after its files were read, does not
 // fail it.

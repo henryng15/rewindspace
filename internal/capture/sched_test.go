@@ -3483,6 +3483,93 @@ func TestSchedBarrierLateAgain(t *testing.T) {
 	}
 }
 
+// An overflow drops events that may have said that another file took the
+// place of one that owed a change: no read before or after it proves that
+// the change was read.
+func TestSchedBarrierOverflow(t *testing.T) {
+	overflow := func(h *sched) { h.s.Event(Event{Op: OpOverflow}) }
+	paid := func(h *sched) { h.s.Complete(read("a"), durableResult(beforeCall, 1)) }
+	for _, c := range []struct {
+		name string
+		lost bool
+		run  func(h *sched) (mark int64)
+	}{
+		{"after the read", true, func(h *sched) int64 {
+			h.reading("a")
+			mark := h.begin()
+			paid(h)
+			overflow(h)
+			return mark
+		}},
+		{"during the read", true, func(h *sched) int64 {
+			h.reading("a")
+			mark := h.begin()
+			overflow(h)
+			paid(h)
+			return mark
+		}},
+		{"before the read", true, func(h *sched) int64 {
+			h.w.room = 0
+			h.change("a")
+			mark := h.begin()
+			overflow(h)
+			return mark
+		}},
+		{"after the read and the end of the file", true, func(h *sched) int64 {
+			h.reading("a")
+			mark := h.begin()
+			paid(h)
+			h.remove("a")
+			overflow(h)
+			return mark
+		}},
+		{"during the read of a file that is gone", true, func(h *sched) int64 {
+			h.reading("a")
+			mark := h.begin()
+			h.remove("a")
+			overflow(h)
+			paid(h)
+			return mark
+		}},
+		{"between the halves of a rename", true, func(h *sched) int64 {
+			h.w.room = 0
+			h.change("a")
+			mark := h.begin()
+			h.move(OpMovedFrom, "a", false, 7)
+			overflow(h)
+			h.move(OpMovedTo, "b", false, 7)
+			return mark
+		}},
+		{"with nothing owed", false, func(h *sched) int64 {
+			mark := h.begin()
+			h.reading("a")
+			overflow(h)
+			paid(h)
+			return mark
+		}},
+		{"before the mark", false, func(h *sched) int64 {
+			h.reading("a")
+			overflow(h)
+			mark := h.begin()
+			paid(h)
+			return mark
+		}},
+		// The inode tells whether the second read finds the same file.
+		{"with a second read waiting", false, func(h *sched) int64 {
+			h.reading("a")
+			h.s.Complete(read("a"), Result{Outcome: OutcomeDurable, Stat: diskStat(h.t, h.root, "a"), Version: 1, Recheck: true})
+			mark := h.begin()
+			overflow(h)
+			return mark
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newSched(t)
+			h.wantLost(c.run(h), c.lost)
+		})
+	}
+}
+
 // A folder renamed or moved out during a barrier, after its files were
 // read, loses nothing.
 func TestSchedBarrierFolderMoved(t *testing.T) {
