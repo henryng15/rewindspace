@@ -63,6 +63,10 @@ type FsckReport struct {
 	Unindexed []uint64
 }
 
+// IOFailure reports whether err, from reading an object, is a failure to
+// read stored data rather than damage to it (ioFailure).
+func IOFailure(err error) bool { return ioFailure(err) }
+
 // ioFailure reports whether err is a failure to read stored data, such as
 // a permission or other I/O error, rather than damage to it. Such an error
 // says nothing about the bytes, so Fsck stops instead of marking anything
