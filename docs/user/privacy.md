@@ -84,7 +84,7 @@ Purge cannot remove copies that a backup or sync tool made before, and Rewindspa
 
 This page describes the design of Phase 1. On the current development version:
 
-- Terminal commands, editor saves and Git events are not recorded yet (tasks T1.3.1 and T1.3.3), so no command lines are stored.
+- Terminal commands, editor saves and Git events are not recorded yet, so no command lines are stored. Terminal commands and editor saves come with task T1.3.1. Git operations are detected (task T1.3.3) but not stored: no task stores them yet (Phase 1 section 5.6, "Not in T1.3.3").
 - The VS Code extension shows a basic status bar item and the Purge History command only. Protecting a folder with the secret-file question (task T1.7.1), Reveal diff (T1.7.3), the status tooltip and the key-file warning (T1.7.5, T1.7.6) and Stop Protecting (T1.2.17) are not in it yet.
 - There is no way yet to export the key, so a lost key cannot be recovered.
 - The daemon does not rotate or shorten its log yet (task T1.8.8).
