@@ -709,9 +709,11 @@ func (m *Meta) Resume(ctx context.Context) error {
 	return nil
 }
 
-// EndPauseGap ends the open gap of a pause, if there is one, at toMS.
+// EndPauseGap ends the open gap of a pause, if there is one, at toMS. It
+// leaves the gap of a workspace that is paused.
 func (m *Meta) EndPauseGap(ctx context.Context, toMS int64) error {
-	if _, err := m.db.ExecContext(ctx, `UPDATE gaps SET to_ms = ? WHERE reason = ? AND to_ms IS NULL`, toMS, GapPaused); err != nil {
+	if _, err := m.db.ExecContext(ctx, `UPDATE gaps SET to_ms = ? WHERE reason = ? AND to_ms IS NULL
+		AND EXISTS (SELECT 1 FROM workspace WHERE id = 1 AND paused_at_ms IS NULL)`, toMS, GapPaused); err != nil {
 		return fmt.Errorf("close the pause gap: %w", err)
 	}
 	return nil

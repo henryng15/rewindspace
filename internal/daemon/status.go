@@ -195,7 +195,10 @@ type wsStatus struct {
 	mu      sync.Mutex
 	open    map[gapKey]*openGap
 	backlog []store.Gap // closed gaps not stored yet
-	sent    *proto.WorkspaceStatusResult
+	// pauseEnd is the end of the gap of a resumed pause while it is not
+	// stored, else 0.
+	pauseEnd int64
+	sent     *proto.WorkspaceStatusResult
 
 	// The inputs that are slow to take, as of slowAt.
 	slowAt             time.Time
@@ -231,8 +234,9 @@ func (c *wsCapture) touchAlive() {
 // records the time the daemon did not run: from a clean stop that gap is
 // open already, and after a crash it starts when the capture last ran
 // (touchAlive), or at the last captured version in a store without that
-// record.
-func (c *wsCapture) recoverGaps(ctx context.Context) error {
+// record. With swap, the daemon went on running (a pause or a resume), and
+// there is no such time.
+func (c *wsCapture) recoverGaps(ctx context.Context, swap bool) error {
 	gaps, err := c.meta.Gaps(ctx)
 	if err != nil {
 		return err
@@ -251,7 +255,7 @@ func (c *wsCapture) recoverGaps(ctx context.Context) error {
 	if _, err := c.meta.CloseOpenGaps(ctx, now); err != nil {
 		return err
 	}
-	if !stopped && last > 0 {
+	if !swap && !stopped && last > 0 {
 		if _, err := c.meta.OpenGap(ctx, min(last, now), now, "", gapDown); err != nil {
 			return err
 		}
@@ -467,6 +471,13 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		c.openGapAt(k, at)
 	}
 	c.flushGaps()
+	if st.pauseEnd != 0 {
+		if err := c.meta.EndPauseGap(context.Background(), st.pauseEnd); err != nil {
+			c.log.Warn("cannot end the gap of the pause", "err", err)
+		} else {
+			st.pauseEnd = 0
+		}
+	}
 	if n, err := c.meta.RecentGaps(context.Background(), now.Add(-gapWindow).UnixMilli()); err == nil {
 		st.recent = n
 	}
@@ -537,7 +548,8 @@ func (c *wsCapture) drainOwed(deadline time.Time) []string {
 }
 
 // stopGaps records, at a stop, the work that was not stored and the gap
-// from now to the next start. The gaps of folders in scan mode stay open
+// from now to the next start, unless another capture takes over at once
+// (registry.swapping). The gaps of folders in scan mode stay open
 // until then; the others end here.
 func (c *wsCapture) stopGaps(lost []string) {
 	st := &c.status
@@ -554,7 +566,9 @@ func (c *wsCapture) stopGaps(lost []string) {
 		st.backlog = append(st.backlog, store.Gap{FromMS: now, ToMS: now, Scope: p, Reason: gapUnrecorded})
 	}
 	c.flushGaps()
-	c.openGapAt(gapKey{reason: gapStopped}, now)
+	if !c.reg.swapping {
+		c.openGapAt(gapKey{reason: gapStopped}, now)
+	}
 }
 
 // diskIsFull reports whether a write failed for a full disk.

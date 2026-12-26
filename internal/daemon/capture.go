@@ -233,7 +233,7 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		return fail(err)
 	}
 	c.commit = store.NewCommitter(c.objs)
-	if err := c.recoverGaps(ctx); err != nil {
+	if err := c.recoverGaps(ctx, r.swapping); err != nil {
 		return fail(err)
 	}
 	if !c.idle {
@@ -270,10 +270,9 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	// did not run, or while the workspace was paused.
 	c.request(nil, true)
 	// The gap of a pause that was resumed ends only here, where the gap of
-	// the reconcile scan has begun.
-	if err := meta.EndPauseGap(ctx, time.Now().UnixMilli()); err != nil {
-		c.log.Warn("cannot end the gap of the pause", "err", err)
-	}
+	// the reconcile scan has begun. The first status ends it, and tries
+	// again later when it cannot.
+	c.status.pauseEnd = time.Now().UnixMilli()
 	// The first status comes before the scan can end, so its gap is
 	// recorded.
 	c.refresh()
@@ -313,6 +312,25 @@ func (c *wsCapture) watchPaused() {
 				c.log.Warn("the workspace root is gone", "root", c.root)
 				c.rootGone.Store(true)
 			}
+		}
+	}
+}
+
+// settle waits until the changes seen so far are read, at most drainBound,
+// before a pause takes effect. What is still unread then gets a missed
+// marker at the stop.
+func (c *wsCapture) settle() {
+	deadline := time.After(drainBound)
+	select {
+	case <-c.syncEvents():
+	case <-deadline:
+		return
+	}
+	for c.sched.Unread() && !c.stopped() {
+		select {
+		case <-deadline:
+			return
+		case <-time.After(barrierPoll):
 		}
 	}
 }

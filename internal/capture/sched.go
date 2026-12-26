@@ -1134,6 +1134,9 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 		missed = f.lost
 	case r.Outcome == OutcomeDurable && f.gone && f.dirtied:
 		missed = f.last // a change after the read, gone with the file
+	case s.closed && r.Outcome != OutcomeNotFile && (f.dirtied || r.Outcome != OutcomeDurable) &&
+		(!uncovered.IsZero() || f.reconcile):
+		missed = f.last // nothing is read again
 	}
 	mark := func() {
 		if !missed.IsZero() {
@@ -1380,16 +1383,18 @@ func (s *Scheduler) BackpressureDirs() []string {
 	return slices.Sorted(maps.Keys(s.modes))
 }
 
-// Close stops the scheduler at daemon stop. The events, scan results and
-// ingest paths that follow are ignored, and no read or scan is offered
-// after it, so a scan that ends after Close ends no scan mode. The
+// Close stops the scheduler, at daemon stop or a pause. The events, scan
+// results and ingest paths that follow are ignored, and no read or scan is
+// offered after it, so a scan that ends after Close ends no scan mode. A
+// change still to be read, or one a read that is out does not store, gets
+// a missed marker (spec 2.1). The
 // tombstones, renames and missed markers are still offered (issue #62):
 // those queued, those a later Complete makes and those of the rename
 // halves still waiting for their pair, which end at Close (a moved-from
 // as a delete of what it held, a moved-to as nothing: the file is on
 // disk). A queued missed marker is the only record of a lost version.
 //
-// The daemon stops in this order: Close; wait until every read and
+// The caller stops in this order: Close; wait until every read and
 // rename it took is reported with Complete; call Advance at NextDeadline
 // until NextDeadline returns ok false, when every note has been offered.
 //
@@ -1413,9 +1418,36 @@ func (s *Scheduler) Close() []string {
 				s.unpaired(h)
 			}
 		}
+		for _, p := range slices.Sorted(maps.Keys(s.pending)) {
+			if it := s.pending[p]; !it.since.IsZero() || it.reconcile {
+				s.note(Work{Kind: WorkMissed, Path: p, LastEvent: it.last})
+			}
+		}
 		s.pump(s.now())
 	}
 	return slices.Sorted(maps.Keys(s.modes))
+}
+
+// Unread reports whether a change seen so far is still to be read or
+// looked for: a pending or running read of it, a rename half that waits
+// for its pair or a scan. A file whose read was refused does not count.
+func (s *Scheduler) Unread() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.halves) > 0 || len(s.outScans) > 0 || slices.ContainsFunc(s.scans, func(r scanReq) bool { return !r.mode }) {
+		return true
+	}
+	for _, it := range s.pending {
+		if !it.denied && (!it.since.IsZero() || it.reconcile) {
+			return true
+		}
+	}
+	for _, f := range s.flights {
+		if f.dirtied || !f.since.IsZero() || f.reconcile {
+			return true
+		}
+	}
+	return false
 }
 
 // dirty marks p dirty after an event seen at the wall time at: its

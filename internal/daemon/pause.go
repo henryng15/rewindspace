@@ -8,7 +8,9 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"time"
 
@@ -39,13 +41,17 @@ func (r *registry) pause(ctx context.Context, p proto.WorkspacePauseParams) (pro
 			return none, &rpcError{Code: proto.CodeRestoreApplying, Message: "restore_applying",
 				Data: proto.RestoreApplyingData{WorkspaceID: p.WorkspaceID, RestoreID: restore}}
 		}
+		c := r.captures[p.WorkspaceID]
+		if c != nil {
+			c.settle()
+		}
 		at = time.Now().UnixMilli()
 		// Stored first: when it fails, the capture goes on.
 		if err := meta.Pause(ctx, at); err != nil {
 			return none, r.pauseFailed(err)
 		}
 		r.log.Info("protection paused", "workspace_id", p.WorkspaceID)
-		if c := r.captures[p.WorkspaceID]; c != nil {
+		if c != nil {
 			c.pausedAt.Store(at) // no read starts, and a barrier fails
 		}
 		r.restartCapture(ctx, p.WorkspaceID)
@@ -81,6 +87,8 @@ func (r *registry) resume(ctx context.Context, p proto.WorkspaceResumeParams) (p
 // restartCapture stops the capture of workspace id, if it runs, and starts
 // the one its database calls for. r.mu must be held.
 func (r *registry) restartCapture(ctx context.Context, id string) {
+	r.swapping = r.captures[id] != nil
+	defer func() { r.swapping = false }()
 	r.stopCapture(id)
 	r.captureRegistered(ctx, id)
 }
@@ -94,8 +102,9 @@ func (r *registry) stateNow(id string) string {
 	return proto.StateUnprotected
 }
 
-// openRegistered opens the database of the registered workspace id. r.mu
-// must be held.
+// openRegistered opens the database of the registered workspace id. One
+// whose database is gone is not registered any more, as for settings.set.
+// r.mu must be held.
 func (r *registry) openRegistered(ctx context.Context, id string) (*store.Meta, *rpcError) {
 	if !ValidHexID(id) {
 		return nil, invalidParams(fmt.Errorf("workspace_id %q is not a workspace id", id))
@@ -104,6 +113,11 @@ func (r *registry) openRegistered(ctx context.Context, id string) (*store.Meta, 
 		return nil, rerr
 	}
 	meta, err := store.OpenExistingMeta(ctx, filepath.Join(r.dataDir, workspacesDir, id))
+	if errors.Is(err, fs.ErrNotExist) {
+		delete(r.states, id)
+		r.stopCapture(id)
+		return nil, invalidParams(fmt.Errorf("workspace_id %s is not registered: its database is gone", id))
+	}
 	if err != nil {
 		return nil, r.pauseFailed(err)
 	}

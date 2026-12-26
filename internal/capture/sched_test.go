@@ -1997,10 +1997,12 @@ func TestSchedCloseOffersNoReadOrScan(t *testing.T) {
 		h.ev(OpModify, "a.txt")
 		h.move(OpCreate, "d", true, 0)
 		h.ev(OpDelete, "b.txt")
+		at := h.clock.now()
 		h.s.Close()
 		h.w.room = -1
 		h.after(time.Hour)
-		h.want(tomb("b.txt", 1))
+		// The read that never went out is a missed change (spec 2.1).
+		h.want(tomb("b.txt", 1), missed("a.txt", at))
 	})
 	t.Run("scan-mode scan queued", func(t *testing.T) {
 		h := hotFolder(t)
@@ -2008,6 +2010,20 @@ func TestSchedCloseOffersNoReadOrScan(t *testing.T) {
 		h.after(time.Hour)
 		h.want()
 	})
+}
+
+// A read that is out at Close and stores nothing is a missed change: it is
+// not tried again.
+func TestSchedCloseMarksReadThatFails(t *testing.T) {
+	h := newSched(t)
+	h.ev(OpModify, "a.txt")
+	at := h.clock.now()
+	h.after(time.Second)
+	h.want(read("a.txt"))
+	h.s.Close()
+	h.s.Complete(read("a.txt"), Result{Outcome: OutcomeChanged})
+	h.after(time.Second)
+	h.want(missed("a.txt", at))
 }
 
 // T1.2.12: the status engine's snapshot. Pending counts the paths waiting
