@@ -29,8 +29,8 @@ type debt struct {
 	young  int64 // the change whose second read is pending
 	// youngVer is the version that second read checks.
 	youngVer int64
-	// late are the debts paid by content that changed after a barrier
-	// began: a replacement not handled yet may have made it.
+	// late are the debts that reads of p paid and a barrier waits for: an
+	// event not handled yet may say that they read another file.
 	late []paid
 	// struck is the generation when the file was deleted, replaced or
 	// moved away, and refused when its last read was refused.
@@ -40,21 +40,24 @@ type debt struct {
 	ino, nextIno uint64
 	// exposed says that no event may have ended a write of the file at
 	// some time since the oldest unpaid read of it (spec 2.2 step 3), and
-	// moving that the file is between the two halves of a rename, and away
-	// that it was moved, itself or with a folder above it.
-	exposed, moving, away bool
+	// moving that the file is between the two halves of a rename, and over
+	// that a folder came to a path above it, with files of its own.
+	exposed, moving, over bool
 }
 
-// paid is one debt of gen that a read of the file with ino and ctime paid.
+// paid is one debt of gen that a read of path paid with content of ctime.
+// at is the generation when the file that owed it was deleted, replaced or
+// moved away, 0 while it is there.
 type paid struct {
-	gen, ctime int64
-	ino        uint64
+	path           string
+	gen, ctime, at int64
 }
 
 // run is one barrier that runs.
 type run struct {
 	since int64 // the coarse clock before the call
 	lost  bool
+	late  bool // a read paid a debt since the last call of Late
 }
 
 // older returns the older of two generations.
@@ -169,30 +172,48 @@ func (s *Scheduler) losePaid(gen, ctime, at int64) {
 	}
 }
 
-// stillThere reports whether the file a read saw is at p, although the file
-// of p was deleted or moved away: the read saw a file that took its place,
-// not the one that owed. The ctime of a file does not tell them apart, as a
-// folder can be swapped for another one. A file that moved is still alive,
-// so its inode is no other file's; a deleted one gives its inode to the
-// next, which the ctime tells apart.
-func (s *Scheduler) stillThere(p string, ino uint64, ctime int64, away bool) bool {
-	if ino == 0 {
-		return false
-	}
-	st, err := s.lstat(p)
-	return err == nil && st.Inode == ino && (away || st.CtimeNs == ctime)
-}
-
-// loseSeen loses the debts of d that were paid by reading the file still at
-// p, which the file of d is not.
-func (s *Scheduler) loseSeen(p string, d *debt, away bool) {
-	d.late = slices.DeleteFunc(d.late, func(l paid) bool {
-		if !s.stillThere(p, l.ino, l.ctime, away) {
+// proven reports whether content read with ctime is that of the file that
+// owed gen, for every barrier that waits for gen. Only a folder that came
+// to a path above it can still say otherwise (swapped).
+func (s *Scheduler) proven(gen, ctime int64) bool {
+	for g, r := range s.runs {
+		if gen < g && ctime >= r.since {
 			return false
 		}
-		s.lose(l.gen, s.gen)
+	}
+	return true
+}
+
+// swapped handles a folder that came to the path to. Its files keep their
+// old ctimes, so a read below to may have paid with one of them for a file
+// that was there before: what was paid for a file that is gone is lost,
+// also when the read or the end of the file is handled later.
+func (s *Scheduler) swapped(to string, moved bool) {
+	if len(s.runs) == 0 {
+		return
+	}
+	below := func(p string) bool { return p != to && inSubtree(p, to) }
+	s.past = slices.DeleteFunc(s.past, func(l paid) bool {
+		if !below(l.path) {
+			return false
+		}
+		s.lose(l.gen, l.at)
 		return true
 	})
+	for p, f := range s.flights {
+		if f.d != nil && below(p) {
+			f.d.over = true
+		}
+	}
+	if !moved {
+		return // a new folder: no file was there
+	}
+	// Two folders that change places: the old one leaves after this.
+	for p, d := range s.debts {
+		if below(p) {
+			d.over = true
+		}
+	}
 }
 
 // loseDebt loses everything d owes but the read out, which settle decides.
@@ -201,10 +222,23 @@ func (s *Scheduler) loseDebt(d *debt, at int64) {
 	if d.exposed {
 		s.lose(d.young, at)
 	}
+	d.unread, d.young = 0, 0
+}
+
+// strike ends what reads of p paid for d, whose file is gone from p now. A
+// folder that comes to a path above p can still lose it (swapped).
+func (s *Scheduler) strike(d *debt) {
+	d.struck = s.gen
 	for _, l := range d.late {
-		s.losePaid(l.gen, l.ctime, at)
+		if d.over {
+			s.lose(l.gen, s.gen)
+			continue
+		}
+		s.losePaid(l.gen, l.ctime, s.gen)
+		l.at = s.gen
+		s.past = append(s.past, l)
 	}
-	d.unread, d.young, d.late = 0, 0, nil
+	d.late = nil
 }
 
 // closeFile ends the file at p, which was deleted or replaced: what it
@@ -216,9 +250,8 @@ func (s *Scheduler) closeFile(p string) int64 {
 		return 0
 	}
 	unread := d.unread
-	s.loseSeen(p, d, false)
 	s.loseDebt(d, s.gen)
-	d.struck = s.gen
+	s.strike(d)
 	delete(s.debts, p)
 	return unread
 }
@@ -235,7 +268,7 @@ func (s *Scheduler) forgive(p string) {
 // or the scope with the rename handled when it was struck. A read still
 // out decides what it was for.
 func (s *Scheduler) loseMoved(p string, d *debt) {
-	if f := s.flights[p]; f != nil && f.d == d && d.unread != 0 {
+	if f := s.flights[p]; f != nil && f.d == d && f.dirtied {
 		f.missedAt = f.last
 	}
 	s.loseDebt(d, d.struck)
@@ -257,14 +290,13 @@ func (s *Scheduler) landDebt(from *half, p, q string) {
 		d.unread = older(d.unread, d.young)
 	}
 	d.young = 0
-	if d.unread == 0 && len(d.late) == 0 {
+	if d.unread == 0 {
 		return
 	}
 	n := s.debtOf(q)
 	n.unread = older(n.unread, d.unread)
-	n.late = append(n.late, d.late...)
 	n.refused, n.exposed = max(n.refused, d.refused), n.exposed || d.exposed
-	if n.ino == 0 && d.unread != 0 {
+	if n.ino == 0 {
 		n.ino = d.ino
 	}
 }
@@ -288,17 +320,13 @@ func (s *Scheduler) settle(p string, f *flight, r Result) (exposed bool) {
 			d.ino, d.nextIno = d.nextIno, 0
 		}
 	}()
-	// The file is gone from p, yet what was read is still there.
-	other := d.struck != 0 && r.Outcome == OutcomeDurable && s.stillThere(p, r.Stat.Inode, r.Stat.CtimeNs, d.away)
 	switch {
 	case d.moving:
-		// Only content from before every barrier, of the file that moved,
-		// proves that it was read: the rest goes with it.
-		proof := r.Outcome == OutcomeDurable && !other
-		for _, b := range s.runs {
-			proof = proof && r.Stat.CtimeNs < b.since
-		}
-		if !proof {
+		// What does not prove that the file that moved was read goes with
+		// it.
+		if r.Outcome == OutcomeDurable && !d.over && s.proven(out, r.Stat.CtimeNs) {
+			s.pay(d, paid{p, out, r.Stat.CtimeNs, at})
+		} else {
 			d.unread = older(d.unread, out)
 		}
 	case out == 0:
@@ -309,12 +337,13 @@ func (s *Scheduler) settle(p string, f *flight, r Result) (exposed bool) {
 		switch {
 		case ino != 0 && r.Stat.Inode != 0 && ino != r.Stat.Inode:
 			s.lose(out, at) // another file was read
-		case other:
+		case d.struck == 0:
+			s.pay(d, paid{path: p, gen: out, ctime: r.Stat.CtimeNs})
+		case d.over:
 			s.lose(out, at)
-		case d.struck != 0:
-			s.losePaid(out, r.Stat.CtimeNs, at)
 		default:
-			s.payLate(d, paid{out, r.Stat.CtimeNs, r.Stat.Inode})
+			s.losePaid(out, r.Stat.CtimeNs, at)
+			s.pay(d, paid{p, out, r.Stat.CtimeNs, at})
 		}
 	case r.Outcome == OutcomeVanished:
 		s.lose(out, at)
@@ -323,7 +352,7 @@ func (s *Scheduler) settle(p string, f *flight, r Result) (exposed bool) {
 		if d.struck != 0 || s.exposedNow(p) {
 			s.lose(out, at)
 		} else {
-			s.payLate(d, paid{gen: out, ctime: math.MaxInt64})
+			s.pay(d, paid{path: p, gen: out, ctime: math.MaxInt64})
 		}
 	case d.struck != 0:
 		s.lose(out, at)
@@ -336,29 +365,19 @@ func (s *Scheduler) settle(p string, f *flight, r Result) (exposed bool) {
 	return exposed
 }
 
-// payLate keeps the debt l for a deletion, move or replacement handled
-// later, while a barrier that waits for it runs.
-func (s *Scheduler) payLate(d *debt, l paid) {
-	if s.neededLate(l) {
+// pay keeps the debt l that a read paid for the events handled later, while
+// a barrier that waits for it runs.
+func (s *Scheduler) pay(d *debt, l paid) {
+	if !s.owed(l.gen) {
+		return
+	}
+	for g, r := range s.runs {
+		r.late = r.late || l.gen < g
+	}
+	if l.at != 0 {
+		s.past = append(s.past, l)
+	} else {
 		d.late = append(d.late, l)
-	}
-}
-
-func (s *Scheduler) neededLate(l paid) bool { return s.owed(l.gen) }
-
-// records yields every record that may still owe something.
-func (s *Scheduler) records(yield func(*debt) bool) {
-	for _, d := range s.debts {
-		if !yield(d) {
-			return
-		}
-	}
-	for _, h := range s.halves {
-		for _, d := range h.recs {
-			if !yield(d) {
-				return
-			}
-		}
 	}
 }
 
@@ -393,10 +412,10 @@ func (s *Scheduler) End(mark int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.runs, mark)
-	for d := range s.records {
-		d.late = slices.DeleteFunc(d.late, func(l paid) bool { return !s.neededLate(l) })
-	}
-	for p := range s.debts {
+	done := func(l paid) bool { return !s.owed(l.gen) }
+	s.past = slices.DeleteFunc(s.past, done)
+	for p, d := range s.debts {
+		d.late = slices.DeleteFunc(d.late, done)
 		s.gc(p)
 	}
 	for _, it := range s.pending {
@@ -421,20 +440,18 @@ func (s *Scheduler) Lost(mark int64) bool {
 	return r != nil && r.lost
 }
 
-// Late says that a change from before mark was paid by a read: the events
-// delivered by now, which may say that it read another file, must be
-// handled before Lost is final.
+// Late says that a read paid a change from before mark since the last call:
+// the events delivered by now, which may say that it read another file,
+// must be handled before Lost is final.
 func (s *Scheduler) Late(mark int64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for d := range s.records {
-		for _, l := range d.late {
-			if l.gen < mark {
-				return true
-			}
-		}
+	r := s.runs[mark]
+	if r == nil || !r.late {
+		return false
 	}
-	return false
+	r.late = false
+	return true
 }
 
 // Generation returns the generation of the changes that come now.

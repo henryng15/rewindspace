@@ -3212,6 +3212,20 @@ func TestSchedBarrierMovedOutMarker(t *testing.T) {
 	h.offered(missed("a", at))
 }
 
+// Content that was stored gets no missed marker when its file is moved
+// out, also when a barrier cannot tell whose content it was.
+func TestSchedBarrierMovedOutStored(t *testing.T) {
+	h := newSched(t)
+	h.reading("a")
+	h.begin()
+	h.s.Complete(read("a"), durableResult(afterCall, 1))
+	h.reading("a")
+	h.move(OpMovedFrom, "a", false, 7)
+	h.after(movePairWindow)
+	h.s.Complete(read("a"), durableResult(afterCall, 2))
+	h.want(Work{Kind: WorkTombstone, Path: "a", Version: 2})
+}
+
 // A file deleted while its read is out, whose write to the store then
 // fails, still gets a missed marker: nothing else records the content.
 func TestSchedDeletedStoreFailed(t *testing.T) {

@@ -216,7 +216,6 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 	var owed capture.Owed
 	var complete, broken, lost, pendingModes bool
 	unscanned := false // a scan did not end in time
-	confirmed := false // the events were drained for what was paid late
 	for {
 		// Step 2: the folders without a watch and in scan mode. A folder
 		// may enter scan mode later for a change from before the mark.
@@ -245,12 +244,11 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 		// Nothing left to wait for, unless an unstored path is retried.
 		settled := drained && rescanned && !owed.Work && len(owed.Young) == 0 && len(dirs) == 0 && !pendingModes &&
 			c.links.reached(linked) && stored
-		if settled && !confirmed && c.sched.Late(mark) {
+		if settled && c.sched.Late(mark) {
 			// A file that replaced what was to be read may have its event
 			// queued still.
 			select {
 			case <-c.syncEvents():
-				confirmed = true
 				continue
 			case <-ctx.Done():
 				settled = false

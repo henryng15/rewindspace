@@ -513,8 +513,10 @@ type Scheduler struct {
 	gen, stamp int64
 	debts      map[string]*debt
 	runs       map[int64]*run
-	outScans   []outScan
-	scanToken  int64
+	// past are the debts paid for files that are gone since.
+	past      []paid
+	outScans  []outScan
+	scanToken int64
 	// denied are the files whose last content read was refused.
 	denied map[string]bool
 	// watched says whether a folder has a live watch; nil for all.
@@ -623,6 +625,11 @@ func (s *Scheduler) Event(e Event) {
 		}
 		switch e.Op {
 		case OpCreate, OpAttrib:
+			if e.Op == OpCreate {
+				// Folders moved into it before it had a watch have no
+				// event of their own.
+				s.swapped(e.Path, false)
+			}
 			// A chmod may have made the folder unreadable, which only a
 			// scan finds.
 			s.scan(e.Path, s.clock(now))
@@ -1330,6 +1337,7 @@ func (s *Scheduler) SetScope(scope *Scope) {
 	for _, h := range s.halves {
 		maps.DeleteFunc(h.recs, func(p string, _ *debt) bool { return !s.inScope(p, false) })
 	}
+	s.past = slices.DeleteFunc(s.past, func(l paid) bool { return !s.inScope(l.path, false) })
 	for p := range s.unstored {
 		if !s.inScope(p, false) {
 			delete(s.unstored, p)
@@ -1633,6 +1641,9 @@ func (s *Scheduler) gone(h held, reconcile bool) {
 // not mixed up with the old one.
 func (s *Scheduler) moved(e Event, now time.Time) {
 	in := s.inScope(e.Path, e.Dir)
+	if e.Op == OpMovedTo && e.Dir {
+		s.swapped(e.Path, true)
+	}
 	if other := s.halves[e.Cookie]; other != nil && other.op != e.Op {
 		delete(s.halves, e.Cookie)
 		defer s.stamped(other.gen)()
@@ -1683,8 +1694,17 @@ func (s *Scheduler) detachMoved(h *half) {
 		}
 		h.recs[p] = d
 		delete(s.debts, p)
-		s.loseSeen(p, d, true)
-		d.struck, d.moving, d.away = s.gen, true, true
+		// What does not prove that the file that moves was read goes with
+		// it, to be read under its new name.
+		d.late = slices.DeleteFunc(d.late, func(l paid) bool {
+			if !d.over && s.proven(l.gen, l.ctime) {
+				return false
+			}
+			d.unread = older(d.unread, l.gen)
+			return true
+		})
+		s.strike(d)
+		d.moving = true
 		h.gen = older(h.gen, older(d.unread, d.out))
 		if d.exposed {
 			h.gen = older(h.gen, d.young)
@@ -1896,10 +1916,10 @@ func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
 // the inode, size and mtime but changes the ctime); a directory move
 // keeps the tuple of the files below it.
 func (s *Scheduler) landFile(from *half, h held, q string, now time.Time, checkStat bool) {
-	// A second read that no event may replace is lost with the old name:
-	// the new one is read instead.
+	// The new name is read for what the old one still owes, and instead of
+	// a second read that no event may replace.
 	d := from.recs[h.path]
-	young := d != nil && d.young != 0 && d.exposed
+	owes := d != nil && (d.unread != 0 || d.young != 0 && d.exposed)
 	s.replaced(q)
 	s.landDebt(from, h.path, q)
 	if f := s.flights[q]; f != nil {
@@ -1916,7 +1936,7 @@ func (s *Scheduler) landFile(from *half, h held, q string, now time.Time, checkS
 		s.dirty(q, now, settleDelay)
 		return
 	}
-	st, changed := h.entry.Stat, h.item != nil || young
+	st, changed := h.entry.Stat, h.item != nil || owes
 	if checkStat {
 		cur, err := s.lstat(q)
 		if err == nil && cur.Mode == st.Mode && cur.Size == st.Size && cur.MtimeNs == st.MtimeNs && cur.Inode == st.Inode {
