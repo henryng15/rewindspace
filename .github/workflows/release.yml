@@ -1,0 +1,74 @@
+# Manual packaging build (T0.8, P0-FR-11): static linux-x64 binaries inside a
+# target-specific VSIX, uploaded as a workflow artifact. It publishes nothing
+# and uses no secrets; tag trigger, signing and publishing come with T1.8.5.
+# CONTRIBUTING.md copies the build commands: change both together.
+name: release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vsix:
+    name: vsix linux-x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # No caches: a release build starts from the pinned sources only.
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+
+      - name: npm ci
+        working-directory: extension
+        run: npm ci
+
+      - name: extension build
+        working-directory: extension
+        run: npm run build
+
+      - name: static linux-x64 binaries
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          version="$(node -p 'require("./extension/package.json").version')"
+          go build -trimpath -ldflags "-s -w -X main.version=$version" \
+            -o extension/bin/linux-x64/ ./cmd/rewindspaced ./cmd/rws
+          for bin in extension/bin/linux-x64/rewindspaced extension/bin/linux-x64/rws; do
+            file "$bin"
+            file "$bin" | grep -q 'statically linked'
+            "$bin" --version
+          done
+
+      - name: package VSIX
+        working-directory: extension
+        run: npm run package
+
+      # P0-NFR-05: the VSIX stays under 15 MiB.
+      - name: VSIX contents and size
+        working-directory: extension
+        run: |
+          unzip -Z rewindspace-linux-x64.vsix
+          size="$(stat -c %s rewindspace-linux-x64.vsix)"
+          echo "VSIX size: $size bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$size" -lt $((15 * 1024 * 1024))
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rewindspace-linux-x64-vsix
+          path: extension/rewindspace-linux-x64.vsix
+          if-no-files-found: error
