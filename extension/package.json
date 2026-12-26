@@ -18,6 +18,15 @@
     "onStartupFinished"
   ],
   "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "rewindspace.purgeHistory",
+        "title": "Purge History",
+        "category": "Rewindspace"
+      }
+    ]
+  },
   "scripts": {
     "build": "tsc -p . && esbuild src/extension.ts --bundle --platform=node --format=cjs --target=node22 --external:vscode --outfile=dist/extension.js",
     "lint": "eslint . --max-warnings 0",

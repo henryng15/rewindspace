@@ -20,6 +20,9 @@ const usage = `Usage:
                       check every workspace store (stop the daemon
                       first); --reindex rebuilds the object index from
                       the packs before the check
+  rws purge --workspace <path> | --all
+                      delete the history of a protected folder, or of
+                      all of them, after you type yes on a terminal
   rws --version       print the version
 `
 
@@ -47,6 +50,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	switch cmd, rest := flags.Arg(0), flags.Args(); {
 	case cmd == "status" && len(rest) == 1:
 		return runStatus(stdout, stderr)
+	case cmd == "purge":
+		return purgeCommand(rest[1:], stdout, stderr)
 	case cmd == "fsck":
 		return fsckCommand(rest[1:], stdout, stderr)
 	case cmd == "doctor" && len(rest) <= 2:

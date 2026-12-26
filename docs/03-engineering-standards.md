@@ -148,7 +148,7 @@ This table is the target. Each gate is added by the task that creates what it ch
 - File **paths are stored in plaintext** in SQLite for queryability. This is documented; a later option may encrypt the whole database (SQLCipher).
 - Event payloads that can contain commands, prompts or tool inputs are encrypted.
 - Secret-pattern files: opt-in only, redacted in UI, never exported (spec section 1.4).
-- `rws purge` deletes a workspace's history or the whole store, with confirmation, and overwrites nothing it does not own.
+- `rws purge` deletes the history of one workspace or of all of them, only after the user types `yes` on a terminal, and removes nothing outside `$DATA_DIR/workspaces/`. The folders stay registered and protected (Phase 1 section 5.12).
 
 ## 6. Observability of Rewindspace itself
 

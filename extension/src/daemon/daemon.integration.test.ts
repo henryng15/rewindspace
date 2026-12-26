@@ -23,6 +23,7 @@ const statusTexts: string[] = [];
 // The real `vscode` module exists only inside the extension host.
 vi.mock("vscode", () => ({
   StatusBarAlignment: { Left: 1, Right: 2 },
+  commands: { registerCommand: () => ({ dispose: () => undefined }) },
   window: {
     createStatusBarItem: () => ({
       set text(t: string) {

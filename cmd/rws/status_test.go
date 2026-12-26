@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/henryng15/rewindspace/internal/proto"
 )
 
 // fakeDaemon listens on the socket rws resolves from a temp
@@ -91,5 +93,29 @@ func TestStatusMisbehavingDaemon(t *testing.T) {
 				t.Errorf("runStatus = %d, stdout %q, stderr %q; want 1, nothing, %q", code, stdout.String(), stderr.String(), tc.want)
 			}
 		})
+	}
+}
+
+// T1.6.3: after daemon.hello the daemon also sends notifications, such as
+// status.changed; a call skips them and takes the reply with its id.
+func TestCallSkipsNotifications(t *testing.T) {
+	note := `{"jsonrpc":"2.0","method":"status.changed","params":{"workspace_id":"3f2a9c4e1b7d40e8a6c5f0d9e2b1a374","state":"protected"}}`
+	fakeDaemon(t, func(c net.Conn) {
+		fmt.Fprintln(c, note)
+		fmt.Fprintf(c, `{"jsonrpc":"2.0","id":1,"result":{"daemon_version":"x","protocol":%d,"capabilities":[]}}`+"\n", proto.ProtocolVersion)
+		bufio.NewReader(c).ReadString('\n')
+		fmt.Fprintln(c, note)
+		fmt.Fprintln(c, `{"jsonrpc":"2.0","id":2,"result":{"daemon_version":"x","protocol":1,"uptime_ms":1000,"pid":42}}`)
+	})
+	var stdout, stderr strings.Builder
+	done := make(chan int, 1)
+	go func() { done <- runStatus(&stdout, &stderr) }()
+	select {
+	case code := <-done:
+		if code != 0 || !strings.Contains(stdout.String(), "pid:            42") {
+			t.Errorf("runStatus = %d, stdout %q, stderr %q; want 0 and pid 42", code, stdout.String(), stderr.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("runStatus did not return within 3 s")
 	}
 }

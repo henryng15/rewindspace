@@ -30,6 +30,9 @@ const (
 
 	MethodWorkspacePause  = "workspace.pause"
 	MethodWorkspaceResume = "workspace.resume"
+
+	MethodHistoryPurgePrepare = "history.purge.prepare"
+	MethodHistoryPurge        = "history.purge"
 )
 
 // Notification names: the daemon sends these, with no id, to every
@@ -357,3 +360,41 @@ type RestoreApplyingData struct {
 	WorkspaceID string `json:"workspace_id"`
 	RestoreID   int64  `json:"restore_id"`
 }
+
+// HistoryPurgePrepareParams names what a purge would delete (P1-FR-83).
+// Exactly one of the three is set.
+type HistoryPurgePrepareParams struct {
+	WorkspaceID string `json:"workspace_id,omitempty"`
+	// Root is the absolute path of a registered workspace root.
+	Root string `json:"root,omitempty"`
+	All  bool   `json:"all,omitempty"`
+}
+
+// HistoryPurgePrepareResult is what the user confirms. It deletes nothing.
+type HistoryPurgePrepareResult struct {
+	// ConfirmToken is good for one history.purge of this scope, for a
+	// short time.
+	ConfirmToken string           `json:"confirm_token"`
+	Workspaces   []PurgeWorkspace `json:"workspaces"`
+	Bytes        int64            `json:"bytes"` // history on disk
+}
+
+// PurgeWorkspace is one history a purge deletes.
+type PurgeWorkspace struct {
+	WorkspaceID string `json:"workspace_id"`
+	// Root is empty for a workspace folder that no registered root uses
+	// (its database cannot be read or is missing, or it gives a root
+	// another workspace has): the purge then removes it entirely.
+	Root string `json:"root"`
+}
+
+// HistoryPurgeParams deletes history. Exactly one of WorkspaceID and All
+// is set, the same scope as the one the token was issued for.
+type HistoryPurgeParams struct {
+	WorkspaceID  string `json:"workspace_id,omitempty"`
+	All          bool   `json:"all,omitempty"`
+	ConfirmToken string `json:"confirm_token"`
+}
+
+// HistoryPurgeResult is empty.
+type HistoryPurgeResult struct{}

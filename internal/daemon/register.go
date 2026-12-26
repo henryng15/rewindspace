@@ -32,7 +32,7 @@ const (
 	storeNewName  = "store.toml.new"     // store initialisation step 2
 	storeTmpName  = "store.toml.new.tmp" // the temp file of step 2
 	workspacesDir = "workspaces"
-	newPrefix     = ".new-" // workspaces/.new-<id>: a registration in progress
+	newPrefix     = ".new-" // workspaces/.new-<id>: a registration or a purge in progress
 )
 
 // probeBudget bounds the walk of workspace.probe, probeBatch is how many
@@ -83,6 +83,9 @@ type registry struct {
 	unreadableCount atomic.Int32
 	// notify sends status.changed to the connected clients (server.go).
 	notify atomic.Pointer[func(proto.StatusChangedParams)]
+	// purgeTokens are the confirmations history.purge.prepare gave and
+	// no history.purge used yet (purge.go).
+	purgeTokens []purgeToken
 	// holdWork is a seam for tests: a capture worker calls it before it
 	// carries out a work item.
 	holdWork func(context.Context, capture.Work)
@@ -596,7 +599,8 @@ func (r *registry) initStore() error {
 	return nil
 }
 
-// load removes the workspaces/.new-* entries and reads the root of every
+// load removes the workspaces/.new-* entries, logging the ones it cannot
+// remove, and reads the root of every
 // workspace database into the map. A database that exists but cannot be
 // read or gives no root goes to unreadable; other entries it cannot use
 // are skipped with a log line. Nothing is changed in either.
@@ -612,11 +616,14 @@ func (r *registry) load(ctx context.Context) error {
 	for _, e := range entries {
 		name, p := e.Name(), filepath.Join(dir, e.Name())
 		if strings.HasPrefix(name, newPrefix) {
+			// One that cannot be removed now stays for the next start: it
+			// is not a workspace, and the others still open.
 			if err := os.RemoveAll(p); err != nil {
-				return err
+				r.log.Error("cannot remove an unfinished registration or a purged history", "dir", p, "err", err)
+				continue
 			}
 			removed = true
-			r.log.Info("removed an unfinished registration", "dir", p)
+			r.log.Info("removed an unfinished registration or a purged history", "dir", p)
 			continue
 		}
 		if !e.IsDir() || !ValidHexID(name) {

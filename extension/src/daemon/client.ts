@@ -51,11 +51,11 @@ export class DaemonClient {
     });
   }
 
-  request<R>(method: string, params: unknown = {}): Promise<R> {
+  request<R>(method: string, params: unknown = {}, timeoutMs?: number): Promise<R> {
     if (this.rpc === undefined || this.current !== "connected") {
       return Promise.reject(new Error("not connected to the background service"));
     }
-    return this.rpc.request<R>(method, params);
+    return this.rpc.request<R>(method, params, timeoutMs);
   }
 
   /** Stops reconnecting and closes the connection. The daemon keeps running. */

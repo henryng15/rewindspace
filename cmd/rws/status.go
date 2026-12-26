@@ -120,17 +120,27 @@ func (c *client) call(method string, params, result any) error {
 	if _, err := c.conn.Write(append(b, '\n')); err != nil {
 		return err
 	}
-	line, err := c.r.ReadBytes('\n')
-	if err != nil {
-		return err
-	}
 	var resp struct {
 		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
 		Result json.RawMessage `json:"result"`
 		Error  *rpcError       `json:"error"`
 	}
-	if err := json.Unmarshal(line, &resp); err != nil {
-		return fmt.Errorf("unreadable reply from the daemon: %w", err)
+	for {
+		line, err := c.r.ReadBytes('\n')
+		if err != nil {
+			return err
+		}
+		resp.ID, resp.Method = nil, ""
+		if err := json.Unmarshal(line, &resp); err != nil {
+			return fmt.Errorf("unreadable reply from the daemon: %w", err)
+		}
+		// After daemon.hello the daemon also sends notifications, such as
+		// status.changed when a purge restarts a capture: they are not
+		// replies.
+		if resp.Method == "" || resp.ID != nil {
+			break
+		}
 	}
 	if string(resp.ID) != strconv.Itoa(c.id) {
 		return fmt.Errorf("reply for request %s, want %d", resp.ID, c.id)
