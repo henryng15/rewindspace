@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -285,9 +286,10 @@ func TestPauseFailsBarrierInFlight(t *testing.T) {
 	wantPausedError(t, r, id, wantPaused(t, r, id), rerr)
 }
 
-// A read handed to a worker before the pause and not started yet reads
-// nothing.
+// A read that did not start within the drain bound reads nothing once the
+// workspace is paused; its change gets a missed marker (spec 2.1).
 func TestPauseSkipsQueuedRead(t *testing.T) {
+	shortDrain(t)
 	r, id, root := idle(t, "d")
 	entered, release := make(chan struct{}, 16), make(chan struct{})
 	// The hook is set while no worker runs, and holds only once armed.
@@ -310,7 +312,7 @@ func TestPauseSkipsQueuedRead(t *testing.T) {
 	done := pauseInBackground(t, r, c, id)
 	open()
 	<-done
-	latestIs(t, r, id, "d/seed", content("seed"))
+	latestIs(t, r, id, "d/seed", version{kind: store.VersionMissed})
 }
 
 // A re-register or a settings change while paused starts no scan.
@@ -360,5 +362,111 @@ func TestPauseWithoutCapture(t *testing.T) {
 	wantPausedError(t, r, id, at, barrierError(r, id))
 	if res := statusOf(t, r, id); res.State != proto.StateUnprotected {
 		t.Errorf("status = %+v without a capture", res)
+	}
+}
+
+func shortDrain(t *testing.T) {
+	t.Helper()
+	bound := drainBound
+	drainBound = 500 * time.Millisecond
+	t.Cleanup(func() { drainBound = bound })
+}
+
+// The swaps of the capture at a pause and a resume are not stops of the
+// daemon: they record no gap of their own.
+func TestPauseRecordsOnlyItsGaps(t *testing.T) {
+	r, id, _ := idle(t, "d")
+	before := len(gapsOf(t, r, id))
+	pause(t, r, id)
+	resume(t, r, id)
+	waitStatus(t, r, id, inState(proto.StateProtected))
+	var reasons []string
+	for _, g := range gapsOf(t, r, id)[before:] {
+		reasons = append(reasons, g.Reason)
+	}
+	slices.Sort(reasons)
+	if want := []string{"paused", "reconcile"}; !slices.Equal(reasons, want) {
+		t.Errorf("gaps of a pause and a resume = %q, want %q", reasons, want)
+	}
+}
+
+// A change made just before the pause is stored before the pause takes
+// effect (spec 2.1), also when the file is deleted while paused.
+func TestPauseStoresPendingChange(t *testing.T) {
+	r, id, root := idle(t, "d")
+	fresh := filepath.Join(root, "d", "fresh")
+	writeFile(t, fresh, "fresh")
+	time.Sleep(5 * time.Millisecond)
+	pause(t, r, id)
+	latestIs(t, r, id, "d/fresh", content("fresh"))
+	if err := os.Remove(fresh); err != nil {
+		t.Fatal(err)
+	}
+	resume(t, r, id)
+	waitLatest(t, r, id, "d/fresh", version{kind: store.VersionTombstone})
+}
+
+// A clean stop records the change it did not read as missed.
+func TestStopMarksPendingChange(t *testing.T) {
+	r, id, root := idle(t, "d")
+	fresh := filepath.Join(root, "d", "fresh")
+	writeFile(t, fresh, "fresh")
+	time.Sleep(30 * time.Millisecond)
+	r.stop()
+	if err := os.Remove(fresh); err != nil {
+		t.Fatal(err)
+	}
+	r2 := newRegistry(r.dataDir, r.kc, r.log)
+	r2.readMounts = r.readMounts
+	r2.start(context.Background())
+	t.Cleanup(r2.stop)
+	waitStatus(t, r2, id, inState(proto.StateProtected))
+	if vs := versionsOf(t, r2, id, "d/fresh"); !slices.Contains(vs, version{kind: store.VersionMissed}) {
+		t.Errorf("versions of a file written just before the stop: %v, want a missed marker", vs)
+	}
+}
+
+// The end of the pause gap is tried again when it cannot be stored.
+func TestResumeRetriesPauseGapEnd(t *testing.T) {
+	r, id, _ := idle(t, "d")
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(r.dataDir, workspacesDir, id, store.MetaFileName)+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	pause(t, r, id)
+	if _, err := db.Exec(`CREATE TRIGGER keep_pause_gap BEFORE UPDATE ON gaps
+		WHEN old.reason = 'paused' BEGIN SELECT RAISE(ABORT, 'test'); END`); err != nil {
+		t.Fatal(err)
+	}
+	resume(t, r, id)
+	if g := pauseGaps(t, r, id); len(g) != 1 || g[0].ToMS != 0 {
+		t.Fatalf("pause gaps = %+v, want the end to have failed", g)
+	}
+	if _, err := db.Exec(`DROP TRIGGER keep_pause_gap`); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(captureTimeout)
+	for g := pauseGaps(t, r, id); g[0].ToMS == 0; g = pauseGaps(t, r, id) {
+		if time.Now().After(deadline) {
+			t.Fatalf("pause gaps = %+v, want it ended", g)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A workspace whose database is gone is not registered any more, as for
+// settings.set, and its capture stops.
+func TestPauseDatabaseGone(t *testing.T) {
+	r, id, _ := idle(t, "d")
+	if err := os.Remove(filepath.Join(r.dataDir, workspacesDir, id, store.MetaFileName)); err != nil {
+		t.Fatal(err)
+	}
+	_, rerr := r.pause(context.Background(), proto.WorkspacePauseParams{WorkspaceID: id})
+	if rerr == nil || rerr.Code != proto.CodeInvalidParams {
+		t.Errorf("pause = %+v, want invalid params", rerr)
+	}
+	if captureOf(r, id) != nil {
+		t.Error("the capture goes on")
 	}
 }
