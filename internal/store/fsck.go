@@ -370,6 +370,9 @@ type ReindexReport struct {
 	// Cleared counts stale corrupt marks cleared on rows whose own
 	// record Reindex authenticated (issue #39).
 	Cleared int
+	// Dropped counts packs rows removed because their file is gone and no
+	// objects row names their pack (T1.5.6).
+	Dropped int
 	// Skipped lists the bytes that hold no valid record and the records
 	// that failed authentication or their id check.
 	Skipped []PackProblem
@@ -400,12 +403,14 @@ type ReindexReport struct {
 // one Fsck set while the row's packs row was lost (Cleared, issue #39); a
 // manifest's mark is cleared only when none of its chunks is missing or
 // still marked. Every pack file gets its packs row (path, size, sealed),
-// and live_bytes is recomputed from the objects rows. Each pack
-// A manifest that no versions row names and whose chunks are not all
-// indexed gets no row (dropDeadManifests). Each pack
-// is fsynced before the transaction that indexes it, so no row ever
-// references bytes that are not durable (spec section 3). Pack files are
-// not changed. The caller must own the store (no daemon writes it).
+// and live_bytes is recomputed from the objects rows. A manifest that no
+// versions row names and whose chunks are not all indexed gets no row
+// (dropDeadManifests). A packs row whose file is gone is removed when no
+// objects row names its pack (dropGonePacks), and kept for Fsck to report
+// when one does. Each pack is fsynced before the transaction that indexes
+// it, so no row ever references bytes that are not durable (spec section
+// 3). Pack files are not changed. The caller must own the store (no daemon
+// writes it).
 func Reindex(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys DerivedKeys) (ReindexReport, error) {
 	var rep ReindexReport
 	s, err := readStore(meta, dir, storeID, keys)
@@ -424,6 +429,9 @@ func Reindex(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys
 		}
 	}
 	if err := dropDeadManifests(ctx, meta, added, &rep); err != nil {
+		return rep, err
+	}
+	if err := dropGonePacks(ctx, meta, files, &rep); err != nil {
 		return rep, err
 	}
 	if err := clearStaleMarks(ctx, meta, here, &rep); err != nil {
@@ -530,6 +538,37 @@ func dropDeadManifests(ctx context.Context, meta *Meta, added map[[32]byte]bool,
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("reindex: commit: %w", err)
+	}
+	return nil
+}
+
+// dropGonePacks removes the packs rows whose file is not in files and
+// whose pack no objects row names (T1.5.6). Compaction removes a pack's
+// row before its file, so such a row is left in a copy of meta.sqlite3
+// older than the compaction, once Reindex has repointed the moved objects
+// to their copies; OpenObjectStore refuses a row without its file. A row
+// that an objects row needs is kept: the objects in that pack are lost, and
+// Fsck reports the pack and them. It runs after dropDeadManifests, so the
+// manifest rows that removes do not keep a pack.
+func dropGonePacks(ctx context.Context, meta *Meta, files map[uint64]string, rep *ReindexReport) error {
+	seqs, err := packRowSeqs(ctx, meta)
+	if err != nil {
+		return fmt.Errorf("reindex: %w", err)
+	}
+	for _, seq := range seqs {
+		if _, ok := files[seq]; ok {
+			continue
+		}
+		res, err := meta.db.ExecContext(ctx, `DELETE FROM packs WHERE id = ?1
+			AND NOT EXISTS (SELECT 1 FROM objects WHERE pack_id = ?1)`, int64(seq))
+		if err != nil {
+			return fmt.Errorf("reindex: drop packs row %d: %w", seq, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("reindex: drop packs row %d: %w", seq, err)
+		}
+		rep.Dropped += int(n)
 	}
 	return nil
 }
