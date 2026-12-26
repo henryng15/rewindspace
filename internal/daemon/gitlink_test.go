@@ -134,7 +134,9 @@ func TestGitObjectsSurviveGC(t *testing.T) {
 		t.Helper()
 		var out []string
 		err := fs.WalkDir(os.DirFS(root), ".git/objects", func(p string, d fs.DirEntry, err error) error {
-			if err == nil && !d.IsDir() && p != ".git/objects/info/packs" {
+			// A lock file is not an object, and Git's background
+			// maintenance may remove its own at any moment.
+			if err == nil && !d.IsDir() && p != ".git/objects/info/packs" && !strings.HasSuffix(p, ".lock") {
 				out = append(out, p)
 			}
 			return err
