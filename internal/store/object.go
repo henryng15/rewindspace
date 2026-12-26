@@ -638,6 +638,7 @@ type batch struct {
 	placed    []placedRecord
 	manifests []manifestRows
 	versions  []batchVersion
+	confirms  []int64           // versions rows whose young mark is cleared
 	ids       map[[32]byte]bool // ids in placed: a batch stores an id once
 }
 
@@ -706,7 +707,7 @@ func (s *ObjectStore) stage(ctx context.Context, b *batch, id [32]byte, content 
 // were synced when it was created (step 2). An empty batch commits
 // nothing. The caller holds s.mu.
 func (s *ObjectStore) commit(ctx context.Context, b *batch) error {
-	if len(b.placed) == 0 && len(b.versions) == 0 {
+	if len(b.placed) == 0 && len(b.versions) == 0 && len(b.confirms) == 0 {
 		return nil
 	}
 	if s.closed {
@@ -960,6 +961,11 @@ func (s *ObjectStore) insert(ctx context.Context, b *batch) error {
 			return err
 		}
 	}
+	for _, id := range b.confirms {
+		if _, err := tx.ExecContext(ctx, `UPDATE versions SET young = 0 WHERE id = ?`, id); err != nil {
+			return fmt.Errorf("object store: confirm version %d: %w", id, err)
+		}
+	}
 	// The ids go into the filter before the commit: a commit that returns
 	// an error may still have committed, and a filter that missed those
 	// rows would make the next Put of the same content append it again.
@@ -1011,10 +1017,10 @@ func replaceCorrupt(ctx context.Context, tx *sql.Tx, p placedRecord) (int64, err
 // with the same path and seq but other fields is a caller error.
 func insertVersion(ctx context.Context, tx *sql.Tx, bv *batchVersion, obj any) error {
 	v := bv.v
-	args := []any{v.PathID, v.Seq, v.Kind, obj, v.Size, v.Mode, v.MtimeNS, v.CapturedAtMS, v.EventID, v.ActionID}
+	args := []any{v.PathID, v.Seq, v.Kind, obj, v.Size, v.Mode, v.MtimeNS, v.CtimeNS, v.Inode, v.CapturedAtMS, v.EventID, v.ActionID}
 	res, err := tx.ExecContext(ctx, `INSERT INTO versions(path_id, seq, kind, object_id, size, mode, mtime_ns,
-		captured_at_ms, event_id, action_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(path_id, seq) DO NOTHING`, args...)
+		ctime_ns, inode, captured_at_ms, event_id, action_id, young) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(path_id, seq) DO NOTHING`, append(slices.Clip(args), v.Young)...)
 	if err != nil {
 		return fmt.Errorf("object store: insert version: %w", err)
 	}
@@ -1029,7 +1035,7 @@ func insertVersion(ctx context.Context, tx *sql.Tx, bv *batchVersion, obj any) e
 		return nil
 	}
 	err = tx.QueryRowContext(ctx, `SELECT id FROM versions WHERE path_id = ? AND seq = ? AND kind = ? AND object_id IS ?
-		AND size IS ? AND mode IS ? AND mtime_ns IS ? AND captured_at_ms = ? AND event_id IS ? AND action_id IS ?`,
+		AND size IS ? AND mode IS ? AND mtime_ns IS ? AND ctime_ns IS ? AND inode IS ? AND captured_at_ms = ? AND event_id IS ? AND action_id IS ?`,
 		args...).Scan(&bv.rowID)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):

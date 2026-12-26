@@ -2178,3 +2178,31 @@ func TestSchedStoreFailed(t *testing.T) {
 		count(h, 0, "excluded")
 	})
 }
+
+// A table rebuilt at daemon start can hold a ctime later than the file's:
+// the wall clock stepped back before the file was changed while the daemon
+// was down. The candidate is what is on disk, so it is read.
+func TestSchedScanAfterClockStepBack(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "a.txt", "a")
+	set(t, h.tab, "a.txt", Entry{Stat: Stat{CtimeNs: 1 << 62}, Version: 2, State: PathClean})
+	res, err := Scan(h.root, scopeFor(t, h.root), ".", h.tab)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.s.Scanned(scanOf("."), res, nil)
+	h.want(reconcile("a.txt"))
+}
+
+// A file replaced by a directory while no event was seen is deleted.
+func TestSchedScanFileReplacedByDir(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "a/b.txt", "b")
+	set(t, h.tab, "a", Entry{Stat: Stat{Mode: 0o100600, Size: 1}, Version: 3, State: PathClean})
+	res, err := Scan(h.root, scopeFor(t, h.root), ".", h.tab)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.s.Scanned(scanOf("."), res, nil)
+	h.want(Work{Kind: WorkTombstone, Path: "a", Version: 3, Reconcile: true}, reconcile("a/b.txt"))
+}

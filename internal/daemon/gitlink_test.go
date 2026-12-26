@@ -362,9 +362,43 @@ func TestLinkerOverflow(t *testing.T) {
 	const rel = ".git/objects/ab/cdef"
 	writeFile(t, filepath.Join(root, rel), "blob")
 	l, dir := testLinker(t, root)
+	release := make(chan struct{})
+	l.hold = func(string) { <-release }
 	runLinker(t, l)
 	l.event(capture.Event{Op: capture.OpOverflow})
+	if !l.walking() {
+		t.Error("walking() = false while the link is held")
+	}
+	close(release)
 	waitFiles(t, root, dir, rel)
+	waitFor(t, "end of the walk", func() bool { return !l.walking() })
+}
+
+// Issue #119: a walk counted as asked for is queued with it, so the linker
+// cannot report it done before it took it. The loop takes what is queued
+// as run does.
+func TestLinkerWalkQueuedWhenCounted(t *testing.T) {
+	l, _ := testLinker(t, realTemp(t))
+	var stop atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for !stop.Load() {
+			l.walk()
+		}
+	}()
+	defer func() { stop.Store(true); <-done }()
+	taken := 0
+	for range 200_000 {
+		l.mu.Lock()
+		batch, asked := l.pending, l.asked
+		l.pending = map[string]bool{}
+		l.mu.Unlock()
+		if asked > taken && !batch[".git"] {
+			t.Fatalf("walk %d is counted and not queued", asked)
+		}
+		taken = asked
+	}
 }
 
 // A folder of .git/ without a watch reports nothing: it is walked on each

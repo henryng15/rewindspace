@@ -334,7 +334,10 @@ func TestSettingsSetMigratesV2Database(t *testing.T) {
 		"ALTER TABLE workspace DROP COLUMN protect_git_dir",
 		"ALTER TABLE workspace DROP COLUMN risky_min_deleted_files",
 		"ALTER TABLE workspace DROP COLUMN risky_min_changed_mib",
-		"DELETE FROM schema_migrations WHERE version = 3",
+		"ALTER TABLE versions DROP COLUMN ctime_ns",
+		"ALTER TABLE versions DROP COLUMN inode",
+		"ALTER TABLE versions DROP COLUMN young",
+		"DELETE FROM schema_migrations WHERE version >= 3",
 	} {
 		if _, err := db.Exec(q); err != nil {
 			t.Fatalf("%s: %v", q, err)

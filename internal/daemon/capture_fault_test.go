@@ -39,3 +39,31 @@ func TestCaptureRenameCommitFails(t *testing.T) {
 		t.Errorf("object-commit hit %d times, want the failed commit and a later one", n)
 	}
 }
+
+// A tombstone whose group commit fails, after its worker has moved on,
+// still gets its gap record.
+func TestCaptureTombstoneCommitFails(t *testing.T) {
+	t.Cleanup(failpoint.Reset)
+	r := testRegistry(t, rootExt4)
+	root := realTemp(t)
+	id := register(t, r, root, false)
+	writeFile(t, filepath.Join(root, "a.txt"), "a")
+	waitLatest(t, r, id, "a.txt", content("a"))
+	settle(t, r, id, root)
+	waitConfirmed(t, r, id) // no commit is left but the tombstone's
+
+	if err := failpoint.Set("object-commit", failpoint.Error, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, "a.txt")); err != nil {
+		t.Fatal(err)
+	}
+	db := metaDB(t, r, id)
+	waitFor(t, "gap of the tombstone", func() bool {
+		var n int
+		if err := db.QueryRow(`SELECT count(*) FROM gaps WHERE scope = 'a.txt' AND reason = ?`, gapUnrecorded).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n == 1
+	})
+}

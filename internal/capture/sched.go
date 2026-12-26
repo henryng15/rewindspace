@@ -560,9 +560,12 @@ func (s *Scheduler) Event(e Event) {
 // after its walk, so a candidate can be stale (issue #56): a file created
 // and recorded after its directory was listed comes out deleted, one
 // deleted after it was stat'ed comes out created. So a deleted candidate
-// gets its tombstone only if lstat no longer finds the path, and a
+// gets its tombstone only if lstat no longer finds the path or finds
+// something that is neither a regular file nor a symlink there, and a
 // created or modified one is read only if the path is still there and
-// the table holds nothing newer (an equal tuple or a later ctime). A
+// the table holds nothing newer: not an equal tuple, and not a later
+// ctime unless the file is still as the scan saw it (the wall clock
+// stepped back). A
 // candidate on a path being read makes that read end in a tombstone
 // (deleted) or in another read (created or modified). A deleted
 // candidate the scope takes out is skipped, and a created or modified
@@ -591,7 +594,9 @@ func (s *Scheduler) Scanned(w Work, res ScanResult, err error) {
 			if !s.inScope(c.Path, false) {
 				continue
 			}
-			if _, err := s.lstat(c.Path); gone(err) {
+			// A directory, a FIFO or a socket at the path is not the file.
+			st, err := s.lstat(c.Path)
+			if t := st.Mode & unix.S_IFMT; gone(err) || err == nil && t != unix.S_IFREG && t != unix.S_IFLNK {
 				s.deleted(c.Path, true) // a read in progress ends in a tombstone
 			}
 			continue
@@ -605,11 +610,18 @@ func (s *Scheduler) Scanned(w Work, res ScanResult, err error) {
 			}
 			continue
 		}
-		if old, ok := s.table.Lookup(c.Path); ok && (old.Stat == c.Stat || old.Stat.CtimeNs > c.Stat.CtimeNs) {
+		old, known := s.table.Lookup(c.Path)
+		if known && old.Stat == c.Stat {
 			continue
 		}
-		if _, err := s.lstat(c.Path); err != nil {
+		cur, err := s.lstat(c.Path)
+		if err != nil {
 			continue // gone since the walk: its delete event follows
+		}
+		// A later ctime in the table is a newer read, unless the file is
+		// still as the scan saw it: then the clock stepped back.
+		if known && old.Stat.CtimeNs > c.Stat.CtimeNs && cur != c.Stat {
+			continue
 		}
 		s.candidate(c.Path, c.Stat.Size, now)
 	}

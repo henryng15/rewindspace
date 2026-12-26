@@ -179,7 +179,7 @@ func mustSet(t *testing.T, r *registry, id, key, value string) {
 }
 
 // T1.2.12: a registered workspace is captured: what is there at
-// registration (the start scan, a placeholder for T1.2.8), and what
+// registration (the start scan, against an empty table), and what
 // changes after it, with deletes as tombstones, renames as a version of
 // the target with the source's object, losses as missed markers and links
 // as symlink versions. A restart goes on capturing into the same store.

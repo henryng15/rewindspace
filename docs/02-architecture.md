@@ -57,7 +57,7 @@ git ───────┘                         │                        
 |---|---|---|
 | **Watcher** | OS notifications (inotify first) | One watch per directory; handles `ENOSPC` and `IN_Q_OVERFLOW` by degrading to scans |
 | **Reconcile Scanner** | Full or subtree stat scan comparing `(mode, size, mtime_ns, ctime_ns, inode)` with the Path State Table (phase 1 section 5.4) | Used for initial ingest, overflow recovery, unwatched subtrees (every 30 s, retrying their watches first), barriers |
-| **Path State Table** | In-memory map path → last known stat, last durable version, capture state, settle deadline (phase 1 section 5.2) | Rebuilt from SQLite on start (not yet: T1.2.8, [issue #95](https://github.com/henryng15/rewindspace/issues/95)); bounded memory (paths interned as a component tree) |
+| **Path State Table** | In-memory map path → last known stat, last durable version, capture state, settle deadline (phase 1 section 5.2) | Rebuilt from SQLite on start; bounded memory (paths interned as a component tree) |
 | **Ingest Queue** | Priority queue of paths to capture (the scheduler, phase 1 section 5.4) | Priority: deletions-pending first (tombstones, renames and missed markers: none to read), then reconcile scans, then live changes (events and scan candidates), then during initial ingest untracked/ignored-but-in-scope files, modified tracked files and clean tracked files |
 | **Reader + torn-read check** | Read file once, stat before and after | Retry 3 times with backoff; mark `unstable` |
 | **Hasher** | Keyed BLAKE3 over plaintext | Object id; dedup lookup before compress/encrypt |
@@ -387,6 +387,16 @@ Phase 2-4 tables (`sessions`, `tool_calls`, `read_receipts`, `drafts`) are speci
   5. It prints one line per workspace with its id and root: `clean` with its counts, or the damage, followed by one indented line per corrupt object and damaged pack, naming the pack and the offset. The verdict and the damage lines come from the `Fsck` that runs last: it checks every record of every pack (a referenced one through its row), so a record that `Reindex` could not restore fails the run (PR #85 review) and is printed once, as `Fsck` reports it (issue #86, PR #87 review). The `reindexed` line counts what `Reindex` skipped: damaged records and holes, not a torn tail of an open pack, which is harmless. Exit codes are those of `rws doctor`: 0 when every workspace is clean, 1 when one is not or the run fails, 2 for a usage error.
   6. `Fsck` authenticates every record of every pack, orphans included, so a damaged record fails a plain `rws fsck` too, also after its row is lost and also in a sealed pack, whether or not the pack passes `Verify` (issue #86, PR #87 review, issue #88, P1-FR-36). Since issue #88 the object store authenticates the records of its open pack when it reopens it (section 4.1.1), so a record damaged while no writer held the pack is set aside with its pack, not sealed in. This step still finds damage in a pack sealed before that change, and damage that came while a writer held the pack.
 - **Integrity summary** (`rws doctor`, issue #23): built from `objects.corrupt` and `packs.scrubbed_at_ms` of every workspace store, opened read-only (no database is created or migrated; SQLite may create the `-shm` file of a WAL database): how many stored copies failed verification, the newest check time and how many packs were never checked. The scrubber (T1.5.5) writes the same two columns, so no table records fsck runs.
+
+Migration 4 (the stat tuple of a version and the young mark, T1.2.8, issues #54 and #95):
+
+```sql
+ALTER TABLE versions ADD COLUMN ctime_ns INTEGER;                  -- NULL: no stat taken (marker, rename, older row)
+ALTER TABLE versions ADD COLUMN inode INTEGER;                     -- NULL as ctime_ns
+ALTER TABLE versions ADD COLUMN young INTEGER NOT NULL DEFAULT 0;  -- 1: a young read that no later read confirmed
+```
+
+A content or symlink version read from disk stores the full stat tuple `(mode, size, mtime_ns, ctime_ns, inode)` of the read. Tombstones, missed markers and rename rows have NULL `ctime_ns` and `inode`, since no stat of them is taken. At daemon start the Path State Table is rebuilt from the latest version (highest `seq`) of each path: a path whose latest version is a tombstone gets no entry; every other path gets a clean entry. An entry has no full stat tuple, so it matches no file, when its latest version has NULL `ctime_ns`, is a missed marker, is still marked `young`, or cannot be used (a column of the wrong type, no object id, or an object that is missing or marked `corrupt`). The reconcile scan of the start then reads that file once, or gives it a tombstone if it is gone. `young` is set for a content version read while its file was young (Phase 1 section 5.4) and cleared, in a group commit of its own or with other writes, by a later read that finds the same content.
 
 ## 5. IPC protocol
 
