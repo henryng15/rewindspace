@@ -16,9 +16,10 @@ import (
 // checkpointRetention is how long the state at a checkpoint is kept.
 const checkpointRetention = 30 * 24 * time.Hour
 
-// restores.state values of a restore that is over (docs/02-architecture.md
-// section 4.2). Any other value is an unfinished restore.
+// restores.state values (docs/02-architecture.md section 4.2): committed
+// and rolled back restores are over, any other value is an unfinished one.
 const (
+	restoreApplying   = 1
 	restoreCommitted  = 2
 	restoreRolledBack = 3
 )

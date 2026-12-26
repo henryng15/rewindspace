@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -289,13 +290,19 @@ func TestPauseFailsBarrierInFlight(t *testing.T) {
 func TestPauseSkipsQueuedRead(t *testing.T) {
 	r, id, root := idle(t, "d")
 	entered, release := make(chan struct{}, 16), make(chan struct{})
-	c := captureOf(r, id)
+	// The hook is set while no worker runs, and holds only once armed.
+	var armed atomic.Bool
+	pause(t, r, id)
 	r.holdWork = func(ctx context.Context, w capture.Work) {
-		if w.Kind == capture.WorkRead {
+		if w.Kind == capture.WorkRead && armed.Load() {
 			entered <- struct{}{}
 			<-release
 		}
 	}
+	resume(t, r, id)
+	waitStatus(t, r, id, inState(proto.StateProtected))
+	c := captureOf(r, id)
+	armed.Store(true)
 	open := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(open)
 	writeFile(t, filepath.Join(root, "d", "seed"), "not read")
@@ -338,5 +345,20 @@ func TestPauseOverRPC(t *testing.T) {
 		if !strings.Contains(reply, tc.want) {
 			t.Errorf("%s: %s", tc.method, reply)
 		}
+	}
+}
+
+// A paused workspace whose watching capture did not start is still paused
+// to a barrier, and never Protected.
+func TestPauseWithoutCapture(t *testing.T) {
+	r, id, _ := idle(t, "d")
+	pause(t, r, id)
+	at := wantPaused(t, r, id)
+	r.mu.Lock()
+	r.stopCapture(id)
+	r.mu.Unlock()
+	wantPausedError(t, r, id, at, barrierError(r, id))
+	if res := statusOf(t, r, id); res.State != proto.StateUnprotected {
+		t.Errorf("status = %+v without a capture", res)
 	}
 }

@@ -93,8 +93,11 @@ type wsCapture struct {
 	// goroutine reads and writes after the start.
 	watched *capture.Scope
 
-	// pausedAt is when the workspace was paused, 0 while it is not.
+	// pausedAt is when the workspace was paused, 0 while it is not
+	// (P1-FR-93). It is set on a running capture as the pause takes
+	// effect. idle says the capture started paused: it only watches.
 	pausedAt atomic.Int64
+	idle     bool
 
 	// The status engine (status.go).
 	reg          *registry
@@ -171,7 +174,8 @@ type job struct {
 // goroutines. The Path State Table is rebuilt from the store first
 // (rebuildTable), and a reconcile scan of the whole workspace compares the
 // disk with it. Until the initial ingest is done, the files that scan finds
-// new are queued as ingest instead (ingest). The caller holds r.mu.
+// new are queued as ingest instead (ingest). Of a paused workspace only the
+// watcher and the status run (watchPaused). The caller holds r.mu.
 func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*wsCapture, error) {
 	storeID, reason, err := CheckStore(r.dataDir)
 	switch {
@@ -219,6 +223,12 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		return fail(err)
 	}
 	c.seq.Store(last)
+	pausedAt, err := meta.PausedAt(ctx)
+	if err != nil {
+		return fail(err)
+	}
+	c.pausedAt.Store(pausedAt)
+	c.idle = pausedAt > 0
 	if c.objs, err = store.OpenObjectStore(ctx, meta, store.PackDir(dir), sid, store.DeriveKeys(master)); err != nil {
 		return fail(err)
 	}
@@ -226,8 +236,10 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	if err := c.recoverGaps(ctx); err != nil {
 		return fail(err)
 	}
-	if c.young, err = rebuildTable(ctx, meta, c.table, c.log); err != nil {
-		return fail(err)
+	if !c.idle {
+		if c.young, err = rebuildTable(ctx, meta, c.table, c.log); err != nil {
+			return fail(err)
+		}
 	}
 	switch _, err := os.Stat(filepath.Join(dir, ingestedName)); {
 	case errors.Is(err, fs.ErrNotExist):
@@ -245,10 +257,23 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	if hold := r.holdLink; hold != nil {
 		c.links.hold = func(rel string) { hold(c.ctx, rel) }
 	}
+	if c.idle {
+		c.refresh()
+		go c.statusLoop(statusTick)
+		c.wg.Add(1)
+		go c.watchPaused()
+		c.log.Info("capture paused: watching only", "root", c.root)
+		return c, nil
+	}
 	// The watcher watches already, so a change after this scan's walk
 	// comes as an event. The scan finds what changed while the daemon
-	// did not run.
+	// did not run, or while the workspace was paused.
 	c.request(nil, true)
+	// The gap of a pause that was resumed ends only here, where the gap of
+	// the reconcile scan has begun.
+	if err := meta.EndPauseGap(ctx, time.Now().UnixMilli()); err != nil {
+		c.log.Warn("cannot end the gap of the pause", "err", err)
+	}
 	// The first status comes before the scan can end, so its gap is
 	// recorded.
 	c.refresh()
@@ -269,6 +294,27 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	}()
 	c.log.Info("capture started", "root", c.root)
 	return c, nil
+}
+
+// watchPaused takes the events of a paused workspace. Nothing is read or
+// stored for them; risky actions are detected from them (T1.3.4).
+func (c *wsCapture) watchPaused() {
+	defer c.wg.Done()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case ev, ok := <-c.watcher.Events():
+			if !ok {
+				c.watcherStopped()
+				return
+			}
+			if ev.Op == capture.OpRootGone {
+				c.log.Warn("the workspace root is gone", "root", c.root)
+				c.rootGone.Store(true)
+			}
+		}
+	}
 }
 
 // stop stops the capture. The scheduler offers no more reads or scans;
@@ -323,6 +369,15 @@ func (c *wsCapture) closeStore() {
 // brings in compared with the watcher's would miss. The caller holds the
 // registry's lock, so requests run one at a time.
 func (c *wsCapture) request(scope *capture.Scope, full bool) {
+	if c.idle { // no scans while paused: the resume scans everything
+		if scope != nil {
+			c.mu.Lock()
+			c.scope = scope
+			c.mu.Unlock()
+			c.watcher.SetScope(scope)
+		}
+		return
+	}
 	if scope != nil {
 		c.sched.SetScope(scope)
 	}
@@ -703,10 +758,11 @@ func storeFailed(err error) capture.Result {
 // also the stored one (unchanged).
 // A path out of the scope in force is not read: the scheduler offered it
 // before a scope change took it out (issue #103), and it ends the read as
-// one whose stat changed by releasing the path.
+// one whose stat changed by releasing the path. So does a read that has not
+// started when the workspace is paused.
 func (c *wsCapture) read(j job) capture.Result {
 	w := j.w
-	if c.currentScope().Decide(w.Path, false).Class != capture.InScope {
+	if c.pausedAt.Load() > 0 || c.currentScope().Decide(w.Path, false).Class != capture.InScope {
 		return changed
 	}
 	start := time.Now()

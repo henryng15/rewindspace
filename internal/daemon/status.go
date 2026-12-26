@@ -94,7 +94,7 @@ const (
 // computed from. A field that nothing sets yet waits for the task that
 // produces it.
 type statusInput struct {
-	pausedAt   int64 // 0 unless paused (T1.2.11)
+	pausedAt   int64 // 0 unless paused
 	catchingUp bool  // a reconcile scan is in progress
 
 	unwatched, scanMode []string // folders without a watch, and in scan mode
@@ -390,6 +390,7 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		quota = int64(*quotaGiB * (1 << 30))
 	}
 	in := statusInput{
+		pausedAt:        c.pausedAt.Load(),
 		catchingUp:      catching,
 		excludedFolders: st.excluded,
 		storeBytes:      st.storeBytes, quotaBytes: quota, corrupt: st.corrupt,
@@ -471,10 +472,13 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 	}
 
 	res := proto.WorkspaceStatusResult{
-		State: state, Reasons: reasons, PausedAt: in.pausedAt,
+		State: state, Reasons: reasons,
 		LagMSP99: stats.LagP99.Milliseconds(), QueueDepth: int64(stats.Pending), Ingest: ingest,
 		StoreBytes: in.storeBytes, QuotaBytes: quota,
 		Unprotected: counts, GapsRecent: st.recent + int64(len(st.backlog)),
+	}
+	if state == proto.StatePaused {
+		res.PausedAt = in.pausedAt
 	}
 	if p := st.sent; p == nil || p.State != res.State || p.PausedAt != res.PausedAt || !reflect.DeepEqual(p.Reasons, res.Reasons) {
 		st.sent = &res
