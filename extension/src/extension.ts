@@ -4,6 +4,7 @@ import { DaemonClient } from "./daemon/client";
 import { daemonPaths, locateDaemon } from "./daemon/paths";
 import { connectSocket, spawnDaemon } from "./daemon/spawn";
 import { StatusBar } from "./daemon/statusBar";
+import { purgeHistory } from "./purge";
 
 // Activation stays synchronous and cheap (P0-NFR-01, < 200 ms): it creates
 // the status bar item and starts the connection loop without waiting for it.
@@ -41,6 +42,25 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   });
   context.subscriptions.push(client);
+  context.subscriptions.push(
+    vscode.commands.registerCommand("rewindspace.purgeHistory", () =>
+      purgeHistory({
+        folders: () => (vscode.workspace.workspaceFolders ?? []).map((f) => ({ name: f.name, path: f.uri.fsPath })),
+        pick: async (folders) =>
+          (
+            await vscode.window.showQuickPick(
+              folders.map((f) => ({ label: f.name, description: f.path, folder: f })),
+              { placeHolder: "Delete the history of which folder?" },
+            )
+          )?.folder,
+        request: (method, params, timeoutMs) => client.request(method, params, timeoutMs),
+        confirm: async (message, detail, button) =>
+          (await vscode.window.showWarningMessage(message, { modal: true, detail }, button)) === button,
+        info: (message) => void vscode.window.showInformationMessage(message),
+        error: (message) => void vscode.window.showErrorMessage(message),
+      }),
+    ),
+  );
   client.start();
 }
 

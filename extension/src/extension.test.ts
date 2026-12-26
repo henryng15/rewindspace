@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import type { ExtensionContext } from "vscode";
@@ -16,6 +16,10 @@ const items: FakeItem[] = [];
 // The real `vscode` module exists only inside the extension host.
 vi.mock("vscode", () => ({
   StatusBarAlignment: { Left: 1, Right: 2 },
+  commands: {
+    registerCommand: vi.fn(() => ({ dispose: vi.fn() })),
+  },
+  workspace: { workspaceFolders: undefined },
   window: {
     createStatusBarItem: vi.fn(() => {
       const item: FakeItem = { text: "", show: vi.fn(), dispose: vi.fn() };
@@ -85,6 +89,33 @@ describe("activate", () => {
     });
     expect(items[0]?.text).toBe("Rewindspace: not running");
     expect(vscode.window.showErrorMessage).not.toHaveBeenCalledWith("This platform is not supported yet");
+  });
+
+  it("registers the Purge History command (P1-FR-83)", async () => {
+    const vscode = await import("vscode");
+    const bin = path.join(root, "ext", "bin", `${process.platform}-${process.arch}`, "rewindspaced");
+    mkdirSync(path.dirname(bin), { recursive: true });
+    writeFileSync(bin, "#!/bin/sh\nexit 1\n");
+    chmodSync(bin, 0o755);
+
+    activate(context);
+    expect(vscode.commands.registerCommand).toHaveBeenCalledWith("rewindspace.purgeHistory", expect.any(Function));
+    await vi.waitFor(() => {
+      expect(vscode.window.showErrorMessage).toHaveBeenCalled();
+    });
+  });
+});
+
+describe("package.json", () => {
+  it("contributes Rewindspace: Purge History", () => {
+    const pkg = JSON.parse(readFileSync(path.join(import.meta.dirname, "..", "package.json"), "utf8")) as {
+      contributes?: { commands?: unknown[] };
+    };
+    expect(pkg.contributes?.commands ?? []).toContainEqual({
+      command: "rewindspace.purgeHistory",
+      title: "Purge History",
+      category: "Rewindspace",
+    });
   });
 });
 

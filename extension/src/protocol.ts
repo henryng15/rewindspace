@@ -17,6 +17,8 @@ export const Method = {
   CheckpointBarrier: "checkpoint.barrier",
   WorkspacePause: "workspace.pause",
   WorkspaceResume: "workspace.resume",
+  HistoryPurgePrepare: "history.purge.prepare",
+  HistoryPurge: "history.purge",
 } as const;
 
 /** Notifications the daemon sends, with no id, after a successful daemon.hello. */
@@ -310,3 +312,34 @@ export interface RestoreApplyingData {
   workspace_id: string;
   restore_id: number;
 }
+
+/** What a purge would delete (P1-FR-83): exactly one field is set. */
+export interface HistoryPurgePrepareParams {
+  workspace_id?: string;
+  /** Absolute path of a registered workspace root. */
+  root?: string;
+  all?: boolean;
+}
+
+export interface PurgeWorkspace {
+  workspace_id: string;
+  /** Empty for a workspace folder that no registered root uses; the purge removes it entirely. */
+  root: string;
+}
+
+export interface HistoryPurgePrepareResult {
+  /** Good for one history.purge of this scope, for a short time. */
+  confirm_token: string;
+  workspaces: PurgeWorkspace[];
+  /** History on disk. */
+  bytes: number;
+}
+
+/** Deletes history: the scope the token was issued for. */
+export interface HistoryPurgeParams {
+  workspace_id?: string;
+  all?: boolean;
+  confirm_token: string;
+}
+
+export type HistoryPurgeResult = Record<string, never>;

@@ -447,6 +447,28 @@ func (s *server) dispatch(method string, params json.RawMessage) (any, *rpcError
 		}
 		return res, nil
 
+	case proto.MethodHistoryPurgePrepare:
+		var p proto.HistoryPurgePrepareParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.purgePrepare(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
+
+	case proto.MethodHistoryPurge:
+		var p proto.HistoryPurgeParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.purge(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
+
 	case proto.MethodWorkspaceStatus:
 		var p proto.WorkspaceStatusParams
 		if err := decodeParams(params, &p); err != nil {
