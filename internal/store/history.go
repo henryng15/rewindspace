@@ -4,7 +4,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -32,27 +34,86 @@ type CheckpointRow struct {
 	BarrierOK bool
 }
 
-var errTODO = errors.New("not implemented")
+const historyQuery = `SELECT p.rel_path, p.first_seen_seq, v.id, v.seq, v.kind, v.object_id,
+	coalesce(o.corrupt = 0, 0), coalesce(v.size, 0), coalesce(v.mode, 0), coalesce(v.mtime_ns, 0), v.captured_at_ms
+	FROM paths p JOIN versions v ON v.path_id = p.id LEFT JOIN objects o ON o.id = v.object_id`
 
-// History returns the versions of rel. ok is false when rel has no paths row.
+// History returns the versions of rel. ok is false when rel has none.
 func (m *Meta) History(ctx context.Context, rel string) (PathHistory, bool, error) {
-	return PathHistory{}, false, errTODO
+	h, err := m.histories(ctx, historyQuery+` WHERE p.rel_path = ? ORDER BY v.seq`, rel)
+	if err != nil || len(h) == 0 {
+		return PathHistory{}, false, err
+	}
+	return h[0], true, nil
 }
 
 // Histories returns the versions of every path, by path.
-func (m *Meta) Histories(ctx context.Context) ([]PathHistory, error) { return nil, errTODO }
+func (m *Meta) Histories(ctx context.Context) ([]PathHistory, error) {
+	return m.histories(ctx, historyQuery+` ORDER BY p.rel_path, v.seq`)
+}
+
+func (m *Meta) histories(ctx context.Context, query string, args ...any) ([]PathHistory, error) {
+	rows, err := m.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("read history: %w", err)
+	}
+	defer rows.Close()
+	var out []PathHistory
+	for rows.Next() {
+		var rel string
+		var first int64
+		var r HistoryRow
+		var obj []byte
+		if err := rows.Scan(&rel, &first, &r.ID, &r.Seq, &r.Kind, &obj, &r.Readable,
+			&r.Size, &r.Mode, &r.MtimeNS, &r.CapturedAtMS); err != nil {
+			return nil, fmt.Errorf("read history: %w", err)
+		}
+		if obj != nil && len(obj) != len(r.Object) {
+			return nil, fmt.Errorf("read versions row %d: object id of %d bytes", r.ID, len(obj))
+		}
+		copy(r.Object[:], obj)
+		if n := len(out); n == 0 || out[n-1].Path != rel {
+			out = append(out, PathHistory{Path: rel, FirstSeenSeq: first})
+		}
+		out[len(out)-1].Rows = append(out[len(out)-1].Rows, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read history: %w", err)
+	}
+	return out, nil
+}
 
 // VersionPath returns the path of the versions row id. ok is false when there
 // is none.
 func (m *Meta) VersionPath(ctx context.Context, id int64) (string, bool, error) {
-	return "", false, errTODO
+	var rel string
+	err := m.db.QueryRowContext(ctx, `SELECT p.rel_path FROM versions v JOIN paths p ON p.id = v.path_id
+		WHERE v.id = ?`, id).Scan(&rel)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("read the path of version %d: %w", id, err)
+	}
+	return rel, true, nil
 }
 
 // Checkpoint returns the checkpoints row id. ok is false when there is none.
 func (m *Meta) Checkpoint(ctx context.Context, id int64) (CheckpointRow, bool, error) {
-	return CheckpointRow{}, false, errTODO
+	var c CheckpointRow
+	err := m.db.QueryRowContext(ctx, `SELECT seq, at_ms, barrier_ok FROM checkpoints WHERE id = ?`, id).
+		Scan(&c.Seq, &c.AtMS, &c.BarrierOK)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CheckpointRow{}, false, nil
+	}
+	if err != nil {
+		return CheckpointRow{}, false, fmt.Errorf("read checkpoint %d: %w", id, err)
+	}
+	return c, true, nil
 }
 
 // CheckpointKept reports whether GC still keeps the state of every path at a
 // checkpoint taken at atMS.
-func CheckpointKept(atMS int64, now time.Time) bool { return false }
+func CheckpointKept(atMS int64, now time.Time) bool {
+	return atMS >= now.Add(-checkpointRetention).UnixMilli()
+}

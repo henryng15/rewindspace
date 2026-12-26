@@ -460,6 +460,20 @@ stateDiagram-v2
 - **Second `restore.apply` on a Failed plan** resumes with the original `conflict_policy` and returns the same `restore_id`; a different `conflict_policy` is rejected with `-32602` invalid params.
 - **Leaving Failed:** the journal records `failed` (architecture section 4.2), and a Failed restore is never resumed on daemon start; it shows as a partial restore until the user picks Resume (above) or Undo restore. `restore.undo` builds its plan from content: every target whose current content equals the restore's target content is reverted to its pre-restore checkpoint copy, including items renamed inside the failed batch. Once that plan's apply starts, the failed restore is closed as RolledBack (spec section 4.3 step 6).
 
+#### 5.7.5 Plan builders (T1.4.1, `internal/restore/plan.go`)
+
+The builders read the store and stat the workspace; they write nothing. `items` are the only paths apply may change. `uncovered` names the items whose current content the pre-restore checkpoint cannot capture (`over_size`, `secret_file`, `excluded`, `permission_denied`). `not_restorable` names paths that are left as they are. Where the store cannot say what is right, the path goes to `not_restorable`:
+
+- **Path:** a parent that is a link or a file, a directory, FIFO, socket or device at the path, an unsupported subtree, or a path that cannot be checked.
+- **Version:** a missed marker or a corrupt copy as the wanted or the expected state.
+- **Undo, another writer:** a version of the path outside the action, taken since the action started (issue #136, combined commands).
+- **Undo, delete:** a path with no earlier version is deleted only when its history is intact, the initial ingest is known to have ended before the action, and no gap over the path overlaps the action.
+- **Undo, retention:** when the action's first version of a path is older than the retention period, GC may have removed the version before it.
+- **Paused action:** a path whose newest version from before the pause is not a copy (none, a tombstone or a missed marker).
+- **Checkpoint:** one past the checkpoint retention of section 5.8 is refused. Without `barrier_ok`, a path under a gap of that moment is not restored, and a path the store first saw later is not deleted by `exact`.
+
+`restore to a copy` takes a workspace-relative destination that does not exist. Not built yet: restore to a time, a destination outside the workspace, the conflict count of the summary (the apply check of T1.4.2 compares content), and the `restore.plan` IPC method with plan ids and the pause check.
+
 ### 5.8 GC and compaction
 
 1. **Retention mark:** versions older than retention become **expired**. The age of a version counts from when it stopped being current: it is older than retention when it and the next version of its path were both captured before the retention period began. Exceptions:
