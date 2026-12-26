@@ -168,6 +168,9 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 		drained = true
 	case <-ctx.Done():
 	}
+	if hook := c.reg.holdDrained; hook != nil {
+		hook()
+	}
 	caughtUp := func() bool {
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -185,6 +188,9 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 		hook()
 	}
 	mark, modes := c.sched.Mark()
+	if hook := c.reg.holdMarked; hook != nil {
+		hook()
+	}
 	defer c.sched.Unmark(mark)
 	c.nudge()
 	// The .git/ folders without a watch are walked now, not at the next

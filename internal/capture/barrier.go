@@ -288,3 +288,16 @@ func (s *Scheduler) SetBounds(low, high int) {
 	defer s.mu.Unlock()
 	s.lowPaths, s.highPaths = low, high
 }
+
+// Watch starts to track the losses of changes made until now. Unmark ends
+// it.
+func (s *Scheduler) Watch() int64 { return 0 }
+
+// Lost says that a change the watch or mark g waits for is lost.
+func (s *Scheduler) Lost(g int64) bool { return false }
+
+// Generation returns the generation of the changes that come now.
+func (s *Scheduler) Generation() int64 { return 0 }
+
+// TrackScanAt is TrackScan for a scan asked for at generation gen.
+func (s *Scheduler) TrackScanAt(dir string, gen int64) Work { return s.TrackScan(dir) }

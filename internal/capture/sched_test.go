@@ -2722,3 +2722,151 @@ func TestSchedBarrierLost(t *testing.T) {
 		}
 	})
 }
+
+// Losses are tracked from a watch, taken before the mark.
+func TestSchedBarrierWatch(t *testing.T) {
+	remove := func(h *sched, p string) {
+		_ = os.Remove(filepath.Join(h.root, p))
+		h.ev(OpDelete, p)
+	}
+	create := func(h *sched, p string) {
+		put(h.t, h.root, p, p)
+		h.ev(OpModify, p)
+	}
+	t.Run("deleted between watch and mark", func(t *testing.T) {
+		h := newSched(t)
+		h.w.room = 0
+		create(h, "a")
+		w := h.s.Watch()
+		remove(h, "a")
+		h.s.Mark()
+		if !h.s.Lost(w) {
+			t.Error("the loss is not reported")
+		}
+	})
+	t.Run("made and deleted after the watch", func(t *testing.T) {
+		h := newSched(t)
+		h.w.room = 0
+		w := h.s.Watch()
+		create(h, "tmp")
+		remove(h, "tmp")
+		if h.s.Lost(w) {
+			t.Error("lost: the change was made after the watch")
+		}
+	})
+	t.Run("ingest", func(t *testing.T) {
+		h := newSched(t)
+		h.w.room = 0
+		w := h.s.Watch()
+		put(t, h.root, "a", "a")
+		h.s.Ingest("a", IngestClean, Stat{Size: 1})
+		remove(h, "a")
+		if !h.s.Lost(w) {
+			t.Error("the loss of an ingest file is not reported")
+		}
+	})
+	t.Run("scan asked for before the watch", func(t *testing.T) {
+		h := newSched(t)
+		h.w.room = 0
+		gen := h.s.Generation()
+		w := h.s.Watch()
+		put(t, h.root, "a", "a")
+		h.s.Scanned(h.s.TrackScanAt(".", gen), ScanResult{Changes: []Change{{Kind: ChangeCreated, Path: "a", Stat: diskStat(t, h.root, "a")}}}, nil)
+		remove(h, "a")
+		if !h.s.Lost(w) {
+			t.Error("the loss of a file the scan found is not reported")
+		}
+	})
+}
+
+// A file deleted or replaced before the mark, its read still out, is not
+// a loss.
+func TestSchedBarrierLostBeforeMark(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		act  func(h *sched)
+		end  Outcome
+	}{
+		{"deleted", func(h *sched) {
+			_ = os.Remove(filepath.Join(h.root, "a"))
+			h.ev(OpDelete, "a")
+		}, OutcomeVanished},
+		{"replaced", func(h *sched) {
+			h.move(OpMovedFrom, "tmp", false, 7)
+			h.move(OpMovedTo, "a", false, 7)
+		}, OutcomeChanged},
+		{"moved out", func(h *sched) {
+			h.move(OpMovedFrom, "a", false, 7)
+			h.after(movePairWindow)
+		}, OutcomeVanished},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newSched(t)
+			put(t, h.root, "a", "a")
+			h.ev(OpModify, "a")
+			h.after(settleDelay)
+			h.want(read("a"))
+			c.act(h)
+			mark, _ := h.s.Mark()
+			h.s.Complete(read("a"), Result{Outcome: c.end})
+			if h.s.Owed(mark).Lost {
+				t.Error("lost: the file was gone before the barrier")
+			}
+		})
+	}
+}
+
+// refusedRecheck has an exposed second read of a and a refused read of a
+// later change of it.
+func refusedRecheck(t *testing.T) *sched {
+	t.Helper()
+	h := exposedRecheck(t)
+	h.ev(OpModify, "a")
+	h.after(settleDelay)
+	h.want(read("a"))
+	h.s.Complete(read("a"), Result{Outcome: OutcomeChanged, Denied: true})
+	return h
+}
+
+// A refused read is the answer for a file: no second read of it is waited
+// for.
+func TestSchedBarrierRefusedRecheck(t *testing.T) {
+	h := refusedRecheck(t)
+	mark, _ := h.s.Mark()
+	if o := h.s.Owed(mark); len(o.Young) != 0 {
+		t.Errorf("Young = %q before the second read is due, want none", o.Young)
+	}
+	h.w.room = 0
+	h.after(RecheckDelay)
+	if o := h.s.Owed(mark); len(o.Young) != 0 {
+		t.Errorf("Young = %q once the second read was due, want none", o.Young)
+	}
+}
+
+// A refused file replaced while its retry is out is lost.
+func TestSchedBarrierRefusedReplaced(t *testing.T) {
+	h := refusedRecheck(t)
+	h.after(settleDelay)
+	h.offered(read("a"))
+	mark, _ := h.s.Mark()
+	h.move(OpMovedFrom, "tmp", false, 7)
+	h.move(OpMovedTo, "a", false, 7)
+	if !h.s.Owed(mark).Lost {
+		t.Error("the loss is not reported")
+	}
+}
+
+// A second read of an older version waits for nothing.
+func TestSchedBarrierOldRecheck(t *testing.T) {
+	h := exposedRecheck(t)
+	h.ev(OpModify, "a")
+	h.after(settleDelay)
+	h.want(read("a"))
+	h.s.Complete(read("a"), durableResult(diskStat(t, h.root, "a"), 2))
+	mark, _ := h.s.Mark()
+	_ = os.Remove(filepath.Join(h.root, "a"))
+	h.ev(OpDelete, "a")
+	if h.s.Owed(mark).Lost {
+		t.Error("lost: the newest version is stored and has no second read")
+	}
+}

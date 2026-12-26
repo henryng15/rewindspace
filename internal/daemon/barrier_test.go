@@ -669,3 +669,94 @@ func TestBarrierEmptyWorkspace(t *testing.T) {
 	r, id, _ := idle(t)
 	wantOK(t, barrier(t, r, id, 10*time.Second))
 }
+
+// heldRead is a workspace whose reads of held wait for release.
+func heldRead(t *testing.T, held string) (r *registry, id, root string, release func()) {
+	t.Helper()
+	fastStatus(t)
+	r = testRegistry(t, rootExt4)
+	hold := make(chan struct{})
+	var once sync.Once
+	release = func() { once.Do(func() { close(hold) }) }
+	t.Cleanup(release)
+	r.holdWork = func(ctx context.Context, w capture.Work) {
+		if w.Path == held {
+			select {
+			case <-hold:
+			case <-ctx.Done():
+			}
+		}
+	}
+	root = realTemp(t)
+	writeFile(t, filepath.Join(root, "seed"), "seed")
+	id = register(t, r, root, false)
+	waitStatus(t, r, id, inState(proto.StateProtected))
+	return r, id, root, release
+}
+
+// waitReading waits until the read of rel is out.
+func waitReading(t *testing.T, r *registry, id, rel string) {
+	t.Helper()
+	c := captureOf(r, id)
+	for deadline := time.Now().Add(captureTimeout); ; time.Sleep(10 * time.Millisecond) {
+		if e, ok := c.table.Lookup(rel); ok && e.State == capture.PathReading {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s is not read after %v", rel, captureTimeout)
+		}
+	}
+}
+
+// A change deleted after the drain and before the mark is lost.
+func TestBarrierLostAfterDrain(t *testing.T) {
+	r, id, root, release := heldRead(t, "changed")
+	writeFile(t, filepath.Join(root, "changed"), "changed")
+	waitReading(t, r, id, "changed")
+	r.holdDrained = func() {
+		_ = os.Remove(filepath.Join(root, "changed"))
+		c := captureOf(r, id)
+		<-c.syncEvents() // the delete is handled
+		release()
+		for deadline := time.Now().Add(captureTimeout); ; time.Sleep(10 * time.Millisecond) {
+			if _, ok := c.table.Lookup("changed"); !ok {
+				break // the read has ended
+			}
+			if time.Now().After(deadline) {
+				t.Error("the read of the deleted file did not end")
+				break
+			}
+		}
+	}
+	wantGaps(t, barrier(t, r, id, 10*time.Second), proto.BarrierGap{Reason: proto.BarrierTimeout})
+}
+
+// A temporary file deleted before the call, its read still out, does not
+// fail the barrier.
+func TestBarrierDeletedBeforeCall(t *testing.T) {
+	r, id, root, release := heldRead(t, "tmp")
+	writeFile(t, filepath.Join(root, "tmp"), "tmp")
+	waitReading(t, r, id, "tmp")
+	if err := os.Remove(filepath.Join(root, "tmp")); err != nil {
+		t.Fatal(err)
+	}
+	r.holdMarked = release
+	wantOK(t, barrier(t, r, id, 10*time.Second))
+}
+
+// A scan-mode folder below one that cannot be scanned does not hold the
+// barrier.
+func TestBarrierNestedScanMode(t *testing.T) {
+	skipRoot(t)
+	r, id, root := idle(t, "a/b")
+	outer, inner := filepath.Join(root, "a"), filepath.Join(root, "a/b")
+	t.Cleanup(func() { _ = os.Chmod(outer, 0o700); _ = os.Chmod(inner, 0o700) })
+	chmod(t, inner, 0)
+	wantGaps(t, barrier(t, r, id, 10*time.Second), proto.BarrierGap{Path: "a/b", Reason: proto.BarrierPermissionDenied})
+	chmod(t, outer, 0)
+	res := barrier(t, r, id, 10*time.Second)
+	wantGaps(t, res, proto.BarrierGap{Path: "a", Reason: proto.BarrierPermissionDenied})
+	if res.DurationMS > 5_000 {
+		t.Errorf("the barrier took %d ms", res.DurationMS)
+	}
+}
