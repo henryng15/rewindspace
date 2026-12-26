@@ -128,7 +128,7 @@ func TestGCKeepsLatestAndDeleted(t *testing.T) {
 	// A path whose newest row is a missed marker may still exist.
 	missed := g.content(t, "missed", detBytes(3, 100), ago(90))
 	g.write(t, "missed", VersionMissed, nil, ago(60))
-	// Deleted before retention: all of it expires.
+	// Deleted before retention: all of it expires but the tombstone.
 	gone := g.content(t, "gone", detBytes(4, 100), ago(90))
 	goneTomb := g.write(t, "gone", VersionTombstone, nil, ago(30))
 	g.content(t, "live2", detBytes(5, 100), ago(0))
@@ -144,8 +144,54 @@ func TestGCKeepsLatestAndDeleted(t *testing.T) {
 	if !g.hasVersion(t, tomb.VersionID) {
 		t.Error("the tombstone within retention expired")
 	}
-	if g.hasVersion(t, gone.VersionID) || g.hasVersion(t, goneTomb.VersionID) {
-		t.Error("a path deleted before retention still has versions")
+	if g.hasVersion(t, gone.VersionID) || !g.hasVersion(t, goneTomb.VersionID) {
+		t.Errorf("a path deleted before retention: content kept %v, tombstone kept %v, want false, true",
+			g.hasVersion(t, gone.VersionID), g.hasVersion(t, goneTomb.VersionID))
+	}
+}
+
+// T1.5.8 (review of T1.3.6, should-fix 1): GC keeps the newest tombstone
+// of a path deleted before retention, so a file recreated later has a row
+// before the action that recreates it and counts as created on the
+// Timeline, not as modified.
+func TestGCKeepsNewestTombstone(t *testing.T) {
+	g := newGCStore(t)
+	old := g.content(t, "f", detBytes(1, 100), ago(90))
+	tomb := g.write(t, "f", VersionTombstone, nil, ago(30))
+	g.content(t, "other", detBytes(2, 100), ago(0)) // holds the highest seq and id
+	r := g.gc(t, 7*day)
+	if r.Versions != 1 || r.Objects != 1 {
+		t.Errorf("GC = %+v, want 1 version and 1 object", r)
+	}
+	if g.hasVersion(t, old.VersionID) || !g.hasVersion(t, tomb.VersionID) {
+		t.Fatalf("content kept %v, tombstone kept %v, want false, true",
+			g.hasVersion(t, old.VersionID), g.hasVersion(t, tomb.VersionID))
+	}
+	if n := queryInt(t, g.meta, `SELECT count(*) FROM versions WHERE path_id = ?`, g.paths["f"]); n != 1 {
+		t.Fatalf("%d rows of the deleted path, want 1", n)
+	}
+	// A second run keeps the lone tombstone too.
+	if r := g.gc(t, 7*day); r.Versions != 0 || !g.hasVersion(t, tomb.VersionID) {
+		t.Fatalf("second GC = %+v, tombstone kept %v, want nothing removed", r, g.hasVersion(t, tomb.VersionID))
+	}
+	// An action recreates the file.
+	res, err := g.meta.db.ExecContext(t.Context(), `INSERT INTO actions(kind, started_seq, ended_seq, started_at_ms, ended_at_ms)
+		VALUES (?, ?, ?, ?, ?)`, int64(ActionTerminalCommand), g.seq+1, g.seq+1, gcNow.UnixMilli(), gcNow.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	aid, err := res.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	again := g.write(t, "f", VersionContent, detBytes(3, 100), gcNow.UnixMilli())
+	g.exec(t, `UPDATE versions SET action_id = ?, size = 100 WHERE id = ?`, aid, again.VersionID)
+	page, _, err := g.meta.Timeline(t.Context(), TimelineQuery{Before: g.seq + 2, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page) != 1 || page[0].Created != 1 || page[0].Modified != 0 || page[0].BytesChanged != 100 {
+		t.Fatalf("Timeline = %+v, want one action with the file created and 100 bytes changed", page)
 	}
 }
 
@@ -423,8 +469,9 @@ func keptRows(rows []modelRow, corrupt map[[32]byte]bool, checkpoints [][2]int64
 				}
 			}
 		}
+		// The newest row stays, a tombstone too (T1.5.8).
+		kept[last.id] = true
 		if last.kind != VersionTombstone {
-			kept[last.id] = true
 			content(last.seq)
 		}
 		for i, r := range p {
@@ -447,15 +494,6 @@ func keptRows(rows []modelRow, corrupt map[[32]byte]bool, checkpoints [][2]int64
 					break
 				}
 			}
-		}
-	}
-	if len(rows) > 0 {
-		kept[rows[len(rows)-1].id] = true
-	}
-	// A path with any history left keeps its newest row too.
-	for _, p := range byPath {
-		if slices.ContainsFunc(p, func(r modelRow) bool { return kept[r.id] }) {
-			kept[p[len(p)-1].id] = true
 		}
 	}
 	return kept

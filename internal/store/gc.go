@@ -68,8 +68,9 @@ func gcPause(ctx context.Context, d time.Duration) error {
 //     row is not a tombstone), and the newest version with content;
 //   - the content before every tombstone captured within retention;
 //   - the state at every checkpoint younger than checkpointRetention;
-//   - the newest row of a path that keeps any row, and the rows with the
-//     highest seq and id, which capture goes on from.
+//   - the newest row of every path, a tombstone too, so a deleted path
+//     keeps one row, and the rows with the highest seq and id, which
+//     capture goes on from.
 //
 // "The newest version with content" is both the newest one and the newest
 // one not marked corrupt. While any restore is unfinished nothing is
@@ -321,9 +322,9 @@ func (r *gcRules) expire(path []gcRow) []int64 {
 			keepContent()
 		}
 	}
-	if slices.Contains(keep, true) {
-		keep[len(path)-1] = true
-	}
+	// The newest row stays, a tombstone too (T1.5.8): a deleted path keeps
+	// one row, so a file recreated later has a row before its new version.
+	keep[len(path)-1] = true
 	var expired []int64
 	for i, row := range path {
 		if !keep[i] {

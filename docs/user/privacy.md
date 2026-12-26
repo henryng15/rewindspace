@@ -57,7 +57,7 @@ Files that often hold secrets (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `i
 
 - The newest stored version of every file that still exists is always kept, however old it is, until you delete the history.
 - An older version can be removed once the retention period (7 days by default) has passed since a newer version replaced it.
-- The last stored version of a deleted file is kept for up to the retention period after the deletion.
+- The last stored version of a deleted file is kept for up to the retention period after the deletion. The file's name and the time it was deleted are kept after that, until you purge the history, so the Timeline can tell a recreated file from a changed one.
 - Every checkpoint keeps the state of every file at its moment for 30 days. This includes the checkpoints Rewindspace takes on its own, such as the one taken before each restore, not only the ones you create.
 - While a restore of a workspace is unfinished, nothing is removed from that workspace's history. A failed restore stays unfinished until you resume it or undo it.
 - History has a disk quota: by default 5 GiB or 10% of the free space when the folder was registered, whichever is smaller. When history reaches the quota, Rewindspace first removes expired data. If it is still over the quota, it shortens retention to 3 days and then to 1 day, and stops storing new changes of the largest files; the status and a notification say so. The newest version of an existing file is never removed for the quota.
