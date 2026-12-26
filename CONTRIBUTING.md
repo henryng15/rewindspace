@@ -15,7 +15,7 @@ For anyone who builds, tests or changes this repository: people and coding agent
 | **staticcheck** | `v0.8.2` (staticcheck 2026.2.2) | Lint. Run with `go run`, nothing to install |
 | **govulncheck** | `v1.11.0` | Vulnerability check. Run with `go run`, nothing to install |
 | **sqlite3 CLI** | any 3.x | Only to rebuild the `meta_v1` test fixture |
-| **VS Code** | 1.140 or newer (`engines.vscode`) | Only to run the extension; no command below needs it |
+| **VS Code** | 1.140 or newer (`engines.vscode`) | Only to run or install the extension |
 
 `staticcheck`, `govulncheck` and the npm packages are downloaded on first use, so the first run needs network access.
 
@@ -107,7 +107,7 @@ The manual [release.yml](.github/workflows/release.yml) workflow builds an unsig
 
 ```sh
 cd extension && npm ci && npm run build && cd ..
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=0.0.0" \
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=$(node -p "require('./extension/package.json').version")" \
   -o extension/bin/linux-x64/ ./cmd/rewindspaced ./cmd/rws
 cd extension && npm run package    # writes rewindspace-linux-x64.vsix
 ```
