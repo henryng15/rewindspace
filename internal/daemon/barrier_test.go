@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -766,5 +767,134 @@ func TestBarrierNestedScanMode(t *testing.T) {
 	wantGaps(t, res, proto.BarrierGap{Path: "a", Reason: proto.BarrierPermissionDenied})
 	if res.DurationMS > 5_000 {
 		t.Errorf("the barrier took %d ms", res.DurationMS)
+	}
+}
+
+// lostGap is the gap of a change that was deleted or replaced before it
+// was read.
+var lostGap = proto.BarrierGap{Reason: proto.BarrierTimeout}
+
+// removeOnRead makes the first read of rel, once armed, find it deleted.
+func removeOnRead(rel, file string, armed *atomic.Bool) func(context.Context, capture.Work) {
+	return func(_ context.Context, w capture.Work) {
+		if w.Kind == capture.WorkRead && w.Path == rel && armed.CompareAndSwap(true, false) {
+			_ = os.Remove(file)
+		}
+	}
+}
+
+// PR #128 finding 1, scan mode: a change that only the barrier's scan
+// finds, deleted before it is read.
+func TestBarrierLostScanMode(t *testing.T) {
+	fastStatus(t)
+	r := testRegistry(t, rootExt4)
+	root := realTemp(t)
+	held := make(chan struct{})
+	t.Cleanup(func() { close(held) })
+	var hold, armed atomic.Bool
+	remove := removeOnRead("d/a", filepath.Join(root, "d/a"), &armed)
+	r.holdWork = func(ctx context.Context, w capture.Work) {
+		if w.Kind == capture.WorkScan && w.Version != 0 && hold.CompareAndSwap(true, false) {
+			select {
+			case <-held:
+			case <-ctx.Done():
+			}
+		}
+		remove(ctx, w)
+	}
+	writeFile(t, filepath.Join(root, "d/seed"), "seed")
+	id := register(t, r, root, false)
+	waitStatus(t, r, id, inState(proto.StateProtected))
+	c := captureOf(r, id)
+	hold.Store(true)
+	c.sched.SetBounds(1, 1)
+	for _, f := range []string{"d/a", "d/b", "d/c"} {
+		writeFile(t, filepath.Join(root, f), "dropped "+f)
+	}
+	waitStatus(t, r, id, func(res proto.WorkspaceStatusResult) bool { return slices.Contains(causes(res), causeBackpressure) })
+	time.Sleep(500 * time.Millisecond)
+	c.sched.SetBounds(10_000, 50_000)
+	armed.Store(true)
+	wantGaps(t, barrier(t, r, id, 10*time.Second), lostGap)
+}
+
+// PR #128 finding 1, unwatched folder.
+func TestBarrierLostUnwatched(t *testing.T) {
+	unwatchedChild(t, "TestBarrierLostUnwatched", "RWS_BARRIER_F1U", func(t *testing.T, root string) {
+		fastStatus(t)
+		r := testRegistry(t, rootExt4)
+		var armed atomic.Bool
+		r.holdWork = removeOnRead("u/seed", filepath.Join(root, "u/seed"), &armed)
+		id := register(t, r, root, false)
+		waitLatest(t, r, id, "u/seed", content("seed"))
+		time.Sleep(capture.RecheckDelay + time.Second) // past the second read
+		writeFile(t, filepath.Join(root, "u/seed"), "changed")
+		armed.Store(true)
+		wantGaps(t, barrier(t, r, id, 10*time.Second), lostGap)
+	})
+}
+
+// PR #128 finding 1: a change that only the barrier's scan finds is read,
+// and its file is deleted while the barrier waits for its second read.
+func TestBarrierLostSecondRead(t *testing.T) {
+	unwatchedChild(t, "TestBarrierLostSecondRead", "RWS_BARRIER_F1Y", func(t *testing.T, root string) {
+		fastStatus(t)
+		r := testRegistry(t, rootExt4)
+		id := register(t, r, root, false)
+		waitLatest(t, r, id, "u/seed", content("seed"))
+		time.Sleep(capture.RecheckDelay + time.Second) // past the second read
+		writeFile(t, filepath.Join(root, "u/seed"), "changed")
+		done := make(chan struct{})
+		r.holdMarked = func() {
+			go func() {
+				defer close(done)
+				time.Sleep(time.Second)
+				_ = os.Remove(filepath.Join(root, "u/seed"))
+			}()
+		}
+		res := barrier(t, r, id, 10*time.Second)
+		<-done
+		wantGaps(t, res, lostGap)
+	})
+}
+
+// PR #128 finding 2: a change made during a read is renamed over during
+// the barrier.
+func TestBarrierReplacedDuringRead(t *testing.T) {
+	r, id, root, release := heldRead(t, "f")
+	writeFile(t, filepath.Join(root, "f"), "A")
+	waitReading(t, r, id, "f")
+	writeFile(t, filepath.Join(root, "f"), "BB")
+	r.holdMarked = func() {
+		writeFile(t, filepath.Join(root, "new.tmp"), "CCC")
+		if err := os.Rename(filepath.Join(root, "new.tmp"), filepath.Join(root, "f")); err != nil {
+			t.Error(err)
+		}
+		<-captureOf(r, id).syncEvents()
+		release()
+	}
+	wantGaps(t, barrier(t, r, id, 10*time.Second), lostGap)
+	if !slices.ContainsFunc(versionsOf(t, r, id, "f"), func(v version) bool { return v.kind == store.VersionMissed }) {
+		t.Errorf("versions of f: %v, want a missed marker", versionsOf(t, r, id, "f"))
+	}
+}
+
+// Temporary files deleted before the call do not fail a barrier.
+func TestBarrierTempFiles(t *testing.T) {
+	r, id, root := idle(t, "d")
+	for round := range 40 {
+		var names []string
+		for i := range 200 {
+			names = append(names, filepath.Join(root, "d", fmt.Sprintf("tmp%d-%d", round, i)))
+			writeFile(t, names[i], "tmp")
+		}
+		for _, n := range names {
+			if err := os.Remove(n); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if res := barrier(t, r, id, 10*time.Second); !res.BarrierOK {
+			t.Fatalf("round %d: barrier = %+v, want ok", round, res)
+		}
 	}
 }

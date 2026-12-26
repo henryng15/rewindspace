@@ -334,3 +334,9 @@ func (s *Scheduler) SetBounds(low, high int) {
 	defer s.mu.Unlock()
 	s.lowPaths, s.highPaths = low, high
 }
+
+// Begin starts a barrier. since is the coarse clock before the call.
+func (s *Scheduler) Begin(since int64) (mark int64, modes []string) { return s.Mark() }
+
+// End ends the barrier of mark.
+func (s *Scheduler) End(mark int64) { s.Unmark(mark) }
