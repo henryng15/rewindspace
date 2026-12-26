@@ -342,6 +342,13 @@ ALTER TABLE workspace ADD COLUMN risky_min_changed_mib INTEGER NOT NULL DEFAULT 
 
 The columns hold the Phase 1 settings of section 8, one per key, with the section 8 default; `protectSecrets` stays in `protect_secrets` (migration 2), so `settings.set protectSecrets` and `workspace.register` write the same column. A database migrated from version 2 gets the defaults. `settings.set` (`internal/daemon/settings.go`) validates the key and value first (section 8), then writes the row in one transaction, then replaces the workspace's in-memory state: the settings and the scope, rebuilt from `exclude` and `protect_secrets`. A rejected call changes neither. The daemon loads that state from the row the first time a workspace needs it, so a value survives a restart. Capture (T1.2.12) starts with this state and takes every new scope: a changed `exclude`, `protectSecrets` or `protectGitDir` is applied to the running capture, which scans the subtrees it brings into scope (phase 1 section 5.4, "Capture wiring").
 
+**Event payloads** (`internal/store/payload.go`, T1.6.2, P1-FR-82): every `events.payload` value is encrypted with XChaCha20-Poly1305 under the `payload` derived key (Phase 1 section 5.9).
+
+- **Layout:** `version(u8 = 1) | nonce(24) | ciphertext | tag(16)`, with a random 192-bit nonce per value. The plaintext is not compressed.
+- **Associated data:** `"RWSE" | version(u8) | workspace_id(16) | seq | source | at_ms`, the last three as little-endian u64. A payload copied to another row or workspace, or whose row had one of these columns changed, fails authentication. These columns are never updated after the insert. `id` and `action_id` are not bound.
+- **Errors:** a value that is too short or has another version is malformed; any other change, or a wrong key, fails authentication. Neither is ever returned as plaintext.
+- Nothing writes `events` rows yet: T1.3.1 defines the CBOR inside and inserts them through this cipher.
+
 Phase 2-4 tables (`sessions`, `tool_calls`, `read_receipts`, `drafts`) are specified in their phase documents.
 
 **Connection setup and migrations** (`internal/store/meta.go`, T1.1.3):
