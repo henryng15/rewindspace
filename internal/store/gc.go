@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -23,9 +24,42 @@ type GCReport struct {
 	Bytes    int64 // record bytes no longer live, which compaction frees
 }
 
+// The bounds of one GC transaction, so the write lock is never held long
+// (review of T1.5.3: one transaction for a store of 500k versions held it
+// for 7 s, past the busy timeout of the other writers).
+var (
+	// gcBatchRows bounds the versions rows one transaction reads and
+	// expires; the rows of one path always go in one transaction. A var,
+	// as gcBatchObjects, so tests can make many transactions.
+	gcBatchRows = 2000
+	// gcBatchObjects bounds the objects one transaction sweeps.
+	gcBatchObjects = 1000
+)
+
+const (
+	// gcPauseMin is the least time GC leaves the write lock free between
+	// two of its transactions, so a writer waiting for it gets it: SQLite
+	// tries again after waits of 1 to 25 ms for the first 128 ms, then of
+	// 50 and 100 ms. GC also waits at least as long as the transaction
+	// took, so it holds the lock at most half of the time.
+	gcPauseMin = 25 * time.Millisecond
+)
+
+// gcPause waits, after a transaction that took d, before the next one.
+func gcPause(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(max(d, gcPauseMin))
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
 // GC expires the versions that retention no longer needs and removes the
-// objects nothing references from the index, in one transaction. It changes
-// no pack file: Compact frees the disk space.
+// objects nothing references from the index. It changes no pack file:
+// Compact frees the disk space.
 //
 // A version is kept while it was current at some time within retention:
 // it, or the next version of its path, was captured within retention. Also
@@ -41,51 +75,109 @@ type GCReport struct {
 // one not marked corrupt. While any restore is unfinished nothing is
 // removed, since its plan may need any version.
 //
-// An object stays while a kept version, directly or as a chunk, references
-// it, or a writer of this store holds it (hold). GC holds the store lock, so
-// writes wait for it.
+// An object stays while a versions row references it, directly or as a
+// chunk of a manifest that is not removed, or a writer of this store holds
+// it (hold).
+//
+// GC reads what it may remove outside the store lock and any transaction,
+// then removes it in short transactions, each holding the store lock, so
+// writes wait for one transaction at a time, with a pause between them
+// (gcPauseMin). Each transaction applies the
+// rules again to the rows as they are then: the versions of a path in one
+// transaction, and an object only when no versions row and no manifest
+// needs it and no writer holds it. A run that stops part way, on an error
+// or a restore that started, keeps what it removed; the store is
+// consistent after each transaction.
 func (s *ObjectStore) GC(ctx context.Context, now time.Time, retention time.Duration) (GCReport, error) {
 	var rep GCReport
 	if retention <= 0 {
 		return rep, fmt.Errorf("gc: retention %v is not positive", retention)
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
 		return rep, errStoreClosed
 	}
-	tx, err := s.meta.db.BeginTx(ctx, nil) // BEGIN IMMEDIATE, see metaDSN
-	if err != nil {
+	if busy, err := restoring(ctx, s.meta.db); err != nil {
 		return rep, fmt.Errorf("gc: %w", err)
-	}
-	defer tx.Rollback()
-
-	var unfinished int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM restores WHERE state NOT IN (?, ?)`,
-		RestoreCommitted, RestoreRolledBack).Scan(&unfinished); err != nil {
-		return rep, fmt.Errorf("gc: read restores: %w", err)
-	}
-	if unfinished > 0 {
+	} else if busy {
 		return rep, nil
 	}
-
-	expired, err := expiredVersions(ctx, tx, now.Add(-retention).UnixMilli(), now.Add(-checkpointRetention).UnixMilli())
+	r := gcRules{cutoff: now.Add(-retention).UnixMilli(), checkpointCutoff: now.Add(-checkpointRetention).UnixMilli()}
+	paths, err := r.candidates(ctx, s.meta.db)
 	if err != nil {
 		return rep, fmt.Errorf("gc: %w", err)
 	}
-	for _, id := range expired {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM versions WHERE id = ?`, id); err != nil {
-			return rep, fmt.Errorf("gc: expire version %d: %w", id, err)
+	for len(paths) > 0 {
+		i, rows := 1, paths[0].rows
+		for i < len(paths) && rows+paths[i].rows <= gcBatchRows {
+			rows += paths[i].rows
+			i++
+		}
+		start := time.Now()
+		n, busy, err := s.expireBatch(ctx, &r, paths[:i])
+		rep.Versions += n
+		if err != nil {
+			return rep, fmt.Errorf("gc: %w", err)
+		}
+		if busy {
+			return rep, nil
+		}
+		if paths = paths[i:]; len(paths) > 0 {
+			if err := gcPause(ctx, time.Since(start)); err != nil {
+				return rep, fmt.Errorf("gc: %w", err)
+			}
 		}
 	}
-	rep.Versions = len(expired)
-	if rep.Objects, rep.Bytes, err = s.sweep(ctx, tx); err != nil {
-		return GCReport{}, fmt.Errorf("gc: sweep: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return GCReport{}, fmt.Errorf("gc: commit: %w", err)
+	// A second pass removes the chunks of the manifests the first one
+	// removed in the same transaction.
+	for pass := 0; pass < 2; pass++ {
+		dead, err := deadObjects(ctx, s.meta.db)
+		if err != nil {
+			return rep, fmt.Errorf("gc: sweep: %w", err)
+		}
+		manifests := 0
+		for len(dead) > 0 {
+			batch := dead[:min(gcBatchObjects, len(dead))]
+			start := time.Now()
+			n, m, size, busy, err := s.sweepBatch(ctx, batch)
+			rep.Objects += n
+			rep.Bytes += size
+			manifests += m
+			if err != nil {
+				return rep, fmt.Errorf("gc: sweep: %w", err)
+			}
+			if busy {
+				return rep, nil
+			}
+			if dead = dead[len(batch):]; len(dead) > 0 {
+				if err := gcPause(ctx, time.Since(start)); err != nil {
+					return rep, fmt.Errorf("gc: sweep: %w", err)
+				}
+			}
+		}
+		if manifests == 0 {
+			break
+		}
 	}
 	return rep, nil
+}
+
+// rowsQueryer is a database or a transaction.
+type rowsQueryer interface {
+	queryer
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// restoring reports whether a restore is unfinished.
+func restoring(ctx context.Context, q queryer) (bool, error) {
+	var unfinished int
+	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM restores WHERE state NOT IN (?, ?)`,
+		RestoreCommitted, RestoreRolledBack).Scan(&unfinished); err != nil {
+		return false, fmt.Errorf("read restores: %w", err)
+	}
+	return unfinished > 0, nil
 }
 
 // gcRow is a versions row as the retention rules read it.
@@ -94,128 +186,302 @@ type gcRow struct {
 	content, readable       bool // it names an object; and that object is not marked corrupt
 }
 
-// expiredVersions returns the ids of the versions rows the rules of GC do
-// not keep. Versions captured at or after cutoff, and checkpoints taken at
-// or after checkpointCutoff, are within their retention.
-func expiredVersions(ctx context.Context, tx *sql.Tx, cutoff, checkpointCutoff int64) ([]int64, error) {
-	var maxSeq, maxID int64
-	if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(seq), 0), coalesce(max(id), 0) FROM versions`).
-		Scan(&maxSeq, &maxID); err != nil {
-		return nil, fmt.Errorf("read versions: %w", err)
-	}
-	var checkpoints []int64 // their seqs, in order
-	q, err := tx.QueryContext(ctx, `SELECT seq FROM checkpoints WHERE at_ms >= ? ORDER BY seq`, checkpointCutoff)
-	if err != nil {
-		return nil, fmt.Errorf("read checkpoints: %w", err)
-	}
-	defer q.Close()
-	for q.Next() {
-		var seq int64
-		if err := q.Scan(&seq); err != nil {
-			return nil, fmt.Errorf("read checkpoints: %w", err)
-		}
-		checkpoints = append(checkpoints, seq)
-	}
-	if err := q.Err(); err != nil {
-		return nil, fmt.Errorf("read checkpoints: %w", err)
-	}
+// gcRowsQuery reads versions rows for the rules; a WHERE clause may follow.
+const gcRowsQuery = `SELECT v.id, v.path_id, v.seq, v.kind, v.captured_at_ms,
+	v.object_id IS NOT NULL, coalesce(o.corrupt = 0, 0)
+	FROM versions v LEFT JOIN objects o ON o.id = v.object_id`
 
-	rows, err := tx.QueryContext(ctx, `SELECT v.id, v.path_id, v.seq, v.kind, v.captured_at_ms,
-		v.object_id IS NOT NULL, coalesce(o.corrupt = 0, 0)
-		FROM versions v LEFT JOIN objects o ON o.id = v.object_id ORDER BY v.path_id, v.seq`)
-	if err != nil {
-		return nil, fmt.Errorf("read versions: %w", err)
-	}
-	defer rows.Close()
-	var expired []int64
-	var path []gcRow // the rows of one path, by seq
-	flush := func() {
-		if len(path) == 0 {
-			return
-		}
-		keep := make([]bool, len(path))
-		content, readable := -1, -1 // the newest so far
-		keepContent := func() {
-			for _, i := range []int{content, readable} {
-				if i >= 0 {
-					keep[i] = true
-				}
-			}
-		}
-		for i, r := range path {
-			if r.content {
-				content = i
-			}
-			if r.readable {
-				readable = i
-			}
-			last := i == len(path)-1
-			if r.at >= cutoff || !last && path[i+1].at >= cutoff || r.seq == maxSeq || r.id == maxID {
-				keep[i] = true
-			}
-			if r.kind == VersionTombstone && r.at >= cutoff {
-				keepContent()
-			}
-			if last && r.kind != VersionTombstone {
-				keep[i] = true
-				keepContent()
-			}
-			// r is the state at a checkpoint taken before the next row.
-			if c, _ := slices.BinarySearch(checkpoints, r.seq); c < len(checkpoints) && (last || checkpoints[c] < path[i+1].seq) {
-				keep[i] = true
-				keepContent()
-			}
-		}
-		if slices.Contains(keep, true) {
-			keep[len(path)-1] = true
-		}
-		for i, r := range path {
-			if !keep[i] {
-				expired = append(expired, r.id)
-			}
-		}
-		path = path[:0]
-	}
-	for rows.Next() {
-		var r gcRow
-		if err := rows.Scan(&r.id, &r.path, &r.seq, &r.kind, &r.at, &r.content, &r.readable); err != nil {
-			return nil, fmt.Errorf("read versions: %w", err)
-		}
-		if len(path) > 0 && path[0].path != r.path {
-			flush()
-		}
-		path = append(path, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read versions: %w", err)
-	}
-	flush()
-	return expired, nil
+// gcPath is a path with rows to expire, and how many rows it has.
+type gcPath struct {
+	id   int64
+	rows int
 }
 
-// sweep removes the objects and chunks rows that neither a versions row nor
-// a writer of s needs, and counts live_bytes again. The caller holds s.mu.
-func (s *ObjectStore) sweep(ctx context.Context, tx *sql.Tx) (objects int, size int64, err error) {
-	exec := func(query string, args ...any) {
-		if err == nil {
-			_, err = tx.ExecContext(ctx, query, args...)
+// gcRules are the retention rules of one GC run. Versions captured at or
+// after cutoff, and checkpoints taken at or after checkpointCutoff, are
+// within their retention.
+type gcRules struct {
+	cutoff, checkpointCutoff int64
+	// maxSeq and maxID were the highest seq and id when the run started.
+	// Neither goes down while the store is open (GC keeps those rows), so
+	// a row at or above them is kept: it is the highest, or newer.
+	maxSeq, maxID int64
+	checkpoints   []int64 // their seqs, in order
+	lastCP        int64   // the highest checkpoints id read
+}
+
+// candidates reads the rules and returns the paths with rows the rules do
+// not keep, in path order.
+func (r *gcRules) candidates(ctx context.Context, q rowsQueryer) ([]gcPath, error) {
+	if err := q.QueryRowContext(ctx, `SELECT coalesce(max(seq), 0), coalesce(max(id), 0) FROM versions`).
+		Scan(&r.maxSeq, &r.maxID); err != nil {
+		return nil, fmt.Errorf("read versions: %w", err)
+	}
+	if err := r.readCheckpoints(ctx, q); err != nil {
+		return nil, err
+	}
+	var out []gcPath
+	err := r.scan(ctx, q, gcRowsQuery+` ORDER BY v.path_id, v.seq`, nil, func(path []gcRow, expired []int64) {
+		if len(expired) > 0 {
+			out = append(out, gcPath{id: path[0].path, rows: len(path)})
+		}
+	})
+	return out, err
+}
+
+// readCheckpoints adds the checkpoints within retention taken since the
+// last call. A checkpoint removed since stays, which only keeps more.
+func (r *gcRules) readCheckpoints(ctx context.Context, q rowsQueryer) error {
+	rows, err := q.QueryContext(ctx, `SELECT id, seq FROM checkpoints WHERE id > ? AND at_ms >= ? ORDER BY id`,
+		r.lastCP, r.checkpointCutoff)
+	if err != nil {
+		return fmt.Errorf("read checkpoints: %w", err)
+	}
+	defer rows.Close()
+	added := false
+	for rows.Next() {
+		var id, seq int64
+		if err := rows.Scan(&id, &seq); err != nil {
+			return fmt.Errorf("read checkpoints: %w", err)
+		}
+		r.checkpoints, r.lastCP, added = append(r.checkpoints, seq), id, true
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read checkpoints: %w", err)
+	}
+	if added {
+		slices.Sort(r.checkpoints)
+	}
+	return nil
+}
+
+// scan runs query, which reads gcRowsQuery rows ordered by path and seq,
+// and calls fn with the rows of each path and the ids of those the rules
+// do not keep.
+func (r *gcRules) scan(ctx context.Context, q rowsQueryer, query string, args []any, fn func(path []gcRow, expired []int64)) error {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("read versions: %w", err)
+	}
+	defer rows.Close()
+	var path []gcRow // the rows of one path, by seq
+	for rows.Next() {
+		var row gcRow
+		if err := rows.Scan(&row.id, &row.path, &row.seq, &row.kind, &row.at, &row.content, &row.readable); err != nil {
+			return fmt.Errorf("read versions: %w", err)
+		}
+		if len(path) > 0 && path[0].path != row.path {
+			fn(path, r.expire(path))
+			path = path[:0]
+		}
+		path = append(path, row)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read versions: %w", err)
+	}
+	if len(path) > 0 {
+		fn(path, r.expire(path))
+	}
+	return nil
+}
+
+// expire returns the ids of the rows of one path, by seq, that the rules
+// do not keep.
+func (r *gcRules) expire(path []gcRow) []int64 {
+	keep := make([]bool, len(path))
+	content, readable := -1, -1 // the newest so far
+	keepContent := func() {
+		for _, i := range []int{content, readable} {
+			if i >= 0 {
+				keep[i] = true
+			}
 		}
 	}
-	exec(`CREATE TEMP TABLE live(id BLOB PRIMARY KEY) WITHOUT ROWID`)
-	exec(`INSERT OR IGNORE INTO temp.live SELECT object_id FROM versions WHERE object_id IS NOT NULL`)
-	for id := range s.held {
-		exec(`INSERT OR IGNORE INTO temp.live VALUES (?)`, id[:])
+	for i, row := range path {
+		if row.content {
+			content = i
+		}
+		if row.readable {
+			readable = i
+		}
+		last := i == len(path)-1
+		if row.at >= r.cutoff || !last && path[i+1].at >= r.cutoff || row.seq >= r.maxSeq || row.id >= r.maxID {
+			keep[i] = true
+		}
+		if row.kind == VersionTombstone && row.at >= r.cutoff {
+			keepContent()
+		}
+		if last && row.kind != VersionTombstone {
+			keep[i] = true
+			keepContent()
+		}
+		// row is the state at a checkpoint taken before the next row.
+		if c, _ := slices.BinarySearch(r.checkpoints, row.seq); c < len(r.checkpoints) && (last || r.checkpoints[c] < path[i+1].seq) {
+			keep[i] = true
+			keepContent()
+		}
 	}
-	exec(`INSERT OR IGNORE INTO temp.live SELECT chunk_id FROM chunks WHERE object_id IN (SELECT id FROM temp.live)`)
-	if err == nil {
-		err = tx.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(coalesce(stored_len, 0) + ?), 0) FROM objects
-			WHERE id NOT IN (SELECT id FROM temp.live)`, RecordHeaderSize+RecordTagSize).Scan(&objects, &size)
+	if slices.Contains(keep, true) {
+		keep[len(path)-1] = true
 	}
-	exec(`DELETE FROM chunks WHERE object_id NOT IN (SELECT id FROM temp.live)`)
-	exec(`DELETE FROM objects WHERE id NOT IN (SELECT id FROM temp.live)`)
-	exec(countLiveBytes, RecordHeaderSize+RecordTagSize)
-	exec(`DROP TABLE temp.live`)
-	return objects, size, err
+	var expired []int64
+	for i, row := range path {
+		if !keep[i] {
+			expired = append(expired, row.id)
+		}
+	}
+	return expired
+}
+
+// expireBatch expires, in one transaction holding the store lock, the rows
+// that the rules do not keep of the paths in batch, read again. It reports
+// busy, and removes nothing, when a restore is unfinished.
+func (s *ObjectStore) expireBatch(ctx context.Context, r *gcRules, batch []gcPath) (n int, busy bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0, false, errStoreClosed
+	}
+	tx, err := s.meta.db.BeginTx(ctx, nil) // BEGIN IMMEDIATE, see metaDSN
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback()
+	if busy, err := restoring(ctx, tx); err != nil || busy {
+		return 0, busy, err
+	}
+	if err := r.readCheckpoints(ctx, tx); err != nil {
+		return 0, false, err
+	}
+	args := make([]any, len(batch))
+	for i, p := range batch {
+		args[i] = p.id
+	}
+	query := gcRowsQuery + ` WHERE v.path_id IN (?` + strings.Repeat(`, ?`, len(batch)-1) + `) ORDER BY v.path_id, v.seq`
+	var expired []int64
+	if err := r.scan(ctx, tx, query, args, func(_ []gcRow, ids []int64) { expired = append(expired, ids...) }); err != nil {
+		return 0, false, err
+	}
+	del, err := tx.PrepareContext(ctx, `DELETE FROM versions WHERE id = ?`)
+	if err != nil {
+		return 0, false, fmt.Errorf("expire versions: %w", err)
+	}
+	defer del.Close()
+	for _, id := range expired {
+		if _, err := del.ExecContext(ctx, id); err != nil {
+			return 0, false, fmt.Errorf("expire version %d: %w", id, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, fmt.Errorf("commit: %w", err)
+	}
+	return len(expired), false, nil
+}
+
+// deadObjects returns the objects that no versions row needs, directly or
+// as a chunk of a manifest one names: the manifests first, so a chunk
+// comes after the manifests that list it.
+func deadObjects(ctx context.Context, q rowsQueryer) ([][32]byte, error) {
+	rows, err := q.QueryContext(ctx, `SELECT o.id FROM objects o
+		WHERE NOT EXISTS (SELECT 1 FROM versions v WHERE v.object_id = o.id)
+		AND NOT EXISTS (SELECT 1 FROM chunks c JOIN versions v ON v.object_id = c.object_id WHERE c.chunk_id = o.id)
+		ORDER BY EXISTS (SELECT 1 FROM chunks c WHERE c.object_id = o.id) DESC`)
+	if err != nil {
+		return nil, fmt.Errorf("read objects: %w", err)
+	}
+	defer rows.Close()
+	var out [][32]byte
+	for rows.Next() {
+		var b []byte
+		if err := rows.Scan(&b); err != nil {
+			return nil, fmt.Errorf("read objects: %w", err)
+		}
+		if len(b) == 32 {
+			out = append(out, [32]byte(b))
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read objects: %w", err)
+	}
+	return out, nil
+}
+
+// sweepBatch removes, in one transaction holding the store lock, the
+// objects of ids that no writer holds and no versions row or manifest
+// needs now, with their chunks rows, and takes their records out of the
+// live bytes of their packs. A chunk of a manifest removed by the same
+// transaction stays, for the next pass. It reports how many it removed
+// and how many of those were manifests, and busy, removing nothing, when
+// a restore is unfinished.
+func (s *ObjectStore) sweepBatch(ctx context.Context, ids [][32]byte) (objects, manifests int, size int64, busy bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0, 0, 0, false, errStoreClosed
+	}
+	tx, err := s.meta.db.BeginTx(ctx, nil) // BEGIN IMMEDIATE, see metaDSN
+	if err != nil {
+		return 0, 0, 0, false, err
+	}
+	defer tx.Rollback()
+	if busy, err := restoring(ctx, tx); err != nil || busy {
+		return 0, 0, 0, busy, err
+	}
+	args := make([]any, 0, len(ids))
+	for _, id := range ids {
+		if s.held[id] == 0 {
+			args = append(args, id[:])
+		}
+	}
+	if len(args) == 0 {
+		return 0, 0, 0, false, nil
+	}
+	marks := `?` + strings.Repeat(`, ?`, len(args)-1)
+	rows, err := tx.QueryContext(ctx, `DELETE FROM objects AS o WHERE id IN (`+marks+`)
+		AND NOT EXISTS (SELECT 1 FROM versions WHERE object_id = o.id)
+		AND NOT EXISTS (SELECT 1 FROM chunks WHERE chunk_id = o.id)
+		RETURNING id, kind, pack_id, coalesce(stored_len, 0)`, args...)
+	if err != nil {
+		return 0, 0, 0, false, fmt.Errorf("remove objects: %w", err)
+	}
+	var gone []any
+	live := map[int64]int64{} // bytes no longer live, by pack
+	for rows.Next() {
+		var id []byte
+		var kind, stored int64
+		var pack sql.NullInt64
+		if err := rows.Scan(&id, &kind, &pack, &stored); err != nil {
+			rows.Close()
+			return 0, 0, 0, false, fmt.Errorf("remove objects: %w", err)
+		}
+		gone = append(gone, id)
+		if kind == objectKindManifest {
+			manifests++
+		}
+		rec := stored + RecordHeaderSize + RecordTagSize
+		size += rec
+		if pack.Valid {
+			live[pack.Int64] += rec
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, 0, 0, false, fmt.Errorf("remove objects: %w", err)
+	}
+	if len(gone) > 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM chunks WHERE object_id IN (?`+strings.Repeat(`, ?`, len(gone)-1)+`)`, gone...); err != nil {
+			return 0, 0, 0, false, fmt.Errorf("remove chunks: %w", err)
+		}
+	}
+	for pack, n := range live {
+		if _, err := tx.ExecContext(ctx, `UPDATE packs SET live_bytes = max(live_bytes - ?, 0) WHERE id = ?`, n, pack); err != nil {
+			return 0, 0, 0, false, fmt.Errorf("count live bytes: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, 0, false, fmt.Errorf("commit: %w", err)
+	}
+	return len(gone), manifests, size, false, nil
 }
 
 // countLiveBytes sets every packs.live_bytes from the objects rows; its

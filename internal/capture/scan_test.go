@@ -2,6 +2,7 @@ package capture
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -987,4 +988,26 @@ func TestUnwatchedLoopRetriesGitDir(t *testing.T) {
 		t.Errorf("after a pass of the loop, watched = %q, want .git/objects/ab among them", w.watchedDirs())
 	}
 	equal(t, "unwatched", w.UnwatchedDirs(), nil)
+}
+
+// Review of T1.5.3 round 2, nit 4: a scan stops at the next directory once
+// its context is canceled.
+func TestScanContextCanceled(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "d/e/f", "f")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	old := scanHook
+	scanHook = func(step, rel string) {
+		if step == "list" && rel == "d" {
+			cancel()
+		}
+		if step == "list" && rel == "d/e" {
+			t.Error("the scan listed d/e after its context was canceled")
+		}
+	}
+	t.Cleanup(func() { scanHook = old })
+	if _, err := ScanContext(ctx, root, scopeFor(t, root), ".", nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("ScanContext = %v, want context.Canceled", err)
+	}
 }

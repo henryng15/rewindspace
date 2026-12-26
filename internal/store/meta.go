@@ -30,6 +30,7 @@ var migrations = [...]string{
 	migrationV4,
 	migrationV5,
 	migrationV6,
+	migrationV7,
 }
 
 // SchemaVersion is the newest metadata schema version this binary knows.
@@ -166,8 +167,18 @@ ALTER TABLE workspace ADD COLUMN unregistered_at_ms INTEGER;  -- NULL: registere
 // workspace.unregistered_at_ms.
 const unregisteredVersion = 6
 
+// migrationV7 adds the indexes of the lookups by pack, by the object of a
+// version and by the chunk of a manifest (T1.5.3), docs/02-architecture.md
+// section 4.2 "Migration 7".
+const migrationV7 = `
+CREATE INDEX objects_pack ON objects(pack_id);       -- live bytes and compaction, per pack
+CREATE INDEX versions_object ON versions(object_id); -- GC: does a version name this object
+CREATE INDEX chunks_chunk ON chunks(chunk_id);       -- GC: does a manifest list this chunk
+`
+
 // busyTimeoutMS is how long a connection waits for a lock before SQLITE_BUSY.
-const busyTimeoutMS = 5000
+// A var so tests can shorten it.
+var busyTimeoutMS = 5000
 
 // SchemaTooNewError reports a metadata database written by a newer binary.
 type SchemaTooNewError struct {
@@ -854,6 +865,22 @@ func (m *Meta) CorruptObjects(ctx context.Context) (int64, error) {
 // there is none.
 func (m *Meta) LastCaptureMS(ctx context.Context) (int64, error) {
 	return m.count(ctx, `SELECT coalesce(max(captured_at_ms), 0) FROM versions`)
+}
+
+// newestSinceQuery is the query of NewestCaptureSince: a range of the
+// primary key, not a scan of the table.
+const newestSinceQuery = `SELECT coalesce(max(id), ?1), coalesce(max(captured_at_ms), 0) FROM versions WHERE id > ?1`
+
+// NewestCaptureSince returns the newest captured_at_ms of the versions rows
+// whose id is above afterID, 0 when there are none, and the highest id of
+// them, afterID when there are none. Ids are never used again (GC keeps the
+// row with the highest id), so a caller that passes the id it got last
+// reads only the rows added since.
+func (m *Meta) NewestCaptureSince(ctx context.Context, afterID int64) (lastID, newestMS int64, err error) {
+	if err := m.db.QueryRowContext(ctx, newestSinceQuery, afterID).Scan(&lastID, &newestMS); err != nil {
+		return 0, 0, fmt.Errorf("newest capture: %w", err)
+	}
+	return lastID, newestMS, nil
 }
 
 // count runs a query that returns one number.

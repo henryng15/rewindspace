@@ -120,6 +120,12 @@ type registry struct {
 	// holdMarked is a seam for tests: a barrier calls it after taking its
 	// mark.
 	holdMarked func()
+	// holdRelieve is a seam for tests: a run of the quota policy that
+	// acts calls it first, with the run's context.
+	holdRelieve func(context.Context)
+	// clock is the trusted point of the clocks (quota.go), set at daemon
+	// start and shared by every capture.
+	clock trustedClock
 }
 
 func newRegistry(dataDir string, kc store.Keychain, log *slog.Logger) *registry {
@@ -148,6 +154,7 @@ func readMountTable() ([]mounts.Mount, error) {
 // from root to id. On a damaged store, or one that fails the permission
 // check (P1-FR-81), it writes nothing.
 func (r *registry) start(ctx context.Context) {
+	r.clock.now(wallClock(), bootClock())
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.dataDir == "" {

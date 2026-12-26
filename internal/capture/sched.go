@@ -158,6 +158,17 @@ type Result struct {
 	Recheck bool
 	// DiskFull, with OutcomeStoreFailed, says the store's disk is full.
 	DiskFull bool
+	// Quota, with OutcomeStoreFailed, says the quota policy refused the
+	// content (spec section 5): nothing was written. The path leaves the
+	// queue and keeps its table entry (owner decision Q2 of 2026-12-26),
+	// less the stat of the ingest walk when no version of it is stored:
+	// it is not retried, QuotaRefused lists it and Stats.StoreFailedQuota
+	// counts it until it is stored, deleted, moved (the new path carries
+	// it) or out of scope. A new change of it reads it again, and the
+	// reconcile scan that the end of the refusal starts finds it changed.
+	// A refused change counts as missed at a stop and when its file is
+	// deleted or replaced.
+	Quota bool
 	// Denied, with OutcomeChanged, says the read was refused: the file
 	// is unreadable and adds no lag sample (Stats.Slow). The path stays
 	// pending until a read succeeds, or it is deleted or leaves scope
@@ -166,6 +177,23 @@ type Result struct {
 	// Racy, with OutcomeChanged, says nothing was read because the file
 	// changed in the current tick (spec section 8).
 	Racy bool
+}
+
+// storeFail is why a path is not stored (Scheduler.unstored).
+type storeFail uint8
+
+const (
+	failWrite    storeFail = iota // a write to the store failed
+	failDiskFull                  // the store's disk is full
+)
+
+// failOf returns why the content of r, an OutcomeStoreFailed, is not
+// stored.
+func failOf(r Result) storeFail {
+	if r.DiskFull {
+		return failDiskFull
+	}
+	return failWrite
 }
 
 // RecheckDelay is N of the young-file second read (issue #74 option (b),
@@ -358,12 +386,15 @@ type half struct {
 	expire  time.Duration
 	// held are the known paths at or below a moved-from path; flown
 	// the paths being read there, which the reader finishes; unstored
-	// the paths there whose write failed (Scheduler.unstored).
+	// the paths there whose write failed (Scheduler.unstored), and
+	// quotaRefused those whose content the quota refused
+	// (Scheduler.quotaRefused).
 	// clocks are the item.since of the paths there with a waiting sample.
-	clocks   map[string]time.Time
-	held     []held
-	flown    []string
-	unstored map[string]bool
+	clocks       map[string]time.Time
+	held         []held
+	flown        []string
+	unstored     map[string]storeFail
+	quotaRefused map[string]time.Time
 	// ingest holds the files of the initial ingest there that have no
 	// durable version yet, with their classes (Scheduler.ingest).
 	ingest map[string]IngestClass
@@ -505,9 +536,13 @@ type Scheduler struct {
 	// (ScanModePeriods).
 	ended []ScanModePeriod
 	// unstored are the paths whose write to the store failed, with
-	// whether the disk was full. Each has a pending read or one out, or
+	// why. Each has a pending read or one out, or
 	// is the target of a rename to be offered.
-	unstored map[string]bool
+	unstored map[string]storeFail
+	// quotaRefused are the paths whose content the quota policy refused
+	// (Result.Quota), with the last event of the change refused (zero for
+	// one a scan found). They have no pending read for it.
+	quotaRefused map[string]time.Time
 	// ingest holds the paths handed to Ingest that have no durable
 	// version yet, and ingestGone counts those that left the table before
 	// they got one (Stats).
@@ -579,12 +614,13 @@ func newScheduler(root string, scope *Scope, table *Table, worker Worker, now fu
 		root: root, scope: scope, table: table, worker: worker, now: now,
 		epoch:    now().Add(-time.Second),
 		lowPaths: lowPaths, highPaths: highPaths, maxBytes: maxPendingBytes,
-		pending:  map[string]*item{},
-		flights:  map[string]*flight{},
-		halves:   map[uint32]*half{},
-		modes:    map[string]*modeDir{},
-		unstored: map[string]bool{},
-		ingest:   map[string]IngestClass{},
+		pending:      map[string]*item{},
+		flights:      map[string]*flight{},
+		halves:       map[uint32]*half{},
+		modes:        map[string]*modeDir{},
+		unstored:     map[string]storeFail{},
+		quotaRefused: map[string]time.Time{},
+		ingest:       map[string]IngestClass{},
 
 		committing: map[Work]committingRename{},
 		busy:       map[string]int{},
@@ -1035,7 +1071,7 @@ func (s *Scheduler) renameLost(w Work, ph int64, now time.Time, r Result) {
 		}
 		if r.Outcome == OutcomeStoreFailed {
 			// Also in scan mode: a scan may not find it.
-			s.keepUnstored(w.Path, r.DiskFull, now)
+			s.keepUnstored(w.Path, failOf(r), now)
 		}
 	}
 	for _, n := range chained {
@@ -1047,9 +1083,10 @@ func (s *Scheduler) renameLost(w Work, ph int64, now time.Time, r Result) {
 	}
 }
 
-// keepUnstored counts p as unstored and sees that it is read again.
-func (s *Scheduler) keepUnstored(p string, full bool, now time.Time) {
-	s.unstored[p] = full
+// keepUnstored counts p as unstored for why and sees that it is read
+// again.
+func (s *Scheduler) keepUnstored(p string, why storeFail, now time.Time) {
+	s.unstored[p] = why
 	s.requeue(p, s.clock(now)+storeRetry, now)
 }
 
@@ -1165,9 +1202,28 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 			delete(s.denied, p)
 		}
 	}
+	if r.Outcome == OutcomeStoreFailed && r.Quota && !f.gone {
+		// It leaves the queue with its table entry (Result.Quota). An
+		// entry with no stored version holds the stat of the ingest walk
+		// (Ingest), which no file differs from: it is cleared, so the
+		// reconcile scan of the lift reads the file (review of T1.5.3
+		// round 2, finding 2). A restart reads it anyway, as no version
+		// of it is stored.
+		if e, ok := s.table.Lookup(p); ok && e.Version == 0 {
+			_ = s.table.Upsert(p, func(e *Entry) { e.Stat = Stat{} })
+		}
+		mark()
+		delete(s.unstored, p)
+		delete(s.denied, p)
+		s.quotaRefused[p] = f.last
+		if f.dirtied {
+			s.redirty(p, f, uncovered)
+		}
+		return
+	}
 	if r.Outcome == OutcomeStoreFailed && !f.gone {
 		mark()
-		s.unstored[p] = r.DiskFull
+		s.unstored[p] = failOf(r)
 		if f.dirtied {
 			s.redirty(p, f, uncovered)
 			return
@@ -1180,6 +1236,7 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 	}
 	if f.gone || r.Outcome != OutcomeChanged {
 		delete(s.unstored, p) // stored, or nothing left to store
+		delete(s.quotaRefused, p)
 	}
 	switch r.Outcome {
 	case OutcomeDurable:
@@ -1367,6 +1424,11 @@ func (s *Scheduler) SetScope(scope *Scope) {
 			delete(s.unstored, p)
 		}
 	}
+	for p := range s.quotaRefused {
+		if !s.inScope(p, false) {
+			delete(s.quotaRefused, p)
+		}
+	}
 	for p := range s.denied {
 		if !s.inScope(p, false) {
 			delete(s.denied, p)
@@ -1383,6 +1445,7 @@ func (s *Scheduler) SetScope(scope *Scope) {
 func (s *Scheduler) release(p string) {
 	s.forgive(p)
 	delete(s.unstored, p)
+	delete(s.quotaRefused, p)
 	delete(s.denied, p)
 	if e, ok := s.table.Lookup(p); ok && e.Version != 0 {
 		_ = s.table.Upsert(p, func(e *Entry) { e.State, e.Deadline = PathClean, 0 })
@@ -1462,6 +1525,15 @@ func (s *Scheduler) Missed() (events []MissedChange, scanned int) {
 			events = append(events, MissedChange{Path: p, At: it.last})
 		case it.reconcile:
 			scanned++
+		}
+	}
+	for p, at := range s.quotaRefused {
+		switch {
+		case s.pending[p] != nil:
+		case at.IsZero():
+			scanned++
+		default:
+			events = append(events, MissedChange{Path: p, At: at})
 		}
 	}
 	slices.SortFunc(events, func(a, b MissedChange) int { return strings.Compare(a.Path, b.Path) })
@@ -1669,6 +1741,7 @@ func (s *Scheduler) scan(dir string, due time.Duration) {
 func (s *Scheduler) deleted(p string, reconcile bool) {
 	delete(s.unstored, p)
 	delete(s.denied, p)
+	s.refusedLost(p)
 	unread := s.closeFile(p)
 	if f := s.flights[p]; f != nil {
 		if unread != 0 {
@@ -1784,7 +1857,8 @@ func (s *Scheduler) detachMoved(h *half) {
 	if !h.inScope {
 		return
 	}
-	h.unstored = map[string]bool{}
+	h.unstored = map[string]storeFail{}
+	h.quotaRefused = map[string]time.Time{}
 	h.denied = map[string]bool{}
 	h.clocks = map[string]time.Time{}
 	under := func(p string) bool { return p == h.path || h.dir && inSubtree(p, h.path) }
@@ -1823,10 +1897,16 @@ func (s *Scheduler) detachMoved(h *half) {
 			h.clocks[p] = at
 		}
 	}
-	for p, full := range s.unstored {
+	for p, why := range s.unstored {
 		if p == h.path || h.dir && inSubtree(p, h.path) {
-			h.unstored[p] = full
+			h.unstored[p] = why
 			delete(s.unstored, p)
+		}
+	}
+	for p, at := range s.quotaRefused {
+		if under(p) {
+			h.quotaRefused[p] = at
+			delete(s.quotaRefused, p)
 		}
 	}
 	if !h.dir {
@@ -1952,9 +2032,14 @@ func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
 	}()
 	// What was not stored under the old name is not under the new one.
 	defer func() {
-		for p, full := range from.unstored {
+		for p, why := range from.unstored {
 			if q := to + p[len(from.path):]; s.inScope(q, false) {
-				s.keepUnstored(q, full, now)
+				s.keepUnstored(q, why, now)
+			}
+		}
+		for p, at := range from.quotaRefused {
+			if q := to + p[len(from.path):]; s.inScope(q, false) {
+				s.quotaRefused[q] = at
 			}
 		}
 	}()
@@ -2085,6 +2170,7 @@ func (s *Scheduler) replaced(p string) {
 	}
 	delete(s.unstored, p) // the content that was not stored is gone
 	delete(s.denied, p)
+	s.refusedLost(p)
 	if it := s.pending[p]; it != nil {
 		s.note(Work{Kind: WorkMissed, Path: p, LastEvent: it.last})
 		s.drop(it)
@@ -2098,6 +2184,16 @@ func (s *Scheduler) carry(p string, at time.Time) {
 		f.next = earliest(f.next, at)
 	} else if it := s.pending[p]; it != nil {
 		it.since = earliest(it.since, at)
+	}
+}
+
+// refusedLost ends the refusal of p, whose file is deleted or replaced:
+// a refused change with no read pending or out for p is missed.
+func (s *Scheduler) refusedLost(p string) {
+	at, ok := s.quotaRefused[p]
+	delete(s.quotaRefused, p)
+	if ok && !at.IsZero() && s.pending[p] == nil && s.flights[p] == nil {
+		s.note(Work{Kind: WorkMissed, Path: p, LastEvent: at})
 	}
 }
 
@@ -2121,6 +2217,11 @@ func (s *Scheduler) unpaired(h *half) {
 		}
 		for _, x := range h.held {
 			s.gone(x, false)
+		}
+		for p, at := range h.quotaRefused {
+			if !at.IsZero() {
+				s.note(Work{Kind: WorkMissed, Path: p, LastEvent: at})
+			}
 		}
 		s.ingestGone += len(h.ingest)
 		return
@@ -2546,7 +2647,9 @@ type Stats struct {
 	// StoreFailed counts the paths whose write to the store failed and
 	// that are not stored, deleted, moved or out of scope since.
 	// StoreFailedDiskFull counts those of them that found the disk full.
-	StoreFailed, StoreFailedDiskFull int
+	// StoreFailedQuota counts, apart, the paths whose content the quota
+	// policy refused (Result.Quota).
+	StoreFailed, StoreFailedDiskFull, StoreFailedQuota int
 	// LagP99 is the p99 of the time from the last event a read covers to
 	// its durable end, over the reads of events (not those of a scan, nor
 	// initial ingest reads, nor second reads) that ended in the last
@@ -2563,16 +2666,25 @@ type Stats struct {
 	IngestUntracked                       bool
 }
 
+// QuotaRefused returns, sorted, the paths not stored because the quota
+// policy refused their content (Result.Quota).
+func (s *Scheduler) QuotaRefused() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Sorted(maps.Keys(s.quotaRefused))
+}
+
 // Stats returns a snapshot of the scheduler.
 func (s *Scheduler) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := Stats{Pending: len(s.pending), StoreFailed: len(s.unstored)}
-	for _, full := range s.unstored {
-		if full {
+	for _, why := range s.unstored {
+		if why == failDiskFull {
 			st.StoreFailedDiskFull++
 		}
 	}
+	st.StoreFailedQuota = len(s.quotaRefused)
 	for _, it := range s.pending {
 		if it.reconcile && !it.tried {
 			st.Reconciling++

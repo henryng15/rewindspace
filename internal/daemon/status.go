@@ -106,6 +106,7 @@ type statusInput struct {
 	corrupt                int64 // stored copies that failed verification
 	memoryCeiling          bool  // P1-FR-73
 	quotaReached           int64 // files not captured for the quota (T1.5.3)
+	quotaAll               bool  // no new content is captured for the quota
 	retentionDays          int64 // days retention was shortened to (T1.5.3)
 
 	keyFile, gitObjects, storePermissions, diskFull bool
@@ -114,6 +115,15 @@ type statusInput struct {
 	unsupported                                     []proto.StatusItem // T1.2.16
 	unsupportedFS                                   bool
 	unregistered                                    bool // T1.2.17
+}
+
+// quotaCount is the count of quota_reached: none while all content is
+// refused, whose copy names no files.
+func quotaCount(in statusInput) int64 {
+	if in.quotaAll {
+		return 0
+	}
+	return in.quotaReached
 }
 
 // onceUnwatched returns the folders without a watch that are not in scan
@@ -146,7 +156,7 @@ func evaluate(in statusInput) (string, []proto.StatusReason, proto.UnprotectedCo
 		add(in.storeDeleted, causeStoreDeleted, 0),
 		add(in.storeDamaged, causeStoreDamaged, 0),
 		add(in.unsupportedFS, causeUnsupportedFS, 0),
-		add(in.quotaReached > 0, causeQuotaReached, in.quotaReached),
+		add(in.quotaReached > 0 || in.quotaAll, causeQuotaReached, quotaCount(in)),
 		add(in.unregistered, causeUnregistered, 0),
 	} {
 		unprotected = unprotected || on
@@ -339,7 +349,7 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 	// a scan are queued before its flag is cleared.
 	c.mu.Lock()
 	reason, from, gen := c.catchReason, c.catchFrom, c.catchGen
-	scanning := c.rescanPending || c.rescanBusy || c.overflowDone < c.overflows
+	scanning := c.rescanPending || c.rescanBusy || c.quotaScanning || c.overflowDone < c.overflows
 	denied := maps.Clone(c.denied)
 	total, goneBefore, fed := c.ingestTotal, c.ingestGone, c.ingestFed
 	quotaGiB, protectGitDir, scope := c.quotaGiB, c.protectGitDir, c.scope
@@ -377,10 +387,13 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		}
 	}
 
+	refreshed := false
 	if st.slowAt.IsZero() || now.Sub(st.slowAt) >= statusSlow || c.stale.Swap(false) {
+		refreshed = true
 		st.slowAt = now
 		st.excluded = excludedFolders(c.root, scope, protectGitDir)
-		st.storeBytes = dirBytes(c.dir)
+		st.storeBytes = measureStore(c.dir)
+		c.trustedNow(wallClock(), bootClock()) // moves the trusted point of the clocks
 		if n, err := c.meta.CorruptObjects(context.Background()); err == nil {
 			st.corrupt = n
 		}
@@ -392,9 +405,9 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		}
 	}
 
-	quota := c.defaultQuota
-	if quotaGiB != nil {
-		quota = int64(*quotaGiB * (1 << 30))
+	quota := c.quotaBytes(quotaGiB)
+	if refreshed && (st.storeBytes >= quota || c.pressed()) {
+		c.pokeQuota()
 	}
 	in := statusInput{
 		pausedAt:        c.pausedAt.Load(),
@@ -407,7 +420,9 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		diskFull:     c.diskFull.Load() || stats.StoreFailedDiskFull > 0,
 		unreadableDB: c.reg.unreadableCount.Load() > 0,
 		rootGone:     c.rootGone.Load(),
-		notCapturing: c.watcherFailed.Load(), writeFailed: c.writeFailed.Load() || stats.StoreFailed > 0,
+		notCapturing: c.watcherFailed.Load(),
+		writeFailed:  c.writeFailed.Load() || stats.StoreFailed > 0,
+		quotaReached: c.quotaFiles(), quotaAll: c.refuseAt.Load() == 0, retentionDays: c.shortened.Load(),
 		unwatched: c.watcher.UnwatchedDirs(), unsupportedFS: st.unsupportedFS,
 		captureSlow: stats.Slow,
 	}

@@ -3869,3 +3869,106 @@ func TestSchedBarrierReplacedSilently(t *testing.T) {
 		h.wantLost(mark, true)
 	})
 }
+
+// T1.5.3, owner decision Q2: a read whose content the quota policy refused
+// leaves the queue: it is not retried, it is counted apart, QuotaRefused
+// lists it, and it is no lag sample. A new change reads it again, and a
+// stored version ends it.
+func TestSchedQuotaRefused(t *testing.T) {
+	h := newSched(t)
+	h.start("a")
+	h.s.Complete(read("a"), Result{Outcome: OutcomeStoreFailed, Quota: true})
+	if got := h.s.Stats(); got.Pending != 0 || got.StoreFailed != 0 || got.StoreFailedQuota != 1 {
+		t.Errorf("Stats after a refused read = %+v, want none pending, none failed, 1 refused", got)
+	}
+	if got := h.s.QuotaRefused(); !slices.Equal(got, []string{"a"}) {
+		t.Errorf("QuotaRefused = %q, want [a]", got)
+	}
+	h.after(time.Minute)
+	h.want()
+	h.wantSlow(false, "a minute after the refusal")
+	h.ev(OpModify, "a")
+	h.after(settleDelay)
+	h.want(read("a"))
+	h.s.Complete(read("a"), durableResult(Stat{Size: 1}, 1))
+	if got := h.s.Stats(); got.StoreFailedQuota != 0 {
+		t.Errorf("Stats once stored = %+v, want nothing refused", got)
+	}
+	if got := h.s.QuotaRefused(); len(got) != 0 {
+		t.Errorf("QuotaRefused once stored = %q, want none", got)
+	}
+}
+
+// Review of T1.5.3, finding 3: more refused files than the high bound of
+// the queue hold nothing in it, so back-pressure has nothing to keep and
+// no folder goes to scan mode.
+func TestSchedQuotaRefusedMany(t *testing.T) {
+	h := newSched(t)
+	h.s.lowPaths, h.s.highPaths = 5, 20
+	for i := range 30 {
+		p := fmt.Sprintf("f%02d", i)
+		h.start(p)
+		h.s.Complete(read(p), Result{Outcome: OutcomeStoreFailed, Quota: true})
+	}
+	if got := h.s.Stats(); got.Pending != 0 || got.StoreFailedQuota != 30 {
+		t.Errorf("Stats = %+v, want none pending and 30 refused", got)
+	}
+	if open, _ := h.s.ScanModePeriods(); len(open) != 0 {
+		t.Errorf("scan mode = %+v, want none", open)
+	}
+	h.after(time.Minute)
+	h.want()
+}
+
+// A refused change is a missed change: at a stop, and when its file is
+// deleted before it is stored.
+func TestSchedQuotaRefusedMissed(t *testing.T) {
+	t.Run("stop", func(t *testing.T) {
+		h := newSched(t)
+		at := h.clock.t
+		h.start("a")
+		h.s.Complete(read("a"), Result{Outcome: OutcomeStoreFailed, Quota: true})
+		h.s.Close()
+		if got, _ := h.s.Missed(); !slices.Equal(got, []MissedChange{{Path: "a", At: at}}) {
+			t.Errorf("Missed = %+v, want a at %v", got, at)
+		}
+	})
+	t.Run("deleted", func(t *testing.T) {
+		h := newSched(t)
+		put(h.t, h.root, "a", "a")
+		at := h.clock.t
+		h.start("a")
+		h.s.Complete(read("a"), Result{Outcome: OutcomeStoreFailed, Quota: true})
+		if err := os.Remove(filepath.Join(h.root, "a")); err != nil {
+			t.Fatal(err)
+		}
+		h.ev(OpDelete, "a")
+		h.after(settleDelay)
+		h.want(missed("a", at))
+		if got := h.s.QuotaRefused(); len(got) != 0 {
+			t.Errorf("QuotaRefused after the delete = %q, want none", got)
+		}
+	})
+}
+
+// Review of T1.5.3 round 2, finding 2: a file of the initial ingest whose
+// content the quota refused keeps no stat of the walk in the table, so the
+// reconcile scan run when the refusal ends finds it and it is read.
+func TestSchedQuotaRefusedIngest(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "big", "b")
+	h.s.Ingest("big", IngestUntracked, diskStat(t, h.root, "big"))
+	h.s.Advance()
+	h.want(read("big"))
+	h.s.Complete(read("big"), Result{Outcome: OutcomeStoreFailed, Quota: true})
+	h.want()
+	w := h.s.TrackScanAt(".", h.s.Generation())
+	res, err := Scan(h.root, scopeFor(t, h.root), ".", h.tab)
+	h.s.Scanned(w, res, err)
+	h.after(settleDelay)
+	h.want(reconcile("big"))
+	h.s.Complete(reconcile("big"), durableResult(diskStat(t, h.root, "big"), 1))
+	if got := h.s.Stats(); got.StoreFailedQuota != 0 || got.IngestLeft != 0 {
+		t.Errorf("Stats once stored = %+v, want nothing refused and the ingest done", got)
+	}
+}

@@ -253,8 +253,11 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 			marksUpTo = c.seq.Load() // every note from before the mark is offered
 		}
 		stored := marksUpTo >= 0 && !c.marksOwed(marksUpTo)
-		unstored := c.sched.Stats().StoreFailed > 0
-		broken = c.writeFailed.Load() || c.diskFull.Load() || unstored
+		// A path the quota refused is not waited for: only the end of
+		// the refusal stores it. It still makes the answer not OK.
+		st := c.sched.Stats()
+		unstored := st.StoreFailed > 0
+		broken = c.writeFailed.Load() || c.diskFull.Load() || unstored || st.StoreFailedQuota > 0
 		// Nothing left to wait for, unless an unstored path is retried.
 		settled := drained && rescanned && !owed.Work && len(owed.Young) == 0 && len(dirs) == 0 && !pendingModes &&
 			c.links.reached(linked) && stored
