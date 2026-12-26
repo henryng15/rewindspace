@@ -88,7 +88,7 @@ Ten runs of the test, warm codec, default GC. Each figure is the lower of two, P
 
 `TestStreamMemoryTrend` failed on a busy machine. With the collector left to itself the peak is mostly garbage not yet reclaimed, how much of it depends on when the collector gets to run, and a 400 MiB run has four times as many chances as a 100 MiB run to hit a high peak. So the noise is larger for the larger size, and the lower of two runs does not remove it.
 
-**Change to the criterion:** "with the default GC" became "with a garbage collection forced every 4 MiB of content" (`chunkMax`, on `Read` and `Write`) and none in between: the pacer is off (GC percent -1) during the measured calls. With the pacer on, it could reclaim an allocation made after the last `Read` before any sample saw it. The sizes, the two runs per size, the lower figure, the peak metric, the 1 ms sampler and the 16 MiB limit are unchanged. The collection points follow the content, not the clock, so the peak holds what is still referenced plus the garbage made since the last collection, at most that of 4 MiB of content and of the work after the last `Read` or `Write`.
+**Change to the criterion:** "with the default GC" became "with a garbage collection forced every 4 MiB of content" (`chunkMax`, on `Read` and `Write`) and none in between: the pacer is off (GC percent -1) during the measured calls. With the pacer on, it could reclaim an allocation made after the last `Read` before any sample saw it. The sizes, the two runs per size, the lower figure, the peak metric, the 1 ms sampler and the 16 MiB limit are unchanged. The collection points follow the content, not the clock, so the peak holds what is still referenced plus the garbage made since the last collection, at most that of just under 8 MiB of content and of the work after the last `Read` or `Write`.
 
 Conditions: REF-WSL as above, 16 CPUs, warm codec, `TestStreamMemoryTrend` alone, `-test.count`. "Load" is 24 busy loops (`yes >/dev/null`), started before the runs (load average 14 to 32).
 
@@ -104,7 +104,7 @@ Conditions: REF-WSL as above, 16 CPUs, warm codec, `TestStreamMemoryTrend` alone
 
 In the "new" rows "idle" means no added load; other work on the machine put the load average between 1.5 and 30 during those runs.
 
-In the new runs PutReader / GetWriter was 31.9 / 11.5 MiB at 100 MiB and 36.9 / 13.3 MiB at 400 MiB every time, against a limit of 16 MiB on the rise. They repeat because the content seeds and the CPU count are fixed, not because the peak has no spread: the PutReader rise was between 0.3 and 5.0 MiB at 1 to 16 CPUs, so the 5.0 MiB is not growth with the file.
+In the new runs PutReader / GetWriter was 31.9 / 11.5 MiB at 100 MiB and 36.9 / 13.3 MiB at 400 MiB every time, against a limit of 16 MiB on the rise. They repeat because the content seeds and the CPU count are fixed, not because the peak has no spread: with another seed (0x11, 100 MiB and 1600 MiB) the rise was 3.5 / 1.6 MiB in 2 of 2 runs, so the 5.0 MiB is not growth with the file.
 
 **The test still fails when memory grows with the file.** Temporary changes to `object.go`, not committed. The buffer after the last `Read` failed every run: 20 of 20 idle, 20 of 20 under load, 5 of 5 with `-race`, and 3 of 3 with `-race` under load.
 

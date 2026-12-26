@@ -63,6 +63,10 @@ jobs:
         working-directory: extension
         run: |
           unzip -Z rewindspace-linux-x64.vsix
+          files="$(unzip -Z1 rewindspace-linux-x64.vsix)"
+          for f in dist/extension.js bin/linux-x64/rewindspaced bin/linux-x64/rws; do
+            grep -qx "extension/$f" <<<"$files" || { echo "missing from VSIX: $f"; exit 1; }
+          done
           size="$(stat -c %s rewindspace-linux-x64.vsix)"
           echo "VSIX size: $size bytes" | tee -a "$GITHUB_STEP_SUMMARY"
           test "$size" -lt $((15 * 1024 * 1024))
