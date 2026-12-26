@@ -54,6 +54,49 @@ func TestCommitStoredObject(t *testing.T) {
 	mustGet(t, s, id, content)
 }
 
+// LastSeq counts the seq a checkpoint took (a barrier takes one of the
+// workspace sequence) and the first_seen_seq of a paths row: the sequence
+// seeded from it at start must go on after them (docs/03-engineering-standards.md section 2.1,
+// invariant 4), or a later version would share the checkpoint's seq and
+// count as before it.
+func TestLastSeqCountsCheckpoints(t *testing.T) {
+	setGroupLimits(t, time.Hour, 256)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	ctx := t.Context()
+	if _, err := s.meta.AddCheckpoint(ctx, 3, 1, "barrier", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.meta.LastSeq(ctx); err != nil || n != 3 {
+		t.Errorf("LastSeq with only a checkpoint at 3 = %d, %v; want 3", n, err)
+	}
+	pid := newPath(t, s.meta, "a.txt")
+	c := newCommitter(t, s)
+	p := mustSubmit(t, c, Write{Version: &Version{PathID: pid, Seq: 5, Kind: VersionTombstone, CapturedAtMS: 2}})
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	mustWait(t, p)
+	if n, err := s.meta.LastSeq(ctx); err != nil || n != 5 {
+		t.Errorf("LastSeq with a version at 5 over a checkpoint at 3 = %d, %v; want 5", n, err)
+	}
+	if _, err := s.meta.AddCheckpoint(ctx, 6, 3, "barrier", false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.meta.LastSeq(ctx); err != nil || n != 6 {
+		t.Errorf("LastSeq with a checkpoint at 6 over a version at 5 = %d, %v; want 6", n, err)
+	}
+	// A paths row whose first version failed to commit (only in a store
+	// written before the paths row joined the group commit) keeps the seq
+	// that version took: a later version of the path with that seq would make
+	// its history look complete (restore's intact check).
+	if _, err := s.meta.PathID(ctx, "b.txt", 8); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.meta.LastSeq(ctx); err != nil || n != 8 {
+		t.Errorf("LastSeq with a paths row first seen at 8 = %d, %v; want 8", n, err)
+	}
+}
+
 // T1.2.12: PathID inserts a paths row once, with the seq it first got, and
 // Version and LastSeq read the versions rows back.
 func TestMetaPathIDVersionLastSeq(t *testing.T) {
