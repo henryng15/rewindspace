@@ -1,0 +1,351 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+)
+
+// smallPacks makes packs hold five 3000-byte blobs.
+func smallPacks(t *testing.T) {
+	t.Helper()
+	old := MaxPackSize
+	t.Cleanup(func() { MaxPackSize = old })
+	MaxPackSize = PackHeaderSize + 5*int64(RecordHeaderSize+3000+64+RecordTagSize) + PackFooterSize
+}
+
+func blob(i int) []byte { return detBytes(uint64(1000+i), 3000) }
+
+// putBlobs puts blobs 0 to n-1 and releases their holds.
+func putBlobs(t *testing.T, s *objStore, n int) [][32]byte {
+	t.Helper()
+	var ids [][32]byte
+	for i := range n {
+		ids = append(ids, mustPut(t, s, blob(i)))
+		s.Release(ids[i])
+	}
+	return ids
+}
+
+// sweptRows removes the objects rows of ids, as a sweep does.
+func sweptRows(t *testing.T, s *objStore, ids ...[32]byte) {
+	t.Helper()
+	for _, id := range ids {
+		if _, err := s.meta.db.ExecContext(t.Context(), `DELETE FROM objects WHERE id = ?`, id[:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func compact(t *testing.T, o *ObjectStore) CompactReport {
+	t.Helper()
+	r, err := o.Compact(t.Context())
+	if err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	return r
+}
+
+func packExists(s *objStore, seq uint64, ext string) bool {
+	_, err := os.Stat(filepath.Join(objPacksDir(s.dir), packName(seq, ext)))
+	return err == nil
+}
+
+// checkFsck closes s and runs Fsck, which must find nothing but the
+// corrupt objects in bad.
+func checkFsck(t *testing.T, s *objStore, o *ObjectStore, bad ...[32]byte) {
+	t.Helper()
+	if err := o.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Fsck(t.Context(), s.meta, objPacksDir(s.dir), testStoreID, s.keys, gcNow)
+	if err != nil {
+		t.Fatalf("Fsck: %v", err)
+	}
+	if len(rep.PackProblems) != 0 || len(rep.Corrupt) != len(bad) {
+		t.Fatalf("Fsck: pack problems %v, corrupt %v, want %d corrupt", rep.PackProblems, rep.Corrupt, len(bad))
+	}
+}
+
+func TestCompactRewritesMostlyDeadSealedPacks(t *testing.T) {
+	smallPacks(t)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	ids := putBlobs(t, s, 17) // packs 1 to 3 sealed, pack 4 open
+	// Pack 1 keeps one of five, pack 2 none, pack 3 three.
+	sweptRows(t, s, ids[1], ids[2], ids[3], ids[4])
+	sweptRows(t, s, ids[5:10]...)
+	sweptRows(t, s, ids[10], ids[11])
+	r := compact(t, s.ObjectStore)
+	if r.Packs != 2 || r.Moved != 1 || r.Kept != 0 || r.Lost != 0 || r.Bytes < 10*3000 {
+		t.Fatalf("Compact = %+v, want packs 1 and 2 removed and one object moved", r)
+	}
+	for seq, want := range map[uint64]bool{1: false, 2: false, 3: true} {
+		if got := packExists(s, seq, SealedPackExt); got != want {
+			t.Errorf("sealed pack %d exists = %v, want %v", seq, got, want)
+		}
+	}
+	if n := queryInt(t, s.meta, `SELECT count(*) FROM packs WHERE id IN (1, 2)`); n != 0 {
+		t.Errorf("%d packs rows of removed packs", n)
+	}
+	for _, i := range []int{0, 12, 13, 14, 15, 16} {
+		mustGet(t, s, ids[i], blob(i))
+	}
+	checkLiveBytes(t, s.meta)
+	if r := compact(t, s.ObjectStore); r != (CompactReport{}) {
+		t.Fatalf("second Compact = %+v, want nothing to do", r)
+	}
+	// A store opened again reads and writes.
+	if err := s.ObjectStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	o := reopen(t, s)
+	got, err := o.Get(t.Context(), ids[0])
+	if err != nil || !bytes.Equal(got, blob(0)) {
+		t.Fatalf("moved object after reopen: %v", err)
+	}
+	checkFsck(t, s, o)
+}
+
+// The newest pack of a store can be sealed or be removed entirely; new
+// records still go to a new sequence or to one no row references.
+func TestCompactAfterGC(t *testing.T) {
+	smallPacks(t)
+	g := newGCStore(t)
+	var last []Committed
+	for i := range 12 {
+		last = append(last, g.content(t, "a", blob(i), ago(40-i)))
+	}
+	cur := g.content(t, "a", blob(12), ago(0))
+	g.gc(t, 7*day)
+	before := len(packFiles(t, g.dir))
+	r := compact(t, g.ObjectStore)
+	if r.Packs == 0 || len(packFiles(t, g.dir)) >= before {
+		t.Fatalf("Compact = %+v, %d pack files before, %v after", r, before, packFiles(t, g.dir))
+	}
+	mustGet(t, g.objStore, last[11].ObjectID, blob(11))
+	mustGet(t, g.objStore, cur.ObjectID, blob(12))
+	checkLiveBytes(t, g.meta)
+}
+
+// Records of writes that have not committed yet have no objects row: a
+// pack that holds one is not compacted.
+func TestCompactKeepsPacksWithPendingRecords(t *testing.T) {
+	smallPacks(t)
+	setGroupLimits(t, 0x7fffffffffff, 1000)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	c := newCommitter(t, s)
+	var pending []*Pending
+	for i := range 7 { // pack 1 is sealed with five uncommitted records
+		pending = append(pending, mustSubmit(t, c, Write{Content: blob(i)}))
+	}
+	if r := compact(t, s.ObjectStore); r.Packs != 0 {
+		t.Fatalf("Compact with an uncommitted group = %+v, want nothing removed", r)
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	for i, p := range pending {
+		mustGet(t, s, mustWait(t, p).ObjectID, blob(i))
+	}
+}
+
+// hookReader calls hook once, after the content has been read.
+type hookReader struct {
+	r    io.Reader
+	hook func()
+}
+
+func (h *hookReader) Read(p []byte) (int, error) {
+	n, err := h.r.Read(p)
+	if err == io.EOF && h.hook != nil {
+		h.hook()
+		h.hook = nil
+	}
+	return n, err
+}
+
+func TestCompactKeepsPacksOfAStreamedPut(t *testing.T) {
+	old := MaxPackSize
+	t.Cleanup(func() { MaxPackSize = old })
+	MaxPackSize = 1 << 20 // about one chunk a pack
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	content := detBytes(9, 6<<20)
+	id, err := s.PutReader(t.Context(), &hookReader{r: bytes.NewReader(content), hook: func() {
+		if r := compact(t, s.ObjectStore); r.Packs != 0 {
+			t.Errorf("Compact during a PutReader = %+v, want nothing removed", r)
+		}
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, s, id, content)
+}
+
+// T1.5.2: a damaged pack is compacted whatever its live ratio: its intact
+// live records are copied, its corrupt objects stay marked, and the file
+// is retired.
+func TestCompactDamagedPack(t *testing.T) {
+	s, ids, contents, _ := holeStore(t)
+	o := reopen(t, s)
+	r := compact(t, o)
+	if r.Packs != 1 || r.Moved != 4 || r.Lost != 3 || r.Kept != 0 {
+		t.Fatalf("Compact = %+v, want 4 objects moved, 3 lost, pack 1 removed", r)
+	}
+	if packExists(s, 1, DamagedPackExt) {
+		t.Fatal("the damaged pack is still there")
+	}
+	var bad [][32]byte
+	for i, id := range ids {
+		got, err := o.Get(t.Context(), id)
+		if i >= 2 && i <= 4 {
+			bad = append(bad, id)
+			if !errors.Is(err, ErrObjectCorrupt) {
+				t.Errorf("lost object %d: %v, want ErrObjectCorrupt", i, err)
+			}
+			if n := queryInt(t, s.meta, `SELECT count(*) FROM objects WHERE id = ? AND corrupt = 1 AND pack_id IS NULL`, id[:]); n != 1 {
+				t.Errorf("lost object %d is not marked corrupt without a location", i)
+			}
+		} else if err != nil || !bytes.Equal(got, contents[i]) {
+			t.Errorf("intact object %d: %v", i, err)
+		}
+	}
+	checkLiveBytes(t, s.meta)
+	// Storing the content again repairs the row.
+	if _, err := o.Put(t.Context(), contents[3]); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := o.Get(t.Context(), ids[3]); err != nil || !bytes.Equal(got, contents[3]) {
+		t.Fatalf("object 3 after storing it again: %v", err)
+	}
+	checkFsck(t, s, o, ids[2], ids[4])
+}
+
+// A damaged pack in which no record authenticates may be a store opened
+// with the wrong key: it is kept byte for byte.
+func TestCompactKeepsPackNothingAuthenticates(t *testing.T) {
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	ids := putBlobs(t, s, 3)
+	if err := s.ObjectStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wrong := *s
+	wrong.keys = testKeys(2)
+	o := reopen(t, &wrong) // sets pack 1 aside
+	want := readFile(t, damagedPackPath(s.dir, 1))
+	if r := compact(t, o); r.Kept != 1 || r.Packs != 0 {
+		t.Fatalf("Compact = %+v, want the pack kept", r)
+	}
+	if got := readFile(t, damagedPackPath(s.dir, 1)); !bytes.Equal(got, want) {
+		t.Fatal("the pack changed")
+	}
+	if n := queryInt(t, s.meta, `SELECT count(*) FROM objects WHERE pack_id = 1`); n != int64(len(ids)) {
+		t.Fatalf("%d rows point at pack 1, want %d", n, len(ids))
+	}
+}
+
+// A sealed pack with a live record that does not read back is kept.
+func TestCompactKeepsSealedPackWithBadLiveRecord(t *testing.T) {
+	smallPacks(t)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	ids := putBlobs(t, s, 6)
+	sweptRows(t, s, ids[1], ids[2], ids[3], ids[4])
+	path := filepath.Join(objPacksDir(s.dir), PackFileName(1, true))
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	zeroBytes(t, path, readObjectRow(t, s.meta, ids[0]).offset+RecordHeaderSize+10, 20)
+	want := readFile(t, path)
+	if r := compact(t, s.ObjectStore); r.Kept != 1 || r.Packs != 0 || r.Moved != 0 {
+		t.Fatalf("Compact = %+v, want the pack kept", r)
+	}
+	if got := readFile(t, path); !bytes.Equal(got, want) {
+		t.Fatal("the pack changed")
+	}
+}
+
+// Content that a version or a manifest names but that has no objects row
+// may be in any pack: nothing is removed.
+func TestCompactRefusesIncompleteIndex(t *testing.T) {
+	smallPacks(t)
+	g := newGCStore(t)
+	var first Committed
+	for i := range 7 {
+		c := g.content(t, "a", blob(i), ago(0))
+		if i == 0 {
+			first = c
+		}
+	}
+	sweptRows(t, g.objStore, first.ObjectID)
+	before := len(packFiles(t, g.dir))
+	if _, err := g.Compact(t.Context()); err == nil {
+		t.Fatal("Compact of an incomplete index succeeded")
+	}
+	if len(packFiles(t, g.dir)) != before {
+		t.Fatal("pack files changed")
+	}
+}
+
+// An intact copy, in a pack to be removed, of an object whose own record
+// is corrupt is kept and takes its place.
+func TestCompactKeepsIntactCopyOfCorruptObject(t *testing.T) {
+	smallPacks(t)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	ids := putBlobs(t, s, 6)
+	sweptRows(t, s, ids[0])
+	if got := mustPut(t, s, blob(0)); got != ids[0] { // a second copy, in pack 2
+		t.Fatal("id changed")
+	}
+	// The row now names a record that does not exist.
+	if _, err := s.meta.db.ExecContext(t.Context(), `UPDATE objects SET corrupt = 1, offset = offset + 1 WHERE id = ?`, ids[0][:]); err != nil {
+		t.Fatal(err)
+	}
+	sweptRows(t, s, ids[1], ids[2], ids[3], ids[4])
+	compact(t, s.ObjectStore)
+	if packExists(s, 1, SealedPackExt) {
+		t.Fatal("pack 1 is still there")
+	}
+	mustGet(t, s, ids[0], blob(0))
+	checkLiveBytes(t, s.meta)
+}
+
+func TestCompactWithConcurrentGets(t *testing.T) {
+	smallPacks(t)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	ids := putBlobs(t, s, 41)
+	var live []int
+	for i, id := range ids {
+		if i%5 == 0 {
+			live = append(live, i)
+		} else {
+			sweptRows(t, s, id)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	started := make(chan struct{}, 4)
+	for range 4 {
+		wg.Go(func() {
+			started <- struct{}{}
+			for ctx.Err() == nil {
+				for _, i := range live {
+					got, err := s.Get(t.Context(), ids[i])
+					if err != nil || !bytes.Equal(got, blob(i)) {
+						t.Errorf("Get of object %d during Compact: %v", i, err)
+						return
+					}
+				}
+			}
+		})
+	}
+	defer wg.Wait()
+	defer cancel()
+	for range 4 {
+		<-started
+	}
+	compact(t, s.ObjectStore)
+}
