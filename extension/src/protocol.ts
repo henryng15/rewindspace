@@ -14,6 +14,7 @@ export const Method = {
   WorkspaceRegister: "workspace.register",
   SettingsSet: "settings.set",
   WorkspaceStatus: "workspace.status",
+  CheckpointBarrier: "checkpoint.barrier",
 } as const;
 
 /** Notifications the daemon sends, with no id, after a successful daemon.hello. */
@@ -243,4 +244,32 @@ export interface WorkspaceStatusResult {
 /** status.changed: sent when the state, the reasons or paused_at change. */
 export interface StatusChangedParams extends WorkspaceStatusResult {
   workspace_id: string;
+}
+
+export interface CheckpointBarrierParams {
+  workspace_id: string;
+  /** Bounds the barrier; 0 is the default, 5000. */
+  timeout_ms: number;
+}
+
+export type BarrierReason =
+  | "timeout"
+  | "permission_denied"
+  | "unsupported_filesystem"
+  | "scan_failed"
+  | "young";
+
+export interface BarrierGap {
+  /** Relative to the workspace root; absent for timeout. */
+  path?: string;
+  reason: BarrierReason;
+  /** Set for unsupported_filesystem. */
+  fs_type?: string;
+}
+
+export interface CheckpointBarrierResult {
+  checkpoint_id: number;
+  barrier_ok: boolean;
+  duration_ms: number;
+  gaps: BarrierGap[];
 }

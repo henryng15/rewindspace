@@ -3,6 +3,7 @@ package capture
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -51,6 +52,7 @@ func (w *fakeWorker) Offer(x Work) bool {
 		w.room--
 	}
 	x.Ingest = false // TestSchedIngest checks it
+	x.Scan = 0       // the scheduler's own token
 	w.got = append(w.got, x)
 	return true
 }
@@ -82,6 +84,7 @@ func schedOn(t *testing.T, root string, exclude ...string) *sched {
 	t.Helper()
 	h := &sched{t: t, root: root, clock: &fakeClock{t: t0}, w: &fakeWorker{room: -1}, tab: NewTable()}
 	h.s = newScheduler(root, scopeFor(t, root, exclude...), h.tab, h.w, h.clock.now)
+	t.Cleanup(h.ledger)
 	return h
 }
 
@@ -89,14 +92,20 @@ func schedOn(t *testing.T, root string, exclude ...string) *sched {
 func (h *sched) after(d time.Duration) {
 	h.clock.add(d)
 	h.s.Advance()
+	h.t.Helper()
+	h.ledger()
 }
 
 func (h *sched) ev(op Op, path string) {
+	h.t.Helper()
 	h.s.Event(Event{Op: op, Path: path})
+	h.ledger()
 }
 
 func (h *sched) move(op Op, path string, dir bool, cookie uint32) {
+	h.t.Helper()
 	h.s.Event(Event{Op: op, Path: path, Dir: dir, Cookie: cookie})
+	h.ledger()
 }
 
 // durable records path as captured with version v: its stat is the one
@@ -113,6 +122,7 @@ func (h *sched) durable(path string, v int64) {
 // want checks the work offered since the last call, in order.
 func (h *sched) want(ws ...Work) {
 	h.t.Helper()
+	h.ledger()
 	got := h.w.got
 	h.w.got = nil
 	if !slices.Equal(got, ws) {
@@ -1841,6 +1851,9 @@ func modelSequence(rt *rapid.T, base string, paths []string, scans bool) *modelS
 		}
 		steps := rapid.IntRange(1, 60).Draw(rt, "steps")
 		for range steps {
+			if err := ledgerError(s); err != nil {
+				rt.Fatalf("ledger: %v", err)
+			}
 			p := rapid.SampledFrom(paths).Draw(rt, "path")
 			ops := 9
 			if scans {
@@ -1934,6 +1947,9 @@ func modelSequence(rt *rapid.T, base string, paths []string, scans bool) *modelS
 		}
 		if len(m.reads) > 0 || len(m.renames) > 0 || finish && len(m.scans) > 0 {
 			rt.Fatalf("work never settled: %d reads, %d renames, %d scans", len(m.reads), len(m.renames), len(m.scans))
+		}
+		if err := ledgerError(s); err != nil {
+			rt.Fatalf("ledger: %v", err)
 		}
 		if !closed {
 			open = s.BackpressureDirs()
@@ -2410,5 +2426,1213 @@ func TestSchedIngestRenameAndTried(t *testing.T) {
 		if st := h.s.Stats(); st.IngestHolding != 0 {
 			t.Errorf("holding = %d, want 0", st.IngestHolding)
 		}
+	})
+}
+
+// T1.2.9: a barrier takes the reads it is owed ahead of the queue and
+// waits for them only; after it they go back to their queues.
+func TestSchedBarrierMark(t *testing.T) {
+	h := newSched(t)
+	h.w.room = 0
+	put(t, h.root, "i", "i")
+	h.s.Ingest("i", IngestClean, Stat{Size: 1})
+	put(t, h.root, "a", "a")
+	h.ev(OpModify, "a")
+	mark := h.begin()
+	put(t, h.root, "b", "b")
+	h.ev(OpModify, "b")
+	if !h.s.Owed(mark).Work {
+		t.Fatal("nothing is owed with two reads waiting")
+	}
+	h.w.room = -1
+	h.s.Advance()
+	h.want(read("a"), read("i")) // both due at the mark
+	h.s.Complete(read("i"), durableResult(Stat{Size: 1}, 1))
+	h.s.Complete(read("a"), durableResult(Stat{Size: 1}, 2))
+	if h.s.Owed(mark).Work {
+		t.Error("the barrier waits for a change made after its mark")
+	}
+	h.s.End(mark)
+	h.after(settleDelay)
+	h.want(read("b"))
+}
+
+func (h *sched) offered(w Work) {
+	h.t.Helper()
+	if !slices.Contains(h.w.got, w) {
+		h.t.Errorf("offered:\n%s\nwant also %+v", workList(h.w.got), w)
+	}
+	h.w.got = nil
+}
+
+// intoScanMode puts the folder d in scan mode with two more pending
+// files. The worker must refuse work.
+func (h *sched) intoScanMode() {
+	h.t.Helper()
+	h.s.SetBounds(0, 1)
+	h.ev(OpModify, "d/a")
+	h.ev(OpModify, "d/b")
+	h.wantModeDirs("d")
+	h.s.SetBounds(10, 20)
+}
+
+// readOut leaves a read of d/x out.
+func readOut(t *testing.T) *sched {
+	t.Helper()
+	h := newSched(t)
+	put(t, h.root, "d/x", "x")
+	h.ev(OpModify, "d/x")
+	h.after(settleDelay)
+	h.want(read("d/x"))
+	h.w.room = 0
+	return h
+}
+
+// T1.2.9: a folder that enters scan mode after the mark drops
+// nothing a barrier waits for.
+func TestSchedBarrierScanModeAfterMark(t *testing.T) {
+	t.Run("change during a read", func(t *testing.T) {
+		h := readOut(t)
+		h.ev(OpModify, "d/x")
+		mark := h.begin()
+		h.intoScanMode()
+		h.s.Complete(read("d/x"), durableResult(Stat{Size: 1}, 1))
+		if !h.s.Owed(mark).Work {
+			t.Error("the change of d/x made before the mark is not owed")
+		}
+		h.w.room = -1
+		h.after(settleDelay)
+		h.offered(read("d/x"))
+	})
+	t.Run("candidate of a scan", func(t *testing.T) {
+		h := newSched(t)
+		h.w.room = 0
+		put(t, h.root, "d/x", "x")
+		w := h.s.TrackScan("d")
+		mark := h.begin()
+		h.intoScanMode()
+		h.s.Scanned(w, ScanResult{Changes: []Change{{Kind: ChangeCreated, Path: "d/x", Stat: diskStat(t, h.root, "d/x")}}}, nil)
+		if !h.s.Owed(mark).Work {
+			t.Error("the file the scan found is not owed")
+		}
+		h.w.room = -1
+		h.s.Advance()
+		h.offered(reconcile("d/x"))
+	})
+	t.Run("rename not stored", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "d/x", "x")
+		h.durable("d/x", 1)
+		st, _ := h.tab.Delete("d/x")
+		set(t, h.tab, "a", st)
+		h.move(OpMovedFrom, "a", false, 1)
+		h.move(OpMovedTo, "d/x", false, 1)
+		h.want(renamed("a", "d/x", 1))
+		mark := h.begin()
+		h.w.room = 0
+		h.intoScanMode()
+		h.s.Complete(renamed("a", "d/x", 1), Result{Outcome: OutcomeChanged})
+		h.w.room = -1
+		h.after(settleDelay)
+		h.offered(read("d/x"))
+		if !h.s.Owed(mark).Work {
+			t.Error("the target of the rename is not owed")
+		}
+	})
+	t.Run("path not stored", func(t *testing.T) {
+		h := readOut(t)
+		h.ev(OpModify, "d/x")
+		h.intoScanMode()
+		h.s.Complete(read("d/x"), Result{Outcome: OutcomeStoreFailed})
+		h.w.room = -1
+		h.after(storeRetry)
+		h.offered(read("d/x"))
+	})
+}
+
+// A scan of a folder in scan mode that ends after the mark passes on the
+// generation of what the folder has to find.
+func TestSchedBarrierModeScanResult(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "d/x", "x")
+	w := h.s.TrackScan("d")
+	mark := h.begin()
+	h.s.Scanned(w, ScanResult{}, errors.New("failed"))
+	if got := h.s.Owed(mark).Modes; !slices.Equal(got, []string{"d"}) {
+		t.Errorf("Owed.Modes = %q, want d", got)
+	}
+	h.after(scanRetryMin)
+	h.want(modeScan("d", 1))
+	h.w.room = 0
+	h.s.Scanned(modeScan("d", 1), ScanResult{Changes: []Change{{Kind: ChangeCreated, Path: "d/x", Stat: diskStat(t, h.root, "d/x")}}}, nil)
+	if !h.s.Owed(mark).Work {
+		t.Error("the file the scan found is not owed")
+	}
+}
+
+// The tombstone of a read whose file a scan from before the mark no
+// longer found is owed.
+func TestSchedBarrierTombstoneAfterRead(t *testing.T) {
+	h := newSched(t)
+	h.durable("a", 1)
+	w := h.s.TrackScan(".")
+	mark := h.begin()
+	h.ev(OpModify, "a")
+	h.after(settleDelay)
+	h.want(read("a"))
+	h.s.Scanned(w, ScanResult{Changes: []Change{{Kind: ChangeDeleted, Path: "a"}}}, nil)
+	h.w.room = 0
+	h.s.Complete(read("a"), durableResult(Stat{Size: 1}, 2))
+	if !h.s.Owed(mark).Work {
+		t.Error("the tombstone of a is not owed")
+	}
+}
+
+// exposedRecheck has a second read of a waiting in a folder with no watch.
+func exposedRecheck(t *testing.T) *sched {
+	t.Helper()
+	h := newSched(t)
+	h.s.watched = func(string) bool { return false }
+	put(t, h.root, "a", "a")
+	h.ev(OpModify, "a")
+	h.after(settleDelay)
+	h.want(read("a"))
+	h.s.Complete(read("a"), Result{Outcome: OutcomeDurable, Stat: diskStat(t, h.root, "a"), Version: 1, Recheck: true})
+	return h
+}
+
+// An exposed second read that a later change supersedes stays waited for.
+func TestSchedBarrierSupersededRecheck(t *testing.T) {
+	h := exposedRecheck(t)
+	mark := h.begin()
+	h.ev(OpModify, "a")
+	h.w.room = 0
+	h.after(RecheckDelay)
+	if got := h.s.Owed(mark).Young; !slices.Equal(got, []string{"a"}) {
+		t.Fatalf("Young = %q, want a until it is read again", got)
+	}
+	h.w.room = -1
+	h.s.Advance()
+	h.want(read("a"))
+	h.s.Complete(read("a"), durableResult(diskStat(t, h.root, "a"), 2))
+	if o := h.s.Owed(mark); o.Work || len(o.Young) != 0 {
+		t.Errorf("Owed = %+v after the read, want nothing", o)
+	}
+}
+
+// A file renamed while its exposed second read waits is read under its
+// new name, also when the second read is due between the two events.
+func TestSchedBarrierRecheckDueInRename(t *testing.T) {
+	h := exposedRecheck(t)
+	mark := h.begin()
+	h.after(RecheckDelay - movePairWindow/2)
+	h.move(OpMovedFrom, "a", false, 1)
+	h.after(movePairWindow / 2)
+	if err := os.Rename(filepath.Join(h.root, "a"), filepath.Join(h.root, "b")); err != nil {
+		t.Fatal(err)
+	}
+	h.move(OpMovedTo, "b", false, 1)
+	h.want(renamed("a", "b", 1))
+	h.s.Complete(renamed("a", "b", 1), Result{Outcome: OutcomeDurable, Version: 2})
+	h.after(settleDelay)
+	h.offered(read("b"))
+	if !h.s.Owed(mark).Work {
+		t.Error("the read of b is not owed")
+	}
+}
+
+// A change from before the mark that is deleted or replaced before it is
+// read is reported as lost.
+func TestSchedBarrierLost(t *testing.T) {
+	pending := func(t *testing.T) *sched {
+		h := newSched(t)
+		h.w.room = 0
+		put(t, h.root, "a", "a")
+		h.ev(OpModify, "a")
+		return h
+	}
+	out := func(t *testing.T) *sched {
+		h := pending(t)
+		h.w.room = -1
+		h.after(settleDelay)
+		h.want(read("a"))
+		return h
+	}
+	remove := func(h *sched) {
+		_ = os.Remove(filepath.Join(h.root, "a"))
+		h.ev(OpDelete, "a")
+	}
+	replace := func(h *sched) {
+		h.move(OpMovedFrom, "tmp", false, 7)
+		h.move(OpMovedTo, "a", false, 7)
+	}
+	for _, c := range []struct {
+		name  string
+		setup func(t *testing.T) *sched
+		act   func(h *sched)
+		end   Outcome
+	}{
+		{"pending deleted", pending, remove, 0},
+		{"pending replaced", pending, replace, 0},
+		{"read deleted", out, remove, OutcomeVanished},
+		{"read replaced", out, replace, OutcomeChanged},
+		{"vanished", out, func(*sched) {}, OutcomeVanished},
+		{"second read deleted", exposedRecheck, remove, 0},
+		{"second read replaced", exposedRecheck, replace, 0},
+		{"refused deleted", func(t *testing.T) *sched {
+			h := out(t)
+			h.s.Complete(read("a"), Result{Outcome: OutcomeChanged, Denied: true})
+			return h
+		}, remove, OutcomeVanished},
+		{"newer read of a second read deleted", exposedRecheck, func(h *sched) {
+			h.ev(OpModify, "a")
+			h.after(settleDelay)
+			h.want(read("a"))
+			remove(h)
+		}, OutcomeVanished},
+		{"refused moved away", func(t *testing.T) *sched {
+			h := out(t)
+			h.s.Complete(read("a"), Result{Outcome: OutcomeChanged, Denied: true})
+			return h
+		}, func(h *sched) {
+			h.move(OpMovedFrom, "a", false, 7)
+			h.after(movePairWindow)
+		}, OutcomeVanished},
+		{"rename not stored, target deleted", func(t *testing.T) *sched {
+			h := newSched(t)
+			h.durable("b", 1)
+			st, _ := h.tab.Delete("b")
+			set(t, h.tab, "a", st)
+			h.move(OpMovedFrom, "a", false, 1)
+			put(t, h.root, "b", "b")
+			h.move(OpMovedTo, "b", false, 1)
+			h.want(renamed("a", "b", 1))
+			return h
+		}, func(h *sched) {
+			_ = os.Remove(filepath.Join(h.root, "b"))
+			h.ev(OpDelete, "b")
+			h.s.Complete(renamed("a", "b", 1), Result{Outcome: OutcomeChanged})
+		}, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := c.setup(t)
+			mark := h.begin()
+			if h.s.Lost(mark) {
+				t.Fatal("lost at the mark")
+			}
+			c.act(h)
+			if c.end != 0 {
+				h.s.Complete(read("a"), Result{Outcome: c.end})
+			}
+			if !h.s.Lost(mark) {
+				t.Error("the loss is not reported")
+			}
+		})
+	}
+	t.Run("deleted before the mark", func(t *testing.T) {
+		h := pending(t)
+		remove(h)
+		if mark := h.begin(); h.s.Lost(mark) {
+			t.Error("lost: the deletion came before the barrier")
+		}
+	})
+}
+
+// Losses are tracked from the mark.
+func TestSchedBarrierFromMark(t *testing.T) {
+	remove := func(h *sched, p string) {
+		_ = os.Remove(filepath.Join(h.root, p))
+		h.ev(OpDelete, p)
+	}
+	create := func(h *sched, p string) {
+		put(h.t, h.root, p, p)
+		h.ev(OpModify, p)
+	}
+	t.Run("deleted after the mark", func(t *testing.T) {
+		h := newSched(t)
+		h.w.room = 0
+		create(h, "a")
+		w := h.begin()
+		remove(h, "a")
+		if !h.s.Lost(w) {
+			t.Error("the loss is not reported")
+		}
+	})
+	t.Run("made and deleted after the mark", func(t *testing.T) {
+		h := newSched(t)
+		h.w.room = 0
+		w := h.begin()
+		create(h, "tmp")
+		remove(h, "tmp")
+		if h.s.Lost(w) {
+			t.Error("lost: the change was made after the mark")
+		}
+	})
+	t.Run("ingest", func(t *testing.T) {
+		h := newSched(t)
+		h.w.room = 0
+		w := h.begin()
+		put(t, h.root, "a", "a")
+		h.s.Ingest("a", IngestClean, Stat{Size: 1})
+		remove(h, "a")
+		if !h.s.Lost(w) {
+			t.Error("the loss of an ingest file is not reported")
+		}
+	})
+	t.Run("scan asked for before the mark", func(t *testing.T) {
+		h := newSched(t)
+		h.w.room = 0
+		gen := h.s.Generation()
+		w := h.begin()
+		put(t, h.root, "a", "a")
+		h.s.Scanned(h.s.TrackScanAt(".", gen), ScanResult{Changes: []Change{{Kind: ChangeCreated, Path: "a", Stat: diskStat(t, h.root, "a")}}}, nil)
+		remove(h, "a")
+		if !h.s.Lost(w) {
+			t.Error("the loss of a file the scan found is not reported")
+		}
+	})
+}
+
+// A file deleted or replaced before the mark, its read still out, is not
+// a loss.
+func TestSchedBarrierLostBeforeMark(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		act  func(h *sched)
+		end  Outcome
+	}{
+		{"deleted", func(h *sched) {
+			_ = os.Remove(filepath.Join(h.root, "a"))
+			h.ev(OpDelete, "a")
+		}, OutcomeVanished},
+		{"replaced", func(h *sched) {
+			h.move(OpMovedFrom, "tmp", false, 7)
+			h.move(OpMovedTo, "a", false, 7)
+		}, OutcomeChanged},
+		{"moved out", func(h *sched) {
+			h.move(OpMovedFrom, "a", false, 7)
+			h.after(movePairWindow)
+		}, OutcomeVanished},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newSched(t)
+			put(t, h.root, "a", "a")
+			h.ev(OpModify, "a")
+			h.after(settleDelay)
+			h.want(read("a"))
+			c.act(h)
+			mark := h.begin()
+			h.s.Complete(read("a"), Result{Outcome: c.end})
+			if h.s.Lost(mark) {
+				t.Error("lost: the file was gone before the barrier")
+			}
+		})
+	}
+}
+
+// refusedRecheck has an exposed second read of a and a refused read of a
+// later change of it.
+func refusedRecheck(t *testing.T) *sched {
+	t.Helper()
+	h := exposedRecheck(t)
+	h.ev(OpModify, "a")
+	h.after(settleDelay)
+	h.want(read("a"))
+	h.s.Complete(read("a"), Result{Outcome: OutcomeChanged, Denied: true})
+	return h
+}
+
+// A refused read is the answer for a file: no second read of it is waited
+// for.
+func TestSchedBarrierRefusedRecheck(t *testing.T) {
+	h := refusedRecheck(t)
+	mark := h.begin()
+	if o := h.s.Owed(mark); len(o.Young) != 0 {
+		t.Errorf("Young = %q before the second read is due, want none", o.Young)
+	}
+	h.w.room = 0
+	h.after(RecheckDelay)
+	if o := h.s.Owed(mark); len(o.Young) != 0 {
+		t.Errorf("Young = %q once the second read was due, want none", o.Young)
+	}
+}
+
+// A refused file replaced while its retry is out is lost.
+func TestSchedBarrierRefusedReplaced(t *testing.T) {
+	h := refusedRecheck(t)
+	h.after(settleDelay)
+	h.offered(read("a"))
+	mark := h.begin()
+	h.move(OpMovedFrom, "tmp", false, 7)
+	h.move(OpMovedTo, "a", false, 7)
+	h.s.Complete(read("a"), Result{Outcome: OutcomeChanged})
+	if !h.s.Lost(mark) {
+		t.Error("the loss is not reported")
+	}
+}
+
+// A second read of an older version waits for nothing.
+func TestSchedBarrierOldRecheck(t *testing.T) {
+	h := exposedRecheck(t)
+	h.ev(OpModify, "a")
+	h.after(settleDelay)
+	h.want(read("a"))
+	h.s.Complete(read("a"), durableResult(diskStat(t, h.root, "a"), 2))
+	mark := h.begin()
+	_ = os.Remove(filepath.Join(h.root, "a"))
+	h.ev(OpDelete, "a")
+	if h.s.Lost(mark) {
+		t.Error("lost: the newest version is stored and has no second read")
+	}
+}
+
+// A second read superseded by a read whose write fails is still waited
+// for: the path is retried.
+func TestSchedBarrierRecheckStoreFailed(t *testing.T) {
+	h := exposedRecheck(t)
+	h.ev(OpModify, "a")
+	h.after(settleDelay)
+	h.want(read("a"))
+	h.s.Complete(read("a"), Result{Outcome: OutcomeStoreFailed})
+	mark := h.begin()
+	if o := h.s.Owed(mark); !o.Work {
+		t.Errorf("Owed = %+v, want the retry", o)
+	}
+}
+
+// barrierSince is the clock of a barrier in the tests below: content with
+// an older ctime is from before the call, newer one from after it.
+const barrierSince = 1000
+
+var (
+	beforeCall = Stat{Size: 1, CtimeNs: 1}
+	afterCall  = Stat{Size: 1, CtimeNs: 2 * barrierSince}
+)
+
+func (h *sched) begin() int64 {
+	mark, _ := h.s.Begin(barrierSince)
+	return mark
+}
+
+func (h *sched) wantLost(mark int64, want bool) {
+	h.t.Helper()
+	if got := h.s.Lost(mark); got != want {
+		h.t.Errorf("Lost = %v, want %v", got, want)
+	}
+}
+
+// change writes p and tells the scheduler.
+func (h *sched) change(p string) {
+	h.t.Helper()
+	put(h.t, h.root, p, p)
+	h.ev(OpModify, p)
+}
+
+// reading leaves a read of p out.
+func (h *sched) reading(p string) {
+	h.t.Helper()
+	h.change(p)
+	h.after(settleDelay)
+	h.want(read(p))
+}
+
+func (h *sched) remove(p string) {
+	_ = os.Remove(filepath.Join(h.root, p))
+	h.ev(OpDelete, p)
+}
+
+// renameOver replaces p with a file the scheduler does not know.
+func (h *sched) renameOver(p string) {
+	h.move(OpMovedFrom, "new.tmp", false, 7)
+	h.move(OpMovedTo, p, false, 7)
+}
+
+// A change that came during a read and was then
+// renamed over is lost, with a missed marker.
+func TestSchedBarrierReplacedDuringRead(t *testing.T) {
+	h := newSched(t)
+	h.reading("a")
+	h.clock.add(time.Second)
+	h.change("a")
+	at := h.clock.now()
+	mark := h.begin()
+	h.renameOver("a")
+	h.s.Complete(read("a"), durableResult(beforeCall, 1))
+	h.wantLost(mark, true)
+	h.offered(missed("a", at))
+}
+
+// A read that was queued may have read the file that replaced its own:
+// content from after the call pays no debt of the old file.
+func TestSchedBarrierQueuedRead(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		st   Stat
+		lost bool
+	}{{"new content", afterCall, true}, {"old content", beforeCall, false}} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newSched(t)
+			h.reading("a")
+			mark := h.begin()
+			h.renameOver("a")
+			h.s.Complete(read("a"), durableResult(c.st, 1))
+			h.wantLost(mark, c.lost)
+		})
+	}
+}
+
+// The replacement is handled only after the read of the new file ended.
+func TestSchedBarrierLate(t *testing.T) {
+	h := newSched(t)
+	h.reading("a")
+	mark := h.begin()
+	h.s.Complete(read("a"), durableResult(afterCall, 1))
+	h.wantLost(mark, false)
+	h.renameOver("a")
+	h.wantLost(mark, true)
+}
+
+// The read finds no file before the delete is handled.
+func TestSchedBarrierNotFileThenDelete(t *testing.T) {
+	h := newSched(t)
+	h.reading("a")
+	mark := h.begin()
+	h.s.Complete(read("a"), Result{Outcome: OutcomeNotFile})
+	h.remove("a")
+	h.wantLost(mark, true)
+}
+
+// A file renamed over from outside the workspace has no moved-from.
+func TestSchedBarrierMovedToAlone(t *testing.T) {
+	h := newSched(t)
+	h.w.room = 0
+	h.change("a")
+	mark := h.begin()
+	h.move(OpMovedTo, "a", false, 9)
+	h.wantLost(mark, true)
+}
+
+func TestSchedBarrierMovedOut(t *testing.T) {
+	t.Run("before the mark, expired after it", func(t *testing.T) {
+		h := newSched(t)
+		h.w.room = 0
+		h.change("a")
+		h.move(OpMovedFrom, "a", false, 7)
+		mark := h.begin()
+		h.after(movePairWindow)
+		h.wantLost(mark, false)
+	})
+	t.Run("read out and stored", func(t *testing.T) {
+		h := newSched(t)
+		h.reading("a")
+		mark := h.begin()
+		h.move(OpMovedFrom, "a", false, 7)
+		h.s.Complete(read("a"), durableResult(beforeCall, 1))
+		h.after(movePairWindow)
+		h.wantLost(mark, false)
+	})
+}
+
+// A read that finds its file gone between the halves of a rename is not a
+// loss: the new name is owed.
+func TestSchedBarrierVanishedInRename(t *testing.T) {
+	h := newSched(t)
+	h.reading("a")
+	mark := h.begin()
+	h.move(OpMovedFrom, "a", false, 7)
+	h.s.Complete(read("a"), Result{Outcome: OutcomeVanished})
+	h.move(OpMovedTo, "b", false, 7)
+	h.wantLost(mark, false)
+	if !h.s.Owed(mark).Work {
+		t.Error("b is not owed")
+	}
+	h.after(settleDelay)
+	h.offered(read("b"))
+}
+
+// found is the result of a scan that found p with st.
+func found(p string, st Stat) ScanResult {
+	return ScanResult{Changes: []Change{{Kind: ChangeCreated, Path: p, Stat: st}}}
+}
+
+// A file a scan found before the mark that is gone or replaced without an
+// event is lost.
+func TestSchedBarrierScanFind(t *testing.T) {
+	setup := func(t *testing.T) (*sched, Work, Stat, int64) {
+		h := newSched(t)
+		w := h.s.TrackScan(".")
+		put(t, h.root, "a", "a")
+		st := diskStat(t, h.root, "a")
+		return h, w, st, h.begin()
+	}
+	t.Run("gone at report", func(t *testing.T) {
+		h, w, st, mark := setup(t)
+		if err := os.Remove(filepath.Join(h.root, "a")); err != nil {
+			t.Fatal(err)
+		}
+		h.s.Scanned(w, found("a", st), nil)
+		h.wantLost(mark, true)
+	})
+	t.Run("another inode at report", func(t *testing.T) {
+		h, w, st, mark := setup(t)
+		put(t, h.root, "b", "b")
+		if err := os.Rename(filepath.Join(h.root, "b"), filepath.Join(h.root, "a")); err != nil {
+			t.Fatal(err)
+		}
+		h.s.Scanned(w, found("a", st), nil)
+		h.wantLost(mark, true)
+	})
+	t.Run("another inode at read", func(t *testing.T) {
+		h, w, st, mark := setup(t)
+		h.s.Scanned(w, found("a", st), nil)
+		h.offered(reconcile("a"))
+		h.s.Complete(reconcile("a"), durableResult(Stat{Size: 1, CtimeNs: 1, Inode: st.Inode + 1}, 1))
+		h.wantLost(mark, true)
+	})
+}
+
+// A pass of the unwatched loop that starts after the mark finds changes of
+// any age: its find deleted before it is read is lost.
+func TestSchedBarrierLoopScan(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "ws")
+	mkdirs(t, root, "u")
+	add, _ := raisableBudget(1)
+	w := startWatcher(t, root, nil, add)
+	h := schedOn(t, root)
+	l := NewUnwatchedLoop(w, h.s)
+	mark := h.begin()
+	put(t, root, "u/f", "x")
+	l.Tick()
+	h.want(reconcile("u/f"))
+	if err := os.Remove(filepath.Join(root, "u/f")); err != nil {
+		t.Fatal(err)
+	}
+	h.s.Complete(reconcile("u/f"), Result{Outcome: OutcomeVanished})
+	h.wantLost(mark, true)
+}
+
+// A loss between the marks of two barriers reaches only the first.
+func TestSchedBarrierTwo(t *testing.T) {
+	h := newSched(t)
+	h.w.room = 0
+	h.change("a")
+	first := h.begin()
+	h.remove("a")
+	second := h.begin()
+	h.wantLost(first, true)
+	h.wantLost(second, false)
+}
+
+func TestSchedBarrierNoLoss(t *testing.T) {
+	t.Run("made and deleted after the mark", func(t *testing.T) {
+		h := newSched(t)
+		h.w.room = 0
+		mark := h.begin()
+		h.change("tmp")
+		h.remove("tmp")
+		h.wantLost(mark, false)
+	})
+	t.Run("deleted before the mark, made and deleted after it", func(t *testing.T) {
+		h := newSched(t)
+		h.reading("a")
+		h.remove("a")
+		mark := h.begin()
+		h.change("a")
+		h.remove("a")
+		h.s.Complete(read("a"), Result{Outcome: OutcomeVanished})
+		h.wantLost(mark, false)
+	})
+	t.Run("atomic save over a stored file", func(t *testing.T) {
+		h := newSched(t)
+		h.w.room = 0
+		put(t, h.root, "a", "a")
+		h.durable("a", 1)
+		mark := h.begin()
+		h.change("new.tmp")
+		h.renameOver("a")
+		h.wantLost(mark, false)
+	})
+	t.Run("excluded by a new scope", func(t *testing.T) {
+		h := newSched(t)
+		h.w.room = 0
+		h.change("a")
+		mark := h.begin()
+		h.s.SetScope(scopeFor(t, h.root, "a"))
+		h.wantLost(mark, false)
+		if h.s.Owed(mark).Work {
+			t.Error("an excluded file is owed")
+		}
+	})
+}
+
+// ledgerError says how the debt ledger of s is inconsistent, or nil: a
+// debt nothing will pay makes every later barrier time out.
+func ledgerError(s *Scheduler) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	asked := func(p string, d *debt) bool {
+		return slices.ContainsFunc(s.rechecks, func(r *recheckReq) bool { return r.path == p && r.version == d.youngVer })
+	}
+	for p, d := range s.debts {
+		if d.unread != 0 && s.pending[p] == nil && s.flights[p] == nil && !s.closed {
+			return fmt.Errorf("%s owes a change that nothing reads: %+v", p, d)
+		}
+		if d.young != 0 && s.pending[p] == nil && s.flights[p] == nil && !asked(p, d) {
+			return fmt.Errorf("%s owes a second read that nothing asks for: %+v", p, d)
+		}
+	}
+	for p := range s.pending {
+		if d := s.debts[p]; d == nil || d.unread == 0 {
+			return fmt.Errorf("the pending read of %s is owed by nothing", p)
+		}
+	}
+	idle := len(s.pending) == 0 && len(s.flights) == 0 && len(s.rechecks) == 0 && len(s.halves) == 0 && len(s.runs) == 0
+	if idle && !s.closed && len(s.debts) != 0 {
+		return fmt.Errorf("idle with %d debts: %v", len(s.debts), slices.Sorted(maps.Keys(s.debts)))
+	}
+	return nil
+}
+
+func (h *sched) ledger() {
+	h.t.Helper()
+	if err := ledgerError(h.s); err != nil {
+		h.t.Errorf("ledger: %v", err)
+	}
+}
+
+// A change made during a read, whose file is moved out after it, still
+// gets its missed marker when the read ends before the pair window does.
+func TestSchedBarrierMovedOutMarker(t *testing.T) {
+	h := newSched(t)
+	h.reading("a")
+	h.change("a")
+	at := h.clock.now()
+	h.move(OpMovedFrom, "a", false, 7)
+	h.s.Complete(read("a"), durableResult(beforeCall, 1))
+	h.offered(missed("a", at))
+}
+
+// Content that was stored gets no missed marker when its file is moved
+// out, also when a barrier cannot tell whose content it was.
+func TestSchedBarrierMovedOutStored(t *testing.T) {
+	h := newSched(t)
+	h.reading("a")
+	h.begin()
+	h.s.Complete(read("a"), durableResult(afterCall, 1))
+	h.reading("a")
+	h.move(OpMovedFrom, "a", false, 7)
+	h.after(movePairWindow)
+	h.s.Complete(read("a"), durableResult(afterCall, 2))
+	h.want(Work{Kind: WorkTombstone, Path: "a", Version: 2})
+}
+
+// A file deleted while its read is out, whose write to the store then
+// fails, still gets a missed marker: nothing else records the content.
+func TestSchedDeletedStoreFailed(t *testing.T) {
+	h := newSched(t)
+	at := h.clock.now()
+	h.reading("a")
+	h.remove("a")
+	h.s.Complete(read("a"), Result{Outcome: OutcomeStoreFailed})
+	h.offered(missed("a", at))
+}
+
+// folderSwap has a change of dir/x from before a barrier, its read out,
+// and a folder of the same shape ready to take the place of top.
+type folderSwap struct {
+	*sched
+	p, top string
+	mark   int64
+}
+
+func newFolderSwap(t *testing.T, top string) folderSwap {
+	t.Helper()
+	h := newSched(t)
+	p := path.Join(top, "b/x")
+	put(t, h.root, path.Join("new.tmp", "b/x"), "new")
+	h.reading(p)
+	time.Sleep(20 * time.Millisecond) // past the tick of the ctimes
+	mark, _ := h.s.Begin(CoarseNow())
+	return folderSwap{sched: h, p: p, top: top, mark: mark}
+}
+
+func (h folderSwap) rename(from, to string) {
+	h.t.Helper()
+	if err := os.Rename(filepath.Join(h.root, from), filepath.Join(h.root, to)); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// A folder above a file keeps the ctime of the file, so content
+// with an old ctime does not prove that the old file was read.
+func TestSchedBarrierFolderSwap(t *testing.T) {
+	// Each way takes the folder away on disk and returns its events.
+	for name, way := range map[string]func(h folderSwap) func(){
+		"moved out": func(h folderSwap) func() {
+			h.rename(h.top, "../out")
+			h.rename("new.tmp", h.top)
+			return func() {
+				h.move(OpMovedFrom, h.top, true, 1)
+				h.move(OpMovedFrom, "new.tmp", true, 2)
+				h.move(OpMovedTo, h.top, true, 2)
+			}
+		},
+		"kept inside": func(h folderSwap) func() {
+			h.rename(h.top, "old")
+			h.rename("new.tmp", h.top)
+			return func() {
+				h.move(OpMovedFrom, h.top, true, 1)
+				h.move(OpMovedTo, "old", true, 1)
+				h.move(OpMovedFrom, "new.tmp", true, 2)
+				h.move(OpMovedTo, h.top, true, 2)
+			}
+		},
+		"removed": func(h folderSwap) func() {
+			if err := os.RemoveAll(filepath.Join(h.root, h.top)); err != nil {
+				h.t.Fatal(err)
+			}
+			h.rename("new.tmp", h.top)
+			return func() {
+				h.ev(OpDelete, h.p)
+				h.move(OpMovedFrom, "new.tmp", true, 2)
+				h.move(OpMovedTo, h.top, true, 2)
+			}
+		},
+	} {
+		for _, top := range []string{"dist", "a"} {
+			for _, readFirst := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s %s read first %v", name, top, readFirst), func(t *testing.T) {
+					h := newFolderSwap(t, top)
+					events := way(h)
+					done := func() {
+						h.s.Complete(read(h.p), durableResult(diskStat(t, h.root, h.p), 1))
+					}
+					if readFirst {
+						done()
+						events()
+					} else {
+						events()
+						done()
+					}
+					h.after(movePairWindow)
+					if name == "kept inside" && !readFirst {
+						// The old file is read where it is now.
+						h.wantLost(h.mark, false)
+						h.after(settleDelay)
+						h.offered(read(path.Join("old", strings.TrimPrefix(h.p, h.top))))
+						return
+					}
+					h.wantLost(h.mark, true)
+				})
+			}
+		}
+	}
+}
+
+// What happens to the swapped-in file before the events are handled does
+// not hide that it, and not the file that owed the change, was read.
+func TestSchedBarrierFolderSwapThen(t *testing.T) {
+	moveIn := func(h folderSwap) func() {
+		h.rename("dist", "../out")
+		h.rename("new.tmp", "dist")
+		return func() {
+			h.move(OpMovedFrom, "dist", true, 1)
+			h.move(OpMovedFrom, "new.tmp", true, 2)
+			h.move(OpMovedTo, "dist", true, 2)
+		}
+	}
+	remove := func(h folderSwap, p string) {
+		if err := os.RemoveAll(filepath.Join(h.root, p)); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+	// Each way is a swap and what follows it, on disk, with their events.
+	for _, c := range []struct {
+		name       string
+		swap, then func(h folderSwap) func()
+	}{
+		{"swapped again", moveIn, func(h folderSwap) func() {
+			put(h.t, h.root, "new2/b/x", "newer")
+			h.rename("dist", "../out2")
+			h.rename("new2", "dist")
+			return func() {
+				h.move(OpMovedFrom, "dist", true, 3)
+				h.move(OpMovedFrom, "new2", true, 4)
+				h.move(OpMovedTo, "dist", true, 4)
+			}
+		}},
+		{"deleted", moveIn, func(h folderSwap) func() {
+			remove(h, h.p)
+			return func() { h.ev(OpDelete, h.p) }
+		}},
+		{"renamed over", moveIn, func(h folderSwap) func() {
+			h.replaceSilently(h.p, "newer")
+			return func() {
+				h.move(OpMovedFrom, h.p+".new", false, 3)
+				h.move(OpMovedTo, h.p, false, 3)
+			}
+		}},
+		{"removed, then written in place", func(h folderSwap) func() {
+			remove(h, "dist")
+			h.rename("new.tmp", "dist")
+			return func() {
+				h.ev(OpDelete, h.p)
+				h.move(OpMovedFrom, "new.tmp", true, 2)
+				h.move(OpMovedTo, "dist", true, 2)
+			}
+		}, func(h folderSwap) func() {
+			put(h.t, h.root, h.p, "written")
+			return func() { h.ev(OpModify, h.p) }
+		}},
+		// The new folder has no watch yet when dist/b is moved into it.
+		{"made again, then deleted", func(h folderSwap) func() {
+			remove(h, "dist")
+			mkdirs(h.t, h.root, "dist")
+			h.rename("new.tmp/b", "dist/b")
+			return func() {
+				h.ev(OpDelete, h.p)
+				h.s.Event(Event{Op: OpCreate, Path: "dist", Dir: true})
+			}
+		}, func(h folderSwap) func() {
+			remove(h, h.p)
+			return func() { h.ev(OpDelete, h.p) }
+		}},
+	} {
+		for _, readFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s read first %v", c.name, readFirst), func(t *testing.T) {
+				h := newFolderSwap(t, "dist")
+				swapped := c.swap(h)
+				st := diskStat(t, h.root, h.p)
+				then := c.then(h)
+				if readFirst {
+					h.s.Complete(read(h.p), durableResult(st, 1))
+				}
+				swapped()
+				then()
+				if !readFirst {
+					h.s.Complete(read(h.p), durableResult(st, 1))
+				}
+				h.after(movePairWindow)
+				h.wantLost(h.mark, true)
+			})
+		}
+	}
+}
+
+// Two folders that change places in one call: the moved-to comes before
+// the moved-from of the folder that was there.
+func TestSchedBarrierFolderExchange(t *testing.T) {
+	for _, readFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("read first %v", readFirst), func(t *testing.T) {
+			h := newFolderSwap(t, "dist")
+			h.rename("dist", "tmp")
+			h.rename("new.tmp", "dist")
+			h.rename("tmp", "new.tmp")
+			done := func() { h.s.Complete(read(h.p), durableResult(diskStat(t, h.root, h.p), 1)) }
+			if readFirst {
+				done()
+			}
+			h.move(OpMovedFrom, "new.tmp", true, 1)
+			h.move(OpMovedTo, "dist", true, 1)
+			h.move(OpMovedFrom, "dist", true, 2)
+			h.move(OpMovedTo, "new.tmp", true, 2)
+			if !readFirst {
+				done()
+			}
+			if !h.s.Lost(h.mark) && !h.s.Owed(h.mark).Work {
+				t.Error("the change is neither lost nor owed")
+			}
+		})
+	}
+}
+
+// A file moved away whose place a new one took before the read, and left
+// again: the file that moved is still owed under its new name.
+func TestSchedBarrierMovedThenReplaced(t *testing.T) {
+	h := newSched(t)
+	h.reading("a")
+	mark := h.begin()
+	h.s.Complete(read("a"), durableResult(afterCall, 1))
+	if err := os.Rename(filepath.Join(h.root, "a"), filepath.Join(h.root, "b")); err != nil {
+		t.Fatal(err)
+	}
+	h.move(OpMovedFrom, "a", false, 7)
+	h.move(OpMovedTo, "b", false, 7)
+	h.wantLost(mark, false)
+	if !h.s.Owed(mark).Work {
+		t.Error("b is not owed")
+	}
+}
+
+// A read that pays after the events were drained asks for another drain.
+func TestSchedBarrierLateAgain(t *testing.T) {
+	h := newSched(t)
+	h.reading("a")
+	h.reading("b")
+	mark := h.begin()
+	h.s.Complete(read("a"), durableResult(beforeCall, 1))
+	if !h.s.Late(mark) {
+		t.Error("Late = false after a read")
+	}
+	if h.s.Late(mark) {
+		t.Error("Late = true with no read since")
+	}
+	h.s.Complete(read("b"), durableResult(beforeCall, 1))
+	if !h.s.Late(mark) {
+		t.Error("Late = false after another read")
+	}
+}
+
+// An overflow drops events that may have said that another file took the
+// place of one that owed a change: no read before or after it proves that
+// the change was read.
+func TestSchedBarrierOverflow(t *testing.T) {
+	overflow := func(h *sched) { h.s.Event(Event{Op: OpOverflow}) }
+	paid := func(h *sched) { h.s.Complete(read("a"), durableResult(beforeCall, 1)) }
+	for _, c := range []struct {
+		name string
+		lost bool
+		run  func(h *sched) (mark int64)
+	}{
+		{"after the read", true, func(h *sched) int64 {
+			h.reading("a")
+			mark := h.begin()
+			paid(h)
+			overflow(h)
+			return mark
+		}},
+		{"during the read", true, func(h *sched) int64 {
+			h.reading("a")
+			mark := h.begin()
+			overflow(h)
+			paid(h)
+			return mark
+		}},
+		{"before the read", true, func(h *sched) int64 {
+			h.w.room = 0
+			h.change("a")
+			mark := h.begin()
+			overflow(h)
+			return mark
+		}},
+		{"after the read and the end of the file", true, func(h *sched) int64 {
+			h.reading("a")
+			mark := h.begin()
+			paid(h)
+			h.remove("a")
+			overflow(h)
+			return mark
+		}},
+		{"during the read of a file that is gone", true, func(h *sched) int64 {
+			h.reading("a")
+			mark := h.begin()
+			h.remove("a")
+			overflow(h)
+			paid(h)
+			return mark
+		}},
+		{"between the halves of a rename", true, func(h *sched) int64 {
+			h.w.room = 0
+			h.change("a")
+			mark := h.begin()
+			h.move(OpMovedFrom, "a", false, 7)
+			overflow(h)
+			h.move(OpMovedTo, "b", false, 7)
+			return mark
+		}},
+		{"with nothing owed", false, func(h *sched) int64 {
+			mark := h.begin()
+			h.reading("a")
+			overflow(h)
+			paid(h)
+			return mark
+		}},
+		{"before the mark", false, func(h *sched) int64 {
+			h.reading("a")
+			overflow(h)
+			mark := h.begin()
+			paid(h)
+			return mark
+		}},
+		// The inode tells whether the second read finds the same file.
+		{"with a second read waiting", false, func(h *sched) int64 {
+			h.reading("a")
+			h.s.Complete(read("a"), Result{Outcome: OutcomeDurable, Stat: diskStat(h.t, h.root, "a"), Version: 1, Recheck: true})
+			mark := h.begin()
+			overflow(h)
+			return mark
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newSched(t)
+			h.wantLost(c.run(h), c.lost)
+		})
+	}
+}
+
+// A folder renamed or moved out during a barrier, after its files were
+// read, loses nothing.
+func TestSchedBarrierFolderMoved(t *testing.T) {
+	for name, to := range map[string]string{"renamed": "moved", "moved out": "../out"} {
+		for _, readFirst := range []bool{true, false} {
+			if !readFirst && name == "moved out" {
+				continue // the read finds no file there
+			}
+			t.Run(fmt.Sprintf("%s read first %v", name, readFirst), func(t *testing.T) {
+				h := newFolderSwap(t, "dist")
+				st := diskStat(t, h.root, h.p)
+				done := func() { h.s.Complete(read(h.p), durableResult(st, 1)) }
+				if readFirst {
+					done()
+				}
+				h.rename("dist", to)
+				h.move(OpMovedFrom, "dist", true, 1)
+				if name == "renamed" {
+					h.move(OpMovedTo, to, true, 1)
+				}
+				if !readFirst {
+					done()
+				}
+				h.after(movePairWindow)
+				h.wantLost(h.mark, false)
+			})
+		}
+	}
+}
+
+// replaceSilently puts another file at p, with no event.
+func (h *sched) replaceSilently(p, content string) Stat {
+	h.t.Helper()
+	put(h.t, h.root, p+".new", content)
+	if err := os.Rename(filepath.Join(h.root, p+".new"), filepath.Join(h.root, p)); err != nil {
+		h.t.Fatal(err)
+	}
+	return diskStat(h.t, h.root, p)
+}
+
+// In a folder with no watch the inode of a find is all that says which
+// file a read saw.
+func TestSchedBarrierReplacedSilently(t *testing.T) {
+	t.Run("found while the older file is read", func(t *testing.T) {
+		h := newSched(t)
+		h.s.watched = func(string) bool { return false }
+		h.reading("a")
+		a := diskStat(t, h.root, "a")
+		mark := h.begin()
+		b := h.replaceSilently("a", "bb")
+		h.s.Scanned(h.s.TrackScanAt(".", 1), found("a", b), nil)
+		c := h.replaceSilently("a", "ccc")
+		h.s.Complete(read("a"), durableResult(a, 1))
+		h.after(settleDelay)
+		h.offered(reconcile("a"))
+		h.s.Complete(reconcile("a"), durableResult(c, 2))
+		h.wantLost(mark, true)
+	})
+	t.Run("found while the second read waits", func(t *testing.T) {
+		h := exposedRecheck(t)
+		mark := h.begin()
+		b := h.replaceSilently("a", "bb")
+		h.s.Scanned(h.s.TrackScanAt(".", 1), found("a", b), nil)
+		h.wantLost(mark, true)
 	})
 }

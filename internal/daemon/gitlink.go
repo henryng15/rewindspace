@@ -52,6 +52,9 @@ type linker struct {
 	// asked counts the walks of .git/ asked for (walk), and walked how
 	// many of them are done.
 	asked, walked int
+	// taken counts the batches run took, and finished those of them that
+	// are done.
+	taken, finished int
 
 	// dark holds the folders of .git/ found without a watch since the last
 	// tick. Only run reads and writes it.
@@ -162,11 +165,13 @@ func (l *linker) run(ctx context.Context) {
 		l.mu.Lock()
 		batch, asked := l.pending, l.asked
 		l.pending = map[string]bool{}
+		l.taken++
 		l.mu.Unlock()
 		for _, p := range retry {
 			batch[p] = true
 		}
 		if len(batch) == 0 {
+			l.finish()
 			continue
 		}
 		l.batchFailed, l.batchErr = 0, nil
@@ -183,6 +188,7 @@ func (l *linker) run(ctx context.Context) {
 		l.mu.Lock()
 		l.walked = asked
 		l.mu.Unlock()
+		l.finish()
 		if walked {
 			l.dark = append(l.dark, l.darkNow()...)
 			slices.Sort(l.dark)
@@ -192,6 +198,31 @@ func (l *linker) run(ctx context.Context) {
 			l.log.Warn("cannot hard-link Git objects", "count", l.batchFailed, "err", l.batchErr)
 		}
 	}
+}
+
+func (l *linker) finish() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.finished = l.taken
+}
+
+// target returns the batch after which every path queued by now was tried,
+// linked or not, for done. A link that failed leaves its object
+// unprotected (spec 1.5), which the status says.
+func (l *linker) target() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.pending) > 0 {
+		return l.taken + 1
+	}
+	return l.taken
+}
+
+// reached reports whether the batch target is done.
+func (l *linker) reached(target int) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.finished >= target
 }
 
 // darkNow returns the folders of .git/ without a watch.

@@ -212,6 +212,9 @@ var coarseNow = func() int64 {
 	return ts.Nano()
 }
 
+// CoarseNow is CLOCK_REALTIME_COARSE in nanoseconds, which Begin takes.
+func CoarseNow() int64 { return coarseNow() }
+
 // readStatHook, when set by a test, changes every stat the reader takes,
 // to simulate coarse timestamps. It is nil outside tests.
 var readStatHook func(*Stat)

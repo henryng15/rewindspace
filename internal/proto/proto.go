@@ -25,6 +25,8 @@ const (
 	MethodSettingsSet = "settings.set"
 
 	MethodWorkspaceStatus = "workspace.status"
+
+	MethodCheckpointBarrier = "checkpoint.barrier"
 )
 
 // Notification names: the daemon sends these, with no id, to every
@@ -278,4 +280,38 @@ func StatusChanged(id string, st WorkspaceStatusResult) StatusChangedParams {
 		LagMSP99: st.LagMSP99, QueueDepth: st.QueueDepth, Ingest: st.Ingest, StoreBytes: st.StoreBytes,
 		QuotaBytes: st.QuotaBytes, Unprotected: st.Unprotected, GapsRecent: st.GapsRecent,
 	}
+}
+
+// CheckpointBarrierParams asks for a barrier (spec section 2.2).
+type CheckpointBarrierParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	// TimeoutMS bounds the barrier; 0 is the default, 5000.
+	TimeoutMS int64 `json:"timeout_ms"`
+}
+
+// CheckpointBarrierResult is the checkpoint a barrier stored.
+type CheckpointBarrierResult struct {
+	CheckpointID int64 `json:"checkpoint_id"`
+	// BarrierOK says every path the barrier covers is durable.
+	BarrierOK  bool         `json:"barrier_ok"`
+	DurationMS int64        `json:"duration_ms"`
+	Gaps       []BarrierGap `json:"gaps"` // empty, not null, when BarrierOK
+}
+
+// Reasons of a BarrierGap.
+const (
+	BarrierTimeout               = "timeout"
+	BarrierPermissionDenied      = "permission_denied"
+	BarrierUnsupportedFilesystem = "unsupported_filesystem"
+	BarrierScanFailed            = "scan_failed"
+	BarrierYoung                 = "young"
+)
+
+// BarrierGap is a folder or file that a barrier does not cover.
+type BarrierGap struct {
+	// Path is relative to the workspace root, "." for the root itself,
+	// and absent for timeout, which covers the whole workspace.
+	Path   string `json:"path,omitempty"`
+	Reason string `json:"reason"`            // one of the Barrier constants
+	FSType string `json:"fs_type,omitempty"` // for unsupported_filesystem
 }
