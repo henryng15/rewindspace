@@ -92,6 +92,9 @@ type registry struct {
 	// failPut is a seam for tests: an error it returns for a path is the
 	// store failing to write that file's content.
 	failPut func(string) error
+	// failScan is a seam for tests: an error it returns for a folder is
+	// the barrier's scan of it failing.
+	failScan func(string) error
 }
 
 func newRegistry(dataDir string, kc store.Keychain, log *slog.Logger) *registry {

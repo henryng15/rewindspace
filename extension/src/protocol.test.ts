@@ -5,6 +5,8 @@ import {
   ErrorCode,
   Method,
   PROTOCOL_VERSION,
+  type CheckpointBarrierParams,
+  type CheckpointBarrierResult,
   type HelloParams,
   type HelloResult,
   type ProtocolMismatchData,
@@ -62,6 +64,16 @@ const samples: Record<string, unknown> = {
     reason: "upgrade",
   } satisfies DeepRequired<ShutdownParams>,
   [`${Method.Shutdown}.result.json`]: {} satisfies DeepRequired<ShutdownResult>,
+  [`${Method.CheckpointBarrier}.params.json`]: {
+    workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
+    timeout_ms: 5000,
+  } satisfies DeepRequired<CheckpointBarrierParams>,
+  [`${Method.CheckpointBarrier}.result.json`]: {
+    checkpoint_id: 42,
+    barrier_ok: false,
+    duration_ms: 5000,
+    gaps: [{ path: "vendor/cache", reason: "unsupported_filesystem", fs_type: "tmpfs" }],
+  } satisfies DeepRequired<CheckpointBarrierResult>,
   [`${Method.WorkspaceProbe}.params.json`]: {
     root: "/home/ana/projects/app",
   } satisfies DeepRequired<WorkspaceProbeParams>,
