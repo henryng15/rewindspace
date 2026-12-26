@@ -664,6 +664,29 @@ func (m *Meta) RecentGaps(ctx context.Context, sinceMS int64) (int64, error) {
 	return m.count(ctx, `SELECT count(*) FROM gaps WHERE to_ms IS NULL OR to_ms >= ?`, sinceMS)
 }
 
+// GapPaused is the reason of the gap of a paused workspace.
+const GapPaused = "paused"
+
+// PausedAt returns when the workspace was paused in Unix milliseconds, 0
+// when it is not paused.
+func (m *Meta) PausedAt(ctx context.Context) (int64, error) { return 0, errNotImplemented }
+
+// Pause records the pause at atMS and opens its gap.
+func (m *Meta) Pause(ctx context.Context, atMS int64) error { return errNotImplemented }
+
+// Resume clears the pause. Its gap stays open until EndPauseGap.
+func (m *Meta) Resume(ctx context.Context) error { return errNotImplemented }
+
+// EndPauseGap ends the open gap of a pause at toMS.
+func (m *Meta) EndPauseGap(ctx context.Context, toMS int64) error { return errNotImplemented }
+
+// ApplyingRestore returns the id of a restore that is being applied.
+func (m *Meta) ApplyingRestore(ctx context.Context) (id int64, ok bool, err error) {
+	return 0, false, errNotImplemented
+}
+
+var errNotImplemented = errors.New("not implemented")
+
 // CorruptObjects counts the objects rows marked corrupt: the stored copies
 // that failed verification (status cause scrub_corrupt).
 func (m *Meta) CorruptObjects(ctx context.Context) (int64, error) {

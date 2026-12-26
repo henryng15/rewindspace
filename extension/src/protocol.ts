@@ -15,6 +15,8 @@ export const Method = {
   SettingsSet: "settings.set",
   WorkspaceStatus: "workspace.status",
   CheckpointBarrier: "checkpoint.barrier",
+  WorkspacePause: "workspace.pause",
+  WorkspaceResume: "workspace.resume",
 } as const;
 
 /** Notifications the daemon sends, with no id, after a successful daemon.hello. */
@@ -36,6 +38,10 @@ export const ErrorCode = {
   InternalError: -32603,
   /** Error data is a ProtocolMismatchData. */
   ProtocolMismatch: -32001,
+  /** A call that needs protection on a paused workspace; error data is a WorkspacePausedData. */
+  WorkspacePaused: -32002,
+  /** workspace.pause while a restore is Applying; error data is a RestoreApplyingData. */
+  RestoreApplying: -32003,
   /** workspace.register on a refused filesystem; error data is an UnsupportedFilesystemData. */
   UnsupportedFilesystem: -32004,
   /** workspace.register on a damaged store; error data is a StoreDamagedData. */
@@ -272,4 +278,35 @@ export interface CheckpointBarrierResult {
   barrier_ok: boolean;
   duration_ms: number;
   gaps: BarrierGap[];
+}
+
+export interface WorkspacePauseParams {
+  /** 32 lowercase hex digits. */
+  workspace_id: string;
+}
+
+export interface WorkspacePauseResult {
+  state: WorkspaceState;
+}
+
+export interface WorkspaceResumeParams {
+  /** 32 lowercase hex digits. */
+  workspace_id: string;
+}
+
+export interface WorkspaceResumeResult {
+  state: WorkspaceState;
+}
+
+/** Error data of ErrorCode.WorkspacePaused. */
+export interface WorkspacePausedData {
+  workspace_id: string;
+  /** Unix milliseconds. */
+  paused_at: number;
+}
+
+/** Error data of ErrorCode.RestoreApplying. */
+export interface RestoreApplyingData {
+  workspace_id: string;
+  restore_id: number;
 }

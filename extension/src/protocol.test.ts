@@ -7,6 +7,12 @@ import {
   PROTOCOL_VERSION,
   type CheckpointBarrierParams,
   type CheckpointBarrierResult,
+  type RestoreApplyingData,
+  type WorkspacePauseParams,
+  type WorkspacePauseResult,
+  type WorkspacePausedData,
+  type WorkspaceResumeParams,
+  type WorkspaceResumeResult,
   type HelloParams,
   type HelloResult,
   type ProtocolMismatchData,
@@ -156,6 +162,12 @@ const samples: Record<string, unknown> = {
   "error.store_damaged.data.json": {
     reason: "store_toml_missing",
   } satisfies DeepRequired<StoreDamagedData>,
+  [`${Method.WorkspacePause}.params.json`]: { workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374" } satisfies DeepRequired<WorkspacePauseParams>,
+  [`${Method.WorkspacePause}.result.json`]: { state: "paused" } satisfies DeepRequired<WorkspacePauseResult>,
+  [`${Method.WorkspaceResume}.params.json`]: { workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374" } satisfies DeepRequired<WorkspaceResumeParams>,
+  [`${Method.WorkspaceResume}.result.json`]: { state: "catching_up" } satisfies DeepRequired<WorkspaceResumeResult>,
+  "error.workspace_paused.data.json": { workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374", paused_at: 1766677320000 } satisfies DeepRequired<WorkspacePausedData>,
+  "error.restore_applying.data.json": { workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374", restore_id: 7 } satisfies DeepRequired<RestoreApplyingData>,
 };
 
 function readGolden(file: string): unknown {
@@ -212,6 +224,8 @@ describe("protocol constants", () => {
       InvalidParams: -32602,
       InternalError: -32603,
       ProtocolMismatch: -32001,
+      WorkspacePaused: -32002,
+      RestoreApplying: -32003,
       UnsupportedFilesystem: -32004,
       StoreDamaged: -32005,
     });

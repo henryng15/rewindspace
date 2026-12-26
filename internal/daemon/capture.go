@@ -93,6 +93,9 @@ type wsCapture struct {
 	// goroutine reads and writes after the start.
 	watched *capture.Scope
 
+	// pausedAt is when the workspace was paused, 0 while it is not.
+	pausedAt atomic.Int64
+
 	// The status engine (status.go).
 	reg          *registry
 	dir          string // the workspace directory in the store
