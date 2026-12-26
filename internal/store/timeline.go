@@ -23,7 +23,8 @@ const (
 	ActionManualCheckpoint
 )
 
-// The windows of docs/02-architecture.md section 5.6, in milliseconds.
+// The windows of docs/phases/phase-1-workspace-protection.md section 5.6, in
+// milliseconds.
 const (
 	gitTailMS      = 1000
 	terminalTailMS = 500
@@ -65,10 +66,10 @@ type Action struct {
 }
 
 // Group puts every change into exactly one action by the rules of
-// docs/02-architecture.md section 5.6 and returns the actions by StartedSeq,
-// each with its versions in time order. It only reads its arguments, and the
-// caller gives the whole history around the changes: an action cut off at the
-// edge of the input is not completed later.
+// docs/phases/phase-1-workspace-protection.md section 5.6 and returns the
+// actions by StartedSeq, each with its versions in time order. It only reads
+// its arguments, and the caller gives the whole history around the changes:
+// an action cut off at the edge of the input is not completed later.
 func Group(changes []Change, gitOps []GitOp, commands []Command) []Action {
 	changes = slices.Clone(changes)
 	slices.SortFunc(changes, func(a, b Change) int {
@@ -99,6 +100,15 @@ func Group(changes []Change, gitOps []GitOp, commands []Command) []Action {
 	}
 	sessions := map[string]int{} // path to its open editor session
 	burst := -1
+	burstPaths := map[string]bool{} // the paths of the open burst
+	// endBurst ends the open burst when another source changed one of its
+	// files, as for editor sessions below.
+	endBurst := func(path string) {
+		if burstPaths[path] {
+			burst = -1
+			clear(burstPaths)
+		}
+	}
 
 	for _, c := range changes {
 		git := slices.IndexFunc(gitOps, func(op GitOp) bool {
@@ -109,6 +119,7 @@ func Group(changes []Change, gitOps []GitOp, commands []Command) []Action {
 			cmds = commandsFor(commands, c)
 		}
 		if c.RestoreID == 0 && git < 0 && len(cmds) == 0 && c.EditorSave {
+			endBurst(c.Path)
 			if i, ok := sessions[c.Path]; ok && c.AtMS-actions[i].EndedAtMS < editorMergeMS {
 				add(i, c)
 			} else {
@@ -119,6 +130,9 @@ func Group(changes []Change, gitOps []GitOp, commands []Command) []Action {
 		// Any other source changed the file, so a later save starts a new
 		// session: undoing the old one must not take this change with it.
 		delete(sessions, c.Path)
+		if c.RestoreID != 0 || git >= 0 || len(cmds) > 0 {
+			endBurst(c.Path)
+		}
 
 		switch {
 		case c.RestoreID != 0:
@@ -133,8 +147,11 @@ func Group(changes []Change, gitOps []GitOp, commands []Command) []Action {
 			join(fmt.Sprint("command ", cmds), ActionTerminalCommand, label, c)
 		case burst >= 0 && c.AtMS-actions[burst].EndedAtMS < burstQuietMS && c.AtMS-actions[burst].StartedAtMS < burstMaxMS:
 			add(burst, c)
+			burstPaths[c.Path] = true
 		default:
 			burst = open(ActionExternalBurst, "", c)
+			clear(burstPaths)
+			burstPaths[c.Path] = true
 		}
 	}
 	slices.SortStableFunc(actions, func(a, b Action) int { return cmp.Compare(a.StartedSeq, b.StartedSeq) })
@@ -150,7 +167,7 @@ func mergeGitOps(ops []GitOp) []GitOp {
 	for _, op := range ops {
 		if n := len(out); n > 0 && op.FirstMS <= out[n-1].LastMS+gitTailMS {
 			last := &out[n-1]
-			if op.LastMS >= last.LastMS && op.Label != "" {
+			if op.Label != "" && (op.LastMS >= last.LastMS || last.Label == "") {
 				last.Label = op.Label
 			}
 			last.LastMS = max(last.LastMS, op.LastMS)
