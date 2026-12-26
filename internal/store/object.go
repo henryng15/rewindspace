@@ -1098,6 +1098,13 @@ func replaceCorrupt(ctx context.Context, tx *sql.Tx, p placedRecord) (int64, err
 // commit, adds nothing and gets the id of the row that is there. A row
 // with the same path and seq but other fields is a caller error.
 func insertVersion(ctx context.Context, tx *sql.Tx, bv *batchVersion, obj any) error {
+	if bv.v.PathID == 0 && bv.v.Rel != "" {
+		id, err := pathID(ctx, tx, bv.v.Rel, bv.v.Seq)
+		if err != nil {
+			return fmt.Errorf("object store: %w", err)
+		}
+		bv.v.PathID = id
+	}
 	v := bv.v
 	args := []any{v.PathID, v.Seq, v.Kind, obj, v.Size, v.Mode, v.MtimeNS, v.CtimeNS, v.Inode, v.CapturedAtMS, v.EventID, v.ActionID}
 	res, err := tx.ExecContext(ctx, `INSERT INTO versions(path_id, seq, kind, object_id, size, mode, mtime_ns,

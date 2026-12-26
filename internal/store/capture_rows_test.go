@@ -100,3 +100,51 @@ func TestMetaPathIDVersionLastSeq(t *testing.T) {
 		t.Errorf("Version of an unknown id: %v, %v; want not found", ok, err)
 	}
 }
+
+// A version of a path with no paths row yet names it by Rel: the group's
+// transaction inserts the row, with the seq of the first write of the
+// path in the group, or finds the one there, and reports its id. Writes
+// of new paths then share their group's transaction (the barrier that
+// waits for many missed markers of temporary files, spec 2.2).
+func TestCommitPathRowsInGroup(t *testing.T) {
+	setGroupLimits(t, time.Hour, 256)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	ctx := t.Context()
+	old := newPath(t, s.meta, "old.txt")
+	c := newCommitter(t, s)
+	p1 := mustSubmit(t, c, Write{Version: &Version{Rel: "tmp/a", Seq: 7, Kind: VersionMissed, CapturedAtMS: 1}})
+	p2 := mustSubmit(t, c, Write{Content: []byte("a"), Version: &Version{Rel: "tmp/a", Seq: 8, Kind: VersionContent, CapturedAtMS: 2}})
+	p3 := mustSubmit(t, c, Write{Version: &Version{Rel: "old.txt", Seq: 9, Kind: VersionTombstone, CapturedAtMS: 3}})
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	r1, r2, r3 := mustWait(t, p1), mustWait(t, p2), mustWait(t, p3)
+	if r1.PathID == 0 || r2.PathID != r1.PathID || r3.PathID != old {
+		t.Fatalf("path ids %d, %d, %d; want one new id twice, then %d", r1.PathID, r2.PathID, r3.PathID, old)
+	}
+	var rel string
+	var first int64
+	if err := s.meta.db.QueryRowContext(ctx, `SELECT rel_path, first_seen_seq FROM paths WHERE id = ?`, r1.PathID).Scan(&rel, &first); err != nil ||
+		rel != "tmp/a" || first != 7 {
+		t.Errorf("paths row %d = %q, %d, %v; want tmp/a first seen at 7", r1.PathID, rel, first, err)
+	}
+	for _, r := range []struct {
+		c    Committed
+		want VersionRow
+	}{
+		{r1, VersionRow{PathID: r1.PathID, Seq: 7, Kind: VersionMissed}},
+		{r3, VersionRow{PathID: old, Seq: 9, Kind: VersionTombstone}},
+	} {
+		if v, ok, err := s.meta.Version(ctx, r.c.VersionID); err != nil || !ok || v != r.want {
+			t.Errorf("version %d = %+v, %v, %v; want %+v", r.c.VersionID, v, ok, err, r.want)
+		}
+	}
+	// A version with its PathID reports it too.
+	p4 := mustSubmit(t, c, Write{Version: &Version{PathID: old, Seq: 10, Kind: VersionTombstone, CapturedAtMS: 4}})
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if r := mustWait(t, p4); r.PathID != old {
+		t.Errorf("path id %d, want %d", r.PathID, old)
+	}
+}

@@ -24,6 +24,7 @@ import (
 	"github.com/henryng15/rewindspace/internal/mounts"
 	"github.com/henryng15/rewindspace/internal/proto"
 	"github.com/henryng15/rewindspace/internal/store"
+	"modernc.org/sqlite"
 )
 
 func barrier(t *testing.T, r *registry, id string, timeout time.Duration) proto.CheckpointBarrierResult {
@@ -898,6 +899,89 @@ func TestBarrierTempFiles(t *testing.T) {
 			t.Fatalf("round %d: barrier = %+v, want ok", round, res)
 		}
 	}
+}
+
+// commits counts the SQLite write transactions committed on the databases
+// whose DSN contains a key of dirs, on the connections opened after the
+// first call of countCommits.
+var commits struct {
+	once sync.Once
+	mu   sync.Mutex
+	dirs map[string]int
+}
+
+// countCommits starts counting the commits of the databases under dir and
+// returns a function that reports how many there were.
+func countCommits(t *testing.T, dir string) func() int {
+	t.Helper()
+	commits.once.Do(func() {
+		commits.dirs = map[string]int{}
+		sqlite.RegisterConnectionHook(func(conn sqlite.ExecQuerierContext, dsn string) error {
+			hr, ok := conn.(sqlite.HookRegisterer)
+			if !ok {
+				return errors.New("the connection registers no hooks")
+			}
+			hr.RegisterCommitHook(func() int32 {
+				commits.mu.Lock()
+				defer commits.mu.Unlock()
+				for d := range commits.dirs {
+					if strings.Contains(dsn, d) {
+						commits.dirs[d]++
+					}
+				}
+				return 0
+			})
+			return nil
+		})
+	})
+	commits.mu.Lock()
+	commits.dirs[dir] = 0
+	commits.mu.Unlock()
+	t.Cleanup(func() {
+		commits.mu.Lock()
+		delete(commits.dirs, dir)
+		commits.mu.Unlock()
+	})
+	return func() int {
+		commits.mu.Lock()
+		defer commits.mu.Unlock()
+		return commits.dirs[dir]
+	}
+}
+
+// The missed markers of temporary files deleted before their reads, and
+// the paths rows they need, share group commits: a barrier after many of
+// them does not wait for one SQLite transaction per file, which under load
+// took it past its timeout (TestBarrierTempFiles).
+func TestBarrierTempFilesShareCommits(t *testing.T) {
+	window := store.GroupWindow
+	store.GroupWindow = time.Second // groups end at a flush, not by the clock
+	t.Cleanup(func() { store.GroupWindow = window })
+	n := countCommits(t, filepath.Dir(t.TempDir())) // every temp dir of the test
+	fastStatus(t)
+	r := testRegistry(t, rootExt4)
+	root := realTemp(t)
+	writeFile(t, filepath.Join(root, "d/seed"), "seed")
+	id := register(t, r, root, false)
+	waitStatus(t, r, id, inState(proto.StateProtected))
+	wantOK(t, barrier(t, r, id, 10*time.Second))
+	const files = 200
+	before := n()
+	for i := range files {
+		writeFile(t, filepath.Join(root, "d", fmt.Sprintf("tmp%d", i)), "tmp")
+	}
+	for i := range files {
+		if err := os.Remove(filepath.Join(root, "d", fmt.Sprintf("tmp%d", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res := barrier(t, r, id, 10*time.Second)
+	got := n() - before
+	t.Logf("%d SQLite commits", got)
+	if got >= files/4 {
+		t.Errorf("%d SQLite commits for %d temporary files and a barrier, want fewer than %d", got, files, files/4)
+	}
+	wantOK(t, res)
 }
 
 // buildFolder rewrites the files of the folder dir with round's content.
