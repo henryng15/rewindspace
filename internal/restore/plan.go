@@ -186,77 +186,170 @@ func under(rel, dir string) bool {
 	return dir == "" || dir == "." || rel == dir || strings.HasPrefix(rel, dir+"/")
 }
 
-// check looks at what is at rel now, following no link. exists says whether
-// there is anything; refused, why rel cannot be written; uncovered, why what
+// check looks at what is at rel now, following no link. fi is nil when
+// there is nothing or it was not looked at; refused, why rel cannot be written; uncovered, why what
 // is there cannot be captured.
-func (b *builder) check(rel string) (exists bool, refused, uncovered Reason) {
+func (b *builder) check(rel string) (fi fs.FileInfo, refused, uncovered Reason) {
 	if !fs.ValidPath(rel) || rel == "." {
-		return false, BadPath, ""
+		return nil, BadPath, ""
 	}
 	if slices.ContainsFunc(b.p.Unsupported, func(dir string) bool { return under(rel, dir) }) {
-		return false, UnsupportedFilesystem, ""
+		return nil, UnsupportedFilesystem, ""
 	}
 	full := b.root
 	segs := strings.Split(rel, "/")
-	var fi fs.FileInfo
 	for i, seg := range segs {
 		full = filepath.Join(full, seg)
 		var err error
 		fi, err = os.Lstat(full)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
-			return false, "", ""
+			return nil, "", ""
 		case err != nil:
-			return false, CannotCheck, ""
+			return nil, CannotCheck, ""
 		case i < len(segs)-1 && !fi.IsDir():
 			// A link here would take the write out of the workspace.
-			return false, ParentNotDirectory, ""
+			return nil, ParentNotDirectory, ""
 		}
 	}
 	switch mode := fi.Mode(); {
 	case mode.IsDir():
-		return true, IsDirectory, ""
+		return fi, IsDirectory, ""
 	case !mode.IsRegular() && mode&fs.ModeSymlink == 0:
-		return true, NotAFile, ""
+		return fi, NotAFile, ""
 	}
 	switch b.scope.Decide(rel, false).Class {
 	case capture.InScope:
 	case capture.ExcludedSecret:
-		return true, "", SecretFile
+		return fi, "", SecretFile
 	default:
-		return true, "", Excluded
+		return fi, "", Excluded
 	}
 	if fi.Mode().IsRegular() {
 		if fi.Size() > b.maxSize {
-			return true, "", OverSize
+			return fi, "", OverSize
 		}
 		switch err := unix.Access(full, unix.R_OK); {
 		case errors.Is(err, syscall.EACCES), errors.Is(err, syscall.EPERM):
-			return true, "", PermissionDenied
+			return fi, PermissionDenied, ""
 		case err != nil:
-			return true, CannotCheck, ""
+			return fi, CannotCheck, ""
 		}
 	}
-	return true, "", ""
+	return fi, "", ""
 }
 
-// add puts the restore of rel into the plan, or says why it cannot.
-func (b *builder) add(rel string, target *Version, expected State) {
-	_, refused, uncovered := b.check(rel)
+// diskState is the state of what is at rel now, a file or a link.
+func (b *builder) diskState(rel string, fi fs.FileInfo) (State, Reason) {
+	if b.p.Objects == nil {
+		return State{}, CannotCheck
+	}
+	// A read can find the file just changed; a few tries get past that.
+	for try := 0; try < 3; try++ {
+		var res capture.ReadResult
+		var target string
+		var err error
+		link := fi.Mode()&fs.ModeSymlink != 0
+		if link {
+			target, res, err = capture.ReadLink(b.root, rel)
+		} else {
+			res, err = capture.ReadFile(b.root, rel, b.p.Objects.ObjectID)
+		}
+		if err == nil && link && res.Status == capture.ReadDone {
+			res.ID, err = b.p.Objects.ObjectID(strings.NewReader(target))
+		}
+		switch {
+		case err != nil:
+			return State{}, CannotCheck
+		case res.Status == capture.ReadDone:
+			return State{Symlink: link, Object: res.ID}, ""
+		case res.Status == capture.ReadDenied:
+			return State{}, PermissionDenied
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return State{}, CannotCheck
+}
+
+// unchanged says that there is nothing to restore: the newest version of
+// the path is the target, and the disk still has its type, size, mode and
+// mtime.
+func unchanged(target *Version, now store.HistoryRow, fi fs.FileInfo) bool {
+	if target == nil || fi == nil || now.Object != target.Object || uint32(now.Mode) != uint32(target.Mode) {
+		return false
+	}
+	link := fi.Mode()&fs.ModeSymlink != 0
+	return link == target.Symlink && link == (now.Kind == store.VersionSymlink) &&
+		fi.Size() == now.Size && fi.ModTime().UnixNano() == now.MtimeNS &&
+		(link || fi.Mode().Perm() == fs.FileMode(now.Mode).Perm())
+}
+
+// change is one path to put into the plan.
+type change struct {
+	path     string
+	target   *Version
+	expected State
+	// fromDisk: what cannot be captured is expected as it is on disk (spec
+	// section 4.2). Else expected is what an action recorded, and a path
+	// that no longer has it is refused.
+	fromDisk bool
+	// now, when set, is the newest durable row: the path is left out when
+	// it is unchanged.
+	now *store.HistoryRow
+}
+
+// add puts the restore of one path into the plan, or says why it cannot.
+func (b *builder) add(c change) {
+	fi, refused, uncovered := b.check(c.path)
+	if refused == "" && uncovered != "" {
+		disk, why := b.diskState(c.path, fi)
+		switch {
+		case why != "":
+			refused = why
+		case c.fromDisk:
+			c.expected = disk
+		case disk != c.expected:
+			refused = ChangedSince
+		}
+	}
 	if refused != "" {
-		b.refuse(rel, refused)
+		b.refuse(c.path, refused)
 		return
 	}
-	b.plan.Items = append(b.plan.Items, Item{Path: rel, Target: target, Expected: expected})
+	if c.now != nil && unchanged(c.target, *c.now, fi) {
+		return
+	}
+	b.plan.Items = append(b.plan.Items, Item{Path: c.path, Target: c.target, Expected: c.expected})
 	if uncovered != "" {
-		b.plan.Uncovered = append(b.plan.Uncovered, Entry{rel, uncovered})
+		b.plan.Uncovered = append(b.plan.Uncovered, Entry{c.path, uncovered})
 	}
-	if target == nil {
-		b.plan.Deletes++
-		return
+}
+
+// finish drops the deletes that go with a path left as it is, a file that
+// became a folder or the reverse: alone they would leave neither side. It
+// then counts the items.
+func (b *builder) finish() Plan {
+	refused := slices.Clone(b.plan.NotRestorable)
+	b.plan.Items = slices.DeleteFunc(b.plan.Items, func(it Item) bool {
+		swap := it.Target == nil && slices.ContainsFunc(refused, func(e Entry) bool {
+			return e.Path != it.Path && (under(e.Path, it.Path) || under(it.Path, e.Path))
+		})
+		if swap {
+			b.refuse(it.Path, FileFolderSwap)
+			b.plan.Uncovered = slices.DeleteFunc(b.plan.Uncovered, func(e Entry) bool { return e.Path == it.Path })
+		}
+		return swap
+	})
+	slices.SortFunc(b.plan.NotRestorable, func(x, y Entry) int { return strings.Compare(x.Path, y.Path) })
+	for _, it := range b.plan.Items {
+		if it.Target == nil {
+			b.plan.Deletes++
+			continue
+		}
+		b.plan.Files++
+		b.plan.Bytes += it.Target.Size
 	}
-	b.plan.Files++
-	b.plan.Bytes += target.Size
+	return b.plan
 }
 
 // wanted is the target that restores row r.
@@ -334,16 +427,13 @@ func (p *Planner) File(ctx context.Context, versionID int64) (Plan, error) {
 		return Plan{}, err
 	}
 	target, why := wanted(row)
-	now, ok := current(h.Rows)
-	switch {
-	case why != "":
+	if why != "" {
 		b.refuse(h.Path, why)
-	case !ok:
-		b.refuse(h.Path, MissedVersion)
-	default:
-		b.add(h.Path, target, now)
+	} else {
+		now, _ := current(h.Rows) // row itself is durable
+		b.add(change{path: h.Path, target: target, expected: now, fromDisk: true})
 	}
-	return b.plan, nil
+	return b.finish(), nil
 }
 
 // UndoAction plans the undo of the action that holds versionIDs (section
@@ -366,12 +456,19 @@ func (p *Planner) UndoAction(ctx context.Context, versionIDs []int64, paths []st
 	}
 	touched := map[string]store.PathHistory{}
 	var startSeq, startMS, endMS int64
-	for id := range inAction {
-		h, row, err := p.version(ctx, id)
-		if err != nil {
-			return Plan{}, err
+	loaded := map[int64]store.HistoryRow{} // every row of the touched paths
+	for _, id := range versionIDs {
+		row, ok := loaded[id]
+		if !ok {
+			var h store.PathHistory
+			if h, row, err = p.version(ctx, id); err != nil {
+				return Plan{}, err
+			}
+			touched[h.Path] = h
+			for _, r := range h.Rows {
+				loaded[r.ID] = r
+			}
 		}
-		touched[h.Path] = h
 		if startSeq == 0 || row.Seq < startSeq {
 			startSeq = row.Seq
 		}
@@ -417,26 +514,28 @@ func (p *Planner) UndoAction(ctx context.Context, versionIDs []int64, paths []st
 		var target *Version
 		var why Reason
 		switch {
-		case before == 0:
-			// The undo deletes the file, so it must be proven new.
+		case before > 0 && h.Rows[first].CapturedAtMS < b.cutoffMS:
+			why = HistoryExpired
+		case before > 0:
+			target, why = wanted(h.Rows[before-1])
+		}
+		if why == "" && target == nil {
+			// The undo deletes the file, so it must be proven that there
+			// was none when the action started.
 			gap := slices.ContainsFunc(gaps, func(g store.Gap) bool {
 				return under(rel, g.Scope) && g.FromMS <= endMS && (g.ToMS == 0 || g.ToMS >= startMS)
 			})
-			if !intact(h) || p.CompleteSince == 0 || startSeq <= p.CompleteSince || gap {
+			if before == 0 && !intact(h) || p.CompleteSince == 0 || startSeq <= p.CompleteSince || gap {
 				why = AbsenceUnknown
 			}
-		case h.Rows[first].CapturedAtMS < b.cutoffMS:
-			why = HistoryExpired
-		default:
-			target, why = wanted(h.Rows[before-1])
 		}
 		if why != "" {
 			b.refuse(rel, why)
 			continue
 		}
-		b.add(rel, target, after)
+		b.add(change{path: rel, target: target, expected: after})
 	}
-	return b.plan, nil
+	return b.finish(), nil
 }
 
 // UndoPausedAction plans the undo of an action taken while paused: every
@@ -465,7 +564,8 @@ func (p *Planner) UndoPausedAction(ctx context.Context, a PausedAction) (Plan, e
 			continue
 		}
 		target, why := wanted(h.Rows[n-1])
-		expected, ok := state(h.Rows[upTo(h.Rows, a.ResumedSeq)-1])
+		resumed := h.Rows[upTo(h.Rows, a.ResumedSeq)-1]
+		expected, ok := state(resumed)
 		if why == "" && !ok {
 			why = MissedVersion
 		}
@@ -473,9 +573,9 @@ func (p *Planner) UndoPausedAction(ctx context.Context, a PausedAction) (Plan, e
 			b.refuse(rel, why)
 			continue
 		}
-		b.add(rel, target, expected)
+		b.add(change{path: rel, target: target, expected: expected, now: &resumed})
 	}
-	return b.plan, nil
+	return b.finish(), nil
 }
 
 // Checkpoint plans a restore to the checkpoint id (section 5.7.3).
@@ -509,42 +609,47 @@ func (p *Planner) Checkpoint(ctx context.Context, id int64, o CheckpointOptions)
 			}
 		}
 	}
-	histories, err := p.Meta.Histories(ctx)
-	if err != nil {
-		return Plan{}, err
-	}
-	for _, h := range histories {
-		if !under(h.Path, o.Subtree) {
-			continue
-		}
+	err = p.Meta.Histories(ctx, o.Subtree, func(h store.PathHistory) error {
 		n := upTo(h.Rows, cp.Seq)
 		existed := n > 0 && h.Rows[n-1].Kind != store.VersionTombstone
-		now, known := current(h.Rows)
+		newest := h.Rows[len(h.Rows)-1]
 		switch {
-		case !existed && (n == len(h.Rows) || !o.Exact || known && now.Absent):
-			continue // not there then, and not there now or kept
+		case !existed && (!o.Exact || newest.Kind == store.VersionTombstone):
+			return nil // not there then, and kept or not there now
 		case slices.ContainsFunc(gaps, func(g store.Gap) bool { return under(h.Path, g.Scope) }):
 			b.refuse(h.Path, GapAtCheckpoint)
-			continue
-		case n == 0 && (!cp.BarrierOK || !intact(h)):
+			return nil
+		case !existed && newest.Kind == store.VersionMissed:
+			b.refuse(h.Path, MissedVersion)
+			return nil
+		case !existed && (!cp.BarrierOK || p.CompleteSince == 0 || cp.Seq < p.CompleteSince || n == 0 && !intact(h)):
 			b.refuse(h.Path, AbsenceUnknown)
-			continue
+			return nil
 		}
 		var target *Version
 		var why Reason
 		if existed {
 			target, why = wanted(h.Rows[n-1])
 		}
+		now, known := current(h.Rows)
 		if why == "" && !known {
 			why = MissedVersion
 		}
 		if why != "" {
 			b.refuse(h.Path, why)
-			continue
+			return nil
 		}
-		b.add(h.Path, target, now)
+		c := change{path: h.Path, target: target, expected: now, fromDisk: true}
+		if newest.Kind != store.VersionMissed {
+			c.now = &newest
+		}
+		b.add(c)
+		return nil
+	})
+	if err != nil {
+		return Plan{}, err
 	}
-	return b.plan, nil
+	return b.finish(), nil
 }
 
 // ToCopy plans writing the version versionID to the path dest, which must not
@@ -564,12 +669,12 @@ func (p *Planner) ToCopy(ctx context.Context, versionID int64, dest string) (Pla
 	target, why := wanted(row)
 	if why != "" {
 		b.refuse(h.Path, why)
-		return b.plan, nil
+		return b.finish(), nil
 	}
-	if exists, _, _ := b.check(dest); exists {
+	if fi, _, _ := b.check(dest); fi != nil {
 		b.refuse(dest, DestinationExists)
-		return b.plan, nil
+		return b.finish(), nil
 	}
-	b.add(dest, target, State{Absent: true})
-	return b.plan, nil
+	b.add(change{path: dest, target: target, expected: State{Absent: true}})
+	return b.finish(), nil
 }

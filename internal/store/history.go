@@ -40,26 +40,35 @@ const historyQuery = `SELECT p.rel_path, p.first_seen_seq, v.id, v.seq, v.kind, 
 	FROM paths p JOIN versions v ON v.path_id = p.id LEFT JOIN objects o ON o.id = v.object_id`
 
 // History returns the versions of rel. ok is false when rel has none.
-func (m *Meta) History(ctx context.Context, rel string) (PathHistory, bool, error) {
-	h, err := m.histories(ctx, historyQuery+` WHERE p.rel_path = ? ORDER BY v.seq`, rel)
-	if err != nil || len(h) == 0 {
+func (m *Meta) History(ctx context.Context, rel string) (h PathHistory, ok bool, err error) {
+	err = m.histories(ctx, func(got PathHistory) error {
+		h, ok = got, true
+		return nil
+	}, historyQuery+` WHERE p.rel_path = ? ORDER BY v.seq`, rel)
+	if err != nil {
 		return PathHistory{}, false, err
 	}
-	return h[0], true, nil
+	return h, ok, nil
 }
 
-// Histories returns the versions of every path, by path.
-func (m *Meta) Histories(ctx context.Context) ([]PathHistory, error) {
-	return m.histories(ctx, historyQuery+` ORDER BY p.rel_path, v.seq`)
+// Histories calls f with the versions of every path in the folder or file dir,
+// "" or "." for all, one path at a time and by path.
+func (m *Meta) Histories(ctx context.Context, dir string, f func(PathHistory) error) error {
+	if dir == "" || dir == "." {
+		return m.histories(ctx, f, historyQuery+` ORDER BY p.rel_path, v.seq`)
+	}
+	// '0' follows '/': the range is the paths below dir.
+	return m.histories(ctx, f, historyQuery+` WHERE p.rel_path = ? OR p.rel_path >= ? AND p.rel_path < ?
+		ORDER BY p.rel_path, v.seq`, dir, dir+"/", dir+"0")
 }
 
-func (m *Meta) histories(ctx context.Context, query string, args ...any) ([]PathHistory, error) {
+func (m *Meta) histories(ctx context.Context, f func(PathHistory) error, query string, args ...any) error {
 	rows, err := m.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("read history: %w", err)
+		return fmt.Errorf("read history: %w", err)
 	}
 	defer rows.Close()
-	var out []PathHistory
+	var h PathHistory
 	for rows.Next() {
 		var rel string
 		var first int64
@@ -67,21 +76,29 @@ func (m *Meta) histories(ctx context.Context, query string, args ...any) ([]Path
 		var obj []byte
 		if err := rows.Scan(&rel, &first, &r.ID, &r.Seq, &r.Kind, &obj, &r.Readable,
 			&r.Size, &r.Mode, &r.MtimeNS, &r.CapturedAtMS); err != nil {
-			return nil, fmt.Errorf("read history: %w", err)
+			return fmt.Errorf("read history: %w", err)
 		}
 		if obj != nil && len(obj) != len(r.Object) {
-			return nil, fmt.Errorf("read versions row %d: object id of %d bytes", r.ID, len(obj))
+			return fmt.Errorf("read versions row %d: object id of %d bytes", r.ID, len(obj))
 		}
 		copy(r.Object[:], obj)
-		if n := len(out); n == 0 || out[n-1].Path != rel {
-			out = append(out, PathHistory{Path: rel, FirstSeenSeq: first})
+		if h.Path != rel {
+			if h.Path != "" {
+				if err := f(h); err != nil {
+					return err
+				}
+			}
+			h = PathHistory{Path: rel, FirstSeenSeq: first}
 		}
-		out[len(out)-1].Rows = append(out[len(out)-1].Rows, r)
+		h.Rows = append(h.Rows, r)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read history: %w", err)
+		return fmt.Errorf("read history: %w", err)
 	}
-	return out, nil
+	if h.Path == "" {
+		return nil
+	}
+	return f(h)
 }
 
 // VersionPath returns the path of the versions row id. ok is false when there
@@ -121,5 +138,9 @@ func CheckpointKept(atMS int64, now time.Time) bool {
 
 // ObjectID is the id that r's content would be stored under. Nothing is stored.
 func (s *ObjectStore) ObjectID(r io.Reader) ([32]byte, error) {
-	return [32]byte{}, errors.New("not implemented")
+	h := s.idHash.Clone()
+	if _, err := io.Copy(h, r); err != nil {
+		return [32]byte{}, fmt.Errorf("object store: read content: %w", err)
+	}
+	return sumID(h), nil
 }

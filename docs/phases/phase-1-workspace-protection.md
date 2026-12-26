@@ -432,7 +432,7 @@ For each path known at or after the checkpoint:
 
 - `target` = newest durable version with `seq ≤ checkpoint.seq`, or Absent if the path did not exist then.
 - Paths created after the checkpoint: kept by default; deleted only with `exact = true`.
-- `expected_current` = current durable version at plan time.
+- `expected_current` = current durable version at plan time; for a path whose current content cannot be captured, the state on disk at plan time (spec 4.2, section 5.7.5).
 
 #### 5.7.4 Restore state machine
 
@@ -462,15 +462,30 @@ stateDiagram-v2
 
 #### 5.7.5 Plan builders (T1.4.1, `internal/restore/plan.go`)
 
-The builders read the store and stat the workspace; they write nothing. `items` are the only paths apply may change. `uncovered` names the items whose current content the pre-restore checkpoint cannot capture (`over_size`, `secret_file`, `excluded`, `permission_denied`). `not_restorable` names paths that are left as they are. Where the store cannot say what is right, the path goes to `not_restorable`:
+The builders read the store and the workspace; they write nothing. `items` are the only paths apply may change. `uncovered` names the items whose current content the pre-restore checkpoint cannot capture (`over_size`, `secret_file`, `excluded`). `not_restorable` names paths that are left as they are. Where the store cannot say what is right, the path goes to `not_restorable`.
 
-- **Path:** a parent that is a link or a file, a directory, FIFO, socket or device at the path, an unsupported subtree, or a path that cannot be checked.
-- **Version:** a missed marker or a corrupt copy as the wanted or the expected state.
+**Expected state.** It is the newest durable version of the path (`file`, `checkpoint`, `to_copy` expects nothing there) or the state the action recorded (undo). A missed marker is skipped over for `file` and `checkpoint`; a corrupt version is a valid expected state, since only its id is compared. For an uncovered item the content on disk is hashed at plan time: `file` and `checkpoint` expect that (spec 4.2), and an undo refuses the path (`changed_since`) when it differs from what the action recorded, because a newer change that cannot be captured could never be overwritten.
+
+**Unchanged paths.** A checkpoint restore and a paused-action undo leave out a path whose newest version equals the target (object, type, mode) while the disk still has that version's type, size, mode and mtime. They are not items and not counted.
+
+**Delete.** An undo or an exact restore deletes a path only when the planner is told a seq since which every file has been stored (initial ingest ended, and no exclude rule, secret answer or size limit kept a file out since). The store keeps no record of that, so without it every such path is `absence_unknown`, also after a tombstone. In addition:
+
+- an undo needs an action that started after that seq, no gap over the path during the action and, for a path with no earlier version, an intact history;
+- an exact restore needs a checkpoint with `barrier_ok` taken at or after that seq and, for a path with no version at the checkpoint, an intact history.
+
+The task that serves `restore.plan` over IPC has to provide that seq; until then no plan of either kind deletes such a file.
+
+**Refused paths:**
+
+- **Path:** a parent that is a link or a file, a directory, FIFO, socket or device at the path, an unsupported subtree, or a path that cannot be checked or read (`permission_denied`).
+- **File and folder swapped:** a delete above or below a refused path is refused too (`file_folder_swap`), so that an apply never removes one side and leaves the other unrestored. Restoring both sides in one apply is not built: it needs ordered deletes and writes (T1.4.2).
+- **Version:** a missed marker or a corrupt copy as the wanted state; a missed marker as the state an action recorded; in an exact restore, a path missing at the checkpoint whose newest version is a missed marker.
 - **Undo, another writer:** a version of the path outside the action, taken since the action started (issue #136, combined commands).
-- **Undo, delete:** a path with no earlier version is deleted only when its history is intact, the initial ingest is known to have ended before the action, and no gap over the path overlaps the action.
 - **Undo, retention:** when the action's first version of a path is older than the retention period, GC may have removed the version before it.
 - **Paused action:** a path whose newest version from before the pause is not a copy (none, a tombstone or a missed marker).
-- **Checkpoint:** one past the checkpoint retention of section 5.8 is refused. Without `barrier_ok`, a path under a gap of that moment is not restored, and a path the store first saw later is not deleted by `exact`.
+- **Checkpoint:** one past the checkpoint retention of section 5.8 is refused. Without `barrier_ok`, a path under a gap of that moment is not restored.
+
+A content target under a gap may be older than the state right before the action or at the moment asked for: the gap is shown on the Timeline, and the expected state still stops apply from overwriting a change the plan did not see.
 
 `restore to a copy` takes a workspace-relative destination that does not exist. Not built yet: restore to a time, a destination outside the workspace, the conflict count of the summary (the apply check of T1.4.2 compares content), and the `restore.plan` IPC method with plan ids and the pause check.
 
