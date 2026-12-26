@@ -145,6 +145,13 @@ type Owed struct {
 	// Young lists, sorted, the files whose second read the barrier waits
 	// for and that is pending (spec 2.2 step 3).
 	Young []string
+	// Lost says that a change from before the mark was deleted or
+	// replaced before it was read.
+	Lost bool
+	// Modes lists, sorted, the folders in scan mode whose scan has to
+	// find changes from before the mark, as ModesOwed, of the same
+	// moment as Work.
+	Modes []string
 }
 
 // Owed returns what the barrier of mark still waits for. The tombstones

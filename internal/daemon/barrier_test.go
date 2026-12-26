@@ -553,3 +553,119 @@ func TestBarrierInvalidParams(t *testing.T) {
 		}
 	}
 }
+
+// A new scope gives a folder its watch: the walk of the scope scans it.
+func TestBarrierScopeChangeWatchesFolder(t *testing.T) {
+	unwatchedChild(t, "TestBarrierScopeChangeWatchesFolder", "RWS_BARRIER_R1", func(t *testing.T, root string) {
+		r, id := unwatchedRewrite(t, root)
+		mustSet(t, r, id, "exclude", `["zzz/"]`)
+		wantOK(t, barrier(t, r, id, 10*time.Second))
+		latestIs(t, r, id, "u/seed", content("changed"))
+	})
+}
+
+// unwatchedRewrite is a workspace with u unwatched and a rewritten u/seed
+// that nothing has read, and an inotify limit that lets u get a watch.
+func unwatchedRewrite(t *testing.T, root string) (r *registry, id string) {
+	t.Helper()
+	fastStatus(t)
+	r = testRegistry(t, rootExt4)
+	r.holdWork = func(_ context.Context, w capture.Work) {
+		if w.Path == "u/seed" && w.Kind == capture.WorkRead {
+			time.Sleep(500 * time.Millisecond) // a barrier that does not wait returns first
+		}
+	}
+	id = register(t, r, root, false)
+	waitLatest(t, r, id, "u/seed", content("seed"))
+	time.Sleep(capture.RecheckDelay + time.Second) // past the second read
+	writeFile(t, filepath.Join(root, "u/seed"), "changed")
+	if err := os.WriteFile("/proc/sys/user/max_inotify_watches", []byte("100\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return r, id
+}
+
+// The unwatched loop gives a folder its watch while the barrier takes its
+// mark.
+func TestBarrierWatchGainedAtMark(t *testing.T) {
+	unwatchedChild(t, "TestBarrierWatchGainedAtMark", "RWS_BARRIER_R2", func(t *testing.T, root string) {
+		r, id := unwatchedRewrite(t, root)
+		var once sync.Once
+		r.holdMark = func() { once.Do(captureOf(r, id).loop.Tick) }
+		wantOK(t, barrier(t, r, id, 10*time.Second))
+		latestIs(t, r, id, "u/seed", content("changed"))
+	})
+}
+
+// A tombstone that could not be stored is reported by one barrier, also
+// after a later write succeeded.
+func TestBarrierFailedMark(t *testing.T) {
+	r, id, root := idle(t)
+	c := captureOf(r, id)
+	c.marks <- struct{}{}
+	c.marked(job{w: capture.Work{Kind: capture.WorkTombstone, Path: "gone"}}, store.VersionTombstone, time.Now(), errors.New("injected"))
+	writeFile(t, filepath.Join(root, "later"), "later")
+	waitLatest(t, r, id, "later", content("later"))
+	wantGaps(t, barrier(t, r, id, 10*time.Second), proto.BarrierGap{Reason: proto.BarrierTimeout})
+	wantOK(t, barrier(t, r, id, 10*time.Second))
+}
+
+// A failed write with nothing left to store does not hold a barrier for
+// its timeout, and only that barrier reports it.
+func TestBarrierWriteFailedIdle(t *testing.T) {
+	r, id, _ := idle(t)
+	captureOf(r, id).noteStore(errors.New("injected"))
+	res := barrier(t, r, id, 30*time.Second)
+	wantGaps(t, res, proto.BarrierGap{Reason: proto.BarrierTimeout})
+	if res.DurationMS > 10_000 {
+		t.Errorf("the barrier took %d ms with nothing to wait for", res.DurationMS)
+	}
+	wantOK(t, barrier(t, r, id, 10*time.Second))
+}
+
+var stoppedGap = proto.BarrierGap{Path: ".", Reason: proto.BarrierScanFailed}
+
+// A stopped watcher or a root that is gone: scan_failed "." only, at once.
+func TestBarrierStopped(t *testing.T) {
+	check := func(t *testing.T, res proto.CheckpointBarrierResult) {
+		t.Helper()
+		wantGaps(t, res, stoppedGap)
+		if res.DurationMS > 10_000 {
+			t.Errorf("the barrier took %d ms, want it at once", res.DurationMS)
+		}
+	}
+	t.Run("watcher", func(t *testing.T) {
+		r, id, _ := idle(t)
+		c := captureOf(r, id)
+		if err := c.watcher.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for deadline := time.Now().Add(captureTimeout); !c.watcherFailed.Load(); {
+			if time.Now().After(deadline) {
+				t.Fatal("the capture did not see the watcher stop")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		check(t, barrier(t, r, id, 30*time.Second))
+	})
+	t.Run("root", func(t *testing.T) {
+		r, id, root := idle(t)
+		if err := os.RemoveAll(root); err != nil {
+			t.Fatal(err)
+		}
+		c := captureOf(r, id)
+		for deadline := time.Now().Add(captureTimeout); !c.rootGone.Load(); {
+			if time.Now().After(deadline) {
+				t.Fatal("the capture did not see the root go")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		check(t, barrier(t, r, id, 30*time.Second))
+	})
+}
+
+// A workspace where nothing was ever stored has nothing to wait for.
+func TestBarrierEmptyWorkspace(t *testing.T) {
+	r, id, _ := idle(t)
+	wantOK(t, barrier(t, r, id, 10*time.Second))
+}

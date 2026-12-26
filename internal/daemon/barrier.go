@@ -148,6 +148,9 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) []proto.
 	rescanned := caughtUp()
 
 	mark, modes := c.sched.Mark()
+	if hook := c.reg.holdMark; hook != nil {
+		hook()
+	}
 	// Once: a folder that loses its watch from here on is new since the mark.
 	unwatched := c.watcher.UnwatchedDirs()
 	defer c.sched.Unmark(mark)

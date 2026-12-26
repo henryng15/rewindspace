@@ -95,6 +95,9 @@ type registry struct {
 	// failScan is a seam for tests: an error it returns for a folder is
 	// the barrier's scan of it failing.
 	failScan func(string) error
+	// holdMark is a seam for tests: a barrier calls it between taking its
+	// mark and listing the folders without a watch.
+	holdMark func()
 }
 
 func newRegistry(dataDir string, kc store.Keychain, log *slog.Logger) *registry {
