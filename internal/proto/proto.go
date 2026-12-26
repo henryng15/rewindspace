@@ -227,7 +227,7 @@ type WorkspaceStatusResult struct {
 type IngestProgress struct {
 	FilesTotal     int64 `json:"files_total"`     // in-scope files and links the ingest found
 	FilesProtected int64 `json:"files_protected"` // of those, the ones with a version
-	UntrackedDone  bool  `json:"untracked_done"`  // no untracked or ignored file waits
+	UntrackedDone  bool  `json:"untracked_done"`  // every untracked and ignored file has a version
 }
 
 // StatusReason is one cause of the status.

@@ -35,9 +35,10 @@ const gitTimeout = 2 * time.Minute
 // the files of .git/, and everything in a nested repository or a
 // submodule, which `git status` does not enter.
 //
-// git runs without writing the index and without the commands a
-// repository's configuration can name (the file system monitor and the
-// content filters), since the daemon runs it unasked.
+// git runs without writing the index, without the file system monitor and
+// the content filters a repository's configuration can name, and with
+// every transport refused, so nothing is fetched and no remote helper,
+// ssh command or proxy runs, since the daemon runs it unasked.
 func ClassifyIngest(ctx context.Context, root string) (func(rel string) IngestClass, error) {
 	all := func(string) IngestClass { return IngestUntracked }
 	if _, err := os.Lstat(filepath.Join(root, ".git")); errors.Is(err, fs.ErrNotExist) {
@@ -100,7 +101,7 @@ func gitStatus(ctx context.Context, root string) ([]byte, error) {
 	if err != nil && !(errors.As(err, &exit) && exit.ExitCode() == 1) { // 1: none
 		return nil, err
 	}
-	off := []string{"core.fsmonitor=false", "core.untrackedCache=false", "protocol.allow=never"}
+	off := []string{"core.fsmonitor=false", "core.untrackedCache=false"}
 	for _, n := range slices.Compact(strings.Split(string(names), "\x00")) {
 		if n == "" {
 			continue
@@ -128,9 +129,12 @@ func runGit(ctx context.Context, root string, conf []string, args ...string) ([]
 	cmd.Dir = root
 	cmd.WaitDelay = time.Second
 	// No GIT_ variable of the daemon's own points git elsewhere, and a
-	// .git that is no repository does not borrow one above root.
+	// .git that is no repository does not borrow one above root. An empty
+	// list of transports overrides every protocol.* key, so a partial
+	// clone fetches nothing, also with a git that does not know
+	// GIT_NO_LAZY_FETCH.
 	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(e string) bool { return strings.HasPrefix(e, "GIT_") }),
-		"GIT_CEILING_DIRECTORIES="+filepath.Dir(root), "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0")
+		"GIT_CEILING_DIRECTORIES="+filepath.Dir(root), "GIT_ALLOW_PROTOCOL=none", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

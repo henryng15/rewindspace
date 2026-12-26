@@ -213,18 +213,18 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	if c.young, err = rebuildTable(ctx, meta, c.table, c.log); err != nil {
 		return fail(err)
 	}
-	c.sched = capture.NewScheduler(c.root, c.scope, c.table, c)
-	if c.watcher, err = capture.NewWatcher(c.root, c.scope); err != nil {
-		return fail(err)
-	}
-	c.loop = capture.NewUnwatchedLoop(c.watcher, c.sched)
-	c.ctx, c.cancel = context.WithCancel(context.Background())
 	switch _, err := os.Stat(filepath.Join(dir, ingestedName)); {
 	case errors.Is(err, fs.ErrNotExist):
 		c.ingesting.Store(true)
 	case err != nil:
 		return fail(err)
 	}
+	c.sched = capture.NewScheduler(c.root, c.scope, c.table, c)
+	if c.watcher, err = capture.NewWatcher(c.root, c.scope); err != nil {
+		return fail(err)
+	}
+	c.loop = capture.NewUnwatchedLoop(c.watcher, c.sched)
+	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.links = newLinker(c.root, filepath.Join(dir, gitlinksDir), c.log, c.currentScope, c.watcher.UnwatchedDirs)
 	if hold := r.holdLink; hold != nil {
 		c.links.hold = func(rel string) { hold(c.ctx, rel) }
@@ -435,7 +435,9 @@ func (c *wsCapture) ingest(res *capture.ScanResult, err error) {
 			total--
 			continue
 		}
-		c.sched.Ingest(f.Path, f.class, f.Stat)
+		if !c.sched.Ingest(f.Path, f.class, f.Stat) {
+			total-- // the scope took it out since the walk
+		}
 	}
 	c.nudge()
 	c.mu.Lock()

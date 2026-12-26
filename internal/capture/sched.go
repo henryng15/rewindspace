@@ -332,6 +332,9 @@ type half struct {
 	held     []held
 	flown    []string
 	unstored map[string]bool
+	// ingest holds the files of the initial ingest there that have no
+	// durable version yet, with their classes (Scheduler.ingest).
+	ingest map[string]IngestClass
 }
 
 // scanReq is a scan waiting to be offered.
@@ -732,11 +735,13 @@ func (s *Scheduler) modeScan(dir string, due time.Duration) {
 // but counts as part of the ingest (Stats). Until the path is read, the
 // table holds st, so a scan reports it only if it changed since. The
 // caller queues the classes in priority order, as each call offers work.
-func (s *Scheduler) Ingest(path string, class IngestClass, st Stat) {
+// It reports whether the path is part of the ingest: false for one that
+// the scope took out since the walk, or after Close.
+func (s *Scheduler) Ingest(path string, class IngestClass, st Stat) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return
+		return false
 	}
 	now := s.now()
 	_, known := s.table.Lookup(path)
@@ -755,10 +760,12 @@ func (s *Scheduler) Ingest(path string, class IngestClass, st Stat) {
 			}
 		})
 	}
-	if _, ok := s.table.Lookup(path); ok {
+	_, taken := s.table.Lookup(path)
+	if taken {
 		s.ingest[path] = class
 	}
 	s.pump(now)
+	return taken
 }
 
 // ingestStats fills the ingest counts of st and forgets the paths that
@@ -776,11 +783,19 @@ func (s *Scheduler) ingestStats(st *Stats) {
 			continue
 		}
 		st.IngestLeft++
+		st.IngestUntracked = st.IngestUntracked || class == IngestUntracked
 		if it, f := s.pending[p], s.flights[p]; it != nil && it.tried || f != nil && f.tried {
 			continue
 		}
 		st.IngestHolding++
-		st.IngestUntracked = st.IngestUntracked || class == IngestUntracked
+	}
+	// Between the two halves of a rename.
+	for _, h := range s.halves {
+		for _, class := range h.ingest {
+			st.IngestLeft++
+			st.IngestHolding++
+			st.IngestUntracked = st.IngestUntracked || class == IngestUntracked
+		}
 	}
 	st.IngestGone = s.ingestGone
 }
@@ -1419,6 +1434,7 @@ func (s *Scheduler) detachMoved(h *half) {
 	}
 	h.unstored = map[string]bool{}
 	h.clocks = map[string]time.Time{}
+	s.detachIngest(h)
 	keep := func(p string, at time.Time, denied bool) {
 		if !denied && !at.IsZero() {
 			h.clocks[p] = at
@@ -1467,6 +1483,51 @@ func (s *Scheduler) detachMoved(h *half) {
 	slices.SortFunc(h.held, func(a, b held) int { return strings.Compare(a.path, b.path) })
 }
 
+// detachIngest takes the ingest entries at or below a moved-from path into
+// h, before its paths leave the table, so they move with their files.
+func (s *Scheduler) detachIngest(h *half) {
+	h.ingest = map[string]IngestClass{}
+	take := func(p string) {
+		class, ok := s.ingest[p]
+		if !ok {
+			return
+		}
+		e, known := s.table.Lookup(p)
+		if !known {
+			return // deleted already: ingestStats counts it
+		}
+		delete(s.ingest, p)
+		if e.Version == 0 {
+			h.ingest[p] = class
+		}
+	}
+	if !h.dir {
+		take(h.path)
+		return
+	}
+	for p := range s.ingest {
+		if inSubtree(p, h.path) {
+			take(p)
+		}
+	}
+}
+
+// landIngest gives the ingest entries of from to the new names of their
+// files below to.
+func (s *Scheduler) landIngest(from *half, to string) {
+	for p, class := range from.ingest {
+		q := to + p[len(from.path):]
+		if !s.inScope(q, false) {
+			s.ingestGone++
+			continue
+		}
+		if _, replaced := s.ingest[q]; replaced {
+			s.ingestGone++
+		}
+		s.ingest[q] = class
+	}
+}
+
 // land completes the rename of from to the path to.
 func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
 	if !toInScope {
@@ -1474,8 +1535,10 @@ func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
 		for _, h := range from.held {
 			s.gone(h, false)
 		}
+		s.ingestGone += len(from.ingest)
 		return
 	}
+	defer s.landIngest(from, to)
 	// The waiting samples move with their files, once the reads of the new
 	// names are queued.
 	defer func() {
@@ -1614,6 +1677,7 @@ func (s *Scheduler) unpaired(h *half) {
 		for _, x := range h.held {
 			s.gone(x, false)
 		}
+		s.ingestGone += len(h.ingest)
 		return
 	}
 	if !h.inScope {
@@ -1937,7 +2001,7 @@ type Stats struct {
 	Slow bool
 	// The paths handed to Ingest: IngestLeft of them have no durable
 	// version yet, IngestHolding of those are still to be tried, and
-	// IngestUntracked says one of the latter is untracked. IngestGone
+	// IngestUntracked says one of the IngestLeft is untracked. IngestGone
 	// counts those that were deleted, moved or taken out of scope before
 	// they were read, in all.
 	IngestLeft, IngestHolding, IngestGone int
