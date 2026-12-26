@@ -39,10 +39,13 @@ const (
 	OpMovedFrom
 	// OpMovedTo is IN_MOVED_TO: an entry was renamed to Path.
 	OpMovedTo
-	// OpOverflow is IN_Q_OVERFLOW: the kernel queue of this workspace's
-	// instance overflowed and events were lost. It is the gap signal of
-	// section 5.4: the caller starts a gap and a full reconcile scan
-	// (T1.2.4) of this workspace. Path is empty.
+	// OpOverflow means events of this workspace may have been lost: the
+	// kernel queue overflowed (IN_Q_OVERFLOW), or a directory renamed
+	// inside the workspace landed after a directory in its subtree was
+	// renamed again or replaced, so its watches could not be moved
+	// without dropping queued events. It is the gap signal of section
+	// 5.4: the caller starts a gap and a full reconcile scan (T1.2.4) of
+	// this workspace. Path is empty.
 	OpOverflow
 	// OpRootGone says the workspace root was deleted, moved or unmounted
 	// (IN_DELETE_SELF, IN_MOVE_SELF or IN_UNMOUNT on the root). It comes
@@ -360,7 +363,10 @@ func (w *Watcher) RetryWatches() {
 			continue
 		}
 		seen := map[*dirNode]bool{n: true}
-		w.addTree(n, rel, seen)
+		if !w.addTree(n, rel, seen) && n != w.rootDir {
+			// The directory vanished or was replaced.
+			w.removeTree(n)
+		}
 		w.prune(n, seen)
 	}
 }
@@ -651,7 +657,10 @@ func (w *Watcher) addChild(parent *dirNode, name, rel string) {
 		}
 		return
 	}
-	w.addTree(parent.child(name), rel, nil)
+	if c := parent.child(name); !w.addTree(c, rel, nil) {
+		// The directory vanished or was replaced before the walk.
+		w.removeTree(c)
+	}
 }
 
 // landed attaches a directory renamed inside the workspace at its new
@@ -667,6 +676,24 @@ func (w *Watcher) landed(pm *pendingMove, parent *dirNode, name, rel string, e E
 	if w.scope.Decide(rel, true).Class != InScope {
 		// Renamed to an excluded name such as node_modules.
 		w.removeTree(c)
+	} else {
+		// A directory made in the subtree just before the rename was gone
+		// from its old path when its IN_CREATE was handled, so that walk
+		// could not watch it (T1.2.3: a directory's OpMovedTo comes once
+		// every directory below it is watched). Walk the subtree again at
+		// its new path; the watches it has come back with their
+		// descriptors. If rel is gone already, c is renamed or removed
+		// again and its next event says where to.
+		if _, stale := w.walk(c, rel, nil, true); stale {
+			// A watched directory of the subtree was renamed again or
+			// replaced before this event: the events still queued on its
+			// watch cannot be placed, and replacing the watch would drop
+			// them quietly. Report a loss, as for IN_Q_OVERFLOW, so the
+			// caller records a gap and scans (spec 2.2).
+			out = append(out, e)
+			w.resync()
+			return append(out, Event{Op: OpOverflow})
+		}
 	}
 	out = append(out, e)
 	for _, h := range pm.held {
@@ -794,8 +821,18 @@ func (w *Watcher) removeTree(n *dirNode) {
 
 // addTree watches the directory rel, whose node n is in the tree, and
 // every in-scope directory below it. seen, when not nil, collects every
-// node the walk visited.
-func (w *Watcher) addTree(n *dirNode, rel string, seen map[*dirNode]bool) {
+// node the walk visited. It returns false, leaving n as it was, when rel
+// is gone or no longer a directory.
+func (w *Watcher) addTree(n *dirNode, rel string, seen map[*dirNode]bool) bool {
+	found, _ := w.walk(n, rel, seen, false)
+	return found
+}
+
+// walk is addTree. With strict set it never takes a live watch away: when
+// a node with a watch would get another descriptor or none, or a node
+// would take the descriptor of another one, it stops and returns stale,
+// leaving those watches as they were.
+func (w *Watcher) walk(n *dirNode, rel string, seen map[*dirNode]bool, strict bool) (found, stale bool) {
 	nodes := map[string]*dirNode{}
 	err := WalkDirs(w.fsys, w.scope, rel, func(p string, d fs.DirEntry) error {
 		node := n
@@ -816,41 +853,59 @@ func (w *Watcher) addTree(n *dirNode, rel string, seen map[*dirNode]bool) {
 				return nil
 			}
 		}
-		if !w.watch(node, p) {
-			w.removeTree(node)
+		ok, conflict := w.watch(node, p, strict)
+		if conflict {
+			stale = true
+			return fs.SkipAll
+		}
+		if !ok {
+			if node != n {
+				w.removeTree(node)
+			}
 			return fs.SkipDir
 		}
+		found = found || node == n
 		nodes[p] = node
 		if seen != nil {
 			seen[node] = true
 		}
 		return nil
 	})
-	if err != nil && n != w.rootDir {
-		// The directory itself vanished or was replaced before the walk.
-		w.removeTree(n)
-	}
+	return err == nil && found && !stale, stale
 }
 
 // watch adds the watch of node, a directory at rel. It returns false when
-// the directory is gone or no longer a directory.
-func (w *Watcher) watch(node *dirNode, rel string) bool {
+// the directory is gone or no longer a directory. With strict set, it
+// changes nothing and returns conflict when node has a watch and would
+// get another descriptor or none, or when another node holds the
+// descriptor.
+func (w *Watcher) watch(node *dirNode, rel string, strict bool) (ok, conflict bool) {
 	wd, err := w.addWatch(w.fd, filepath.Join(w.root, filepath.FromSlash(rel)), watchMask)
+	if strict && node.wd >= 0 && (err != nil || wd != node.wd) {
+		if err == nil && w.byWD[wd] == nil {
+			// A watch made just now for another directory.
+			_, _ = unix.InotifyRmWatch(w.fd, uint32(wd))
+		}
+		return false, true
+	}
 	switch {
 	case err == nil:
 	case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENOTDIR):
-		return false
+		return false, false
 	default:
 		// ENOSPC (spec 6.2) or a directory that cannot be watched, such as
 		// EACCES: it stays in the tree without a watch.
 		w.unwatch(node)
-		return true
+		return true, false
 	}
 	if other := w.byWD[wd]; other != nil && other != node {
 		if other.isAncestorOf(node) {
 			// A bind mount of an ancestor: watching and walking it again
 			// would loop.
-			return false
+			return false, false
+		}
+		if strict {
+			return false, true
 		}
 		// The same directory is known at another place: it was renamed
 		// while events were lost. Its old node is stale; its
@@ -867,7 +922,7 @@ func (w *Watcher) watch(node *dirNode, rel string) bool {
 	}
 	node.wd = wd
 	w.byWD[wd] = node
-	return true
+	return true, false
 }
 
 // unwatch marks node as having no watch.
