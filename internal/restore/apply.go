@@ -181,7 +181,9 @@ func (a *Applier) Apply(ctx context.Context, plan Plan, policy ConflictPolicy) (
 	if policy != PolicySkip && policy != PolicyOverwrite {
 		return nil, fmt.Errorf("restore apply: unknown conflict policy %q", policy)
 	}
-	if len(plan.Items) == 0 {
+	// An undo with nothing to revert still closes the failed restore it
+	// undoes (section 5.7.8).
+	if len(plan.Items) == 0 && plan.Undoes == 0 {
 		return nil, nil
 	}
 	items := slices.Clone(plan.Items)
@@ -198,11 +200,23 @@ func (a *Applier) Apply(ctx context.Context, plan Plan, policy ConflictPolicy) (
 	if len(pre) != len(items) {
 		return nil, fmt.Errorf("restore apply: pre-restore checkpoint has %d of %d paths", len(pre), len(items))
 	}
+	if plan.Undoes != 0 {
+		// Begin closes a failed restore undone, after which daemon start
+		// no longer removes its temporary files: they go now, as daemon
+		// start would.
+		if rec, err := a.Journal.Load(ctx, plan.Undoes); err == nil && rec.State == store.RestoreFailed {
+			a.removeTemps(rec.ID, rec.Plan.Items)
+		}
+	}
 	r := a.newRun(plan, policy, pre)
 	if r.id, err = a.Journal.Begin(ctx, plan, policy, pre); err != nil {
 		return nil, fmt.Errorf("restore apply: journal: %w", err)
 	}
-	return r.forward(ctx, 0, -1, true)
+	redo := -1
+	if plan.Rewrite {
+		redo = 0
+	}
+	return r.forward(ctx, 0, redo, true)
 }
 
 // newRun is an apply of the items of plan, sorted by path, with the

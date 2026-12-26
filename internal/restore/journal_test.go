@@ -139,6 +139,12 @@ func hookRename(t *testing.T, fn func(n int, rename func() error) error) {
 // applying. The rename must not be the last item of its batch.
 func (e *env) interrupted(a *Applier, n int, items ...Item) {
 	e.t.Helper()
+	e.interruptedPlan(a, n, Plan{Items: items})
+}
+
+// interruptedPlan is interrupted with the plan p.
+func (e *env) interruptedPlan(a *Applier, n int, p Plan) {
+	e.t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	old := renameat
@@ -151,7 +157,7 @@ func (e *env) interrupted(a *Applier, n int, items ...Item) {
 		}
 		return err
 	}
-	if _, err := a.Apply(ctx, Plan{Items: items}, PolicySkip); !errors.Is(err, context.Canceled) {
+	if _, err := a.Apply(ctx, p, PolicySkip); !errors.Is(err, context.Canceled) {
 		e.t.Fatalf("interrupted apply: %v, want canceled", err)
 	}
 }

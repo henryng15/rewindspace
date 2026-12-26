@@ -32,6 +32,7 @@ const (
 	KindSelection  Kind = "selection"
 	KindCheckpoint Kind = "checkpoint"
 	KindToCopy     Kind = "to_copy"
+	KindUndo       Kind = "restore_undo" // Undo restore (section 5.7.8)
 )
 
 // Reason says why a path is in Uncovered or NotRestorable.
@@ -107,6 +108,13 @@ type Plan struct {
 	Files         int   // items that write a file
 	Deletes       int   // items that delete a path
 	Bytes         int64 // size of the content to write
+	// Undoes is the restore that an Undo restore plan undoes; the journal
+	// closes it as rolled back, when it is failed, as the apply starts.
+	Undoes int64
+	// Rewrite: the apply writes again from the store every item that
+	// already holds its target, as after a sync error (the undo of a
+	// failed restore, section 5.7.8).
+	Rewrite bool
 }
 
 // Planner builds the plans of one workspace.
@@ -686,5 +694,51 @@ func (p *Planner) ToCopy(ctx context.Context, versionID int64, dest string) (Pla
 		return b.finish(), nil
 	}
 	b.add(change{path: dest, target: target, expected: State{Absent: true}})
+	return b.finish(), nil
+}
+
+// UndoRestore plans the undo of restore id, committed or failed (Undo
+// restore, spec section 4.3 step 6, section 5.7.8). Every item whose
+// pre-restore checkpoint captured a state other than the restore's target
+// goes back to that copy, or is deleted when the path was absent, with the
+// restore's target as the expected state: the conflict check of the apply
+// skips anything changed since. An item the checkpoint did not capture is
+// not restorable, with the checkpoint's reason. The undo of a failed restore writes again from the store the
+// items that hold their copy already, since a rollback whose sync failed
+// may have left them only in the page cache (section 5.7.7).
+func (p *Planner) UndoRestore(ctx context.Context, id int64) (Plan, error) {
+	rec, err := (&MetaJournal{Meta: p.Meta}).Load(ctx, id)
+	if err != nil {
+		return Plan{}, err
+	}
+	if rec.State != store.RestoreCommitted && rec.State != store.RestoreFailed {
+		return Plan{}, fmt.Errorf("restore plan: restore %d: %w", id, store.ErrRestoreNotUndoable)
+	}
+	// GC may have removed the copies of a finished restore once its
+	// pre-restore checkpoint is past retention; it does not run while
+	// one is failed (section 5.8).
+	if rec.State == store.RestoreCommitted && !store.CheckpointKept(rec.CreatedAtMS, time.Now()) {
+		return Plan{}, fmt.Errorf("restore plan: restore %d is past its checkpoint retention", id)
+	}
+	b, err := p.builder(ctx, KindUndo)
+	if err != nil {
+		return Plan{}, err
+	}
+	b.plan.Undoes, b.plan.Rewrite = id, rec.State == store.RestoreFailed
+	for i, it := range rec.Plan.Items {
+		s, want := rec.Pre[i], targetState(it)
+		switch {
+		case s.Reason != "":
+			// No copy: the path is left as it is.
+			b.refuse(it.Path, s.Reason)
+		case s.State == want:
+		case !s.State.Absent && s.Copy == nil:
+			b.refuse(it.Path, Corrupt)
+		default:
+			// The checkpoint proves the path was absent: no delete needs
+			// CompleteSince here.
+			b.add(change{path: it.Path, target: s.Copy, expected: want})
+		}
+	}
 	return b.finish(), nil
 }

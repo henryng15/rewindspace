@@ -32,6 +32,9 @@ type Record struct {
 	Pre      []Snapshot // one per item
 	Progress int        // items done with
 	Redo     int        // first item of the lowest batch to write again in full, with every later one; -1 for none
+	// CreatedAtMS is when the restore started, right after its
+	// pre-restore checkpoint.
+	CreatedAtMS int64
 }
 
 // ErrPolicyMismatch is a resume asked with another conflict policy than the
@@ -64,7 +67,22 @@ func (j *MetaJournal) Begin(ctx context.Context, p Plan, policy ConflictPolicy, 
 	if err := failpoint.Inject("restore.begin"); err != nil {
 		return 0, err
 	}
-	return j.Meta.AddRestore(ctx, buf.Bytes(), time.Now().UnixMilli())
+	if p.Undoes == 0 && !p.Rewrite {
+		return j.Meta.AddRestore(ctx, buf.Bytes(), time.Now().UnixMilli())
+	}
+	// Undo restore: the restore it undoes is closed in the same
+	// transaction, and a resume writes every batch again, as this apply
+	// does (section 5.7.8). When the restore undone is itself an undo,
+	// closing it reopens the restore it undid.
+	redo := -1
+	if p.Rewrite {
+		redo = 0
+	}
+	undone, err := j.Load(ctx, p.Undoes)
+	if err != nil {
+		return 0, err
+	}
+	return j.Meta.AddUndoRestore(ctx, buf.Bytes(), time.Now().UnixMilli(), p.Undoes, undone.Plan.Undoes, redo)
 }
 
 // BatchDone records the progress.
@@ -110,7 +128,7 @@ func (j *MetaJournal) Load(ctx context.Context, id int64) (Record, error) {
 		return Record{}, fmt.Errorf("restore %d: %d checkpoint states for %d items", id, len(e.Pre), len(e.Plan.Items))
 	}
 	return Record{ID: id, State: row.State, Plan: e.Plan, Policy: e.Policy, Pre: e.Pre,
-		Progress: row.Progress, Redo: row.RedoBatch}, nil
+		Progress: row.Progress, Redo: row.RedoBatch, CreatedAtMS: row.CreatedAtMS}, nil
 }
 
 // Restart marks a failed restore applying again.
@@ -138,12 +156,18 @@ func (j *MetaJournal) Redo(ctx context.Context, id int64, start int) error {
 	return j.Meta.SetRestoreRedo(ctx, id, start)
 }
 
-// RolledBack marks the restore rolled back.
+// RolledBack marks the restore rolled back. The rollback of an undo
+// puts back the partial result of the restore it closed, which is
+// reopened as failed in the same transaction (section 5.7.8).
 func (j *MetaJournal) RolledBack(ctx context.Context, id int64) error {
 	if err := failpoint.Inject("restore.rolled-back"); err != nil {
 		return err
 	}
-	return j.Meta.FinishRestore(ctx, id, store.RestoreRolledBack, time.Now().UnixMilli())
+	rec, err := j.Load(ctx, id)
+	if err != nil {
+		return err
+	}
+	return j.Meta.RollBackRestore(ctx, id, rec.Plan.Undoes, time.Now().UnixMilli())
 }
 
 // Unfinished lists the applying and failed restores.

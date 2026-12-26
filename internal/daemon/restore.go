@@ -14,8 +14,7 @@ import (
 // the resume or the rollback skipped is logged with its path and reason;
 // the report to the client comes with the restore IPC methods.
 func (c *wsCapture) recoverRestores(ctx context.Context) {
-	a := &restore.Applier{Root: c.root, Objects: c.objs, Journal: &restore.MetaJournal{Meta: c.meta}}
-	got, err := a.Recover(ctx)
+	got, err := c.applier().Recover(ctx)
 	if err != nil {
 		c.log.Error("cannot recover the restores", "err", err)
 	}
