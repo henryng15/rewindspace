@@ -451,12 +451,21 @@ stateDiagram-v2
 
 ### 5.8 GC and compaction
 
-1. **Retention mark:** versions older than retention become **expired**, except:
+1. **Retention mark:** versions older than retention become **expired**. The age of a version counts from when it stopped being current: it is older than retention when it and the next version of its path were both captured before the retention period began. Exceptions:
    - the newest durable version of every existing path;
    - the newest durable content version before each tombstone younger than retention;
    - versions referenced by an unfinished restore (`planned`, `applying` or `failed`, since a Failed restore can stay open indefinitely) or a manual checkpoint younger than its own retention (default 30 days).
-2. **Object liveness:** an object is live if any non-expired version (or chunk manifest of one) references it.
-3. **Sweep:** dead objects are removed from the index in one transaction; `packs.live_bytes` updated.
+2. **Object liveness:** an object is live if any non-expired version (or chunk manifest of one) references it, or a writer of the store holds it (content stored whose version has not committed yet).
+3. **Sweep:** expired version rows and dead objects are removed from the index in one transaction; `packs.live_bytes` updated.
+
+   `ObjectStore.GC` (`internal/store/gc.go`, T1.5.1) does steps 1-3. Where the rules leave a doubt it keeps the data:
+   - "Newest durable version" keeps both the newest version with content and the newest one not marked corrupt. A path whose newest row is a missed marker counts as existing.
+   - Every checkpoint younger than 30 days counts as a manual one, and keeps the state of every path at its `seq`.
+   - While any restore is unfinished, nothing is removed, since the plan does not yet say which versions it needs (M1.4).
+   - A path keeps its newest row while it keeps any row. The rows with the highest `seq` and `id` stay, so neither number is used again. `paths` rows stay.
+   - A hold belongs to one writer. A group commit releases its own when it ends, committed or failed. `Put` and `PutReader` give theirs to the caller, which releases it (`Release`) once its version committed or will not; capture does so at the end of each read. A rename's row takes and releases none.
+   - Retention compares wall clock times (`captured_at_ms`) and assumes the clock is right. After a clock set back, or forward by more than the retention period, versions can be kept or expired wrongly, a predecessor of a recent tombstone included. Whatever wires GC into the daemon (T1.5.3) decides on a guard first.
+   - A versions row whose object is not stored fails its commit.
 4. **Compaction** of a sealed pack with live ratio < 50%, and of every damaged pack (`<seq>.pack.damaged`, T1.1.9) whatever its live ratio, since it has no footer and holds a hole or a record that fails authentication:
    1. copy live records into a new pack, `fsync` it and its directory;
    2. in one transaction, repoint object rows to the new pack and mark the old pack `retired`;

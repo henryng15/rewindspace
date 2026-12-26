@@ -66,7 +66,7 @@ CREATE TABLE versions(
   kind INTEGER NOT NULL,                 -- 0 content, 1 tombstone, 2 symlink, 3 missed-marker
   object_id BLOB,                        -- NULL for tombstone and missed-marker
   size INTEGER, mode INTEGER, mtime_ns INTEGER,
-  captured_at_ms INTEGER NOT NULL,       -- wall clock, display only
+  captured_at_ms INTEGER NOT NULL,       -- wall clock: display and retention (GC)
   event_id INTEGER,                      -- source event
   action_id INTEGER,
   UNIQUE(path_id, seq)                   -- one version per path and seq: a retried write is not a second row

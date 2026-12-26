@@ -419,8 +419,7 @@ func Reindex(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys
 	if err := clearStaleMarks(ctx, meta, here, &rep); err != nil {
 		return rep, err
 	}
-	if _, err := meta.db.ExecContext(ctx, `UPDATE packs SET live_bytes =
-		(SELECT coalesce(sum(stored_len + ?), 0) FROM objects WHERE pack_id = packs.id)`,
+	if _, err := meta.db.ExecContext(ctx, countLiveBytes,
 		RecordHeaderSize+RecordTagSize); err != nil {
 		return rep, fmt.Errorf("reindex: live bytes: %w", err)
 	}
