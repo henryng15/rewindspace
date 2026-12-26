@@ -467,9 +467,18 @@ stateDiagram-v2
    - Retention compares wall clock times (`captured_at_ms`) and assumes the clock is right. After a clock set back, or forward by more than the retention period, versions can be kept or expired wrongly, a predecessor of a recent tombstone included. Whatever wires GC into the daemon (T1.5.3) decides on a guard first.
    - A versions row whose object is not stored fails its commit.
 4. **Compaction** of a sealed pack with live ratio < 50%, and of every damaged pack (`<seq>.pack.damaged`, T1.1.9) whatever its live ratio, since it has no footer and holds a hole or a record that fails authentication:
-   1. copy live records into a new pack, `fsync` it and its directory;
-   2. in one transaction, repoint object rows to the new pack and mark the old pack `retired`;
-   3. after commit, delete the old pack file; on crash before deletion, the next GC deletes retired packs; on crash before commit, the new pack is unreferenced and deleted.
+   1. copy live records into the open pack (rolling over to a new one as usual), `fsync` it;
+   2. in one transaction, repoint object rows to the copies and retire the old pack by removing its `packs` row;
+   3. after commit, delete the old pack file and `fsync` the directory; on crash before deletion, the next run deletes the pack no row references; on crash before commit, the copies are unreferenced and reclaimed by a later compaction.
+
+   `ObjectStore.Compact` (`internal/store/compact.go`, T1.5.2) does step 4. The live ratio is the bytes of the records `objects` rows name over the bytes of the records in the file. A second writable pack is never created, since opening the store refuses one. Where there is a doubt the pack is kept:
+   - A pack with a record of a write that has not committed, and the pack taking appends, are left for a later run.
+   - A sealed pack where a record its rows name does not read back is kept.
+   - A damaged pack in which no record authenticates is kept: that is what a wrong key looks like.
+   - Nothing is removed while a version or a manifest names an object with no `objects` row; `rws fsck --reindex` comes first.
+   - An intact copy of an object whose own record is corrupt is copied too and takes its place.
+   - A corrupt object of a removed damaged pack stays marked `corrupt = 1` with no location, so storing its content again repairs it.
+   - The store lock is held for one pack at a time, so writes wait for it. Low priority and the read rate limit are T1.5.4; nothing runs compaction until T1.5.3 wires it into the daemon.
 5. **Quota pressure:** when over quota after GC, shorten effective retention step by step (7 d → 3 d → 1 d) and notify. Never below "newest version" rule.
 
 ### 5.9 Keys

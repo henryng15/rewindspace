@@ -40,6 +40,9 @@ func sweptRows(t *testing.T, s *objStore, ids ...[32]byte) {
 			t.Fatal(err)
 		}
 	}
+	if _, err := s.meta.db.ExecContext(t.Context(), countLiveBytes, RecordHeaderSize+RecordTagSize); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func compact(t *testing.T, o *ObjectStore) CompactReport {
@@ -199,11 +202,9 @@ func TestCompactDamagedPack(t *testing.T) {
 	if packExists(s, 1, DamagedPackExt) {
 		t.Fatal("the damaged pack is still there")
 	}
-	var bad [][32]byte
 	for i, id := range ids {
 		got, err := o.Get(t.Context(), id)
 		if i >= 2 && i <= 4 {
-			bad = append(bad, id)
 			if !errors.Is(err, ErrObjectCorrupt) {
 				t.Errorf("lost object %d: %v, want ErrObjectCorrupt", i, err)
 			}
@@ -273,14 +274,11 @@ func TestCompactKeepsSealedPackWithBadLiveRecord(t *testing.T) {
 func TestCompactRefusesIncompleteIndex(t *testing.T) {
 	smallPacks(t)
 	g := newGCStore(t)
-	var first Committed
+	var ids [][32]byte
 	for i := range 7 {
-		c := g.content(t, "a", blob(i), ago(0))
-		if i == 0 {
-			first = c
-		}
+		ids = append(ids, g.content(t, "a", blob(i), ago(0)).ObjectID)
 	}
-	sweptRows(t, g.objStore, first.ObjectID)
+	sweptRows(t, g.objStore, ids[:4]...) // pack 1 is due
 	before := len(packFiles(t, g.dir))
 	if _, err := g.Compact(t.Context()); err == nil {
 		t.Fatal("Compact of an incomplete index succeeded")

@@ -32,7 +32,7 @@ type GCReport struct {
 
 // GC expires the versions that retention no longer needs and removes the
 // objects nothing references from the index, in one transaction. It changes
-// no pack file: compaction (T1.5.2) frees the disk space.
+// no pack file: Compact frees the disk space.
 //
 // A version is kept while it was current at some time within retention:
 // it, or the next version of its path, was captured within retention. Also
@@ -272,7 +272,12 @@ func (s *ObjectStore) endBatch(b *batch, failed bool) {
 			s.release(id)
 		}
 	}
-	b.holds, b.kept = nil, nil
+	for _, p := range b.placed {
+		if s.pending[p.w.Seq()]--; s.pending[p.w.Seq()] == 0 {
+			delete(s.pending, p.w.Seq())
+		}
+	}
+	b.holds, b.kept, b.placed = nil, nil, nil
 }
 
 // errObjectGone: a versions row would name an object with no objects row.
