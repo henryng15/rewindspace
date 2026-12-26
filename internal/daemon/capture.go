@@ -67,6 +67,10 @@ type wsCapture struct {
 	watcher *capture.Watcher
 	loop    *capture.UnwatchedLoop
 	links   *linker
+	// labels encrypts the labels of the workspace's actions, and timeline
+	// writes them (timeline_writer.go); timeline is nil while paused.
+	labels   *store.LabelCipher
+	timeline *timelineWriter
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -275,6 +279,9 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	if c.objs, err = store.OpenObjectStore(ctx, meta, store.PackDir(dir), sid, keys); err != nil {
 		return fail(err)
 	}
+	if c.labels, err = newLabelCipher(keys, id); err != nil {
+		return fail(err)
+	}
 	c.commit = store.NewCommitter(c.objs)
 	if err := c.recoverGaps(ctx, r.swapping); err != nil {
 		return fail(err)
@@ -284,6 +291,9 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	}
 	if !c.idle {
 		if c.young, err = rebuildTable(ctx, meta, c.table, c.log); err != nil {
+			return fail(err)
+		}
+		if c.timeline, err = newTimelineWriter(ctx, c.root, meta, c.labels, c.payload, c.log, time.Now()); err != nil {
 			return fail(err)
 		}
 	}
@@ -332,12 +342,13 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	// recorded.
 	c.refresh()
 	go c.statusLoop(statusTick)
-	c.wg.Add(captureWorkers + 5)
+	c.wg.Add(captureWorkers + 6)
 	for range captureWorkers {
 		go c.worker()
 	}
 	go c.run()
 	go c.quotaLoop()
+	go c.timelineLoop()
 	go c.rescanner()
 	go func() {
 		defer c.wg.Done()
@@ -413,6 +424,9 @@ func (c *wsCapture) stop(deadline time.Time) {
 	c.wg.Wait()
 	// Every read has reported now.
 	c.stopGaps(lost, c.storeMissed(deadline))
+	if c.timeline != nil {
+		c.writeTimeline(true)
+	}
 	c.closeStore()
 	c.log.Info("capture stopped")
 }
@@ -805,6 +819,7 @@ func (c *wsCapture) event(ev capture.Event) {
 		c.mu.Unlock()
 		c.log.Warn("inotify queue overflow: the workspace is scanned again")
 	}
+	c.timeline.event(ev, time.Now())
 	c.links.event(ev)
 	c.sched.Event(ev)
 }
@@ -1035,6 +1050,7 @@ func (c *wsCapture) commitRead(j job, w store.Write, st capture.Stat, young bool
 		c.log.Error("storing a version failed", "path", j.w.Path, "err", err)
 		return storeFailed(err)
 	}
+	c.timeline.add(store.Change{VersionID: done.VersionID, Seq: j.seq, Path: j.w.Path, AtMS: changedAt(j.w, time.Now()), NoEvent: noEvent(j.w)})
 	return capture.Result{Outcome: capture.OutcomeDurable, Stat: st, Version: done.VersionID, Recheck: young}
 }
 
@@ -1067,10 +1083,10 @@ func (c *wsCapture) rename(j job) capture.Result {
 		return storeFailed(err)
 	}
 	from, ferr := c.submit(w.From, store.Write{Version: &store.Version{Seq: j.seq, Kind: store.VersionTombstone, CapturedAtMS: now}})
+	var fdone store.Committed
 	if ferr == nil {
-		var gone store.Committed
-		gone, ferr = from.Wait(context.Background())
-		c.knownPath(w.From, gone.PathID)
+		fdone, ferr = from.Wait(context.Background())
+		c.knownPath(w.From, fdone.PathID)
 	}
 	done, err := to.Wait(context.Background())
 	c.knownPath(w.Path, done.PathID)
@@ -1084,6 +1100,8 @@ func (c *wsCapture) rename(j job) capture.Result {
 	if err != nil || ferr != nil {
 		return storeFailed(errors.Join(err, ferr))
 	}
+	c.timeline.add(store.Change{VersionID: done.VersionID, Seq: j.seq, Path: w.Path, AtMS: now})
+	c.timeline.add(store.Change{VersionID: fdone.VersionID, Seq: j.seq, Path: w.From, AtMS: now})
 	return capture.Result{Outcome: capture.OutcomeDurable, Version: done.VersionID}
 }
 
@@ -1106,6 +1124,9 @@ func (c *wsCapture) mark(j job, kind int64, at time.Time) {
 		defer c.wg.Done()
 		done, err := p.Wait(context.Background())
 		c.knownPath(j.w.Path, done.PathID)
+		if err == nil {
+			c.timeline.add(store.Change{VersionID: done.VersionID, Seq: j.seq, Path: j.w.Path, AtMS: at.UnixMilli(), NoEvent: noEvent(j.w)})
+		}
 		c.marked(j, kind, at, err)
 	}()
 }

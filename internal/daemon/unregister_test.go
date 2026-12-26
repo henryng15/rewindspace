@@ -375,8 +375,25 @@ func TestUnregisterTimeline(t *testing.T) {
 	check := func(name string, reg *registry) {
 		t.Helper()
 		res, rerr := reg.timeline(context.Background(), proto.TimelineListParams{WorkspaceID: id, Limit: 10})
-		if rerr != nil || len(res.Actions) != 3 || res.Actions[0].ActionID != 3 {
-			t.Errorf("timeline.list %s: %+v %+v, want the 3 kept actions", name, res, rerr)
+		// The 3 seeded actions, then the bursts of the workspace's own
+		// versions, which the timeline writer (T1.3.7) wrote, at the
+		// latest at the stop.
+		bursts := 0
+		if rerr == nil && len(res.Actions) >= 4 {
+			for _, a := range res.Actions[3:] {
+				if a.Kind == "external_burst" {
+					bursts++
+				}
+			}
+		}
+		if rerr != nil || len(res.Actions) < 4 || res.Actions[0].ActionID != 1003 || res.Actions[1].ActionID != 1002 ||
+			res.Actions[2].ActionID != 1001 || bursts != len(res.Actions)-3 {
+			t.Errorf("timeline.list %s: %+v %+v, want the 3 kept actions and bursts", name, res, rerr)
+		}
+		var ungrouped int // of the workspace's own versions, not the seeded ones
+		db := openDB(t, reg, id)
+		if err := db.QueryRow(`SELECT count(*) FROM versions WHERE action_id IS NULL AND seq < 100000`).Scan(&ungrouped); err != nil || ungrouped != 0 {
+			t.Errorf("%s: %d versions in no action, %v", name, ungrouped, err)
 		}
 	}
 	check("after unregister", r)

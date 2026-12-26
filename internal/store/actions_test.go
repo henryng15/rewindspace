@@ -16,16 +16,32 @@ import (
 
 // timelineDB is a workspace database that the tests fill row by row.
 type timelineDB struct {
-	t     *testing.T
-	m     *Meta
-	paths map[string]int64
+	t      *testing.T
+	m      *Meta
+	labels *LabelCipher
+	paths  map[string]int64
+}
+
+// The label key and workspace id of the tests.
+var (
+	labelKey = [MasterKeySize]byte{9, 8, 7}
+	labelWS  = [16]byte{6, 5, 4}
+)
+
+func newLabelCipher(t testing.TB) *LabelCipher {
+	t.Helper()
+	c, err := NewLabelCipher(labelKey, labelWS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
 }
 
 func newTimelineDB(t *testing.T) *timelineDB {
 	t.Helper()
 	m := mustOpen(t, t.TempDir())
 	t.Cleanup(func() { m.Close() })
-	return &timelineDB{t: t, m: m, paths: map[string]int64{}}
+	return &timelineDB{t: t, m: m, labels: newLabelCipher(t), paths: map[string]int64{}}
 }
 
 func (d *timelineDB) exec(query string, args ...any) sql.Result {
@@ -52,7 +68,7 @@ func (d *timelineDB) path(rel string, firstSeq int64) int64 {
 }
 
 // action adds an actions row. endedSeq and endedMS 0 store NULL, label ""
-// stores NULL.
+// stores NULL; any other label is sealed as AddActions seals it.
 func (d *timelineDB) action(kind ActionKind, label string, startedSeq, endedSeq, startedMS, endedMS int64) int64 {
 	d.t.Helper()
 	null := func(v int64) any {
@@ -61,14 +77,14 @@ func (d *timelineDB) action(kind ActionKind, label string, startedSeq, endedSeq,
 		}
 		return v
 	}
-	var lbl any
-	if label != "" {
-		lbl = label
-	}
-	id, err := d.exec(`INSERT INTO actions(kind, started_seq, ended_seq, started_at_ms, ended_at_ms, label)
-		VALUES (?, ?, ?, ?, ?, ?)`, int64(kind), startedSeq, null(endedSeq), startedMS, null(endedMS), lbl).LastInsertId()
+	id, err := d.exec(`INSERT INTO actions(kind, started_seq, ended_seq, started_at_ms, ended_at_ms)
+		VALUES (?, ?, ?, ?, ?)`, int64(kind), startedSeq, null(endedSeq), startedMS, null(endedMS)).LastInsertId()
 	if err != nil {
 		d.t.Fatal(err)
+	}
+	if label != "" {
+		sealed := d.labels.Seal(ActionRow{ID: id, Kind: int64(kind), StartedSeq: startedSeq, StartedAtMS: startedMS}, label)
+		d.exec(`UPDATE actions SET label = ? WHERE id = ?`, sealed, id)
 	}
 	return id
 }
@@ -107,7 +123,7 @@ func (d *timelineDB) gap(fromMS, toMS int64, reason string) {
 
 func (d *timelineDB) list(q TimelineQuery) ([]TimelineAction, int64) {
 	d.t.Helper()
-	page, next, err := d.m.Timeline(context.Background(), q)
+	page, next, err := d.m.Timeline(context.Background(), d.labels, q)
 	if err != nil {
 		d.t.Fatalf("Timeline(%+v): %v", q, err)
 	}
@@ -351,7 +367,7 @@ func TestTimelinePaused(t *testing.T) {
 func TestTimelineUnknownKind(t *testing.T) {
 	d := newTimelineDB(t)
 	d.action(ActionKind(42), "", 1, 1, 1, 1)
-	if _, _, err := d.m.Timeline(context.Background(), TimelineQuery{Before: math.MaxInt64, Limit: 10}); err == nil {
+	if _, _, err := d.m.Timeline(context.Background(), d.labels, TimelineQuery{Before: math.MaxInt64, Limit: 10}); err == nil {
 		t.Error("no error for an actions row of kind 42")
 	}
 }
@@ -375,6 +391,7 @@ func BenchmarkTimeline100k(b *testing.B) {
 	b.Logf("seeded %d actions, %d versions in %v", actions, actions*perAction, time.Since(start).Round(time.Millisecond))
 	ctx := context.Background()
 	all := int64(math.MaxInt64)
+	labels := newLabelCipher(b)
 
 	run := func(name string, q TimelineQuery, open bool, maxMS float64) {
 		b.Run(name, func(b *testing.B) {
@@ -386,7 +403,7 @@ func BenchmarkTimeline100k(b *testing.B) {
 						b.Fatal(err)
 					}
 				}
-				page, _, err := mm.Timeline(ctx, q)
+				page, _, err := mm.Timeline(ctx, labels, q)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -416,9 +433,11 @@ func BenchmarkTimeline100k(b *testing.B) {
 
 // seedTimeline writes actions actions of perAction versions each, one
 // second apart, cycling through paths paths and the four Phase 1 kinds that
-// hold versions, with a paused gap over the last thousand.
+// hold versions, with a paused gap over the last thousand. Each has a
+// sealed label.
 func seedTimeline(b *testing.B, m *Meta, actions, perAction, paths int) {
 	b.Helper()
+	labels := newLabelCipher(b)
 	tx, err := m.db.Begin()
 	if err != nil {
 		b.Fatal(err)
@@ -443,8 +462,10 @@ func seedTimeline(b *testing.B, m *Meta, actions, perAction, paths int) {
 	for a := range actions {
 		first := int64(a*perAction + 1)
 		at := int64(a) * 1000
-		if _, err := addAction.Exec(a+1, int64(kinds[a%len(kinds)]), first, first+int64(perAction)-1, at, at+500,
-			fmt.Sprintf("npm run build -- --step %d", a)); err != nil {
+		kind := int64(kinds[a%len(kinds)])
+		label := labels.Seal(ActionRow{ID: int64(a + 1), Kind: kind, StartedSeq: first, StartedAtMS: at},
+			fmt.Sprintf("npm run build -- --step %d", a))
+		if _, err := addAction.Exec(a+1, kind, first, first+int64(perAction)-1, at, at+500, label); err != nil {
 			b.Fatal(err)
 		}
 		for v := range perAction {

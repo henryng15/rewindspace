@@ -42,6 +42,11 @@ func (c *fakeClock) add(d time.Duration) {
 type fakeWorker struct {
 	room int
 	got  []Work
+	// readAt holds the LastEvent of each read taken, which got leaves
+	// out (TestSchedReadLastEvent checks it).
+	readAt []time.Time
+	// scans holds each scan taken with its token, which got leaves out.
+	scans []Work
 }
 
 func (w *fakeWorker) Offer(x Work) bool {
@@ -52,7 +57,14 @@ func (w *fakeWorker) Offer(x Work) bool {
 		w.room--
 	}
 	x.Ingest = false // TestSchedIngest checks it
-	x.Scan = 0       // the scheduler's own token
+	if x.Kind == WorkScan {
+		w.scans = append(w.scans, x) // with its token, for Scanned
+	}
+	x.Scan = 0 // the scheduler's own token
+	if x.Kind == WorkRead {
+		w.readAt = append(w.readAt, x.LastEvent)
+		x.LastEvent = time.Time{}
+	}
 	w.got = append(w.got, x)
 	return true
 }
@@ -195,6 +207,51 @@ func TestSchedSettle(t *testing.T) {
 	h.wantState("a.txt", PathReading)
 	h.after(time.Second)
 	h.want()
+}
+
+// TestSchedReadLastEvent: a read of a change an event reported carries the
+// time of the last event on its path, when the file changed (T1.3.7); a
+// read the ingest queued carries none.
+func TestSchedReadLastEvent(t *testing.T) {
+	h := newSched(t)
+	h.ev(OpCreate, "a.txt")
+	h.after(100 * time.Millisecond)
+	h.ev(OpModify, "a.txt")
+	last := h.clock.now()
+	h.after(settleDelay)
+	h.want(read("a.txt"))
+	h.s.Ingest("b.txt", IngestUntracked, Stat{Mode: 0o100600, Size: 1, Inode: 1})
+	h.after(time.Millisecond)
+	h.want(read("b.txt"))
+	if !slices.Equal(h.w.readAt, []time.Time{last, {}}) {
+		t.Errorf("LastEvent of the reads = %v, want %v and none", h.w.readAt, last)
+	}
+}
+
+// TestSchedOldestUnread: the oldest event that no durable version covers,
+// over the files waiting and being read; a refused read does not count.
+func TestSchedOldestUnread(t *testing.T) {
+	h := newSched(t)
+	if at, ok := h.s.OldestUnread(); ok {
+		t.Fatalf("OldestUnread = %v with nothing changed", at)
+	}
+	h.ev(OpCreate, "a.txt")
+	first := h.clock.now()
+	h.after(100 * time.Millisecond)
+	h.ev(OpCreate, "b.txt")
+	if at, ok := h.s.OldestUnread(); !ok || !at.Equal(first) {
+		t.Errorf("OldestUnread waiting = %v %v, want %v", at, ok, first)
+	}
+	h.after(settleDelay) // both are being read now
+	h.want(read("a.txt"), read("b.txt"))
+	if at, ok := h.s.OldestUnread(); !ok || !at.Equal(first) {
+		t.Errorf("OldestUnread reading = %v %v, want %v", at, ok, first)
+	}
+	h.s.Complete(read("a.txt"), Result{Outcome: OutcomeChanged, Denied: true})
+	h.s.Complete(read("b.txt"), durableResult(Stat{Mode: 0o100600, Size: 1, MtimeNs: 1, CtimeNs: 1, Inode: 1}, 2))
+	if at, ok := h.s.OldestUnread(); ok {
+		t.Errorf("OldestUnread = %v after a refused and a durable read", at)
+	}
 }
 
 // TestSchedCloseWrite: IN_CLOSE_WRITE shortens the settle delay to 50 ms
@@ -4281,4 +4338,76 @@ func TestSchedQuotaRefusedIngest(t *testing.T) {
 	if got := h.s.Stats(); got.StoreFailedQuota != 0 || got.IngestLeft != 0 {
 		t.Errorf("Stats once stored = %+v, want nothing refused and the ingest done", got)
 	}
+}
+
+// scanOffered returns the scan of dir the scheduler offered, and fails
+// the test when it offered other work or none.
+func (h *sched) scanOffered(dir string) Work {
+	h.t.Helper()
+	got := h.w.got
+	h.w.got = nil
+	if len(got) != 1 || got[0].Kind != WorkScan || got[0].Path != dir {
+		h.t.Fatalf("offered:\n%s\nwant the scan of %s", workList(got), dir)
+	}
+	return h.w.scans[len(h.w.scans)-1]
+}
+
+// TestSchedSubtreeScanLastEvent: the read of a change that the scan a
+// folder event asked for found (a folder created, as when a build writes
+// into a folder it made) carries the time the scan found it, so the
+// timeline counts it as an event's (T1.3.7), also when its read is tried
+// again. The reconcile scan of the whole root gives none, and neither
+// does a scan the caller runs (a scope change, a folder with no watch).
+func TestSchedSubtreeScanLastEvent(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "out/a.o", "a")
+	put(t, h.root, "b.txt", "b")
+	put(t, h.root, "old/c.txt", "c")
+	h.s.Event(Event{Op: OpCreate, Path: "out", Dir: true})
+	h.s.Advance()
+	w := h.scanOffered("out")
+	found := h.clock.now()
+	h.s.Scanned(w, ScanResult{Changes: []Change{{Kind: ChangeCreated, Path: "out/a.o", Stat: diskStat(t, h.root, "out/a.o")}}}, nil)
+	h.s.Scanned(scanOf("."), ScanResult{Changes: []Change{{Kind: ChangeCreated, Path: "b.txt", Stat: diskStat(t, h.root, "b.txt")}}}, nil)
+	h.s.Scanned(h.s.TrackScanAt("old", 1), ScanResult{Changes: []Change{{Kind: ChangeCreated, Path: "old/c.txt", Stat: diskStat(t, h.root, "old/c.txt")}}}, nil)
+	h.want(reconcile("out/a.o"), reconcile("b.txt"), reconcile("old/c.txt"))
+	if !slices.Equal(h.w.readAt, []time.Time{found, {}, {}}) {
+		t.Fatalf("LastEvent of the reads = %v, want %v, none and none", h.w.readAt, found)
+	}
+	// Read again after a torn read: the time stays.
+	h.s.Complete(reconcile("out/a.o"), Result{Outcome: OutcomeChanged})
+	h.after(settleDelay)
+	h.want(reconcile("out/a.o"))
+	if got := h.w.readAt[len(h.w.readAt)-1]; !got.Equal(found) {
+		t.Errorf("LastEvent of the read tried again = %v, want %v", got, found)
+	}
+}
+
+// TestSchedSubtreeScanTombstone: the tombstone of a file that the scan a
+// folder event asked for found gone (a folder deleted whose files gave no
+// event of their own) carries the time the scan found it; one the
+// reconcile scan of the whole root found gone carries none (T1.3.7).
+func TestSchedSubtreeScanTombstone(t *testing.T) {
+	h := newSched(t)
+	for i, p := range []string{"build/a.o", "c.txt"} {
+		put(t, h.root, p, "x")
+		h.ev(OpCreate, p)
+		h.after(settleDelay)
+		h.want(read(p))
+		h.s.Complete(read(p), durableResult(diskStat(t, h.root, p), int64(i+1)))
+	}
+	if err := os.RemoveAll(filepath.Join(h.root, "build")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(h.root, "c.txt")); err != nil {
+		t.Fatal(err)
+	}
+	h.s.Event(Event{Op: OpDelete, Path: "build", Dir: true})
+	h.after(deleteGrace)
+	w := h.scanOffered("build")
+	found := h.clock.now()
+	h.s.Scanned(w, ScanResult{Changes: []Change{{Kind: ChangeDeleted, Path: "build/a.o"}}}, nil)
+	h.s.Scanned(scanOf("."), ScanResult{Changes: []Change{{Kind: ChangeDeleted, Path: "c.txt"}}}, nil)
+	h.want(Work{Kind: WorkTombstone, Path: "build/a.o", Version: 1, Reconcile: true, LastEvent: found},
+		Work{Kind: WorkTombstone, Path: "c.txt", Version: 2, Reconcile: true})
 }

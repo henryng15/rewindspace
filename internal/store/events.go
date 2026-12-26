@@ -47,7 +47,8 @@ type EventData struct {
 	Repo, Branch, Commit string
 	// A Git operation found by the Git op detector (T1.3.3): the times of
 	// its first and last change and its reflog label. events.ingest never
-	// sets them; the daemon writes them (T1.3.7).
+	// sets them; they are kept for the daemon, which writes none in Phase 1
+	// (the timeline writer, T1.3.7, keeps the operations in memory).
 	FirstMS, LastMS int64
 	Label           string
 }

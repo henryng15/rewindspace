@@ -186,7 +186,11 @@ func TestGCKeepsNewestTombstone(t *testing.T) {
 	}
 	again := g.write(t, "f", VersionContent, detBytes(3, 100), gcNow.UnixMilli())
 	g.exec(t, `UPDATE versions SET action_id = ?, size = 100 WHERE id = ?`, aid, again.VersionID)
-	page, _, err := g.meta.Timeline(t.Context(), TimelineQuery{Before: g.seq + 2, Limit: 10})
+	labels, err := NewLabelCipher([MasterKeySize]byte{1}, [16]byte{2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, _, err := g.meta.Timeline(t.Context(), labels, TimelineQuery{Before: g.seq + 2, Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}

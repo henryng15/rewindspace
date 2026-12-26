@@ -495,20 +495,26 @@ func TestDeriveKeysGolden(t *testing.T) {
 		ContextObjectID: {got.ObjectID, "5cf91683b26bafa61261aa5b420034034ad8a1ee46a89e4c1307171c2a19fc54"},
 		ContextAEAD:     {got.AEAD, "a896413da865da6a87bf557a05b4d8fcce680553e51c3f152def6957fb7231b6"},
 		ContextPayload:  {got.Payload, "d5ccd2a8f4370b51aead15b3e55ab12be77bfbefbb02b29c93fd03c988bdbab8"},
+		ContextLabel:    {got.Label, "4890c306cf0a903d745583f5bef30c02ea04a3bb187808f6b05dc6dc6b75a78c"},
 	}
 	for ctx, w := range want {
 		if h := hex.EncodeToString(w.key[:]); h != w.hex {
 			t.Errorf("%q: %s, want %s", ctx, h, w.hex)
 		}
 	}
-	if got.ObjectID == got.AEAD || got.AEAD == got.Payload || got.ObjectID == got.Payload {
-		t.Error("two contexts derived the same key")
+	keys := [][MasterKeySize]byte{got.ObjectID, got.AEAD, got.Payload, got.Label}
+	for i := range keys {
+		for j := range i {
+			if keys[i] == keys[j] {
+				t.Error("two contexts derived the same key")
+			}
+		}
 	}
 	if DeriveKeys(master) != got {
 		t.Error("DeriveKeys is not deterministic")
 	}
 	master[0] ^= 1
-	if other := DeriveKeys(master); other.ObjectID == got.ObjectID || other.AEAD == got.AEAD || other.Payload == got.Payload {
+	if other := DeriveKeys(master); other.ObjectID == got.ObjectID || other.AEAD == got.AEAD || other.Payload == got.Payload || other.Label == got.Label {
 		t.Error("a different master key derived an equal key")
 	}
 }
