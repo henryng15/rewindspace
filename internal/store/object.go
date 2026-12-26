@@ -94,6 +94,12 @@ type ObjectStore struct {
 	bloom   *bloomFilter
 	closed  bool
 	held    map[[32]byte]int // objects GC must keep, by hold count (gc.go)
+	// pending counts, by pack, the records of batches that have not ended:
+	// no row names them yet, so Compact keeps their packs.
+	pending map[uint64]int
+	// moveMu keeps Compact from removing a pack between a Get reading an
+	// objects row and opening the pack it names (compact.go).
+	moveMu sync.RWMutex
 	// dirSynced: dir and its entry in its parent were synced since the
 	// store opened (mkdirAllSync), so new packs skip that step.
 	dirSynced bool
@@ -187,7 +193,8 @@ func (s *ObjectStore) openPacks(ctx context.Context) error {
 		default:
 			f.open = true
 		}
-		// Damaged packs count too: their sequence is never used again.
+		// Damaged packs count too. Compact may remove the newest pack, and
+		// then its sequence is used again: no row names it by then.
 		newest = max(newest, seq)
 	}
 
@@ -393,26 +400,9 @@ func (s *ObjectStore) authenticate(w *PackWriter) error {
 // pack, such as a permission or other I/O error, is returned, not taken
 // for damage, as in Fsck.
 func (s *ObjectStore) damagedObjects(ctx context.Context, seq uint64, name string) ([][32]byte, error) {
-	q, err := s.meta.db.QueryContext(ctx, `SELECT id, kind, plain_len, pack_id, offset, stored_len FROM objects
-		WHERE pack_id = ? ORDER BY offset`, int64(seq))
+	ids, rows, err := s.packObjects(ctx, seq)
 	if err != nil {
-		return nil, fmt.Errorf("object store: read objects of pack %d: %w", seq, err)
-	}
-	var ids [][32]byte
-	var rows []objRow
-	for q.Next() {
-		var id []byte
-		var row objRow
-		if err := q.Scan(&id, &row.kind, &row.plainLen, &row.packID, &row.offset, &row.storedLen); err != nil {
-			q.Close()
-			return nil, fmt.Errorf("object store: read objects of pack %d: %w", seq, err)
-		}
-		ids = append(ids, [32]byte(padID(id)))
-		rows = append(rows, row)
-	}
-	q.Close()
-	if err := q.Err(); err != nil {
-		return nil, fmt.Errorf("object store: read objects of pack %d: %w", seq, err)
+		return nil, err
 	}
 	if len(ids) == 0 {
 		return nil, nil
@@ -437,6 +427,31 @@ func (s *ObjectStore) damagedObjects(ctx context.Context, seq uint64, name strin
 		}
 	}
 	return bad, nil
+}
+
+// packObjects returns the objects rows that point into pack seq, by offset.
+func (s *ObjectStore) packObjects(ctx context.Context, seq uint64) ([][32]byte, []objRow, error) {
+	q, err := s.meta.db.QueryContext(ctx, `SELECT id, kind, plain_len, pack_id, offset, stored_len FROM objects
+		WHERE pack_id = ? ORDER BY offset`, int64(seq))
+	if err != nil {
+		return nil, nil, fmt.Errorf("object store: read objects of pack %d: %w", seq, err)
+	}
+	defer q.Close()
+	var ids [][32]byte
+	var rows []objRow
+	for q.Next() {
+		var id []byte
+		var row objRow
+		if err := q.Scan(&id, &row.kind, &row.plainLen, &row.packID, &row.offset, &row.storedLen); err != nil {
+			return nil, nil, fmt.Errorf("object store: read objects of pack %d: %w", seq, err)
+		}
+		ids = append(ids, [32]byte(padID(id)))
+		rows = append(rows, row)
+	}
+	if err := q.Err(); err != nil {
+		return nil, nil, fmt.Errorf("object store: read objects of pack %d: %w", seq, err)
+	}
+	return ids, rows, nil
 }
 
 type execer interface {
@@ -634,7 +649,7 @@ func (s *ObjectStore) stageStreamed(ctx context.Context, b *batch, r newRecord) 
 		b.ids = map[[32]byte]bool{}
 	}
 	b.ids[p.id] = true
-	b.placed = append(b.placed, p)
+	s.addPlaced(b, p)
 	return nil
 }
 
@@ -729,11 +744,23 @@ func (s *ObjectStore) stage(ctx context.Context, b *batch, id [32]byte, content 
 	for _, p := range placed {
 		b.ids[p.id] = true
 	}
-	b.placed = append(b.placed, placed...)
+	s.addPlaced(b, placed...)
 	if len(entries) > 0 {
 		b.manifests = append(b.manifests, manifestRows{id: id, entries: entries})
 	}
 	return nil
+}
+
+// addPlaced adds appended records to b. The caller holds s.mu; endBatch
+// takes them off s.pending.
+func (s *ObjectStore) addPlaced(b *batch, placed ...placedRecord) {
+	if s.pending == nil {
+		s.pending = map[uint64]int{}
+	}
+	for _, p := range placed {
+		s.pending[p.w.Seq()]++
+	}
+	b.placed = append(b.placed, placed...)
 }
 
 // commit makes b durable in the order of spec section 3: it syncs every
@@ -974,10 +1001,8 @@ func (s *ObjectStore) insert(ctx context.Context, b *batch) error {
 		live[p.w] += n * p.size
 	}
 	for _, w := range packs {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO packs(id, path, size, live_bytes, sealed) VALUES (?, ?, ?, ?, ?)
-			ON CONFLICT(id) DO UPDATE SET size = excluded.size, live_bytes = live_bytes + excluded.live_bytes`,
-			int64(w.Seq()), filepath.Base(w.Path()), w.Size(), live[w], w.Sealed()); err != nil {
-			return fmt.Errorf("object store: record pack %d: %w", w.Seq(), err)
+		if err := addPackBytes(ctx, tx, w, live[w]); err != nil {
+			return err
 		}
 	}
 	for _, m := range b.manifests {
@@ -1023,6 +1048,16 @@ func (s *ObjectStore) insert(ctx context.Context, b *batch) error {
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("object store: commit: %w", err)
+	}
+	return nil
+}
+
+// addPackBytes writes the packs row of w, adding n to its live_bytes.
+func addPackBytes(ctx context.Context, tx *sql.Tx, w *PackWriter, n int64) error {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO packs(id, path, size, live_bytes, sealed) VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET size = excluded.size, live_bytes = live_bytes + excluded.live_bytes`,
+		int64(w.Seq()), filepath.Base(w.Path()), w.Size(), n, w.Sealed()); err != nil {
+		return fmt.Errorf("object store: record pack %d: %w", w.Seq(), err)
 	}
 	return nil
 }
@@ -1200,6 +1235,8 @@ func (s *ObjectStore) each(ctx context.Context, id [32]byte, emit func(p []byte,
 // as get does, and returns its kind, the row's plain_len and the record
 // plaintext. A manifest is not reassembled: its chunks are not read.
 func (s *ObjectStore) getRecord(ctx context.Context, id [32]byte, inManifest bool) (RecordKind, int64, []byte, error) {
+	s.moveMu.RLock()
+	defer s.moveMu.RUnlock()
 	var row objRow
 	err := s.meta.db.QueryRowContext(ctx, `SELECT kind, plain_len, pack_id, offset, stored_len FROM objects WHERE id = ?`,
 		id[:]).Scan(&row.kind, &row.plainLen, &row.packID, &row.offset, &row.storedLen)

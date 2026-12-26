@@ -58,7 +58,16 @@ const (
 	// wReindex runs Reindex on a store of base items whose objects rows
 	// were deleted, then puts more.
 	wReindex = "reindex"
+	// wCompact compacts a store of small sealed packs most of whose
+	// objects were swept, then puts more.
+	wCompact = "compact"
+	// wCompactDamaged compacts a store whose pack 1 was set aside as
+	// damaged, then puts more.
+	wCompactDamaged = "compact-damaged"
 )
+
+// compactBase is how many base items wCompact puts.
+const compactBase = 30
 
 // fpCase is a failpoint, the workload that reaches it and the hits its
 // cases stop at.
@@ -107,7 +116,29 @@ var failpoints = []fpCase{
 	{"pack-finish-seal-syncdir", wSeal, []int{1}},
 	{"reindex-sync", wReindex, []int{1}},
 	{"reindex-commit", wReindex, []int{1}},
+	{"reindex-prune-commit", wReindex, []int{1}},
 	{"reindex-clear-commit", wReindex, []int{1}},
+	{"pack-append", wCompact, []int{1, 4}},
+	{"pack-sync", wCompact, []int{1, 3}},
+	{"pack-create-header", wCompact, []int{1}},
+	{"pack-create-sync", wCompact, []int{1}},
+	{"pack-create-syncdir", wCompact, []int{1}},
+	{"pack-seal-footer", wCompact, []int{1}},
+	{"pack-seal-sync", wCompact, []int{1}},
+	{"pack-seal-chmod", wCompact, []int{1}},
+	{"pack-seal-sync-readonly", wCompact, []int{1}},
+	{"pack-seal-link", wCompact, []int{1}},
+	{"pack-seal-unlink", wCompact, []int{1}},
+	{"pack-seal-syncdir", wCompact, []int{1}},
+	{"object-rollover", wCompact, []int{1}},
+	{"compact-commit", wCompact, []int{1, 3}},
+	{"compact-remove", wCompact, []int{1, 3}},
+	{"compact-syncdir", wCompact, []int{1, 3}},
+	{"pack-append", wCompactDamaged, []int{1, 4}},
+	{"pack-sync", wCompactDamaged, []int{1}},
+	{"compact-commit", wCompactDamaged, []int{1}},
+	{"compact-remove", wCompactDamaged, []int{1}},
+	{"compact-syncdir", wCompactDamaged, []int{1}},
 }
 
 var (
@@ -154,7 +185,7 @@ const (
 // damagedItems is, by workload, the base items whose records setup
 // damaged: those the hole of wHole overlaps, and the one record of wAuth
 // whose tag it flipped.
-var damagedItems = map[string][]int{wHole: {2, 3, 4}, wAuth: {3}}
+var damagedItems = map[string][]int{wHole: {2, 3, 4}, wAuth: {3}, wCompactDamaged: {2, 3, 4}}
 
 // open opens the store in dir.
 func open(ctx context.Context, dir string) (*store.Meta, *store.ObjectStore, error) {
@@ -233,6 +264,29 @@ func setup(t *testing.T, dir, w string) prepared {
 			t.Fatalf("after a crash at pack-seal-link: %v, want a read-only open pack 1", err)
 		}
 		return p
+	case wCompact:
+		// Small packs, then two of three objects swept.
+		store.MaxPackSize = packSize
+		meta, s, err := open(ctx, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer meta.Close()
+		defer s.Close()
+		for i := range compactBase {
+			id, err := s.Put(ctx, baseBlob(i))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i%3 == 0 {
+				p.base[i] = id
+				continue
+			}
+			if _, err := db.Exec(`DELETE FROM objects WHERE id = ?`, id[:]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return p
 	}
 	store.MaxPackSize = 64 << 20 // every base item in pack 1
 	meta, s, err := open(ctx, dir)
@@ -276,12 +330,20 @@ func setup(t *testing.T, dir, w string) prepared {
 		if _, err := f.WriteAt(rec, fi.Size()); err != nil {
 			t.Fatal(err)
 		}
-	case wHole: // from inside record 2's payload to inside record 4's header
+	case wHole, wCompactDamaged: // from inside record 2's payload to inside record 4's header
 		from := off(2) + store.RecordHeaderSize + 100
 		if _, err := f.WriteAt(make([]byte, off(4)+10-from), from); err != nil {
 			t.Fatal(err)
 		}
-		if p.damaged, err = os.ReadFile(path); err != nil {
+		if w == wCompactDamaged {
+			// Opening sets the pack aside.
+			meta, s, err := open(ctx, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.Close()
+			meta.Close()
+		} else if p.damaged, err = os.ReadFile(path); err != nil {
 			t.Fatal(err)
 		}
 	case wAuth: // one bit of record 3's tag: the record stays whole
@@ -337,6 +399,11 @@ func workload(ctx context.Context, dir, w string, report func(string)) {
 		report("open-failed " + err.Error())
 		return
 	}
+	if compacts(w) {
+		if _, err := s.Compact(ctx); err != nil {
+			report("fail compact " + err.Error())
+		}
+	}
 	c := store.NewCommitter(s)
 	first, n := 0, putItems
 	if w != wPut {
@@ -368,6 +435,38 @@ func workload(ctx context.Context, dir, w string, report func(string)) {
 	s.Close()
 	meta.Close()
 	report("done")
+}
+
+func compacts(w string) bool { return w == wCompact || w == wCompactDamaged }
+
+// finishCompact checks, after a fault in Compact, that the next run
+// finishes it and that no pack it was to retire is left.
+func finishCompact(t *testing.T, dir, w string, s *store.ObjectStore, p prepared) {
+	t.Helper()
+	ctx := t.Context()
+	if _, err := s.Compact(ctx); err != nil {
+		t.Fatalf("Compact after the fault: %v", err)
+	}
+	for i, id := range p.base {
+		if slices.Contains(damagedItems[w], i) {
+			continue
+		}
+		if got, err := s.Get(ctx, id); err != nil || !bytes.Equal(got, baseBlob(i)) {
+			t.Errorf("base item %d after Compact: %v", i, err)
+		}
+	}
+	if w == wCompactDamaged {
+		if _, err := os.Stat(filepath.Join(packsDir(dir), "0000000001"+store.DamagedPackExt)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("damaged pack after Compact: %v, want it removed", err)
+		}
+		return
+	}
+	// Every sealed pack left is at least half live.
+	db := rawDB(t, dir)
+	if n := count(t, db, `SELECT count(*) FROM packs WHERE sealed = 1 AND live_bytes * 2 < size - ?`,
+		store.PackHeaderSize+store.PackFooterSize); n != 0 {
+		t.Errorf("%d sealed packs under half live after Compact", n)
+	}
 }
 
 // acks parses the "ack" lines of a workload.
@@ -418,6 +517,9 @@ func check(t *testing.T, dir, w string, p prepared, acked map[int][32]byte) {
 			s.Close()
 			t.Fatalf("acknowledged item %d: %d bytes, %v; want its content", i, len(got), err)
 		}
+	}
+	if compacts(w) {
+		finishCompact(t, dir, w, s, p)
 	}
 	inHole := map[[32]byte]bool{}
 	for i, id := range p.base {
@@ -603,7 +705,7 @@ func TestFailpointTableIsComplete(t *testing.T) {
 	old := store.MaxPackSize
 	t.Cleanup(func() { store.MaxPackSize = old; failpoint.Reset() })
 	reached := map[string]bool{}
-	for _, w := range []string{wPut, wTail, wHole, wAuth, wHeader, wSeal, wReindex} {
+	for _, w := range []string{wPut, wTail, wHole, wAuth, wHeader, wSeal, wReindex, wCompact, wCompactDamaged} {
 		dir := t.TempDir()
 		setup(t, dir, w)
 		failpoint.Reset()

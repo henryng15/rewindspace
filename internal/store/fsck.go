@@ -397,6 +397,8 @@ type ReindexReport struct {
 // manifest's mark is cleared only when none of its chunks is missing or
 // still marked. Every pack file gets its packs row (path, size, sealed),
 // and live_bytes is recomputed from the objects rows. Each pack
+// A manifest that no versions row names and whose chunks are not all
+// indexed gets no row (dropDeadManifests). Each pack
 // is fsynced before the transaction that indexes it, so no row ever
 // references bytes that are not durable (spec section 3). Pack files are
 // not changed. The caller must own the store (no daemon writes it).
@@ -411,10 +413,14 @@ func Reindex(ctx context.Context, meta *Meta, dir string, storeID [16]byte, keys
 		return rep, err
 	}
 	var here []authRecord
+	added := map[[32]byte]bool{} // objects rows this run added
 	for _, seq := range slices.Sorted(maps.Keys(files)) {
-		if err := s.reindexPack(ctx, seq, files[seq], &rep, &here); err != nil {
+		if err := s.reindexPack(ctx, seq, files[seq], &rep, &here, added); err != nil {
 			return rep, err
 		}
+	}
+	if err := dropDeadManifests(ctx, meta, added, &rep); err != nil {
+		return rep, err
 	}
 	if err := clearStaleMarks(ctx, meta, here, &rep); err != nil {
 		return rep, err
@@ -466,6 +472,56 @@ func clearStaleMarks(ctx context.Context, meta *Meta, here []authRecord, rep *Re
 		}
 	}
 	if err := failpoint.Inject("reindex-clear-commit"); err != nil {
+		return fmt.Errorf("reindex: commit: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("reindex: commit: %w", err)
+	}
+	return nil
+}
+
+// dropDeadManifests removes the rows of the manifests that no versions row
+// names and that list a chunk with no objects row. Such a record is left
+// over from content GC swept and compaction removed the chunks of: indexed,
+// it would read as damage, and its chunks rows would stop Compact. The
+// record stays in its pack, so a later Reindex that finds the chunks adds
+// it.
+func dropDeadManifests(ctx context.Context, meta *Meta, added map[[32]byte]bool, rep *ReindexReport) error {
+	tx, err := meta.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("reindex: %w", err)
+	}
+	defer tx.Rollback()
+	q, err := tx.QueryContext(ctx, `SELECT id FROM objects o WHERE kind = ?
+		AND NOT EXISTS (SELECT 1 FROM versions v WHERE v.object_id = o.id)
+		AND EXISTS (SELECT 1 FROM chunks c WHERE c.object_id = o.id AND c.chunk_id NOT IN (SELECT id FROM objects))`,
+		objectKindManifest)
+	if err != nil {
+		return fmt.Errorf("reindex: read manifests: %w", err)
+	}
+	defer q.Close()
+	var dead [][32]byte
+	for q.Next() {
+		var id []byte
+		if err := q.Scan(&id); err != nil {
+			return fmt.Errorf("reindex: read manifests: %w", err)
+		}
+		dead = append(dead, [32]byte(padID(id)))
+	}
+	if err := q.Err(); err != nil {
+		return fmt.Errorf("reindex: read manifests: %w", err)
+	}
+	for _, id := range dead {
+		for _, query := range []string{`DELETE FROM chunks WHERE object_id = ?`, `DELETE FROM objects WHERE id = ?`} {
+			if _, err := tx.ExecContext(ctx, query, id[:]); err != nil {
+				return fmt.Errorf("reindex: drop manifest: %w", err)
+			}
+		}
+		if added[id] {
+			rep.Added--
+		}
+	}
+	if err := failpoint.Inject("reindex-prune-commit"); err != nil {
 		return fmt.Errorf("reindex: commit: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -527,7 +583,8 @@ func (s *ObjectStore) verifyRecord(seq uint64, e PackEntry) (h RecordHeader, kin
 
 // reindexPack indexes the records of pack seq in one transaction, and adds
 // to here the records whose existing row already points at them.
-func (s *ObjectStore) reindexPack(ctx context.Context, seq uint64, name string, rep *ReindexReport, here *[]authRecord) error {
+func (s *ObjectStore) reindexPack(ctx context.Context, seq uint64, name string, rep *ReindexReport, here *[]authRecord,
+	added map[[32]byte]bool) error {
 	skip := func(err error) { rep.Skipped = append(rep.Skipped, PackProblem{seq, err}) }
 	r, err := OpenPackReader(filepath.Join(s.dir, name), s.storeID)
 	if err != nil {
@@ -594,6 +651,9 @@ func (s *ObjectStore) reindexPack(ctx context.Context, seq uint64, name string, 
 		}
 		rep.Records++
 		rep.Added += int(n)
+		if n == 1 {
+			added[p.id] = true
+		}
 		if n == 0 {
 			repaired, pointsHere, err := s.repoint(ctx, tx, seq, p)
 			if err != nil {
