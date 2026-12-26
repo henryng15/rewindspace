@@ -2488,7 +2488,7 @@ func readOut(t *testing.T) *sched {
 	return h
 }
 
-// T1.2.9 review: a folder that enters scan mode after the mark drops
+// T1.2.9: a folder that enters scan mode after the mark drops
 // nothing a barrier waits for.
 func TestSchedBarrierScanModeAfterMark(t *testing.T) {
 	t.Run("change during a read", func(t *testing.T) {
@@ -2947,7 +2947,7 @@ func (h *sched) renameOver(p string) {
 	h.move(OpMovedTo, p, false, 7)
 }
 
-// PR #128 finding 2: a change that came during a read and was then
+// A change that came during a read and was then
 // renamed over is lost, with a missed marker.
 func TestSchedBarrierReplacedDuringRead(t *testing.T) {
 	h := newSched(t)

@@ -311,7 +311,7 @@ func (c *wsCapture) closeStore() {
 // rescanner to give it to the watcher and, with full, for a scan of the
 // whole workspace after it. The scheduler and the scans have the new
 // scope when request returns, so a change made after it is judged by
-// that scope (second review of PR #99); the walk of the watcher and the
+// that scope; the walk of the watcher and the
 // scans come later. Requests made before the rescanner took the last one
 // are merged: the watcher gets the newest scope, and the scan covers what
 // every one of them called for. Two scopes merged ask for a scan of the

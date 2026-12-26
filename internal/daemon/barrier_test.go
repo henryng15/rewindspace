@@ -783,7 +783,7 @@ func removeOnRead(rel, file string, armed *atomic.Bool) func(context.Context, ca
 	}
 }
 
-// PR #128 finding 1, scan mode: a change that only the barrier's scan
+// Scan mode: a change that only the barrier's scan
 // finds, deleted before it is read.
 func TestBarrierLostScanMode(t *testing.T) {
 	fastStatus(t)
@@ -818,7 +818,7 @@ func TestBarrierLostScanMode(t *testing.T) {
 	wantGaps(t, barrier(t, r, id, 10*time.Second), lostGap)
 }
 
-// PR #128 finding 1, unwatched folder.
+// Unwatched folder.
 func TestBarrierLostUnwatched(t *testing.T) {
 	unwatchedChild(t, "TestBarrierLostUnwatched", "RWS_BARRIER_F1U", func(t *testing.T, root string) {
 		fastStatus(t)
@@ -834,7 +834,7 @@ func TestBarrierLostUnwatched(t *testing.T) {
 	})
 }
 
-// PR #128 finding 1: a change that only the barrier's scan finds is read,
+// A change that only the barrier's scan finds is read,
 // and its file is deleted while the barrier waits for its second read.
 func TestBarrierLostSecondRead(t *testing.T) {
 	unwatchedChild(t, "TestBarrierLostSecondRead", "RWS_BARRIER_F1Y", func(t *testing.T, root string) {
@@ -858,7 +858,7 @@ func TestBarrierLostSecondRead(t *testing.T) {
 	})
 }
 
-// PR #128 finding 2: a change made during a read is renamed over during
+// A change made during a read is renamed over during
 // the barrier.
 func TestBarrierReplacedDuringRead(t *testing.T) {
 	r, id, root, release := heldRead(t, "f")

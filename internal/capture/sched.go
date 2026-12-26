@@ -323,7 +323,7 @@ type flight struct {
 	// lost is the time of the change the read was for, set when the file
 	// was deleted or renamed over during the read: if the read then finds
 	// no file in scope (OutcomeNotFile), that change was never read and
-	// gets a missed marker (second review of PR #99). missedAt is the time
+	// gets a missed marker. missedAt is the time
 	// of a change that came during the read and was deleted or replaced.
 	lost, missedAt time.Time
 	// d is the record of the file being read (barrier.go), nil once the
