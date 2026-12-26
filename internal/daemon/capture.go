@@ -121,6 +121,9 @@ type wsCapture struct {
 	catchReason               string
 	catchFrom, catchGen       int64
 	rescanPending, rescanBusy bool
+	// askGen is the barrier generation of the oldest request that the
+	// rescanner has not taken, which what its scans find inherits.
+	askGen int64
 	// overflows counts the queue overflows, and overflowDone how many of
 	// them a whole-workspace scan that has ended started after.
 	overflows, overflowDone int64
@@ -320,7 +323,11 @@ func (c *wsCapture) request(scope *capture.Scope, full bool) {
 	if scope != nil {
 		c.sched.SetScope(scope)
 	}
+	gen := c.sched.Generation() // before c.mu: the scheduler takes it in Offer
 	c.mu.Lock()
+	if !c.rescanPending {
+		c.askGen = gen
+	}
 	if scope != nil {
 		full = full || c.want != nil
 		c.scope, c.want = scope, scope
@@ -365,7 +372,7 @@ func (c *wsCapture) rescanner() {
 		case <-c.rescan:
 		}
 		c.mu.Lock()
-		next, full := c.want, c.full
+		next, full, asked := c.want, c.full, c.askGen
 		c.want, c.full = nil, false
 		c.rescanPending, c.rescanBusy = false, true
 		c.mu.Unlock()
@@ -378,7 +385,7 @@ func (c *wsCapture) rescanner() {
 			for _, d := range topmost(c.watcher.UnwatchedDirs()) {
 				if next.Decide(d, true).Class == capture.InScope {
 					c.sched.Expose(d)
-					unwatched = append(unwatched, c.sched.TrackScan(d))
+					unwatched = append(unwatched, c.sched.TrackScanAt(d, asked))
 				}
 			}
 			c.watcher.SetScope(next)
@@ -396,7 +403,7 @@ func (c *wsCapture) rescanner() {
 		scope := c.currentScope()
 		scans := make([]capture.Work, 0, len(dirs)+len(unwatched))
 		for _, d := range dirs {
-			scans = append(scans, capture.Work{Kind: capture.WorkScan, Path: d})
+			scans = append(scans, c.sched.TrackScanAt(d, asked))
 		}
 		for _, w := range append(scans, unwatched...) {
 			if c.ctx.Err() != nil {

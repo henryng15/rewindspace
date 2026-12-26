@@ -40,11 +40,47 @@ func (s *Scheduler) owed(gen int64) bool {
 	return false
 }
 
-// lose records for every barrier that waits for work of gen that it is
-// lost: deleted or replaced before it was read.
-func (s *Scheduler) lose(gen int64) {
+// Watch starts to track the losses of the changes made until now, before
+// the mark is taken. Lost(w) reports them and Unmark(w) ends it.
+func (s *Scheduler) Watch() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gen++
+	s.barriers[s.gen] = false
+	return s.gen
+}
+
+// Lost says that a change from before g, a watch or a mark, was deleted
+// or replaced before it was read, and that this was handled after g.
+func (s *Scheduler) Lost(g int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.barriers[g]
+}
+
+// Generation returns the generation of the changes that come now.
+func (s *Scheduler) Generation() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gen
+}
+
+// TrackScanAt is TrackScan for a scan asked for at generation gen, which
+// what it finds inherits.
+func (s *Scheduler) TrackScanAt(dir string, gen int64) Work {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.scanToken++
+	s.outScans = append(s.outScans, outScan{id: s.scanToken, gen: gen})
+	return Work{Kind: WorkScan, Path: dir, Scan: s.scanToken}
+}
+
+// lose records a loss: a change of generation gen was deleted or replaced
+// before it was read, handled when the generation was at. Every watch and
+// mark newer than the change and no newer than at hears of it.
+func (s *Scheduler) lose(gen, at int64) {
 	for g := range s.barriers {
-		if gen < g {
+		if gen < g && g <= at {
 			s.barriers[g] = true
 		}
 	}
@@ -53,26 +89,39 @@ func (s *Scheduler) lose(gen int64) {
 // loseFlight is lose for the changes the read f was for.
 func (s *Scheduler) loseFlight(f *flight) {
 	if !f.recheck || f.exposed {
-		s.lose(f.gen)
+		s.lose(f.gen, s.handled(f.lostAt))
 	}
 	if f.nextGen != 0 {
-		s.lose(f.nextGen)
+		s.lose(f.nextGen, s.handled(f.goneAt))
 	}
+}
+
+// handled returns at, or the generation now for a loss that no event
+// announced.
+func (s *Scheduler) handled(at int64) int64 {
+	if at == 0 {
+		return s.gen
+	}
+	return at
 }
 
 // loseDenied is lose for the content of p, whose read was refused, to
 // every barrier that runs: it reported p as pending.
 func (s *Scheduler) loseDenied(p string) {
 	if s.denied[p] {
-		s.lose(0)
+		s.lose(0, s.gen)
 	}
 }
 
-// youngGen returns the generation of an exposed second read that waits
-// for p, or 0.
-func (s *Scheduler) youngGen(p string) int64 {
-	for _, r := range s.rechecks {
-		if r.exposed && r.path == p {
+// awaited says whether a barrier waits for the second read r: it is
+// exposed, and no read of the path was refused since.
+func (s *Scheduler) awaited(r *recheckReq) bool { return r.exposed && !s.denied[r.path] }
+
+// youngGen returns the generation of an awaited second read of version of
+// p, or 0.
+func (s *Scheduler) youngGen(p string, version int64) int64 {
+	for _, r := range s.recheckBy[p] {
+		if r.version == version && s.awaited(r) {
 			return r.gen
 		}
 	}
@@ -182,9 +231,6 @@ type Owed struct {
 	// Young lists, sorted, the files whose second read the barrier waits
 	// for and that is pending (spec 2.2 step 3).
 	Young []string
-	// Lost says that a change from before the mark was deleted or
-	// replaced before it was read.
-	Lost bool
 	// Modes lists, sorted, the folders in scan mode whose scan has to
 	// find changes from before the mark, of the same moment as Work.
 	Modes []string
@@ -196,7 +242,7 @@ type Owed struct {
 func (s *Scheduler) Owed(mark int64) Owed {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	o := Owed{Work: s.closed, Lost: s.barriers[mark], Modes: s.modesOwed(mark)}
+	o := Owed{Work: s.closed, Modes: s.modesOwed(mark)}
 	for _, it := range s.pending {
 		o.Work = o.Work || it.gen < mark
 	}
@@ -227,7 +273,7 @@ func (s *Scheduler) Owed(mark int64) Owed {
 		o.Work = o.Work || !sc.barrier && sc.gen < mark
 	}
 	for _, r := range s.rechecks {
-		if e, ok := s.table.Lookup(r.path); r.gen < mark && r.exposed && ok && e.Version == r.version && s.inScope(r.path, false) {
+		if e, ok := s.table.Lookup(r.path); r.gen < mark && s.awaited(r) && ok && e.Version == r.version && s.inScope(r.path, false) {
 			o.Young = append(o.Young, r.path)
 		}
 	}
@@ -288,16 +334,3 @@ func (s *Scheduler) SetBounds(low, high int) {
 	defer s.mu.Unlock()
 	s.lowPaths, s.highPaths = low, high
 }
-
-// Watch starts to track the losses of changes made until now. Unmark ends
-// it.
-func (s *Scheduler) Watch() int64 { return 0 }
-
-// Lost says that a change the watch or mark g waits for is lost.
-func (s *Scheduler) Lost(g int64) bool { return false }
-
-// Generation returns the generation of the changes that come now.
-func (s *Scheduler) Generation() int64 { return 0 }
-
-// TrackScanAt is TrackScan for a scan asked for at generation gen.
-func (s *Scheduler) TrackScanAt(dir string, gen int64) Work { return s.TrackScan(dir) }

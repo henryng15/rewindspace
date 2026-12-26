@@ -2702,14 +2702,14 @@ func TestSchedBarrierLost(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			h := c.setup(t)
 			mark, _ := h.s.Mark()
-			if h.s.Owed(mark).Lost {
+			if h.s.Lost(mark) {
 				t.Fatal("lost at the mark")
 			}
 			c.act(h)
 			if c.end != 0 {
 				h.s.Complete(read("a"), Result{Outcome: c.end})
 			}
-			if !h.s.Owed(mark).Lost {
+			if !h.s.Lost(mark) {
 				t.Error("the loss is not reported")
 			}
 		})
@@ -2717,7 +2717,7 @@ func TestSchedBarrierLost(t *testing.T) {
 	t.Run("deleted before the mark", func(t *testing.T) {
 		h := pending(t)
 		remove(h)
-		if mark, _ := h.s.Mark(); h.s.Owed(mark).Lost {
+		if mark, _ := h.s.Mark(); h.s.Lost(mark) {
 			t.Error("lost: the deletion came before the barrier")
 		}
 	})
@@ -2809,7 +2809,7 @@ func TestSchedBarrierLostBeforeMark(t *testing.T) {
 			c.act(h)
 			mark, _ := h.s.Mark()
 			h.s.Complete(read("a"), Result{Outcome: c.end})
-			if h.s.Owed(mark).Lost {
+			if h.s.Lost(mark) {
 				t.Error("lost: the file was gone before the barrier")
 			}
 		})
@@ -2851,7 +2851,7 @@ func TestSchedBarrierRefusedReplaced(t *testing.T) {
 	mark, _ := h.s.Mark()
 	h.move(OpMovedFrom, "tmp", false, 7)
 	h.move(OpMovedTo, "a", false, 7)
-	if !h.s.Owed(mark).Lost {
+	if !h.s.Lost(mark) {
 		t.Error("the loss is not reported")
 	}
 }
@@ -2866,7 +2866,21 @@ func TestSchedBarrierOldRecheck(t *testing.T) {
 	mark, _ := h.s.Mark()
 	_ = os.Remove(filepath.Join(h.root, "a"))
 	h.ev(OpDelete, "a")
-	if h.s.Owed(mark).Lost {
+	if h.s.Lost(mark) {
 		t.Error("lost: the newest version is stored and has no second read")
+	}
+}
+
+// A second read superseded by a read whose write fails is still waited
+// for: the path is retried.
+func TestSchedBarrierRecheckStoreFailed(t *testing.T) {
+	h := exposedRecheck(t)
+	h.ev(OpModify, "a")
+	h.after(settleDelay)
+	h.want(read("a"))
+	h.s.Complete(read("a"), Result{Outcome: OutcomeStoreFailed})
+	mark, _ := h.s.Mark()
+	if o := h.s.Owed(mark); !o.Work {
+		t.Errorf("Owed = %+v, want the retry", o)
 	}
 }

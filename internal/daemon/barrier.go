@@ -168,6 +168,9 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 		drained = true
 	case <-ctx.Done():
 	}
+	// Losses are tracked from here: the waits below can be long.
+	watch := c.sched.Watch()
+	defer c.sched.Unmark(watch)
 	if hook := c.reg.holdDrained; hook != nil {
 		hook()
 	}
@@ -202,9 +205,19 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 	c.unsupportedMounts(gaps)
 
 	scanned := map[string]bool{}
+	// covered says that d or a folder above it was scanned: the scan of
+	// a folder covers what is below it, and names what it could not.
+	covered := func(d string) bool {
+		for ; !scanned[d]; d = path.Dir(d) {
+			if d == "." {
+				return false
+			}
+		}
+		return true
+	}
 	marksUpTo := int64(-1) // not taken yet
 	var owed capture.Owed
-	var complete, broken, pendingModes bool
+	var complete, broken, lost, pendingModes bool
 	unscanned := false // a scan did not end in time
 	for {
 		// Step 2: the folders without a watch and in scan mode. A folder
@@ -212,7 +225,7 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 		dirs := slices.Concat(unwatched, modes)
 		unwatched = nil
 		slices.Sort(dirs)
-		dirs = slices.DeleteFunc(topmost(slices.Compact(dirs)), func(d string) bool { return scanned[d] })
+		dirs = slices.DeleteFunc(topmost(slices.Compact(dirs)), covered)
 		for _, d := range dirs {
 			scanned[d] = true
 			unscanned = !c.barrierScan(ctx, mark, d, gaps) || unscanned
@@ -224,7 +237,7 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 		}
 		owed = c.sched.Owed(mark)
 		modes = owed.Modes
-		pendingModes = slices.ContainsFunc(modes, func(d string) bool { return !scanned[d] })
+		pendingModes = slices.ContainsFunc(modes, func(d string) bool { return !covered(d) })
 		if !owed.Work && marksUpTo < 0 {
 			marksUpTo = c.seq.Load() // every note from before the mark is offered
 		}
@@ -234,7 +247,8 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 		// Nothing left to wait for, unless an unstored path is retried.
 		settled := drained && rescanned && !owed.Work && len(owed.Young) == 0 && len(dirs) == 0 && !pendingModes &&
 			c.links.reached(linked) && stored
-		complete = settled && !broken && !owed.Lost
+		lost = c.sched.Lost(watch)
+		complete = settled && !broken && !lost
 		if settled && !unstored || c.stopped() || !wait() {
 			break
 		}
@@ -244,7 +258,7 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 		return []proto.BarrierGap{{Path: ".", Reason: proto.BarrierScanFailed}}, c.markReported.Load()
 	}
 	if !complete {
-		onlyYoung := drained && rescanned && !owed.Work && !owed.Lost && !pendingModes && !unscanned &&
+		onlyYoung := drained && rescanned && !owed.Work && !lost && !pendingModes && !unscanned &&
 			c.links.reached(linked) && marksUpTo >= 0 && !c.marksOwed(marksUpTo) && !broken
 		for _, p := range owed.Young {
 			gaps[proto.BarrierGap{Path: p, Reason: proto.BarrierYoung}] = true
