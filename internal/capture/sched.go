@@ -1528,8 +1528,10 @@ func (s *Scheduler) landIngest(from *half, to string) {
 		}
 		s.ingest[q] = class
 		// A file that back-pressure dropped is not among the paths that
-		// moved: the folder's new name takes over its scan mode.
-		if _, known := s.table.Lookup(q); from.dir && !known && s.flights[q] == nil && !s.inScanMode(q) {
+		// moved: the folder's new name takes over its scan mode, also
+		// inside one, as a scan offered before the rename may have
+		// passed that name.
+		if _, known := s.table.Lookup(q); from.dir && !known && s.flights[q] == nil {
 			s.rescan(to, s.now())
 		}
 	}
