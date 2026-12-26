@@ -390,9 +390,11 @@ func TestPutReaderDoesNotHoldLockWhileReading(t *testing.T) {
 // objects) it sees, from its own goroutine every millisecond and at
 // every sample call.
 type heapSampler struct {
-	peak atomic.Uint64
-	stop chan struct{}
-	done chan struct{}
+	peak    atomic.Uint64
+	collect bool // collect garbage every collectEvery bytes of content
+	since   int  // content bytes since the last collection
+	stop    chan struct{}
+	done    chan struct{}
 }
 
 const heapMetric = "/memory/classes/heap/objects:bytes"
@@ -403,8 +405,8 @@ func heapNow() uint64 {
 	return s[0].Value.Uint64()
 }
 
-func startHeapSampler() *heapSampler {
-	h := &heapSampler{stop: make(chan struct{}), done: make(chan struct{})}
+func startHeapSampler(collect bool) *heapSampler {
+	h := &heapSampler{collect: collect, stop: make(chan struct{}), done: make(chan struct{})}
 	go func() {
 		defer close(h.done)
 		tick := time.NewTicker(time.Millisecond)
@@ -430,6 +432,22 @@ func (h *heapSampler) sample() {
 	}
 }
 
+// collectEvery is the content between two forced collections.
+const collectEvery = chunkMax
+
+// step samples at a Read or Write of n bytes. With collect, after every
+// collectEvery bytes it also collects and samples again, so the garbage
+// in a peak is at most what that much content leaves behind, at points
+// set by the content and not by how busy the machine is.
+func (h *heapSampler) step(n int) {
+	h.sample()
+	if h.since += n; h.collect && h.since >= collectEvery {
+		h.since = 0
+		runtime.GC()
+		h.sample()
+	}
+}
+
 func (h *heapSampler) end() uint64 {
 	close(h.stop)
 	<-h.done
@@ -447,7 +465,7 @@ type sampledReader struct {
 }
 
 func (r *sampledReader) Read(p []byte) (int, error) {
-	r.h.sample()
+	r.h.step(min(len(p), r.n))
 	if r.n == 0 {
 		return 0, io.EOF
 	}
@@ -466,7 +484,7 @@ type sampledWriter struct {
 }
 
 func (w *sampledWriter) Write(p []byte) (int, error) {
-	w.h.sample()
+	w.h.step(len(p))
 	w.hash.Write(p)
 	w.n += len(p)
 	return len(p), nil
@@ -475,14 +493,15 @@ func (w *sampledWriter) Write(p []byte) (int, error) {
 // streamRun stores size bytes from seed through PutReader and
 // restores them through GetWriter with the collector's GC percent set to
 // gcPercent, and returns the peak heap growth of each, over the heap live
-// before it.
-func streamRun(t *testing.T, s *objStore, size int, seed byte, gcPercent int) (put, get int64) {
+// before it. With collect, garbage is also collected every collectEvery
+// bytes.
+func streamRun(t *testing.T, s *objStore, size int, seed byte, gcPercent int, collect bool) (put, get int64) {
 	t.Helper()
 	defer debug.SetGCPercent(debug.SetGCPercent(gcPercent))
 	runtime.GC()
 	runtime.GC()
 	base := heapNow()
-	h := startHeapSampler()
+	h := startHeapSampler(collect)
 	src := &sampledReader{src: rand.NewChaCha8([32]byte(seqBytes(seed, 32))), n: size, hash: blake3.New(), h: h}
 	id, err := s.PutReader(t.Context(), src)
 	putPeak := h.end()
@@ -493,7 +512,7 @@ func streamRun(t *testing.T, s *objStore, size int, seed byte, gcPercent int) (p
 	runtime.GC()
 	runtime.GC()
 	base2 := heapNow()
-	h = startHeapSampler()
+	h = startHeapSampler(collect)
 	dst := &sampledWriter{hash: blake3.New(), h: h}
 	err = s.GetWriter(t.Context(), id, dst)
 	getPeak := h.end()
@@ -507,21 +526,18 @@ func streamRun(t *testing.T, s *objStore, size int, seed byte, gcPercent int) (p
 }
 
 // T1.2.7 Done when (owner decision of 2026-12-25 in PR #72, option A,
-// sizes chosen by the measurements in docs/spikes/stream-memory.md): with
-// the zstd codec made first and the default GC, the peak heap growth of
-// PutReader and of GetWriter rises by less than 16 MiB from a 100 MiB file
-// to a 400 MiB file, and the restored bytes match. Memory that grew with
-// the file would rise by about 300 MiB there; 16 MiB catches a slope of
-// 5.3% or more, and is 2.5 times the largest rise of 10 runs on REF-WSL
-// (6.3 MiB, GetWriter), where 8 MiB left a margin of 1.7 MiB. Each size runs twice and the lower figure counts: the
-// noise, garbage the collector has not reclaimed yet, only ever adds,
-// while growth with the file shows in every run, so the minimum removes
-// noise and hides no growth. 32 MiB is logged, not checked: it is below
-// the level the default GC settles at, which made a 32 MiB baseline
-// flaky (8.9 MiB in one run). The growth itself is mostly the collector's
-// headroom over the live heap, which the codec fills, so it is logged,
-// not checked; so is the growth at a GC percent of 10, a supplementary
-// figure. Heap is not RSS: the daemon's RSS is T1.5.4.
+// measurement changed for issue #121, docs/spikes/stream-memory.md): with
+// the zstd codec made first and a collection every chunkMax bytes of
+// content, the peak heap growth of PutReader and of GetWriter rises by less
+// than 16 MiB from a 100 MiB file to a 400 MiB file, and the restored bytes
+// match. Memory that grew with the file would rise by about 300 MiB there;
+// 16 MiB catches a slope of 5.3% or more. With the collector left to
+// itself the peak is mostly garbage not yet reclaimed, which depends on
+// how busy the machine is, and a longer file has more chances to hit a
+// high one, so the check failed under load. What is still referenced stays
+// in the peak, so memory that grows with the file is not hidden. Each size
+// runs twice and the lower figure counts. 32 MiB and a GC percent of 10
+// are logged, not checked. Heap is not RSS: the daemon's RSS is T1.5.4.
 func TestStreamMemoryTrend(t *testing.T) {
 	if testing.Short() {
 		t.Skip("400 MiB memory test skipped in -short mode")
@@ -538,19 +554,19 @@ func TestStreamMemoryTrend(t *testing.T) {
 		put, get = math.MaxInt64, math.MaxInt64
 		for range 2 {
 			seed++
-			p, g := streamRun(t, s, size, seed, 100)
+			p, g := streamRun(t, s, size, seed, 100, true)
 			put, get = min(put, p), min(get, g)
 			all += fmt.Sprintf(" %.1f/%.1f", float64(p)/mib, float64(g)/mib)
 		}
 		return put, get, all
 	}
-	put32, get32 := streamRun(t, s, 32<<20, 0x60, 100)
+	put32, get32 := streamRun(t, s, 32<<20, 0x60, 100, true)
 	put100, get100, all100 := low(100 << 20)
 	put400, get400, all400 := low(400 << 20)
-	put10, get10 := streamRun(t, s, 100<<20, 0x61, 10)
-	t.Logf("default GC, codec warm, PutReader/GetWriter MiB: 32 MiB %.1f/%.1f (not checked); 100 MiB runs%s, lower %.1f/%.1f; 400 MiB runs%s, lower %.1f/%.1f; rise %.1f/%.1f (limit %d)",
-		float64(put32)/mib, float64(get32)/mib, all100, float64(put100)/mib, float64(get100)/mib,
+	t.Logf("collected every %d MiB, codec warm, PutReader/GetWriter MiB: 32 MiB %.1f/%.1f (not checked); 100 MiB runs%s, lower %.1f/%.1f; 400 MiB runs%s, lower %.1f/%.1f; rise %.1f/%.1f (limit %d)",
+		collectEvery/mib, float64(put32)/mib, float64(get32)/mib, all100, float64(put100)/mib, float64(get100)/mib,
 		all400, float64(put400)/mib, float64(get400)/mib, float64(put400-put100)/mib, float64(get400-get100)/mib, limit/mib)
+	put10, get10 := streamRun(t, s, 100<<20, 0x61, 10, false)
 	t.Logf("GC percent 10, codec warm, 100 MiB: PutReader %.1f MiB, GetWriter %.1f MiB (supplementary, not checked)",
 		float64(put10)/mib, float64(get10)/mib)
 	if d := put400 - put100; d >= limit {

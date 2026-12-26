@@ -82,6 +82,37 @@ Ten runs of the test, warm codec, default GC. Each figure is the lower of two, P
 - **The test can fail:** with `PutReader` changed on purpose to keep a tenth of every chunk, it fails. PutReader rose by 77.0 MiB and GetWriter by 46.9 MiB.
 - **Run time:** under `-race` the test takes about 41 s on REF-WSL.
 
+## Measurement changed for issue #121
+
+`TestStreamMemoryTrend` failed on a busy machine. With the collector left to itself the peak is mostly garbage not yet reclaimed, how much of it depends on when the collector gets to run, and a 400 MiB run has four times as many chances as a 100 MiB run to hit a high peak. So the noise is larger for the larger size, and the lower of two runs does not remove it.
+
+**Change to the criterion:** "with the default GC" became "with a garbage collection forced every 4 MiB of content" (`chunkMax`, on `Read` and `Write`). The sizes, the two runs per size, the lower figure, the peak metric, the 1 ms sampler and the 16 MiB limit are unchanged. The collection points follow the content, not the clock, so the peak holds what is still referenced plus the garbage of at most 4 MiB of content.
+
+Conditions: REF-WSL as above, 16 CPUs, warm codec, `TestStreamMemoryTrend` alone, `-test.count`. "Load" is 24 busy loops (`yes >/dev/null`), started before the runs (load average 14 to 32).
+
+| Test | Runs | Passed | Rise, PutReader | Rise, GetWriter | Seconds per run |
+|---|---|---|---|---|---|
+| old, idle | 20 | 20 | -1.2 to 3.4 | 0.3 to 5.0 | 5.4 to 6.0 |
+| old, load | 20 | 14 | -3.1 to 20.6 | -9.8 to 21.1 | 16 to 22 |
+| old, load, `-race` | 2 | 2 | 4.8 to 5.5 | 5.1 to 7.5 | 116 to 123 |
+| new, idle | 20 | 20 | 5.0 | 1.8 | 5.5 to 6.4 |
+| new, load | 20 | 20 | 5.0 | 1.8 | 20 to 32 |
+| new, idle, `-race` | 20 | 20 | 5.0 | 1.8 | 41 to 50 |
+| new, load, `-race` | 2 | 2 | 5.0 | 1.8 | 121 to 124 |
+
+The new figures are the same in every run: PutReader / GetWriter is 31.9 / 11.5 MiB at 100 MiB and 36.9 / 13.3 MiB at 400 MiB, against a limit of 16 MiB on the rise.
+
+**The test still fails when memory grows with the file.** Temporary changes to `object.go`, not committed:
+
+| Injected | Rise, PutReader / GetWriter |
+|---|---|
+| a tenth of every chunk kept, in both | 38.8 / 31.6 |
+| a sixteenth of every chunk kept, in both | 26.7 / 20.5 |
+| `GetWriter` builds the whole object, then writes it | 5.0 / 601.6 |
+| `PutReader` allocates the whole size after the last `Read` and drops it | 311.2 / 1.9 |
+
+**Collector headroom is still there.** The test no longer counts it. With the default GC alone, idle, the peaks were 50 to 54 / 44 to 47 MiB at 100 MiB and 52 to 57 / 43 to 50 MiB at 400 MiB (20 runs); under load, 60 to 77 / 45 to 68 and 65 to 90 / 53 to 75 MiB (14 runs). A process that runs without forced collections uses that much.
+
 ## Reading
 
 - **No growth with file size:** with a warm codec at the default GC, the growth levels off from about 100 MiB on, near 52 to 56 MiB for put and 42 to 45 MiB for get.
