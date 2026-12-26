@@ -982,6 +982,217 @@ func TestSchedRenameUnpaired(t *testing.T) {
 	})
 }
 
+// TestSchedMoveOutThenNew is the regression test of the move-out then
+// create race found by the T1.2.10 model test: a file renamed out of the
+// workspace (an IN_MOVED_FROM with no pair), then a new file at its path
+// within the 100 ms pairing window. The note of the old file (its
+// tombstone, or the missed marker of its change that was never read) is
+// offered before the work that stores the new file, so the new file is
+// the latest version of the path, and the note is not dropped (P1-FR-15).
+// The new file comes by a write (IN_CLOSE_WRITE, read 50 ms later), a
+// symlink that a barrier reads at once, a rename inside the workspace,
+// a rename from outside that a scan finds, or a scan alone with no event;
+// or the old file's folder was moved out and a new one made, a file was
+// renamed into the new folder, or a folder renamed onto the old file's
+// folder.
+func TestSchedMoveOutThenNew(t *testing.T) {
+	type way struct {
+		name, at string // at is the path of the new file
+		dir      bool   // the folder of the old file moved out
+		make     func(h *sched) Work
+	}
+	ways := []way{
+		{"write", "b", false, func(h *sched) Work {
+			put(h.t, h.root, "b", "new")
+			h.ev(OpCreate, "b")
+			h.ev(OpModify, "b")
+			h.ev(OpCloseWrite, "b")
+			return read("b")
+		}},
+		{"symlink", "b", false, func(h *sched) Work {
+			if err := os.Symlink("target", filepath.Join(h.root, "b")); err != nil {
+				h.t.Fatal(err)
+			}
+			h.ev(OpCreate, "b")
+			h.begin()
+			return read("b")
+		}},
+		{"rename onto", "b", false, func(h *sched) Work {
+			put(h.t, h.root, "c", "new")
+			h.durable("c", 5)
+			h.mv("c", "b", 2)
+			return renamed("c", "b", 5)
+		}},
+		{"move in", "b", false, func(h *sched) Work {
+			src := filepath.Join(h.t.TempDir(), "in")
+			if err := os.WriteFile(src, []byte("new"), 0o600); err != nil {
+				h.t.Fatal(err)
+			}
+			if err := os.Rename(src, filepath.Join(h.root, "b")); err != nil {
+				h.t.Fatal(err)
+			}
+			h.move(OpMovedTo, "b", false, 3)
+			res, err := Scan(h.root, scopeFor(h.t, h.root), ".", h.tab)
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			h.s.Scanned(scanOf("."), res, nil)
+			return reconcile("b")
+		}},
+		{"scan only", "b", false, func(h *sched) Work {
+			// A file a scan finds with no event of its own: only the
+			// pump's wait for the half orders it.
+			put(h.t, h.root, "b", "new")
+			res, err := Scan(h.root, scopeFor(h.t, h.root), ".", h.tab)
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			h.s.Scanned(scanOf("."), res, nil)
+			return reconcile("b")
+		}},
+		{"rename into new folder", "d/b", true, func(h *sched) Work {
+			// The folder's own IN_CREATE is left out, so the rename onto
+			// d/b, below the folder half, is what ends it.
+			if err := os.Mkdir(filepath.Join(h.root, "d"), 0o700); err != nil {
+				h.t.Fatal(err)
+			}
+			put(h.t, h.root, "c", "new")
+			h.durable("c", 5)
+			h.mv("c", "d/b", 2)
+			return renamed("c", "d/b", 5)
+		}},
+		{"folder onto folder", "d/b", false, func(h *sched) Work {
+			// e replaces the empty folder d: a folder moved-to above the
+			// file half of d/b ends it.
+			put(h.t, h.root, "e/b", "new")
+			h.durable("e/b", 5)
+			if err := unix.Rename(filepath.Join(h.root, "e"), filepath.Join(h.root, "d")); err != nil {
+				h.t.Fatal(err)
+			}
+			h.move(OpMovedFrom, "e", true, 2)
+			h.move(OpMovedTo, "d", true, 2)
+			return renamed("e/b", "d/b", 5)
+		}},
+		{"folder", "d/b", true, func(h *sched) Work {
+			put(h.t, h.root, "d/b", "new")
+			h.move(OpCreate, "d", true, 0)
+			h.ev(OpCreate, "d/b")
+			h.ev(OpModify, "d/b")
+			h.ev(OpCloseWrite, "d/b")
+			return read("d/b")
+		}},
+	}
+	for _, wy := range ways {
+		for _, wasRead := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s read %v", wy.name, wasRead), func(t *testing.T) {
+				h := newSched(t)
+				put(t, h.root, wy.at, "old")
+				var old Work
+				if wasRead {
+					h.durable(wy.at, 1)
+					old = tomb(wy.at, 1)
+				} else {
+					h.ev(OpCreate, wy.at)
+					old = missed(wy.at, t0)
+				}
+				gone, out := wy.at, filepath.Join(t.TempDir(), "out")
+				if wy.dir {
+					gone = path.Dir(wy.at)
+				}
+				if err := os.Rename(filepath.Join(h.root, gone), out); err != nil {
+					t.Fatal(err)
+				}
+				h.move(OpMovedFrom, gone, wy.dir, 1)
+				h.clock.add(10 * time.Millisecond)
+				h.want()
+				nw := wy.make(h)
+				h.after(50 * time.Millisecond)
+				h.after(time.Second)
+				// A read of the new file may or may not be reconcile work.
+				i, j := slices.Index(h.w.got, old), slices.IndexFunc(h.w.got, func(w Work) bool {
+					w.Reconcile = nw.Reconcile
+					return w == nw
+				})
+				if i < 0 || j < 0 || i > j {
+					t.Errorf("offered:\n%s\nwant %+v before %+v", workList(h.w.got), old, nw)
+				}
+				h.w.got = nil
+			})
+		}
+	}
+}
+
+// TestSchedMoveOutCreate: an IN_CREATE at a path that a moved-from half
+// holds ends the half at once as unpaired, as no pair comes after it (the
+// create needs the folder lock the rename held when it queued its
+// IN_MOVED_TO). So the new file is read at its settle delay, not held for
+// the 100 ms window, and every note of the old file comes first.
+func TestSchedMoveOutCreate(t *testing.T) {
+	out := func(h *sched, p string, cookie uint32) {
+		h.t.Helper()
+		if err := os.Rename(filepath.Join(h.root, p), filepath.Join(h.t.TempDir(), "out")); err != nil {
+			h.t.Fatal(err)
+		}
+		h.move(OpMovedFrom, p, false, cookie)
+	}
+	save := func(h *sched, p string) {
+		h.t.Helper()
+		put(h.t, h.root, p, "new")
+		h.ev(OpCreate, p)
+		h.ev(OpModify, p)
+		h.ev(OpCloseWrite, p)
+	}
+	t.Run("moved out again every 80 ms", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "b", "old")
+		h.durable("b", 1)
+		for i := range 3 {
+			out(h, "b", uint32(i+1))
+			save(h, "b")
+			h.after(80 * time.Millisecond)
+			if i == 0 {
+				// The first new file is read before it is moved out.
+				h.want(tomb("b", 1), read("b"))
+			}
+		}
+	})
+	t.Run("barrier after a save through a backup folder", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "b", "old")
+		h.durable("b", 1)
+		out(h, "b", 1)
+		save(h, "b")
+		h.begin()
+		h.want(tomb("b", 1), read("b"))
+	})
+	t.Run("new file deleted in the window", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "b", "old")
+		h.durable("b", 1)
+		out(h, "b", 1)
+		h.clock.add(5 * time.Millisecond)
+		at := h.clock.now()
+		save(h, "b")
+		h.rm("b")
+		h.after(time.Second)
+		h.want(tomb("b", 1), missed("b", at))
+	})
+	t.Run("folder made again", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "d/b", "old")
+		h.durable("d/b", 1)
+		if err := os.Rename(filepath.Join(h.root, "d"), filepath.Join(t.TempDir(), "out")); err != nil {
+			t.Fatal(err)
+		}
+		h.move(OpMovedFrom, "d", true, 1)
+		if err := os.Mkdir(filepath.Join(h.root, "d"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		h.move(OpCreate, "d", true, 0)
+		h.want(tomb("d/b", 1), scanOf("d"))
+	})
+}
+
 // TestSchedAtomicSave: an editor writes a temp file and renames it over
 // the target: a modify of the target, with no marker or tombstone for
 // the temp file (section 5.4).

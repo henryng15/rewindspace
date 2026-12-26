@@ -636,6 +636,7 @@ func (s *Scheduler) Event(e Event) {
 		switch e.Op {
 		case OpCreate, OpAttrib:
 			if e.Op == OpCreate {
+				s.unpairedAt(e.Path, true, 0)
 				// Folders moved into it before it had a watch have no
 				// event of their own.
 				s.swapped(e.Path, false)
@@ -648,6 +649,9 @@ func (s *Scheduler) Event(e Event) {
 		}
 	case s.inScope(e.Path, false):
 		switch e.Op {
+		case OpCreate:
+			s.unpairedAt(e.Path, false, 0)
+			s.dirty(e.Path, now, settleDelay)
 		case OpDelete:
 			s.deleted(e.Path, false)
 		case OpAttrib:
@@ -1713,6 +1717,9 @@ func (s *Scheduler) moved(e Event, now time.Time) {
 	if e.Op == OpMovedTo && e.Dir {
 		s.swapped(e.Path, true)
 	}
+	if e.Op == OpMovedTo && in {
+		s.unpairedAt(e.Path, e.Dir, e.Cookie)
+	}
 	if other := s.halves[e.Cookie]; other != nil && other.op != e.Op {
 		delete(s.halves, e.Cookie)
 		defer s.stamped(other.gen)()
@@ -1737,6 +1744,37 @@ func (s *Scheduler) moved(e Event, now time.Time) {
 		s.detachMoved(h)
 	}
 	s.halves[e.Cookie] = h
+}
+
+// unpairedAt ends the moved-from halves, other than that of cookie (0
+// for none), of the path to, of a folder above it or, when to is a
+// folder, of a path below it, as Advance would: their pairs no longer
+// come. to is the target of an in-scope moved-to or an IN_CREATE (a file,
+// folder, symlink or hard link made there). The rename that took such a
+// file away held the lock of a folder that making or renaming onto to
+// needs too, and queued its moved-to under that lock, so that moved-to
+// came before this event if it came at all. Their tombstones and missed
+// markers so go out before the new file's work, and the new file is the
+// latest version there. IN_MODIFY and IN_CLOSE_WRITE take no folder lock
+// and can race a rename under the old name, so they end nothing.
+func (s *Scheduler) unpairedAt(to string, dir bool, cookie uint32) {
+	var ended []*half
+	for c, h := range s.halves {
+		if c != cookie && h.op == OpMovedFrom && h.inScope &&
+			(h.path == to || h.dir && inSubtree(to, h.path) || dir && inSubtree(h.path, to)) {
+			delete(s.halves, c)
+			ended = append(ended, h)
+		}
+	}
+	slices.SortFunc(ended, func(a, b *half) int {
+		if c := cmp.Compare(a.expire, b.expire); c != 0 {
+			return c
+		}
+		return strings.Compare(a.path, b.path)
+	})
+	for _, h := range ended {
+		s.unpaired(h)
+	}
 }
 
 // detachMoved takes the known paths at or below a moved-from path out
@@ -2279,6 +2317,34 @@ func (s *Scheduler) pump(now time.Time) {
 		heap.Push(&s.ready[it.prio], it)
 	}
 	var blocked map[string]bool
+	// A read of a path that a moved-from half holds, at it or below its
+	// folder, waits until the half ends, so a new file there gets a later
+	// version than the tombstone or missed marker of the file that left.
+	// An event that makes a file there ends the half first (unpairedAt):
+	// this holds a file that a scan found with no event of its own.
+	var pairing map[string]bool // the paths of those halves: a folder?
+	awaits := func(p string) bool {
+		if len(s.halves) == 0 {
+			return false
+		}
+		if pairing == nil {
+			pairing = map[string]bool{}
+			for _, h := range s.halves {
+				if h.op == OpMovedFrom && h.inScope {
+					pairing[h.path] = pairing[h.path] || h.dir
+				}
+			}
+		}
+		if _, ok := pairing[p]; ok {
+			return true
+		}
+		for q := path.Dir(p); q != "." && q != "/"; q = path.Dir(q) {
+			if pairing[q] {
+				return true
+			}
+		}
+		return false
+	}
 	for progress := true; progress; {
 		progress = false
 		// Notes in order, each after the earlier notes on its paths and
@@ -2399,7 +2465,7 @@ func (s *Scheduler) pump(now time.Time) {
 			var later []*item
 			for len(*q) > 0 {
 				it := (*q)[0]
-				if s.busy[it.path] > 0 || blocked[it.path] {
+				if s.busy[it.path] > 0 || blocked[it.path] || awaits(it.path) {
 					heap.Pop(q)
 					later = append(later, it)
 					continue
