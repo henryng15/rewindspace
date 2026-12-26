@@ -276,6 +276,159 @@ func TestWatcherRenameDirInsideTree(t *testing.T) {
 	}
 }
 
+// P1-FR-15: a directory made just before its parent is renamed is gone
+// from its old path when the watcher handles its IN_CREATE, so that walk
+// cannot watch it. The rename of the parent still gives it a watch at
+// its new path, so later changes in it are reported.
+func TestWatcherDirCreatedBeforeParentRename(t *testing.T) {
+	root := t.TempDir()
+	mkdirs(t, root, "e")
+	var once sync.Once
+	var renameErr error
+	add := func(fd int, p string, mask uint32) (int, error) {
+		if p == filepath.Join(root, "e/d") {
+			// The parent is renamed between the IN_CREATE of e/d and
+			// the watcher's walk of e/d.
+			once.Do(func() { renameErr = os.Rename(filepath.Join(root, "e"), filepath.Join(root, "d")) })
+		}
+		return unix.InotifyAddWatch(fd, p, mask)
+	}
+	w := startWatcher(t, root, nil, add)
+
+	mkdirs(t, root, "e/d")
+	next(t, w, is(OpCreate, "e/d"))
+	next(t, w, is(OpMovedTo, "d"))
+	if renameErr != nil {
+		t.Fatal(renameErr)
+	}
+	equal(t, "watched after the rename", w.watchedDirs(), []string{".", "d", "d/d"})
+	writeFile(t, filepath.Join(root, "d/d/f"))
+	next(t, w, is(OpCloseWrite, "d/d/f"))
+}
+
+// holding runs ops while the reader of w cannot handle events, so the disk
+// is ahead of the events when it does.
+func holding(t *testing.T, w *Watcher, ops ...func() error) {
+	t.Helper()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, op := range ops {
+		if err := op(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func mvOp(root, from, to string) func() error {
+	return func() error { return os.Rename(filepath.Join(root, from), filepath.Join(root, to)) }
+}
+
+func mkdirOp(root, dir string) func() error {
+	return func() error { return os.MkdirAll(filepath.Join(root, dir), 0o700) }
+}
+
+func rmOp(root, name string) func() error {
+	return func() error { return os.Remove(filepath.Join(root, name)) }
+}
+
+// T1.2.3, spec 2.2: the same as TestWatcherDirCreatedBeforeParentRename,
+// but the walk of e/d fails on its stat, as in the model test (the
+// IN_CREATE is handled after the rename).
+func TestWatcherDirCreatedBeforeParentRenameStat(t *testing.T) {
+	root := t.TempDir()
+	mkdirs(t, root, "e")
+	w := startWatcher(t, root, nil, nil)
+
+	holding(t, w, mkdirOp(root, "e/d"), mvOp(root, "e", "d"))
+	next(t, w, is(OpMovedTo, "d"))
+	equal(t, "watched after the rename", w.watchedDirs(), []string{".", "d", "d/d"})
+	writeFile(t, filepath.Join(root, "d/d/f"))
+	next(t, w, is(OpCloseWrite, "d/d/f"))
+}
+
+// T1.2.3, spec 2.2: the walk of a new directory at a stale path can find
+// another directory there: e/d is handled after e was renamed to q and a
+// new e/d made. Both e/d and q/d end up watched.
+func TestWatcherDirCreatedBeforeParentReplaced(t *testing.T) {
+	root := t.TempDir()
+	mkdirs(t, root, "e")
+	var once sync.Once
+	var opErr error
+	add := func(fd int, p string, mask uint32) (int, error) {
+		if p == filepath.Join(root, "e/d") {
+			once.Do(func() {
+				opErr = errors.Join(mvOp(root, "e", "q")(), mkdirOp(root, "e/d")())
+			})
+		}
+		return unix.InotifyAddWatch(fd, p, mask)
+	}
+	w := startWatcher(t, root, nil, add)
+
+	mkdirs(t, root, "e/d")
+	next(t, w, is(OpMovedTo, "q"))
+	if opErr != nil {
+		t.Fatal(opErr)
+	}
+	eventually(t, "e, e/d, q and q/d watched", func() bool {
+		return slices.Equal(w.watchedDirs(), []string{".", "e", "e/d", "q", "q/d"})
+	})
+	writeFile(t, filepath.Join(root, "q/d/f"))
+	next(t, w, is(OpCloseWrite, "q/d/f"))
+	writeFile(t, filepath.Join(root, "e/d/g"))
+	next(t, w, is(OpCloseWrite, "e/d/g"))
+}
+
+// T1.2.3, P1-FR-15, spec 2.2 (review of 87c30b6, blocking 1): when a
+// renamed directory lands after it, or a directory below it, was renamed
+// again and replaced, the events still queued on the old watch can no
+// longer be placed. The watcher reports an overflow, so the caller
+// records a gap and scans, instead of dropping them quietly.
+func TestWatcherLandedDirReplaced(t *testing.T) {
+	for name, tc := range map[string]struct {
+		dirs, files []string
+		ops         func(root string) []func() error
+		watched     []string
+		write       string
+	}{
+		"folder": {
+			dirs: []string{"e"}, files: []string{"e/f"},
+			ops: func(root string) []func() error {
+				return []func() error{mvOp(root, "e", "d"), rmOp(root, "d/f"), mvOp(root, "d", "z"), mkdirOp(root, "d")}
+			},
+			watched: []string{".", "d", "z"},
+			write:   "z/g",
+		},
+		"subfolder": {
+			dirs: []string{"e/s"}, files: []string{"e/s/f"},
+			ops: func(root string) []func() error {
+				return []func() error{mvOp(root, "e", "d"), rmOp(root, "d/s/f"), mvOp(root, "d/s", "d/s2"), mkdirOp(root, "d/s")}
+			},
+			watched: []string{".", "d", "d/s", "d/s2"},
+			write:   "d/s2/g",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			mkdirs(t, root, tc.dirs...)
+			for _, f := range tc.files {
+				writeFile(t, filepath.Join(root, f))
+			}
+			w := startWatcher(t, root, nil, nil)
+
+			holding(t, w, tc.ops(root)...)
+			next(t, w, func(e Event) bool { return e.Op == OpOverflow })
+			eventually(t, "watched after the overflow", func() bool {
+				return slices.Equal(w.watchedDirs(), tc.watched)
+			})
+			if got := kernelWatches(t, w); got != len(tc.watched) {
+				t.Errorf("kernel holds %d watches, want %d", got, len(tc.watched))
+			}
+			writeFile(t, filepath.Join(root, tc.write))
+			next(t, w, is(OpCloseWrite, tc.write))
+		})
+	}
+}
+
 // T1.2.3, P1-FR-17: a directory moved out of the tree drops the watches
 // of its whole subtree, and changes out there are not reported.
 func TestWatcherMoveOutDropsWatches(t *testing.T) {

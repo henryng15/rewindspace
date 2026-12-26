@@ -817,7 +817,7 @@ func (c *wsCapture) event(ev capture.Event) {
 		c.overflows++
 		c.startCatchUp(gapOverflow)
 		c.mu.Unlock()
-		c.log.Warn("inotify queue overflow: the workspace is scanned again")
+		c.log.Warn("events were lost (inotify queue overflow or a stale folder rename): the workspace is scanned again")
 	}
 	c.timeline.event(ev, time.Now())
 	c.links.event(ev)
