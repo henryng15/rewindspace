@@ -322,10 +322,16 @@ type flight struct {
 	young   int64
 	// lost is the time of the change the read was for, set when the file
 	// was deleted or renamed over during the read: if the read then finds
-	// no file in scope (OutcomeNotFile), that change was never read and
-	// gets a missed marker. missedAt is the time
+	// no file in scope (OutcomeNotFile), or reads the file that replaced
+	// its own (over), that change was never read and gets a missed
+	// marker. missedAt is the time
 	// of a change that came during the read and was deleted or replaced.
 	lost, missedAt time.Time
+	// over is the inode that lstat found at the path when a rename over
+	// it was first handled during the read, 0 if none: a durable read of
+	// that inode read the file that replaced its own, so the change it
+	// was for was never read (T1.2.18).
+	over uint64
 	// d is the record of the file being read (barrier.go), nil once the
 	// read pays nothing: the scope took the file out, or its debts moved
 	// to its new name. took is what the read went out for, and goneGen the
@@ -1137,6 +1143,8 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 		missed = f.lost
 	case r.Outcome == OutcomeDurable && f.gone && f.dirtied:
 		missed = f.last // a change after the read, gone with the file
+	case r.Outcome == OutcomeDurable && !f.lost.IsZero() && f.over != 0 && r.Stat.Inode == f.over:
+		missed = f.lost // it read the file that replaced its own
 	}
 	mark := func() {
 		if !missed.IsZero() {
@@ -2020,12 +2028,18 @@ func (s *Scheduler) landFile(from *half, h held, q string, now time.Time, checkS
 // replaced records that a rename replaced what was at p, the target. A
 // change of p not read yet is lost: a pending one gets its missed marker
 // at once, and a read in progress keeps the time of its change for the
-// marker it gets if it finds no file in scope (finish).
+// marker it gets if it finds no file in scope, or reads the file that
+// replaced its own (finish): the inode at p now tells that file.
 func (s *Scheduler) replaced(p string) {
 	unread := s.closeFile(p)
 	if f := s.flights[p]; f != nil {
 		if unread != 0 {
 			f.missedAt = f.last
+		}
+		if f.over == 0 {
+			if st, err := s.lstat(p); err == nil {
+				f.over = st.Inode
+			}
 		}
 		f.since, f.next, f.denied = time.Time{}, time.Time{}, false
 		f.keepLost()
