@@ -130,11 +130,12 @@ func runGit(ctx context.Context, root string, conf []string, args ...string) ([]
 	cmd.WaitDelay = time.Second
 	// No GIT_ variable of the daemon's own points git elsewhere, and a
 	// .git that is no repository does not borrow one above root. An empty
-	// list of transports overrides every protocol.* key, so a partial
+	// list of allowed transports (a word such as "none" would allow a
+	// transport of that name) overrides every protocol.* key, so a partial
 	// clone fetches nothing, also with a git that does not know
 	// GIT_NO_LAZY_FETCH.
 	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(e string) bool { return strings.HasPrefix(e, "GIT_") }),
-		"GIT_CEILING_DIRECTORIES="+filepath.Dir(root), "GIT_ALLOW_PROTOCOL=none", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0")
+		"GIT_CEILING_DIRECTORIES="+filepath.Dir(root), "GIT_ALLOW_PROTOCOL=", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
