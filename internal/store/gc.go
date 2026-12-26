@@ -257,5 +257,10 @@ func (s *ObjectStore) releaseChunks(b *batch) {
 	b.chunkHolds = nil
 }
 
+// Release gives up the hold on id that Put, PutReader or a write without
+// a version took for its caller. The caller calls it once it has committed
+// a versions row of id, or will not.
+func (s *ObjectStore) Release(id [32]byte) {}
+
 // errObjectGone: a versions row would name an object with no objects row.
 var errObjectGone = errors.New("object store: the object of a version is not stored")

@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"pgregory.net/rapid"
@@ -259,12 +261,77 @@ func TestGCSweepsStreamedContent(t *testing.T) {
 			t.Fatal(err)
 		}
 		mustWait(t, p)
+		g.Release(id)
 	}
 	g.seq = 101
 	g.content(t, "a", detBytes(3, 100), ago(30))
 	g.gc(t, 7*day)
 	if n := objectRows(t, g.meta); n != 1 {
 		t.Fatalf("%d objects rows, want only the newest content", n)
+	}
+}
+
+// A row of an object that its writer did not take from the store, as a
+// rename writes, leaves the hold of another writer alone.
+func TestGCHoldIsPerWriter(t *testing.T) {
+	g := newGCStore(t)
+	x := detBytes(1, 100)
+	id := g.content(t, "a", x, ago(90)).ObjectID
+	g.content(t, "a", detBytes(2, 100), ago(80))
+	held, err := g.PutReader(t.Context(), bytes.NewReader(x))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := newPath(t, g.meta, "b")
+	rename := contentVersion(pid, 100, nil)
+	rename.CapturedAtMS = ago(70)
+	p := mustSubmit(t, g.c, Write{Object: &id, Version: rename})
+	if err := g.c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	mustWait(t, p)
+	g.paths["b"], g.seq = pid, 100
+	g.content(t, "b", detBytes(3, 100), ago(60))
+	g.gc(t, 7*day)
+	mustGet(t, g.objStore, held, x)
+	g.Release(held)
+	g.gc(t, 7*day)
+	if _, err := g.Get(t.Context(), id); !errors.Is(err, ErrObjectNotFound) {
+		t.Fatalf("Get after Release: %v, want ErrObjectNotFound", err)
+	}
+}
+
+// A write that stores nothing leaves no hold: a failed PutReader and a
+// group that fails to commit.
+func TestGCFailedWritesHoldNothing(t *testing.T) {
+	g := newGCStore(t)
+	big, small := detBytes(1, 6<<20), detBytes(2, 100)
+	first := g.content(t, "a", big, ago(90))
+	second := g.content(t, "a", small, ago(80))
+	g.content(t, "a", detBytes(3, 100), ago(60))
+	broken := errors.New("broken")
+	if _, err := g.PutReader(t.Context(), io.MultiReader(bytes.NewReader(big), iotest.ErrReader(broken))); !errors.Is(err, broken) {
+		t.Fatalf("PutReader: %v", err)
+	}
+	pid := g.paths["a"]
+	missing := [32]byte{1}
+	one := mustSubmit(t, g.c, Write{Content: small, Version: contentVersion(pid, 100, nil)})
+	bare := mustSubmit(t, g.c, Write{Content: detBytes(4, 100)})
+	two := mustSubmit(t, g.c, Write{Object: &missing, Version: contentVersion(pid, 101, nil)})
+	if err := g.c.Flush(); err == nil {
+		t.Fatal("the group committed")
+	}
+	for _, p := range []*Pending{one, bare, two} {
+		mustWaitErr(t, p)
+	}
+	g.gc(t, 7*day)
+	for _, id := range [][32]byte{first.ObjectID, second.ObjectID} {
+		if _, err := g.Get(t.Context(), id); !errors.Is(err, ErrObjectNotFound) {
+			t.Errorf("Get: %v, want ErrObjectNotFound", err)
+		}
+	}
+	if n := len(g.held); n != 0 {
+		t.Errorf("%d objects still held", n)
 	}
 }
 
@@ -321,8 +388,8 @@ func TestGCRefusesBadInput(t *testing.T) {
 type modelRow struct {
 	path    int
 	kind    int64
-	content []byte
-	day     int // days since the start
+	content []byte // nil for a row without an object
+	day     int    // days since the start
 	id      int64
 	obj     [32]byte
 	seq     int64
@@ -330,7 +397,7 @@ type modelRow struct {
 
 // keptRows is the retention rule, stated row by row (spec section 5, phase 1
 // section 5.8): rows in seq order, checkpoints as (seq, day) pairs.
-func keptRows(rows []modelRow, checkpoints [][2]int64, now, retention int) map[int64]bool {
+func keptRows(rows []modelRow, corrupt map[[32]byte]bool, checkpoints [][2]int64, now, retention int) map[int64]bool {
 	kept := map[int64]bool{}
 	byPath := map[int][]modelRow{}
 	for _, r := range rows {
@@ -339,10 +406,18 @@ func keptRows(rows []modelRow, checkpoints [][2]int64, now, retention int) map[i
 	young := func(day int) bool { return now-day <= retention }
 	for _, p := range byPath {
 		last := p[len(p)-1]
-		// The newest content at or before seq.
+		// The newest content at or before seq, and the newest one not
+		// marked corrupt.
 		content := func(seq int64) {
+			newest := false
 			for _, r := range slices.Backward(p) {
-				if r.seq <= seq && r.kind == VersionContent {
+				if r.seq > seq || r.content == nil {
+					continue
+				}
+				if !newest {
+					kept[r.id], newest = true, true
+				}
+				if !corrupt[r.obj] {
 					kept[r.id] = true
 					return
 				}
@@ -404,76 +479,90 @@ func TestGCSafetyProperty(t *testing.T) {
 			rt.Fatal(err)
 		}
 		defer os.RemoveAll(dir)
-		meta, err := OpenMeta(t.Context(), dir)
-		if err != nil {
-			rt.Fatal(err)
-		}
-		defer meta.Close()
-		// Reopened, the store holds no object for a writer, so each GC
-		// sweeps all that no row needs.
-		open := func() *ObjectStore {
-			s, err := OpenObjectStore(t.Context(), meta, objPacksDir(dir), testStoreID, testKeys(1))
-			if err != nil {
-				rt.Fatal(err)
-			}
-			return s
-		}
 		must := func(err error) {
 			if err != nil {
 				rt.Fatal(err)
 			}
 		}
+		meta, err := OpenMeta(t.Context(), dir)
+		must(err)
+		defer meta.Close()
+		// One store for every round: GC runs next to the writer's holds.
+		s, err := OpenObjectStore(t.Context(), meta, objPacksDir(dir), testStoreID, testKeys(1))
+		must(err)
+		defer s.Close()
+		c := NewCommitter(s)
+		defer c.Close()
 		start := gcNow.Add(-1000 * day)
 		at := func(d int) int64 { return start.Add(time.Duration(d) * day).UnixMilli() }
 		var rows []modelRow
 		var checkpoints [][2]int64
+		corrupt := map[[32]byte]bool{}
 		var pids [3]int64
 		for i := range pids {
 			pids[i], err = meta.PathID(t.Context(), fmt.Sprint("p", i), 0)
 			must(err)
 		}
 		now, seq := 0, int64(0)
+		add := func(w Write, r modelRow) {
+			seq++
+			r.path, r.day, r.seq = rapid.IntRange(0, len(pids)-1).Draw(rt, "path"), now, seq
+			w.Version = &Version{PathID: pids[r.path], Seq: seq, Kind: r.kind, CapturedAtMS: at(now)}
+			p, err := c.Submit(t.Context(), w)
+			must(err)
+			must(c.Flush())
+			res, err := p.Wait(t.Context())
+			must(err)
+			r.id = res.VersionID
+			if r.content != nil {
+				r.obj = res.ObjectID
+			}
+			rows = append(rows, r)
+		}
 		for round := range rapid.IntRange(1, 3).Draw(rt, "rounds") {
-			s := open()
-			c := NewCommitter(s)
 			for range rapid.IntRange(1, 10).Draw(rt, "ops") {
 				now += rapid.IntRange(0, 12).Draw(rt, "days")
-				switch op := rapid.IntRange(0, 9).Draw(rt, "op"); {
+				var withObject []modelRow
+				for _, r := range rows {
+					if r.content != nil {
+						withObject = append(withObject, r)
+					}
+				}
+				switch op := rapid.IntRange(0, 12).Draw(rt, "op"); {
 				case op == 0:
 					_, err := meta.db.ExecContext(t.Context(), `INSERT INTO checkpoints(seq, at_ms, reason, barrier_ok)
 						VALUES (?, ?, 'manual', 1)`, seq, at(now))
 					must(err)
 					checkpoints = append(checkpoints, [2]int64{seq, int64(now)})
+				case op <= 2:
+					add(Write{}, modelRow{kind: VersionTombstone})
+				case op == 3:
+					add(Write{}, modelRow{kind: VersionMissed})
+				case op == 4 && len(withObject) > 0: // a rename's new row
+					src := rapid.SampledFrom(withObject).Draw(rt, "source")
+					add(Write{Object: &src.obj}, modelRow{kind: src.kind, content: src.content})
+				case op == 5 && len(withObject) > 0:
+					src := rapid.SampledFrom(withObject).Draw(rt, "damaged")
+					_, err := meta.db.ExecContext(t.Context(), `UPDATE objects SET corrupt = 1 WHERE id = ?`, src.obj[:])
+					must(err)
+					corrupt[src.obj] = true
 				default:
-					seq++
-					r := modelRow{path: rapid.IntRange(0, len(pids)-1).Draw(rt, "path"), kind: VersionContent, day: now, seq: seq}
-					switch {
-					case op <= 2:
-						r.kind = VersionTombstone
-					case op == 3:
-						r.kind = VersionMissed
-					default:
-						r.content = contents[rapid.IntRange(0, len(contents)-1).Draw(rt, "content")]
+					b := contents[rapid.IntRange(0, len(contents)-1).Draw(rt, "content")]
+					kind := VersionContent
+					if op == 6 {
+						kind = VersionSymlink
 					}
-					p, err := c.Submit(t.Context(), Write{Content: r.content,
-						Version: &Version{PathID: pids[r.path], Seq: seq, Kind: r.kind, CapturedAtMS: at(now)}})
-					must(err)
-					must(c.Flush())
-					res, err := p.Wait(t.Context())
-					must(err)
-					r.id, r.obj = res.VersionID, res.ObjectID
-					rows = append(rows, r)
+					add(Write{Content: b}, modelRow{kind: kind, content: b})
+					// Content put again replaces a damaged copy.
+					delete(corrupt, rows[len(rows)-1].obj)
 				}
 			}
-			must(c.Close())
-			must(s.Close())
 
-			s = open()
 			now += rapid.IntRange(0, 40).Draw(rt, "idle")
 			retention := rapid.IntRange(1, 20).Draw(rt, "retention")
 			_, err := s.GC(t.Context(), start.Add(time.Duration(now)*day), time.Duration(retention)*day)
 			must(err)
-			kept := keptRows(rows, checkpoints, now, retention)
+			kept := keptRows(rows, corrupt, checkpoints, now, retention)
 			rows = slices.DeleteFunc(rows, func(r modelRow) bool { return !kept[r.id] })
 
 			var got, want []int64
@@ -488,7 +577,7 @@ func TestGCSafetyProperty(t *testing.T) {
 			q.Close()
 			for _, r := range rows {
 				want = append(want, r.id)
-				if r.kind != VersionContent {
+				if r.content == nil {
 					continue
 				}
 				b, err := s.Get(t.Context(), r.obj)
@@ -508,7 +597,6 @@ func TestGCSafetyProperty(t *testing.T) {
 			if objects != needed {
 				rt.Fatalf("round %d: %d objects rows, the versions need %d", round, objects, needed)
 			}
-			must(s.Close())
 		}
 	})
 }
