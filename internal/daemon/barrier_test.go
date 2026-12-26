@@ -709,12 +709,12 @@ func waitReading(t *testing.T, r *registry, id, rel string) {
 	}
 }
 
-// A change deleted after the drain and before the mark is lost.
+// A change deleted after the mark, before it is read, is lost.
 func TestBarrierLostAfterDrain(t *testing.T) {
 	r, id, root, release := heldRead(t, "changed")
 	writeFile(t, filepath.Join(root, "changed"), "changed")
 	waitReading(t, r, id, "changed")
-	r.holdDrained = func() {
+	r.holdMarked = func() {
 		_ = os.Remove(filepath.Join(root, "changed"))
 		c := captureOf(r, id)
 		<-c.syncEvents() // the delete is handled

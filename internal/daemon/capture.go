@@ -385,7 +385,7 @@ func (c *wsCapture) rescanner() {
 			for _, d := range topmost(c.watcher.UnwatchedDirs()) {
 				if next.Decide(d, true).Class == capture.InScope {
 					c.sched.Expose(d)
-					unwatched = append(unwatched, c.sched.TrackScanAt(d, asked))
+					unwatched = append(unwatched, c.sched.TrackScanAt(d, 1))
 				}
 			}
 			c.watcher.SetScope(next)

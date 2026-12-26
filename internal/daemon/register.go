@@ -95,9 +95,6 @@ type registry struct {
 	// failScan is a seam for tests: an error it returns for a folder is
 	// the barrier's scan of it failing.
 	failScan func(string) error
-	// holdDrained is a seam for tests: a barrier calls it once its drain
-	// of the events is done.
-	holdDrained func()
 	// holdMark is a seam for tests: a barrier calls it between listing
 	// the folders without a watch and taking its mark.
 	holdMark func()

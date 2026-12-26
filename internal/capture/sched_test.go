@@ -3,6 +3,7 @@ package capture
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -83,6 +84,7 @@ func schedOn(t *testing.T, root string, exclude ...string) *sched {
 	t.Helper()
 	h := &sched{t: t, root: root, clock: &fakeClock{t: t0}, w: &fakeWorker{room: -1}, tab: NewTable()}
 	h.s = newScheduler(root, scopeFor(t, root, exclude...), h.tab, h.w, h.clock.now)
+	t.Cleanup(h.ledger)
 	return h
 }
 
@@ -90,14 +92,20 @@ func schedOn(t *testing.T, root string, exclude ...string) *sched {
 func (h *sched) after(d time.Duration) {
 	h.clock.add(d)
 	h.s.Advance()
+	h.t.Helper()
+	h.ledger()
 }
 
 func (h *sched) ev(op Op, path string) {
+	h.t.Helper()
 	h.s.Event(Event{Op: op, Path: path})
+	h.ledger()
 }
 
 func (h *sched) move(op Op, path string, dir bool, cookie uint32) {
+	h.t.Helper()
 	h.s.Event(Event{Op: op, Path: path, Dir: dir, Cookie: cookie})
+	h.ledger()
 }
 
 // durable records path as captured with version v: its stat is the one
@@ -114,6 +122,7 @@ func (h *sched) durable(path string, v int64) {
 // want checks the work offered since the last call, in order.
 func (h *sched) want(ws ...Work) {
 	h.t.Helper()
+	h.ledger()
 	got := h.w.got
 	h.w.got = nil
 	if !slices.Equal(got, ws) {
@@ -1842,6 +1851,9 @@ func modelSequence(rt *rapid.T, base string, paths []string, scans bool) *modelS
 		}
 		steps := rapid.IntRange(1, 60).Draw(rt, "steps")
 		for range steps {
+			if err := ledgerError(s); err != nil {
+				rt.Fatalf("ledger: %v", err)
+			}
 			p := rapid.SampledFrom(paths).Draw(rt, "path")
 			ops := 9
 			if scans {
@@ -1935,6 +1947,9 @@ func modelSequence(rt *rapid.T, base string, paths []string, scans bool) *modelS
 		}
 		if len(m.reads) > 0 || len(m.renames) > 0 || finish && len(m.scans) > 0 {
 			rt.Fatalf("work never settled: %d reads, %d renames, %d scans", len(m.reads), len(m.renames), len(m.scans))
+		}
+		if err := ledgerError(s); err != nil {
+			rt.Fatalf("ledger: %v", err)
 		}
 		if !closed {
 			open = s.BackpressureDirs()
@@ -2423,7 +2438,7 @@ func TestSchedBarrierMark(t *testing.T) {
 	h.s.Ingest("i", IngestClean, Stat{Size: 1})
 	put(t, h.root, "a", "a")
 	h.ev(OpModify, "a")
-	mark, _ := h.s.Mark()
+	mark := h.begin()
 	put(t, h.root, "b", "b")
 	h.ev(OpModify, "b")
 	if !h.s.Owed(mark).Work {
@@ -2437,7 +2452,7 @@ func TestSchedBarrierMark(t *testing.T) {
 	if h.s.Owed(mark).Work {
 		t.Error("the barrier waits for a change made after its mark")
 	}
-	h.s.Unmark(mark)
+	h.s.End(mark)
 	h.after(settleDelay)
 	h.want(read("b"))
 }
@@ -2479,7 +2494,7 @@ func TestSchedBarrierScanModeAfterMark(t *testing.T) {
 	t.Run("change during a read", func(t *testing.T) {
 		h := readOut(t)
 		h.ev(OpModify, "d/x")
-		mark, _ := h.s.Mark()
+		mark := h.begin()
 		h.intoScanMode()
 		h.s.Complete(read("d/x"), durableResult(Stat{Size: 1}, 1))
 		if !h.s.Owed(mark).Work {
@@ -2494,7 +2509,7 @@ func TestSchedBarrierScanModeAfterMark(t *testing.T) {
 		h.w.room = 0
 		put(t, h.root, "d/x", "x")
 		w := h.s.TrackScan("d")
-		mark, _ := h.s.Mark()
+		mark := h.begin()
 		h.intoScanMode()
 		h.s.Scanned(w, ScanResult{Changes: []Change{{Kind: ChangeCreated, Path: "d/x", Stat: diskStat(t, h.root, "d/x")}}}, nil)
 		if !h.s.Owed(mark).Work {
@@ -2513,7 +2528,7 @@ func TestSchedBarrierScanModeAfterMark(t *testing.T) {
 		h.move(OpMovedFrom, "a", false, 1)
 		h.move(OpMovedTo, "d/x", false, 1)
 		h.want(renamed("a", "d/x", 1))
-		mark, _ := h.s.Mark()
+		mark := h.begin()
 		h.w.room = 0
 		h.intoScanMode()
 		h.s.Complete(renamed("a", "d/x", 1), Result{Outcome: OutcomeChanged})
@@ -2541,7 +2556,7 @@ func TestSchedBarrierModeScanResult(t *testing.T) {
 	h := newSched(t)
 	put(t, h.root, "d/x", "x")
 	w := h.s.TrackScan("d")
-	mark, _ := h.s.Mark()
+	mark := h.begin()
 	h.s.Scanned(w, ScanResult{}, errors.New("failed"))
 	if got := h.s.Owed(mark).Modes; !slices.Equal(got, []string{"d"}) {
 		t.Errorf("Owed.Modes = %q, want d", got)
@@ -2561,7 +2576,7 @@ func TestSchedBarrierTombstoneAfterRead(t *testing.T) {
 	h := newSched(t)
 	h.durable("a", 1)
 	w := h.s.TrackScan(".")
-	mark, _ := h.s.Mark()
+	mark := h.begin()
 	h.ev(OpModify, "a")
 	h.after(settleDelay)
 	h.want(read("a"))
@@ -2589,7 +2604,7 @@ func exposedRecheck(t *testing.T) *sched {
 // An exposed second read that a later change supersedes stays waited for.
 func TestSchedBarrierSupersededRecheck(t *testing.T) {
 	h := exposedRecheck(t)
-	mark, _ := h.s.Mark()
+	mark := h.begin()
 	h.ev(OpModify, "a")
 	h.w.room = 0
 	h.after(RecheckDelay)
@@ -2609,7 +2624,7 @@ func TestSchedBarrierSupersededRecheck(t *testing.T) {
 // new name, also when the second read is due between the two events.
 func TestSchedBarrierRecheckDueInRename(t *testing.T) {
 	h := exposedRecheck(t)
-	mark, _ := h.s.Mark()
+	mark := h.begin()
 	h.after(RecheckDelay - movePairWindow/2)
 	h.move(OpMovedFrom, "a", false, 1)
 	h.after(movePairWindow / 2)
@@ -2668,7 +2683,7 @@ func TestSchedBarrierLost(t *testing.T) {
 			h := out(t)
 			h.s.Complete(read("a"), Result{Outcome: OutcomeChanged, Denied: true})
 			return h
-		}, remove, 0},
+		}, remove, OutcomeVanished},
 		{"newer read of a second read deleted", exposedRecheck, func(h *sched) {
 			h.ev(OpModify, "a")
 			h.after(settleDelay)
@@ -2682,7 +2697,7 @@ func TestSchedBarrierLost(t *testing.T) {
 		}, func(h *sched) {
 			h.move(OpMovedFrom, "a", false, 7)
 			h.after(movePairWindow)
-		}, 0},
+		}, OutcomeVanished},
 		{"rename not stored, target deleted", func(t *testing.T) *sched {
 			h := newSched(t)
 			h.durable("b", 1)
@@ -2701,7 +2716,7 @@ func TestSchedBarrierLost(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := c.setup(t)
-			mark, _ := h.s.Mark()
+			mark := h.begin()
 			if h.s.Lost(mark) {
 				t.Fatal("lost at the mark")
 			}
@@ -2717,14 +2732,14 @@ func TestSchedBarrierLost(t *testing.T) {
 	t.Run("deleted before the mark", func(t *testing.T) {
 		h := pending(t)
 		remove(h)
-		if mark, _ := h.s.Mark(); h.s.Lost(mark) {
+		if mark := h.begin(); h.s.Lost(mark) {
 			t.Error("lost: the deletion came before the barrier")
 		}
 	})
 }
 
-// Losses are tracked from a watch, taken before the mark.
-func TestSchedBarrierWatch(t *testing.T) {
+// Losses are tracked from the mark.
+func TestSchedBarrierFromMark(t *testing.T) {
 	remove := func(h *sched, p string) {
 		_ = os.Remove(filepath.Join(h.root, p))
 		h.ev(OpDelete, p)
@@ -2733,31 +2748,30 @@ func TestSchedBarrierWatch(t *testing.T) {
 		put(h.t, h.root, p, p)
 		h.ev(OpModify, p)
 	}
-	t.Run("deleted between watch and mark", func(t *testing.T) {
+	t.Run("deleted deleted after the mark", func(t *testing.T) {
 		h := newSched(t)
 		h.w.room = 0
 		create(h, "a")
-		w := h.s.Watch()
+		w := h.begin()
 		remove(h, "a")
-		h.s.Mark()
 		if !h.s.Lost(w) {
 			t.Error("the loss is not reported")
 		}
 	})
-	t.Run("made and deleted after the watch", func(t *testing.T) {
+	t.Run("made and deleted after the mark", func(t *testing.T) {
 		h := newSched(t)
 		h.w.room = 0
-		w := h.s.Watch()
+		w := h.begin()
 		create(h, "tmp")
 		remove(h, "tmp")
 		if h.s.Lost(w) {
-			t.Error("lost: the change was made after the watch")
+			t.Error("lost: the change was made after the mark")
 		}
 	})
 	t.Run("ingest", func(t *testing.T) {
 		h := newSched(t)
 		h.w.room = 0
-		w := h.s.Watch()
+		w := h.begin()
 		put(t, h.root, "a", "a")
 		h.s.Ingest("a", IngestClean, Stat{Size: 1})
 		remove(h, "a")
@@ -2765,11 +2779,11 @@ func TestSchedBarrierWatch(t *testing.T) {
 			t.Error("the loss of an ingest file is not reported")
 		}
 	})
-	t.Run("scan asked for before the watch", func(t *testing.T) {
+	t.Run("scan asked for before the mark", func(t *testing.T) {
 		h := newSched(t)
 		h.w.room = 0
 		gen := h.s.Generation()
-		w := h.s.Watch()
+		w := h.begin()
 		put(t, h.root, "a", "a")
 		h.s.Scanned(h.s.TrackScanAt(".", gen), ScanResult{Changes: []Change{{Kind: ChangeCreated, Path: "a", Stat: diskStat(t, h.root, "a")}}}, nil)
 		remove(h, "a")
@@ -2807,7 +2821,7 @@ func TestSchedBarrierLostBeforeMark(t *testing.T) {
 			h.after(settleDelay)
 			h.want(read("a"))
 			c.act(h)
-			mark, _ := h.s.Mark()
+			mark := h.begin()
 			h.s.Complete(read("a"), Result{Outcome: c.end})
 			if h.s.Lost(mark) {
 				t.Error("lost: the file was gone before the barrier")
@@ -2832,7 +2846,7 @@ func refusedRecheck(t *testing.T) *sched {
 // for.
 func TestSchedBarrierRefusedRecheck(t *testing.T) {
 	h := refusedRecheck(t)
-	mark, _ := h.s.Mark()
+	mark := h.begin()
 	if o := h.s.Owed(mark); len(o.Young) != 0 {
 		t.Errorf("Young = %q before the second read is due, want none", o.Young)
 	}
@@ -2848,7 +2862,7 @@ func TestSchedBarrierRefusedReplaced(t *testing.T) {
 	h := refusedRecheck(t)
 	h.after(settleDelay)
 	h.offered(read("a"))
-	mark, _ := h.s.Mark()
+	mark := h.begin()
 	h.move(OpMovedFrom, "tmp", false, 7)
 	h.move(OpMovedTo, "a", false, 7)
 	h.s.Complete(read("a"), Result{Outcome: OutcomeChanged})
@@ -2864,7 +2878,7 @@ func TestSchedBarrierOldRecheck(t *testing.T) {
 	h.after(settleDelay)
 	h.want(read("a"))
 	h.s.Complete(read("a"), durableResult(diskStat(t, h.root, "a"), 2))
-	mark, _ := h.s.Mark()
+	mark := h.begin()
 	_ = os.Remove(filepath.Join(h.root, "a"))
 	h.ev(OpDelete, "a")
 	if h.s.Lost(mark) {
@@ -2880,7 +2894,7 @@ func TestSchedBarrierRecheckStoreFailed(t *testing.T) {
 	h.after(settleDelay)
 	h.want(read("a"))
 	h.s.Complete(read("a"), Result{Outcome: OutcomeStoreFailed})
-	mark, _ := h.s.Mark()
+	mark := h.begin()
 	if o := h.s.Owed(mark); !o.Work {
 		t.Errorf("Owed = %+v, want the retry", o)
 	}
@@ -3149,4 +3163,51 @@ func TestSchedBarrierNoLoss(t *testing.T) {
 			t.Error("an excluded file is owed")
 		}
 	})
+}
+
+// ledgerError says how the debt ledger of s is inconsistent, or nil: a
+// debt nothing will pay makes every later barrier time out.
+func ledgerError(s *Scheduler) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	asked := func(p string, d *debt) bool {
+		return slices.ContainsFunc(s.rechecks, func(r *recheckReq) bool { return r.path == p && r.version == d.youngVer })
+	}
+	for p, d := range s.debts {
+		if d.unread != 0 && s.pending[p] == nil && s.flights[p] == nil && !s.closed {
+			return fmt.Errorf("%s owes a change that nothing reads: %+v", p, d)
+		}
+		if d.young != 0 && s.pending[p] == nil && s.flights[p] == nil && !asked(p, d) {
+			return fmt.Errorf("%s owes a second read that nothing asks for: %+v", p, d)
+		}
+	}
+	for p := range s.pending {
+		if d := s.debts[p]; d == nil || d.unread == 0 {
+			return fmt.Errorf("the pending read of %s is owed by nothing", p)
+		}
+	}
+	idle := len(s.pending) == 0 && len(s.flights) == 0 && len(s.rechecks) == 0 && len(s.halves) == 0 && len(s.runs) == 0
+	if idle && !s.closed && len(s.debts) != 0 {
+		return fmt.Errorf("idle with %d debts: %v", len(s.debts), slices.Sorted(maps.Keys(s.debts)))
+	}
+	return nil
+}
+
+func (h *sched) ledger() {
+	h.t.Helper()
+	if err := ledgerError(h.s); err != nil {
+		h.t.Errorf("ledger: %v", err)
+	}
+}
+
+// A change made during a read, whose file is moved out after it, still
+// gets its missed marker when the read ends before the pair window does.
+func TestSchedBarrierMovedOutMarker(t *testing.T) {
+	h := newSched(t)
+	h.reading("a")
+	h.change("a")
+	at := h.clock.now()
+	h.move(OpMovedFrom, "a", false, 7)
+	h.s.Complete(read("a"), durableResult(beforeCall, 1))
+	h.offered(missed("a", at))
 }

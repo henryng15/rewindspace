@@ -1,15 +1,63 @@
 // This file is the scheduler's part of the barrier (T1.2.9, spec section
-// 2.2). Every change the scheduler holds has a generation: Mark starts a
-// new one, and a barrier waits for the work of the older ones only, so
-// changes that come while it runs do not hold it.
+// 2.2). Every change the scheduler learns of is owed by the debt record
+// of the file that holds it, and a debt ends in only four ways: it is
+// paid by a durable read of that file, it moves with the file to its new
+// name, it is forgiven because the scope excludes the path, or it is lost,
+// which every barrier that began after the change and no later than the
+// deletion or replacement of the file is told. A path that drops an item,
+// a read or a second read cannot clear a debt, so a forgotten path makes
+// a barrier time out and never lets it say ok.
+//
+// Changes are ordered by generation: Begin starts a new one, and a barrier
+// waits for the debts of the older ones only, so changes that come while
+// it runs do not hold it. 0 is no generation.
 
 package capture
 
 import (
 	"maps"
+	"math"
+	"path"
 	"slices"
 	"time"
 )
+
+// debt is what the current file at a path owes.
+type debt struct {
+	unread int64 // the oldest change that no read out covers
+	out    int64 // what the read out is for
+	young  int64 // the change whose second read is pending
+	// youngVer is the version that second read checks.
+	youngVer int64
+	// late are the debts paid by content that changed after a barrier
+	// began: a replacement not handled yet may have made it.
+	late []paid
+	// struck is the generation when the file was deleted, replaced or
+	// moved away, and refused when its last read was refused.
+	struck, refused int64
+	ino             uint64 // the inode a scan or first read found, 0 if none
+	// exposed says that no event may have ended a write of the file at
+	// some time since the oldest unpaid read of it (spec 2.2 step 3), and
+	// moving that the file is between the two halves of a rename.
+	exposed, moving bool
+}
+
+// paid is one debt of gen that a read of content with ctime paid.
+type paid struct{ gen, ctime int64 }
+
+// run is one barrier that runs.
+type run struct {
+	since int64 // the coarse clock before the call
+	lost  bool
+}
+
+// older returns the older of two generations.
+func older(a, b int64) int64 {
+	if a == 0 || b != 0 && b < a {
+		return b
+	}
+	return a
+}
 
 // cur is the generation of what is being made now.
 func (s *Scheduler) cur() int64 {
@@ -23,133 +71,274 @@ func (s *Scheduler) cur() int64 {
 // gen, or the older generation in force.
 func (s *Scheduler) stamped(gen int64) func() {
 	old := s.stamp
-	if old != 0 {
-		gen = min(gen, old)
-	}
-	s.stamp = gen
+	s.stamp = older(gen, old)
 	return func() { s.stamp = old }
 }
 
 // owed reports whether a barrier that runs waits for work of gen.
 func (s *Scheduler) owed(gen int64) bool {
-	for g := range s.barriers {
-		if gen < g {
+	for g := range s.runs {
+		if gen != 0 && gen < g {
 			return true
 		}
 	}
 	return false
 }
 
-// Watch starts to track the losses of the changes made until now, before
-// the mark is taken. Lost(w) reports them and Unmark(w) ends it.
-func (s *Scheduler) Watch() int64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.gen++
-	s.barriers[s.gen] = false
-	return s.gen
+// owedRead reports whether a barrier that runs waits for the read of d: a
+// read refused since its mark is its answer.
+func (s *Scheduler) owedRead(d *debt) bool {
+	if d == nil || d.unread == 0 {
+		return false
+	}
+	for g := range s.runs {
+		if d.unread < g && d.refused < g {
+			return true
+		}
+	}
+	return false
 }
 
-// Lost says that a change from before g, a watch or a mark, was deleted
-// or replaced before it was read, and that this was handled after g.
-func (s *Scheduler) Lost(g int64) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.barriers[g]
+// debtOf returns the record of the file at p, making one.
+func (s *Scheduler) debtOf(p string) *debt {
+	d := s.debts[p]
+	if d == nil {
+		d = &debt{}
+		s.debts[p] = d
+	}
+	return d
 }
 
-// Generation returns the generation of the changes that come now.
-func (s *Scheduler) Generation() int64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.gen
+// owe records a change of p that no read covers.
+func (s *Scheduler) owe(p string) *debt {
+	d := s.debtOf(p)
+	d.unread, d.refused = older(d.unread, s.cur()), 0
+	return d
 }
 
-// TrackScanAt is TrackScan for a scan asked for at generation gen, which
-// what it finds inherits.
-func (s *Scheduler) TrackScanAt(dir string, gen int64) Work {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.scanToken++
-	s.outScans = append(s.outScans, outScan{id: s.scanToken, gen: gen})
-	return Work{Kind: WorkScan, Path: dir, Scan: s.scanToken}
+// take moves what the file at p owes into the read that goes out now.
+func (s *Scheduler) take(p string) *debt {
+	d := s.debtOf(p)
+	d.exposed = d.exposed || s.inScanMode(p) || s.overflowOpen()
+	d.out = d.unread
+	if d.exposed {
+		d.out = older(d.out, d.young)
+	}
+	d.unread, d.young = 0, 0
+	return d
+}
+
+// gc forgets the record of p once it owes nothing.
+func (s *Scheduler) gc(p string) {
+	d := s.debts[p]
+	if d != nil && d.unread == 0 && d.out == 0 && d.young == 0 && len(d.late) == 0 && s.flights[p] == nil {
+		delete(s.debts, p)
+	}
+}
+
+// exposedNow reports whether a write of p may end with no event.
+func (s *Scheduler) exposedNow(p string) bool {
+	return s.inScanMode(p) || s.overflowOpen() || s.watched != nil && !s.watched(path.Dir(p))
 }
 
 // lose records a loss: a change of generation gen was deleted or replaced
-// before it was read, handled when the generation was at. Every watch and
-// mark newer than the change and no newer than at hears of it.
+// before it was read, handled when the generation was at. Every barrier
+// newer than the change and no newer than at hears of it.
 func (s *Scheduler) lose(gen, at int64) {
-	for g := range s.barriers {
-		if gen < g && g <= at {
-			s.barriers[g] = true
+	for g, r := range s.runs {
+		if gen != 0 && gen < g && g <= at {
+			r.lost = true
 		}
 	}
 }
 
-// loseFlight is lose for the changes the read f was for.
-func (s *Scheduler) loseFlight(f *flight) {
-	if !f.recheck || f.exposed {
-		s.lose(f.gen, s.handled(f.lostAt))
-	}
-	if f.nextGen != 0 {
-		s.lose(f.nextGen, s.handled(f.goneAt))
+// losePaid is lose for content of generation gen that was read with ctime:
+// for a barrier that began before that ctime it is no proof that the old
+// file was read.
+func (s *Scheduler) losePaid(gen, ctime, at int64) {
+	for g, r := range s.runs {
+		if gen < g && g <= at && ctime >= r.since {
+			r.lost = true
+		}
 	}
 }
 
-// handled returns at, or the generation now for a loss that no event
-// announced.
-func (s *Scheduler) handled(at int64) int64 {
+// loseDebt loses everything d owes but the read out, which settle decides.
+func (s *Scheduler) loseDebt(d *debt, at int64) {
+	s.lose(d.unread, at)
+	if d.exposed {
+		s.lose(d.young, at)
+	}
+	for _, l := range d.late {
+		s.losePaid(l.gen, l.ctime, at)
+	}
+	d.unread, d.young, d.late = 0, 0, nil
+}
+
+// closeFile ends the file at p, which was deleted or replaced: what it
+// owes is lost, and a new file there gets a new record. It returns the
+// change that no read covered.
+func (s *Scheduler) closeFile(p string) int64 {
+	d := s.debts[p]
+	if d == nil {
+		return 0
+	}
+	unread := d.unread
+	s.loseDebt(d, s.gen)
+	d.struck = s.gen
+	delete(s.debts, p)
+	return unread
+}
+
+// forgive forgets what the file at p owes: the scope excludes it.
+func (s *Scheduler) forgive(p string) {
+	delete(s.debts, p)
+	if f := s.flights[p]; f != nil {
+		f.d = nil
+	}
+}
+
+// loseMoved ends the record d of the path p, whose file left the workspace
+// or the scope with the rename handled when it was struck. A read still
+// out decides what it was for.
+func (s *Scheduler) loseMoved(p string, d *debt) {
+	if f := s.flights[p]; f != nil && f.d == d && d.unread != 0 {
+		f.missedAt = f.last
+	}
+	s.loseDebt(d, d.struck)
+	d.moving = false
+}
+
+// landDebt gives what the file moved from p owes to its new name q. A read
+// of p still out no longer pays it: q is read.
+func (s *Scheduler) landDebt(from *half, p, q string) {
+	d := from.recs[p]
+	if d == nil {
+		return
+	}
+	delete(from.recs, p)
+	if f := s.flights[p]; f != nil && f.d == d {
+		d.unread, d.out, f.d = older(d.unread, d.out), 0, nil
+	}
+	if d.exposed {
+		d.unread = older(d.unread, d.young)
+	}
+	d.young = 0
+	if d.unread == 0 && len(d.late) == 0 {
+		return
+	}
+	n := s.debtOf(q)
+	n.unread = older(n.unread, d.unread)
+	n.late = append(n.late, d.late...)
+	n.refused, n.exposed = max(n.refused, d.refused), n.exposed || d.exposed
+	if d.unread != 0 && n.ino == 0 {
+		n.ino = d.ino
+	}
+}
+
+// settle pays, keeps or loses what the read f of p was for, first thing
+// when it ends. It reports whether the file was exposed, which the second
+// read of it inherits.
+func (s *Scheduler) settle(p string, f *flight, r Result) (exposed bool) {
+	d := f.d
+	if d == nil {
+		return false
+	}
+	exposed = d.exposed
+	out, at := d.out, d.struck
+	d.out = 0
 	if at == 0 {
-		return s.gen
+		at = s.gen
 	}
-	return at
+	switch {
+	case d.moving:
+		// Only content from before every barrier proves that the file
+		// that moved was read: the rest goes with it.
+		proof := r.Outcome == OutcomeDurable
+		for _, b := range s.runs {
+			proof = proof && r.Stat.CtimeNs < b.since
+		}
+		if !proof {
+			d.unread = older(d.unread, out)
+		}
+	case out == 0:
+	case r.Outcome == OutcomeDurable:
+		d.exposed = false
+		ino := d.ino
+		d.ino = 0
+		switch {
+		case ino != 0 && r.Stat.Inode != 0 && ino != r.Stat.Inode:
+			s.lose(out, at) // another file was read
+		case d.struck != 0:
+			s.losePaid(out, r.Stat.CtimeNs, at)
+		default:
+			s.payLate(d, out, r.Stat.CtimeNs)
+		}
+	case r.Outcome == OutcomeVanished:
+		s.lose(out, at)
+	case r.Outcome == OutcomeNotFile:
+		// With no event to come, nothing will say what replaced it.
+		if d.struck != 0 || s.exposedNow(p) {
+			s.lose(out, at)
+		} else {
+			s.payLate(d, out, math.MaxInt64)
+		}
+	case d.struck != 0:
+		s.lose(out, at)
+	default: // OutcomeChanged, OutcomeStoreFailed
+		d.unread = older(d.unread, out)
+	}
+	if r.Denied {
+		d.refused = s.gen
+	}
+	return exposed
 }
 
-// loseDenied is lose for the content of p, whose read was refused, to
-// every barrier that runs: it reported p as pending.
-func (s *Scheduler) loseDenied(p string) {
-	if s.denied[p] {
-		s.lose(0, s.gen)
+// payLate keeps the debt of gen for a replacement handled later, if a
+// barrier began before the content that paid it was written.
+func (s *Scheduler) payLate(d *debt, gen, ctime int64) {
+	if s.neededLate(paid{gen, ctime}) {
+		d.late = append(d.late, paid{gen, ctime})
 	}
 }
 
-// awaited says whether a barrier waits for the second read r: it is
-// exposed, and no read of the path was refused since.
-func (s *Scheduler) awaited(r *recheckReq) bool { return r.exposed && !s.denied[r.path] }
-
-// youngGen returns the generation of an awaited second read of version of
-// p, or 0.
-func (s *Scheduler) youngGen(p string, version int64) int64 {
-	for _, r := range s.recheckBy[p] {
-		if r.version == version && s.awaited(r) {
-			return r.gen
+func (s *Scheduler) neededLate(l paid) bool {
+	for g, r := range s.runs {
+		if l.gen < g && l.ctime >= r.since {
+			return true
 		}
 	}
-	return 0
+	return false
 }
 
-// hurry moves it ahead of the queue, due now.
-func (s *Scheduler) hurry(it *item, now time.Duration) {
-	s.unqueue(it)
-	if it.prio != prioBarrier {
-		it.base = it.prio
+// records yields every record that may still owe something.
+func (s *Scheduler) records(yield func(*debt) bool) {
+	for _, d := range s.debts {
+		if !yield(d) {
+			return
+		}
 	}
-	it.prio, it.due = prioBarrier, min(it.due, now)
-	s.queue(it)
+	for _, h := range s.halves {
+		for _, d := range h.recs {
+			if !yield(d) {
+				return
+			}
+		}
+	}
 }
 
-// Mark starts a barrier: the changes the scheduler was told of until now
+// Begin starts a barrier: the changes the scheduler was told of until now
 // are owed to it. Their reads and scans are due at once and go ahead of
-// the queue; second reads keep their time. It returns the mark for Owed,
-// BarrierScan and Unmark, and the folders in scan mode, which the barrier
-// scans.
-func (s *Scheduler) Mark() (mark int64, modes []string) {
+// the queue; second reads keep their time. since is the coarse clock
+// before the call (CoarseNow). It returns the mark for Owed, Lost, Late
+// and End, and the folders in scan mode, which the barrier scans.
+func (s *Scheduler) Begin(since int64) (mark int64, modes []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
 	t := s.clock(now)
 	s.gen++
-	s.barriers[s.gen] = false
+	s.runs[s.gen] = &run{since: since}
 	for _, it := range s.pending {
 		s.hurry(it, t)
 	}
@@ -162,15 +351,21 @@ func (s *Scheduler) Mark() (mark int64, modes []string) {
 	return s.gen, slices.Sorted(maps.Keys(s.modes))
 }
 
-// Unmark ends the barrier of mark: what no other barrier waits for goes
-// back to its queue, so an ingest it hurried does not stay ahead of live
+// End ends the barrier of mark: what no other barrier waits for goes back
+// to its queue, so an ingest it hurried does not stay ahead of live
 // changes.
-func (s *Scheduler) Unmark(mark int64) {
+func (s *Scheduler) End(mark int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.barriers, mark)
+	delete(s.runs, mark)
+	for d := range s.records {
+		d.late = slices.DeleteFunc(d.late, func(l paid) bool { return !s.neededLate(l) })
+	}
+	for p := range s.debts {
+		s.gc(p)
+	}
 	for _, it := range s.pending {
-		if it.prio == prioBarrier && !s.owed(it.gen) {
+		if it.prio == prioBarrier && !s.owedRead(s.debts[it.path]) {
 			s.unqueue(it)
 			it.prio = it.base
 			s.queue(it)
@@ -180,6 +375,63 @@ func (s *Scheduler) Unmark(mark int64) {
 	if !s.closed {
 		s.pump(s.now())
 	}
+}
+
+// Lost says that a change from before mark was deleted or replaced before
+// it was read, and that this was handled after mark.
+func (s *Scheduler) Lost(mark int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.runs[mark]
+	return r != nil && r.lost
+}
+
+// Late says that a change from before mark was paid by content written
+// after the barrier began: the events delivered by now must be handled
+// before Lost is final.
+func (s *Scheduler) Late(mark int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.runs[mark]
+	if r == nil {
+		return false
+	}
+	for d := range s.records {
+		for _, l := range d.late {
+			if l.gen < mark && l.ctime >= r.since {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Generation returns the generation of the changes that come now.
+func (s *Scheduler) Generation() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gen
+}
+
+// TrackScanAt is TrackScan for a scan asked for at generation gen, which
+// what it finds inherits. Generation 1 is for a folder with no watch,
+// whose changes are of any age.
+func (s *Scheduler) TrackScanAt(dir string, gen int64) Work {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.scanToken++
+	s.outScans = append(s.outScans, outScan{id: s.scanToken, gen: gen})
+	return Work{Kind: WorkScan, Path: dir, Scan: s.scanToken}
+}
+
+// hurry moves it ahead of the queue, due now.
+func (s *Scheduler) hurry(it *item, now time.Duration) {
+	s.unqueue(it)
+	if it.prio != prioBarrier {
+		it.base = it.prio
+	}
+	it.prio, it.due = prioBarrier, min(it.due, now)
+	s.queue(it)
 }
 
 // modesOwed returns the folders in scan mode whose scan has to find
@@ -205,15 +457,15 @@ func (s *Scheduler) TrackScan(dir string) Work {
 	return Work{Kind: WorkScan, Path: dir, Scan: s.scanToken}
 }
 
-// BarrierScan returns the work of the scan of dir that the barrier of
-// mark runs itself and reports with Scanned. Its candidates are owed to
-// the barrier and are queued in scan mode too. Of a folder in scan mode
-// it is a scan that can end scan mode.
-func (s *Scheduler) BarrierScan(mark int64, dir string) Work {
+// BarrierScan returns the work of the scan of dir that a barrier runs
+// itself and reports with Scanned. It looks for changes of any age, so
+// what it finds has generation 1, and is queued in scan mode too. Of a
+// folder in scan mode it is a scan that can end scan mode.
+func (s *Scheduler) BarrierScan(dir string) Work {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.scanToken++
-	s.outScans = append(s.outScans, outScan{id: s.scanToken, gen: mark - 1, barrier: true})
+	s.outScans = append(s.outScans, outScan{id: s.scanToken, gen: 1, barrier: true})
 	w := Work{Kind: WorkScan, Path: dir, Scan: s.scanToken}
 	if md := s.modes[dir]; md != nil {
 		s.scanID++
@@ -243,18 +495,21 @@ func (s *Scheduler) Owed(mark int64) Owed {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	o := Owed{Work: s.closed, Modes: s.modesOwed(mark)}
-	for _, it := range s.pending {
-		o.Work = o.Work || it.gen < mark
+	before := func(gen int64) bool { return gen != 0 && gen < mark }
+	for p, d := range s.debts {
+		o.Work = o.Work || before(d.unread) && d.refused < mark
+		if d.exposed && before(d.young) && d.refused < mark && s.inScope(p, false) {
+			o.Young = append(o.Young, p)
+		}
 	}
 	for p, f := range s.flights {
-		dirtied := f.nextGen != 0 && f.nextGen < mark
+		o.Work = o.Work || before(f.goneGen) // its tombstone
 		switch {
-		case f.recheck && !dirtied:
-			if f.gen < mark && f.exposed {
-				o.Young = append(o.Young, p)
-			}
+		case f.d == nil || !before(f.d.out):
+		case f.recheck:
+			o.Young = append(o.Young, p)
 		default:
-			o.Work = o.Work || f.gen < mark || dirtied
+			o.Work = true
 		}
 	}
 	for _, n := range s.notes {
@@ -272,11 +527,6 @@ func (s *Scheduler) Owed(mark int64) Owed {
 	for _, sc := range s.outScans {
 		o.Work = o.Work || !sc.barrier && sc.gen < mark
 	}
-	for _, r := range s.rechecks {
-		if e, ok := s.table.Lookup(r.path); r.gen < mark && s.awaited(r) && ok && e.Version == r.version && s.inScope(r.path, false) {
-			o.Young = append(o.Young, r.path)
-		}
-	}
 	slices.Sort(o.Young)
 	o.Young = slices.Compact(o.Young)
 	return o
@@ -292,14 +542,17 @@ func (s *Scheduler) Expose(dir string) {
 }
 
 func (s *Scheduler) expose(dir string) {
-	for p, f := range s.flights {
-		if inSubtree(p, dir) {
-			f.exposed = true
+	for p, d := range s.debts {
+		if inSubtree(p, dir) && (d.young != 0 || d.out != 0) {
+			d.exposed = true
 		}
 	}
-	for i := range s.rechecks {
-		if inSubtree(s.rechecks[i].path, dir) {
-			s.rechecks[i].exposed = true
+	for p, f := range s.flights {
+		if inSubtree(p, dir) && f.d != nil {
+			f.d.exposed = true
+			if f.recheck && f.d.out == 0 {
+				f.d.out = f.young
+			}
 		}
 	}
 }
@@ -334,9 +587,3 @@ func (s *Scheduler) SetBounds(low, high int) {
 	defer s.mu.Unlock()
 	s.lowPaths, s.highPaths = low, high
 }
-
-// Begin starts a barrier. since is the coarse clock before the call.
-func (s *Scheduler) Begin(since int64) (mark int64, modes []string) { return s.Mark() }
-
-// End ends the barrier of mark.
-func (s *Scheduler) End(mark int64) { s.Unmark(mark) }

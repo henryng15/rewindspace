@@ -162,16 +162,24 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 
 	// Step 1: the events the OS delivered, and the scans of a start or a
 	// scope change, which find what changed with no event.
+	since := capture.CoarseNow()
 	drained := false
 	select {
 	case <-c.syncEvents():
 		drained = true
 	case <-ctx.Done():
 	}
-	// Losses are tracked from here: the waits below can be long.
-	watch := c.sched.Watch()
-	defer c.sched.Unmark(watch)
-	if hook := c.reg.holdDrained; hook != nil {
+	// Before the mark: the scan of a folder that gets its watch after this
+	// was tracked, and is waited for.
+	unwatched := c.watcher.UnwatchedDirs()
+	if hook := c.reg.holdMark; hook != nil {
+		hook()
+	}
+	// The mark is here, before the waits below, which can be long: losses
+	// are tracked from it.
+	mark, modes := c.sched.Begin(since)
+	defer c.sched.End(mark)
+	if hook := c.reg.holdMarked; hook != nil {
 		hook()
 	}
 	caughtUp := func() bool {
@@ -182,19 +190,8 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 	for drained && !c.stopped() && !caughtUp() && wait() {
 	}
 	rescanned := caughtUp()
-
-	// Once, and before the mark: the scan of a folder that gets its watch
-	// after this was tracked before the mark, and one that loses its
-	// watch from here on is new since the mark.
-	unwatched := c.watcher.UnwatchedDirs()
-	if hook := c.reg.holdMark; hook != nil {
-		hook()
-	}
-	mark, modes := c.sched.Mark()
-	if hook := c.reg.holdMarked; hook != nil {
-		hook()
-	}
-	defer c.sched.Unmark(mark)
+	// And again: a new scope may have brought in folders without a watch.
+	unwatched = append(unwatched, c.watcher.UnwatchedDirs()...)
 	c.nudge()
 	// The .git/ folders without a watch are walked now, not at the next
 	// retry of the linker.
@@ -219,6 +216,7 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 	var owed capture.Owed
 	var complete, broken, lost, pendingModes bool
 	unscanned := false // a scan did not end in time
+	confirmed := false // the events were drained for what was paid late
 	for {
 		// Step 2: the folders without a watch and in scan mode. A folder
 		// may enter scan mode later for a change from before the mark.
@@ -228,7 +226,7 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 		dirs = slices.DeleteFunc(topmost(slices.Compact(dirs)), covered)
 		for _, d := range dirs {
 			scanned[d] = true
-			unscanned = !c.barrierScan(ctx, mark, d, gaps) || unscanned
+			unscanned = !c.barrierScan(ctx, d, gaps) || unscanned
 		}
 
 		// Steps 3 and 4: the reads, renames and markers.
@@ -247,7 +245,18 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 		// Nothing left to wait for, unless an unstored path is retried.
 		settled := drained && rescanned && !owed.Work && len(owed.Young) == 0 && len(dirs) == 0 && !pendingModes &&
 			c.links.reached(linked) && stored
-		lost = c.sched.Lost(watch)
+		if settled && !confirmed && c.sched.Late(mark) {
+			// A file that replaced what was to be read may have its event
+			// queued still.
+			select {
+			case <-c.syncEvents():
+				confirmed = true
+				continue
+			case <-ctx.Done():
+				settled = false
+			}
+		}
+		lost = c.sched.Lost(mark)
 		complete = settled && !broken && !lost
 		if settled && !unstored || c.stopped() || !wait() {
 			break
@@ -287,15 +296,15 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 	return out, failed
 }
 
-// barrierScan scans dir for the barrier of mark and adds the gaps of what
+// barrierScan scans dir for a barrier and adds the gaps of what
 // it could not scan. A scan that does not end in time goes on, and reports
 // to the scheduler when it does. It reports whether the scan ended.
-func (c *wsCapture) barrierScan(ctx context.Context, mark int64, dir string, gaps map[proto.BarrierGap]bool) bool {
+func (c *wsCapture) barrierScan(ctx context.Context, dir string, gaps map[proto.BarrierGap]bool) bool {
 	if ctx.Err() != nil {
 		gaps[proto.BarrierGap{Path: dir, Reason: proto.BarrierScanFailed}] = true
 		return false
 	}
-	w := c.sched.BarrierScan(mark, dir)
+	w := c.sched.BarrierScan(dir)
 	scope := c.currentScope()
 	type result struct {
 		res capture.ScanResult

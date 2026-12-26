@@ -467,7 +467,7 @@ func (l *UnwatchedLoop) Tick() {
 	works := make(map[string]Work, len(tops))
 	for _, d := range tops {
 		l.s.Expose(d)
-		works[d] = l.s.TrackScan(d)
+		works[d] = l.s.TrackScanAt(d, 1)
 	}
 	l.w.RetryWatches()
 	for _, d := range tops {
