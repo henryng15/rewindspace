@@ -119,7 +119,8 @@ func (r *registry) openRegistered(ctx context.Context, id string) (*store.Meta, 
 		return nil, invalidParams(fmt.Errorf("workspace_id %s is not registered: its database is gone", id))
 	}
 	if err != nil {
-		return nil, r.pauseFailed(err)
+		r.log.Error("cannot open the workspace database", "workspace_id", id, "err", err)
+		return nil, internalError(err)
 	}
 	return meta, nil
 }

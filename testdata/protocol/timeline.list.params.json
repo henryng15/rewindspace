@@ -1,0 +1,6 @@
+{
+  "workspace_id": "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
+  "before_seq": 1200,
+  "limit": 200,
+  "filter": { "path": "src/*.py", "kinds": ["terminal_command", "external_burst"], "since_ms": 1766670000000, "until_ms": 1766677320000 }
+}

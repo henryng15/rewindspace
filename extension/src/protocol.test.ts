@@ -28,6 +28,8 @@ import {
   type StatusParams,
   type StatusResult,
   type StoreDamagedData,
+  type TimelineListParams,
+  type TimelineListResult,
   type UnsupportedFilesystemData,
   type WorkspaceProbeParams,
   type WorkspaceProbeResult,
@@ -180,6 +182,33 @@ const samples: Record<string, unknown> = {
   [`${Method.HistoryPurge}.result.json`]: {} satisfies DeepRequired<HistoryPurgeResult>,
   "error.workspace_paused.data.json": { workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374", paused_at: 1766677320000 } satisfies DeepRequired<WorkspacePausedData>,
   "error.restore_applying.data.json": { workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374", restore_id: 7 } satisfies DeepRequired<RestoreApplyingData>,
+  [`${Method.TimelineList}.params.json`]: {
+    workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
+    before_seq: 1200,
+    limit: 200,
+    filter: { path: "src/*.py", kinds: ["terminal_command", "external_burst"], since_ms: 1766670000000, until_ms: 1766677320000 },
+  } satisfies DeepRequired<TimelineListParams>,
+  [`${Method.TimelineList}.result.json`]: {
+    actions: [
+      {
+        action_id: 17,
+        kind: "terminal_command",
+        label: "rm -rf dist/ data/",
+        started_seq: 1180,
+        ended_seq: 1199,
+        started_at_ms: 1766677200000,
+        ended_at_ms: 1766677201500,
+        files: 1,
+        path: "data/users.csv",
+        created: 0,
+        modified: 0,
+        deleted: 1,
+        bytes_changed: 40055,
+        paused: false,
+      },
+    ],
+    next_before_seq: 1180,
+  } satisfies DeepRequired<TimelineListResult>,
 };
 
 function readGolden(file: string): unknown {

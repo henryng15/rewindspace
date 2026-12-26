@@ -410,6 +410,14 @@ ALTER TABLE versions ADD COLUMN young INTEGER NOT NULL DEFAULT 0;  -- 1: a young
 
 A content or symlink version read from disk stores the full stat tuple `(mode, size, mtime_ns, ctime_ns, inode)` of the read. Tombstones, missed markers and rename rows have NULL `ctime_ns` and `inode`, since no stat of them is taken. At daemon start the Path State Table is rebuilt from the latest version (highest `seq`) of each path: a path whose latest version is a tombstone gets no entry; every other path gets a clean entry. An entry has no full stat tuple, so it matches no file, when its latest version has NULL `ctime_ns`, is a missed marker, is still marked `young`, or cannot be used (a column of the wrong type, no object id, or an object that is missing or marked `corrupt`). The reconcile scan of the start then reads that file once, or gives it a tombstone if it is gone. `young` is set for a content version read while its file was young (Phase 1 section 5.4) and cleared, in a group commit of its own or with other writes, by a later read that finds the same content.
 
+Migration 5 (the Timeline order, T1.3.6):
+
+```sql
+CREATE INDEX actions_started ON actions(started_seq);  -- timeline.list pages, newest first (P1-NFR-11)
+```
+
+`timeline.list` reads actions by `started_seq`, then `id`, newest first, a page at a time (Phase 1 section 5.6, "Timeline queries"). The index holds the rowid `id` after `started_seq`, so a page reads only its own rows: without it every page sorted all the actions that started before it (78 ms for the first page of 100k actions on REF-WSL, a median of 2.5 ms with it, `BenchmarkTimeline100k`).
+
 ## 5. IPC protocol
 
 - **Transport:** JSON-RPC 2.0, newline-delimited, over a Unix domain socket at `$STATE_DIR/daemon.sock` with mode `0600`. Windows later: named pipe with an ACL for the current user.

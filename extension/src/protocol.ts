@@ -19,6 +19,7 @@ export const Method = {
   WorkspaceResume: "workspace.resume",
   HistoryPurgePrepare: "history.purge.prepare",
   HistoryPurge: "history.purge",
+  TimelineList: "timeline.list",
 } as const;
 
 /** Notifications the daemon sends, with no id, after a successful daemon.hello. */
@@ -343,3 +344,67 @@ export interface HistoryPurgeParams {
 }
 
 export type HistoryPurgeResult = Record<string, never>;
+
+// Timeline (T1.3.6).
+
+/** The largest TimelineListParams.limit. */
+export const TIMELINE_MAX_LIMIT = 500;
+
+/** Action kinds of Phase 1 (docs/02-architecture.md section 4.2). */
+export type ActionKind =
+  | "terminal_command"
+  | "git_op"
+  | "editor_session"
+  | "external_burst"
+  | "restore"
+  | "manual_checkpoint";
+
+export interface TimelineListParams {
+  /** 32 lowercase hex digits. */
+  workspace_id: string;
+  /** The next_before_seq of the previous page; absent for the first page. */
+  before_seq?: number;
+  /** 1 to TIMELINE_MAX_LIMIT. */
+  limit: number;
+  filter?: TimelineFilter;
+}
+
+/** Narrows the Timeline (P1-FR-43). An unset field does not filter. */
+export interface TimelineFilter {
+  /** Glob over workspace-relative paths: `*` matches any run of characters, `/` included (SQLite GLOB). */
+  path?: string;
+  kinds?: ActionKind[];
+  /** Unix milliseconds: actions that started in [since_ms, until_ms). */
+  since_ms?: number;
+  until_ms?: number;
+}
+
+export interface TimelineListResult {
+  /** Newest first. */
+  actions: TimelineAction[];
+  /** Absent on the last page. */
+  next_before_seq?: number;
+}
+
+export interface TimelineAction {
+  action_id: number;
+  kind: ActionKind;
+  /** Command line, reflog line or checkpoint label with known token patterns masked; empty when none. */
+  label: string;
+  started_seq: number;
+  /** Absent while the action is open. */
+  ended_seq?: number;
+  started_at_ms: number;
+  /** Absent while the action is open. */
+  ended_at_ms?: number;
+  files: number;
+  /** The file, when the action changed one. */
+  path?: string;
+  created: number;
+  modified: number;
+  deleted: number;
+  /** Size after the action of created and modified files plus size before it of deleted ones. */
+  bytes_changed: number;
+  /** The action started while protection was paused. */
+  paused: boolean;
+}
