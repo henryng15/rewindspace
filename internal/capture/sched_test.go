@@ -3216,8 +3216,8 @@ func TestSchedBarrierMovedOutMarker(t *testing.T) {
 // fails, still gets a missed marker: nothing else records the content.
 func TestSchedDeletedStoreFailed(t *testing.T) {
 	h := newSched(t)
-	h.reading("a")
 	at := h.clock.now()
+	h.reading("a")
 	h.remove("a")
 	h.s.Complete(read("a"), Result{Outcome: OutcomeStoreFailed})
 	h.offered(missed("a", at))
@@ -3301,6 +3301,13 @@ func TestSchedBarrierFolderSwap(t *testing.T) {
 						done()
 					}
 					h.after(movePairWindow)
+					if name == "kept inside" && !readFirst {
+						// The old file is read where it is now.
+						h.wantLost(h.mark, false)
+						h.after(settleDelay)
+						h.offered(read(path.Join("old", strings.TrimPrefix(h.p, h.top))))
+						return
+					}
 					h.wantLost(h.mark, true)
 				})
 			}

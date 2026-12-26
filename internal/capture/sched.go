@@ -1120,7 +1120,7 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 	missed := f.missedAt
 	switch {
 	case f.moved:
-	case r.Outcome == OutcomeVanished || r.Outcome == OutcomeChanged && f.gone:
+	case r.Outcome == OutcomeVanished || f.gone && (r.Outcome == OutcomeChanged || r.Outcome == OutcomeStoreFailed):
 		missed = f.last
 	case r.Outcome == OutcomeNotFile && !f.lost.IsZero():
 		missed = f.lost
@@ -1177,9 +1177,7 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 				d.young = s.gen
 			}
 			d.exposed = exposed || s.exposedNow(p)
-			if d.exposed {
-				d.ino = r.Stat.Inode
-			}
+			d.ino = r.Stat.Inode
 			s.rechecks = append(s.rechecks, &recheckReq{path: p, version: r.Version, due: s.clock(now) + RecheckDelay})
 		}
 	case OutcomeNotFile, OutcomeVanished:
@@ -1460,14 +1458,22 @@ func (s *Scheduler) queueRead(p string, at time.Time, delay time.Duration) {
 }
 
 // found owes the change that a scan found at p, a file with the inode ino.
-// A file found earlier there that was not read, and is not this one, is
-// lost.
+// A file found or read earlier there that is not this one is gone: what of
+// it was not read, or waits for its second read, is lost.
 func (s *Scheduler) found(p string, ino uint64) {
-	if d := s.debts[p]; d != nil && d.ino != 0 && d.ino != ino {
-		s.lose(d.unread, s.gen)
+	if d := s.debts[p]; d != nil {
+		if seen := cmp.Or(d.nextIno, d.ino); seen != 0 && seen != ino {
+			s.lose(d.unread, s.gen)
+			if d.exposed {
+				s.lose(d.young, s.gen)
+				d.young = 0
+			}
+		}
 	}
 	if d := s.owe(p); d.out == 0 {
 		d.ino = ino
+	} else {
+		d.nextIno = ino
 	}
 }
 
@@ -1677,7 +1683,8 @@ func (s *Scheduler) detachMoved(h *half) {
 		}
 		h.recs[p] = d
 		delete(s.debts, p)
-		d.struck, d.moving = s.gen, true
+		s.loseSeen(p, d, true)
+		d.struck, d.moving, d.away = s.gen, true, true
 		h.gen = older(h.gen, older(d.unread, d.out))
 		if d.exposed {
 			h.gen = older(h.gen, d.young)

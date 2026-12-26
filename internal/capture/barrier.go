@@ -35,15 +35,21 @@ type debt struct {
 	// struck is the generation when the file was deleted, replaced or
 	// moved away, and refused when its last read was refused.
 	struck, refused int64
-	ino             uint64 // the inode a scan or first read found, 0 if none
+	// ino is the inode a scan or first read found, 0 if none, and nextIno
+	// that of a file found while a read is out.
+	ino, nextIno uint64
 	// exposed says that no event may have ended a write of the file at
 	// some time since the oldest unpaid read of it (spec 2.2 step 3), and
-	// moving that the file is between the two halves of a rename.
-	exposed, moving bool
+	// moving that the file is between the two halves of a rename, and away
+	// that it was moved, itself or with a folder above it.
+	exposed, moving, away bool
 }
 
-// paid is one debt of gen that a read of content with ctime paid.
-type paid struct{ gen, ctime int64 }
+// paid is one debt of gen that a read of the file with ino and ctime paid.
+type paid struct {
+	gen, ctime int64
+	ino        uint64
+}
 
 // run is one barrier that runs.
 type run struct {
@@ -163,6 +169,32 @@ func (s *Scheduler) losePaid(gen, ctime, at int64) {
 	}
 }
 
+// stillThere reports whether the file a read saw is at p, although the file
+// of p was deleted or moved away: the read saw a file that took its place,
+// not the one that owed. The ctime of a file does not tell them apart, as a
+// folder can be swapped for another one. A file that moved is still alive,
+// so its inode is no other file's; a deleted one gives its inode to the
+// next, which the ctime tells apart.
+func (s *Scheduler) stillThere(p string, ino uint64, ctime int64, away bool) bool {
+	if ino == 0 {
+		return false
+	}
+	st, err := s.lstat(p)
+	return err == nil && st.Inode == ino && (away || st.CtimeNs == ctime)
+}
+
+// loseSeen loses the debts of d that were paid by reading the file still at
+// p, which the file of d is not.
+func (s *Scheduler) loseSeen(p string, d *debt, away bool) {
+	d.late = slices.DeleteFunc(d.late, func(l paid) bool {
+		if !s.stillThere(p, l.ino, l.ctime, away) {
+			return false
+		}
+		s.lose(l.gen, s.gen)
+		return true
+	})
+}
+
 // loseDebt loses everything d owes but the read out, which settle decides.
 func (s *Scheduler) loseDebt(d *debt, at int64) {
 	s.lose(d.unread, at)
@@ -184,6 +216,7 @@ func (s *Scheduler) closeFile(p string) int64 {
 		return 0
 	}
 	unread := d.unread
+	s.loseSeen(p, d, false)
 	s.loseDebt(d, s.gen)
 	d.struck = s.gen
 	delete(s.debts, p)
@@ -231,7 +264,7 @@ func (s *Scheduler) landDebt(from *half, p, q string) {
 	n.unread = older(n.unread, d.unread)
 	n.late = append(n.late, d.late...)
 	n.refused, n.exposed = max(n.refused, d.refused), n.exposed || d.exposed
-	if d.unread != 0 && n.ino == 0 {
+	if n.ino == 0 && d.unread != 0 {
 		n.ino = d.ino
 	}
 }
@@ -250,11 +283,18 @@ func (s *Scheduler) settle(p string, f *flight, r Result) (exposed bool) {
 	if at == 0 {
 		at = s.gen
 	}
+	defer func() {
+		if d.nextIno != 0 {
+			d.ino, d.nextIno = d.nextIno, 0
+		}
+	}()
+	// The file is gone from p, yet what was read is still there.
+	other := d.struck != 0 && r.Outcome == OutcomeDurable && s.stillThere(p, r.Stat.Inode, r.Stat.CtimeNs, d.away)
 	switch {
 	case d.moving:
-		// Only content from before every barrier proves that the file
-		// that moved was read: the rest goes with it.
-		proof := r.Outcome == OutcomeDurable
+		// Only content from before every barrier, of the file that moved,
+		// proves that it was read: the rest goes with it.
+		proof := r.Outcome == OutcomeDurable && !other
 		for _, b := range s.runs {
 			proof = proof && r.Stat.CtimeNs < b.since
 		}
@@ -269,10 +309,12 @@ func (s *Scheduler) settle(p string, f *flight, r Result) (exposed bool) {
 		switch {
 		case ino != 0 && r.Stat.Inode != 0 && ino != r.Stat.Inode:
 			s.lose(out, at) // another file was read
+		case other:
+			s.lose(out, at)
 		case d.struck != 0:
 			s.losePaid(out, r.Stat.CtimeNs, at)
 		default:
-			s.payLate(d, out, r.Stat.CtimeNs)
+			s.payLate(d, paid{out, r.Stat.CtimeNs, r.Stat.Inode})
 		}
 	case r.Outcome == OutcomeVanished:
 		s.lose(out, at)
@@ -281,7 +323,7 @@ func (s *Scheduler) settle(p string, f *flight, r Result) (exposed bool) {
 		if d.struck != 0 || s.exposedNow(p) {
 			s.lose(out, at)
 		} else {
-			s.payLate(d, out, math.MaxInt64)
+			s.payLate(d, paid{gen: out, ctime: math.MaxInt64})
 		}
 	case d.struck != 0:
 		s.lose(out, at)
@@ -294,22 +336,15 @@ func (s *Scheduler) settle(p string, f *flight, r Result) (exposed bool) {
 	return exposed
 }
 
-// payLate keeps the debt of gen for a replacement handled later, if a
-// barrier began before the content that paid it was written.
-func (s *Scheduler) payLate(d *debt, gen, ctime int64) {
-	if s.neededLate(paid{gen, ctime}) {
-		d.late = append(d.late, paid{gen, ctime})
+// payLate keeps the debt l for a deletion, move or replacement handled
+// later, while a barrier that waits for it runs.
+func (s *Scheduler) payLate(d *debt, l paid) {
+	if s.neededLate(l) {
+		d.late = append(d.late, l)
 	}
 }
 
-func (s *Scheduler) neededLate(l paid) bool {
-	for g, r := range s.runs {
-		if l.gen < g && l.ctime >= r.since {
-			return true
-		}
-	}
-	return false
-}
+func (s *Scheduler) neededLate(l paid) bool { return s.owed(l.gen) }
 
 // records yields every record that may still owe something.
 func (s *Scheduler) records(yield func(*debt) bool) {
@@ -386,19 +421,15 @@ func (s *Scheduler) Lost(mark int64) bool {
 	return r != nil && r.lost
 }
 
-// Late says that a change from before mark was paid by content written
-// after the barrier began: the events delivered by now must be handled
-// before Lost is final.
+// Late says that a change from before mark was paid by a read: the events
+// delivered by now, which may say that it read another file, must be
+// handled before Lost is final.
 func (s *Scheduler) Late(mark int64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r := s.runs[mark]
-	if r == nil {
-		return false
-	}
 	for d := range s.records {
 		for _, l := range d.late {
-			if l.gen < mark && l.ctime >= r.since {
+			if l.gen < mark {
 				return true
 			}
 		}
