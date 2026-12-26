@@ -378,8 +378,8 @@ Every version belongs to exactly one action. Sources, by precedence (higher wins
 Rules:
 
 - If two terminal commands overlap in time, versions go to a combined action "2 terminal commands" (Phase 2 improves this with agent hooks).
-- Labels never contain secret values: command lines are stored encrypted and shown with known token patterns masked (`ghp_…`, `sk-…`, `AKIA…`, `xox…`, long base64 strings after `=`).
-- **Masking** (T1.3.5, `store.MaskCommand`): display only, the stored line is unchanged. GitHub covers `gh[pousr]_` and `github_pat_`, AWS covers `AKIA` and `ASIA`, `sk-` needs 16 more characters. "Long" is 20 or more base64 or base64url characters, after `=` or `=` and a quote, with any dot-joined parts that follow; a long path after `=` is masked too. Secrets of other shapes (for example a password after a space) are not masked.
+- Labels hide known token patterns: command lines are stored encrypted and shown with those patterns masked (`ghp_…`, `sk-…`, `AKIA…`, `xox…`, long base64 strings after `=`).
+- **Masking** (T1.3.5, `store.MaskCommand`): display only, the stored line is unchanged. GitHub covers `gh[pousr]_` and `github_pat_` with 16 or more characters and any dot-joined parts of 16 or more, AWS covers `AKIA` and `ASIA`, `sk-` needs 16 more characters. "Long" is 20 or more base64 or base64url characters (a percent escape counts as one), after `=` or `=` and a quote, with any short dot-joined parts before and any parts after. A long path or host name after `=`, and a long hyphenated word containing `sk-` (`task-runner-integration-tests`), are masked too. Secrets of other shapes (for example a password after a space, or a value after an encoded `%3D`) are not masked.
 - **Risky action:** an action is risky when `deleted ≥ minDeletedFiles` or `changed bytes ≥ minChangedMiB` or it deletes an entire directory with ≥ 10 files. The notification is sent when the action closes, or after 3 s of an open action.
 
 ### 5.7 Restore planning
