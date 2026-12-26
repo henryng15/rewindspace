@@ -623,3 +623,101 @@ func TestReadFileRacyClockStep(t *testing.T) {
 		}
 	}
 }
+
+// T1.2.18 (issue #102, P1-FR-15): a read held before it opens its file,
+// whose path another regular file is renamed over meanwhile, reads the new
+// file. The change the read was started for was never read: it gets a
+// missed marker, and the latest version of the path is the content of the
+// new file. A read that ended before the rename read the old file: the
+// change was stored and gets no marker. The rename comes from a temp file
+// the scheduler does not know, from one with a durable version (landFile),
+// and from outside the workspace (a moved-to alone).
+func TestReadRacedByRenameOver(t *testing.T) {
+	for _, src := range []struct {
+		name string
+		prep func(h *sched) // after new.tmp is written
+		feed func(h *sched) // the events of the rename
+		want []Work         // what the events offer
+	}{
+		{"unknown temp", nil, func(h *sched) { h.renameOver("a") }, nil},
+		{
+			"known temp",
+			func(h *sched) { h.durable("new.tmp", 5) },
+			func(h *sched) {
+				h.move(OpMovedFrom, "new.tmp", false, 7)
+				h.move(OpMovedTo, "a", false, 7)
+			},
+			[]Work{tomb("new.tmp", 5)},
+		},
+		{"moved in from outside", nil, func(h *sched) { h.move(OpMovedTo, "a", false, 9) }, nil},
+	} {
+		for _, c := range []struct {
+			name  string
+			held  bool   // the read opens the file after the rename
+			first string // what the read the change went out for reads
+		}{
+			{"held before open", true, "new"},
+			{"read before the rename", false, "old"},
+		} {
+			t.Run(src.name+"/"+c.name, func(t *testing.T) {
+				h := newSched(t)
+				contents := map[int64]string{}
+				readAs := func(v int64) Result {
+					t.Helper()
+					var got collect
+					waitCoarsePast(t, diskStat(t, h.root, "a").CtimeNs)
+					res := mustReadFile(t, h.root, "a", got.put)
+					if res.Status != ReadDone {
+						t.Fatalf("read status %d, want ReadDone", res.Status)
+					}
+					contents[v] = got.got.String()
+					return durableResult(res.Stat, v)
+				}
+				put(t, h.root, "a", "old")
+				h.ev(OpModify, "a")
+				at := h.clock.now()
+				h.after(settleDelay)
+				h.want(read("a"))
+
+				var r Result
+				if !c.held {
+					r = readAs(1)
+				}
+				h.clock.add(10 * time.Millisecond)
+				put(t, h.root, "new.tmp", "new")
+				if src.prep != nil {
+					src.prep(h)
+				}
+				if err := os.Rename(filepath.Join(h.root, "new.tmp"), filepath.Join(h.root, "a")); err != nil {
+					t.Fatal(err)
+				}
+				src.feed(h)
+				h.want(src.want...)
+				if c.held {
+					r = readAs(1) // the read is released
+				}
+				if contents[1] != c.first {
+					t.Fatalf("the read read %q, want %q", contents[1], c.first)
+				}
+				h.s.Complete(read("a"), r)
+				if c.held {
+					h.want(missed("a", at))
+				} else {
+					h.want()
+				}
+
+				h.after(settleDelay)
+				h.want(read("a"))
+				h.s.Complete(read("a"), readAs(2))
+				h.want()
+				e, ok := h.tab.Lookup("a")
+				if !ok || contents[e.Version] != "new" {
+					t.Errorf("latest version of a = %d (%q), want the new file's content", e.Version, contents[e.Version])
+				}
+				if ino := diskStat(t, h.root, "a").Inode; e.Stat.Inode != ino {
+					t.Errorf("latest stat of a has inode %d, want %d (the new file)", e.Stat.Inode, ino)
+				}
+			})
+		}
+	}
+}
