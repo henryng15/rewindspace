@@ -34,7 +34,8 @@ type RestoreRow struct {
 	// RedoBatch is the first item of the lowest batch whose sync failed:
 	// a resume writes again in full that batch and every later one, until
 	// the restore ends. -1 when there is none.
-	RedoBatch int
+	RedoBatch   int
+	CreatedAtMS int64
 }
 
 // ErrNoRestore is a restore id with no restores row.
@@ -51,12 +52,109 @@ func (m *Meta) AddRestore(ctx context.Context, plan []byte, atMS int64) (int64, 
 	return res.LastInsertId()
 }
 
+// ErrRestoreNotUndoable is an undo of a restore that is neither committed
+// nor failed (spec section 4.3 step 6).
+var ErrRestoreNotUndoable = errors.New("store: the restore is neither committed nor failed")
+
+// AddUndoRestore inserts, as applying, a restore that undoes restore
+// undone, with its plan, and returns its id. redo >= 0 is the first item
+// of a batch to write again in full, with every later one, as in
+// SetRestoreRedo. undone must be committed or failed
+// (ErrRestoreNotUndoable). A failed one is closed as rolled back at atMS
+// in the same transaction: its undo has started (spec section 4.3 step 6).
+// reopen, when not 0, is the restore that undone itself undid: closing
+// undone puts back its partial result, so it is reopened as failed
+// (reopenRestore).
+func (m *Meta) AddUndoRestore(ctx context.Context, plan []byte, atMS, undone, reopen int64, redo int) (int64, error) {
+	tx, err := m.db.BeginTx(ctx, nil) // BEGIN IMMEDIATE, see metaDSN
+	if err != nil {
+		return 0, fmt.Errorf("record restore: %w", err)
+	}
+	defer tx.Rollback()
+	var state RestoreState
+	switch err := tx.QueryRowContext(ctx, `SELECT state FROM restores WHERE id = ?`, undone).Scan(&state); {
+	case errors.Is(err, sql.ErrNoRows):
+		return 0, fmt.Errorf("restore %d: %w", undone, ErrNoRestore)
+	case err != nil:
+		return 0, fmt.Errorf("read restore %d: %w", undone, err)
+	case state != RestoreCommitted && state != RestoreFailed:
+		return 0, fmt.Errorf("restore %d: %w", undone, ErrRestoreNotUndoable)
+	}
+	if state == RestoreFailed {
+		if _, err := tx.ExecContext(ctx, `UPDATE restores SET state = ?, redo_batch = NULL, finished_at_ms = ? WHERE id = ?`,
+			RestoreRolledBack, atMS, undone); err != nil {
+			return 0, fmt.Errorf("record restore %d: %w", undone, err)
+		}
+		if err := reopenRestore(ctx, tx, reopen); err != nil {
+			return 0, err
+		}
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO restores(state, plan, redo_batch, created_at_ms) VALUES (?, ?, ?, ?)`,
+		RestoreApplying, plan, sql.NullInt64{Int64: int64(redo), Valid: redo >= 0}, atMS)
+	if err != nil {
+		return 0, fmt.Errorf("record restore: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, fmt.Errorf("record restore: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("record restore: %w", err)
+	}
+	return id, nil
+}
+
+// RollBackRestore marks restore id rolled back at atMS, as FinishRestore
+// does, and in the same transaction reopens restore reopen, when not 0:
+// id undid it, and its rollback put back reopen's partial result.
+func (m *Meta) RollBackRestore(ctx context.Context, id, reopen, atMS int64) error {
+	tx, err := m.db.BeginTx(ctx, nil) // BEGIN IMMEDIATE, see metaDSN
+	if err != nil {
+		return fmt.Errorf("record restore %d: %w", id, err)
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE restores SET state = ?, redo_batch = NULL, finished_at_ms = ? WHERE id = ?`,
+		RestoreRolledBack, atMS, id)
+	if err != nil {
+		return fmt.Errorf("record restore %d: %w", id, err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("record restore %d: %w", id, err)
+	} else if n != 1 {
+		return fmt.Errorf("record restore %d: %w", id, ErrNoRestore)
+	}
+	if err := reopenRestore(ctx, tx, reopen); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("record restore %d: %w", id, err)
+	}
+	return nil
+}
+
+// reopenRestore marks restore id failed again when it is rolled back: the
+// undo that closed it is over without its effect, so the restore is
+// partial again and can be resumed or undone (spec section 4.3 step 6,
+// phase 1 section 5.7.8). Its pending redo was cleared when it was
+// closed, so every batch from its progress on is written again in full
+// (redo 0). A committed restore stays committed; id 0 is none.
+func reopenRestore(ctx context.Context, tx *sql.Tx, id int64) error {
+	if id == 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE restores SET state = ?, redo_batch = 0, finished_at_ms = NULL WHERE id = ? AND state = ?`,
+		RestoreFailed, id, RestoreRolledBack); err != nil {
+		return fmt.Errorf("record restore %d: %w", id, err)
+	}
+	return nil
+}
+
 // Restore reads restore id.
 func (m *Meta) Restore(ctx context.Context, id int64) (RestoreRow, error) {
 	r := RestoreRow{ID: id}
 	var redo sql.NullInt64
-	err := m.db.QueryRowContext(ctx, `SELECT state, plan, progress, redo_batch FROM restores WHERE id = ?`, id).
-		Scan(&r.State, &r.Plan, &r.Progress, &redo)
+	err := m.db.QueryRowContext(ctx, `SELECT state, plan, progress, redo_batch, created_at_ms FROM restores WHERE id = ?`, id).
+		Scan(&r.State, &r.Plan, &r.Progress, &redo, &r.CreatedAtMS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return r, fmt.Errorf("restore %d: %w", id, ErrNoRestore)
 	}
