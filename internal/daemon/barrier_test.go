@@ -1210,3 +1210,30 @@ func TestBarrierFolderRename(t *testing.T) {
 		}
 	}
 }
+
+// A barrier's checkpoint takes a seq of the workspace sequence, which
+// must go on after it across a restart (docs/03-engineering-standards.md
+// section 2.1, invariant 4): a version made after the restart with the
+// checkpoint's seq would count as before it, and a restore to the
+// checkpoint, which takes the versions with seq <= checkpoint.seq, would
+// bring back content made after it.
+func TestBarrierSeqSurvivesRestart(t *testing.T) {
+	r, id, root := idle(t)
+	writeFile(t, filepath.Join(root, "a.txt"), "before")
+	waitLatest(t, r, id, "a.txt", content("before"))
+	waitConfirmed(t, r, id)
+	res := barrier(t, r, id, 10*time.Second)
+	wantOK(t, res)
+	var cpSeq int64
+	if err := metaDB(t, r, id).QueryRow(`SELECT seq FROM checkpoints WHERE id = ?`, res.CheckpointID).Scan(&cpSeq); err != nil {
+		t.Fatal(err)
+	}
+
+	r = restart(t, r)
+	writeFile(t, filepath.Join(root, "a.txt"), "after")
+	waitLatest(t, r, id, "a.txt", content("after"))
+	rows := rowsOf(t, r, id, "a.txt")
+	if last := rows[len(rows)-1]; last.seq <= cpSeq {
+		t.Fatalf("version made after the restart has seq %d, checkpoint seq %d: want it after the checkpoint", last.seq, cpSeq)
+	}
+}
