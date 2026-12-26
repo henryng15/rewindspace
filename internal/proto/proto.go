@@ -200,8 +200,7 @@ const (
 )
 
 // WorkspaceStatusResult is the status of one workspace (docs/phases/
-// phase-1-workspace-protection.md section 6). T1.2.8 adds the ingest
-// progress (issue #95).
+// phase-1-workspace-protection.md section 6).
 type WorkspaceStatusResult struct {
 	State string `json:"state"` // one of the State constants
 	// Reasons holds one entry per cause, worst state first. Its cause ids
@@ -214,12 +213,21 @@ type WorkspaceStatusResult struct {
 	// durable version, over the reads of the last minute; 0 when none.
 	LagMSP99   int64 `json:"lag_ms_p99"`
 	QueueDepth int64 `json:"queue_depth"` // paths with a change waiting to be read
-	StoreBytes int64 `json:"store_bytes"` // bytes the workspace store holds on disk
-	QuotaBytes int64 `json:"quota_bytes"`
+	// Ingest is the progress of the initial ingest, absent once it is done.
+	Ingest     *IngestProgress `json:"ingest,omitempty"`
+	StoreBytes int64           `json:"store_bytes"` // bytes the workspace store holds on disk
+	QuotaBytes int64           `json:"quota_bytes"`
 	// Unprotected counts what is not protected without changing the state.
 	Unprotected UnprotectedCounts `json:"unprotected"`
 	// GapsRecent counts the gap records open now or ended in the last 24 h.
 	GapsRecent int64 `json:"gaps_recent"`
+}
+
+// IngestProgress is the progress of the initial ingest.
+type IngestProgress struct {
+	FilesTotal     int64 `json:"files_total"`     // in-scope files and links the ingest found
+	FilesProtected int64 `json:"files_protected"` // of those, the ones with a version
+	UntrackedDone  bool  `json:"untracked_done"`  // every untracked and ignored file has a version
 }
 
 // StatusReason is one cause of the status.
@@ -255,6 +263,7 @@ type StatusChangedParams struct {
 	PausedAt    int64             `json:"paused_at,omitempty"`
 	LagMSP99    int64             `json:"lag_ms_p99"`
 	QueueDepth  int64             `json:"queue_depth"`
+	Ingest      *IngestProgress   `json:"ingest,omitempty"`
 	StoreBytes  int64             `json:"store_bytes"`
 	QuotaBytes  int64             `json:"quota_bytes"`
 	Unprotected UnprotectedCounts `json:"unprotected"`
@@ -266,7 +275,7 @@ type StatusChangedParams struct {
 func StatusChanged(id string, st WorkspaceStatusResult) StatusChangedParams {
 	return StatusChangedParams{
 		WorkspaceID: id, State: st.State, Reasons: st.Reasons, PausedAt: st.PausedAt,
-		LagMSP99: st.LagMSP99, QueueDepth: st.QueueDepth, StoreBytes: st.StoreBytes,
+		LagMSP99: st.LagMSP99, QueueDepth: st.QueueDepth, Ingest: st.Ingest, StoreBytes: st.StoreBytes,
 		QuotaBytes: st.QuotaBytes, Unprotected: st.Unprotected, GapsRecent: st.GapsRecent,
 	}
 }

@@ -90,6 +90,10 @@ type Work struct {
 	// another object id, and otherwise reports Version back as durable.
 	// The worker never asks for a second read of a second read.
 	Recheck bool
+	// Ingest marks a read of the initial ingest (phase 1 section 5.3),
+	// which the worker may keep few of queued, so a live change does not
+	// wait behind them.
+	Ingest bool
 }
 
 // Worker carries out work items.
@@ -328,6 +332,9 @@ type half struct {
 	held     []held
 	flown    []string
 	unstored map[string]bool
+	// ingest holds the files of the initial ingest there that have no
+	// durable version yet, with their classes (Scheduler.ingest).
+	ingest map[string]IngestClass
 }
 
 // scanReq is a scan waiting to be offered.
@@ -443,6 +450,11 @@ type Scheduler struct {
 	// whether the disk was full. Each has a pending read or one out, or
 	// is the target of a rename to be offered.
 	unstored map[string]bool
+	// ingest holds the paths handed to Ingest that have no durable
+	// version yet, and ingestGone counts those that left the table before
+	// they got one (Stats).
+	ingest     map[string]IngestClass
+	ingestGone int
 }
 
 // lagSample is the lag of one read, which ended at at.
@@ -492,6 +504,7 @@ func newScheduler(root string, scope *Scope, table *Table, worker Worker, now fu
 		modes:   map[string]*modeDir{},
 
 		unstored: map[string]bool{},
+		ingest:   map[string]IngestClass{},
 
 		committing: map[Work]int64{},
 		busy:       map[string]int{},
@@ -717,16 +730,22 @@ func (s *Scheduler) modeScan(dir string, due time.Duration) {
 }
 
 // Ingest queues path, an in-scope file of the initial ingest (phase 1
-// section 5.3), in its class. st is its stat from the walk. A path that
-// already waits or is being read is left alone.
-func (s *Scheduler) Ingest(path string, class IngestClass, st Stat) {
+// section 5.3), in its class. st is its stat from the walk. A path the
+// table knows already, waiting, being read or captured, is left alone,
+// but counts as part of the ingest (Stats). Until the path is read, the
+// table holds st, so a scan reports it only if it changed since. The
+// caller queues the classes in priority order, as each call offers work.
+// It reports whether the path is part of the ingest: false for one that
+// the scope took out since the walk, or after Close.
+func (s *Scheduler) Ingest(path string, class IngestClass, st Stat) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return
+		return false
 	}
 	now := s.now()
-	if s.pending[path] == nil && s.flights[path] == nil {
+	_, known := s.table.Lookup(path)
+	if !known && s.flights[path] == nil && s.inScope(path, false) {
 		p := prioClean
 		switch class {
 		case IngestUntracked:
@@ -735,8 +754,50 @@ func (s *Scheduler) Ingest(path string, class IngestClass, st Stat) {
 			p = prioModified
 		}
 		s.enqueue(path, p, PathDirty, s.clock(now), now, st.Size, false, 0)
+		_ = s.table.Upsert(path, func(e *Entry) {
+			if e.State != 0 {
+				e.Stat = st
+			}
+		})
+	}
+	_, taken := s.table.Lookup(path)
+	if taken {
+		s.ingest[path] = class
 	}
 	s.pump(now)
+	return taken
+}
+
+// ingestStats fills the ingest counts of st and forgets the paths that
+// are done. A read that ran out of tries no longer holds the ingest up.
+func (s *Scheduler) ingestStats(st *Stats) {
+	for p, class := range s.ingest {
+		e, ok := s.table.Lookup(p)
+		switch {
+		case !ok && s.flights[p] == nil:
+			s.ingestGone++
+			delete(s.ingest, p)
+			continue
+		case ok && e.Version != 0:
+			delete(s.ingest, p)
+			continue
+		}
+		st.IngestLeft++
+		st.IngestUntracked = st.IngestUntracked || class == IngestUntracked
+		if it, f := s.pending[p], s.flights[p]; it != nil && it.tried || f != nil && f.tried {
+			continue
+		}
+		st.IngestHolding++
+	}
+	// Between the two halves of a rename.
+	for _, h := range s.halves {
+		for _, class := range h.ingest {
+			st.IngestLeft++
+			st.IngestHolding++
+			st.IngestUntracked = st.IngestUntracked || class == IngestUntracked
+		}
+	}
+	st.IngestGone = s.ingestGone
 }
 
 // Complete reports how w, a WorkRead or a WorkRename the worker took,
@@ -1373,6 +1434,7 @@ func (s *Scheduler) detachMoved(h *half) {
 	}
 	h.unstored = map[string]bool{}
 	h.clocks = map[string]time.Time{}
+	s.detachIngest(h)
 	keep := func(p string, at time.Time, denied bool) {
 		if !denied && !at.IsZero() {
 			h.clocks[p] = at
@@ -1421,6 +1483,51 @@ func (s *Scheduler) detachMoved(h *half) {
 	slices.SortFunc(h.held, func(a, b held) int { return strings.Compare(a.path, b.path) })
 }
 
+// detachIngest takes the ingest entries at or below a moved-from path into
+// h, before its paths leave the table, so they move with their files.
+func (s *Scheduler) detachIngest(h *half) {
+	h.ingest = map[string]IngestClass{}
+	take := func(p string) {
+		class, ok := s.ingest[p]
+		if !ok {
+			return
+		}
+		e, known := s.table.Lookup(p)
+		if !known {
+			return // deleted already: ingestStats counts it
+		}
+		delete(s.ingest, p)
+		if e.Version == 0 {
+			h.ingest[p] = class
+		}
+	}
+	if !h.dir {
+		take(h.path)
+		return
+	}
+	for p := range s.ingest {
+		if inSubtree(p, h.path) {
+			take(p)
+		}
+	}
+}
+
+// landIngest gives the ingest entries of from to the new names of their
+// files below to.
+func (s *Scheduler) landIngest(from *half, to string) {
+	for p, class := range from.ingest {
+		q := to + p[len(from.path):]
+		if !s.inScope(q, false) {
+			s.ingestGone++
+			continue
+		}
+		if _, replaced := s.ingest[q]; replaced {
+			s.ingestGone++
+		}
+		s.ingest[q] = class
+	}
+}
+
 // land completes the rename of from to the path to.
 func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
 	if !toInScope {
@@ -1428,8 +1535,10 @@ func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
 		for _, h := range from.held {
 			s.gone(h, false)
 		}
+		s.ingestGone += len(from.ingest)
 		return
 	}
+	defer s.landIngest(from, to)
 	// The waiting samples move with their files, once the reads of the new
 	// names are queued.
 	defer func() {
@@ -1568,6 +1677,7 @@ func (s *Scheduler) unpaired(h *half) {
 		for _, x := range h.held {
 			s.gone(x, false)
 		}
+		s.ingestGone += len(h.ingest)
 		return
 	}
 	if !h.inScope {
@@ -1806,7 +1916,7 @@ func (s *Scheduler) pump(now time.Time) {
 					later = append(later, it)
 					continue
 				}
-				if !s.worker.Offer(Work{Kind: WorkRead, Path: it.path, Reconcile: it.reconcile}) {
+				if !s.worker.Offer(Work{Kind: WorkRead, Path: it.path, Reconcile: it.reconcile, Ingest: it.prio != prioLive}) {
 					for _, x := range later {
 						heap.Push(q, x)
 					}
@@ -1883,12 +1993,19 @@ type Stats struct {
 	// StoreFailedDiskFull counts those of them that found the disk full.
 	StoreFailed, StoreFailedDiskFull int
 	// LagP99 is the p99 of the time from the last event a read covers to
-	// its durable end, over the reads of events (not those of a
-	// scan, nor second reads) that ended in the last minute; 0 when there
-	// are none.
+	// its durable end, over the reads of events (not those of a scan, nor
+	// initial ingest reads, nor second reads) that ended in the last
+	// minute; 0 when there are none.
 	LagP99 time.Duration
 	// Slow says capture is running behind (`capture_slow`, spec 7).
 	Slow bool
+	// The paths handed to Ingest: IngestLeft of them have no durable
+	// version yet, IngestHolding of those are still to be tried, and
+	// IngestUntracked says one of the IngestLeft is untracked. IngestGone
+	// counts those that were deleted, moved or taken out of scope before
+	// they were read, in all.
+	IngestLeft, IngestHolding, IngestGone int
+	IngestUntracked                       bool
 }
 
 // Stats returns a snapshot of the scheduler.
@@ -1923,6 +2040,7 @@ func (s *Scheduler) Stats() Stats {
 	}
 	st.LagP99 = p99(lags)
 	st.Slow = s.slow(now, lags)
+	s.ingestStats(&st)
 	return st
 }
 

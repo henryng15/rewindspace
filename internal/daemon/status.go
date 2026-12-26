@@ -334,6 +334,7 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 	reason, from, gen := c.catchReason, c.catchFrom, c.catchGen
 	scanning := c.rescanPending || c.rescanBusy || c.overflowDone < c.overflows
 	denied := maps.Clone(c.denied)
+	total, goneBefore, fed := c.ingestTotal, c.ingestGone, c.ingestFed
 	quotaGiB, protectGitDir, scope := c.quotaGiB, c.protectGitDir, c.scope
 	c.mu.Unlock()
 	stats := c.sched.Stats()
@@ -342,7 +343,20 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		c.reg.holdRefresh()
 	}
 	// The linker is asked before the scan it goes with is reported done.
-	catching := reason != "" && (scanning || stats.Reconciling > 0 || c.links.walking())
+	catching := reason != "" && (scanning || stats.Reconciling > 0 || stats.IngestHolding > 0 || c.links.walking())
+	var ingest *proto.IngestProgress
+	if fed && c.ingesting.Load() {
+		if stats.IngestHolding == 0 && !scanning {
+			c.endIngest()
+		} else {
+			total -= stats.IngestGone - goneBefore
+			ingest = &proto.IngestProgress{
+				FilesTotal:     int64(total),
+				FilesProtected: int64(total - stats.IngestLeft),
+				UntrackedDone:  !stats.IngestUntracked,
+			}
+		}
+	}
 	if reason != "" && !catching {
 		c.mu.Lock()
 		if c.catchGen == gen {
@@ -458,7 +472,7 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 
 	res := proto.WorkspaceStatusResult{
 		State: state, Reasons: reasons, PausedAt: in.pausedAt,
-		LagMSP99: stats.LagP99.Milliseconds(), QueueDepth: int64(stats.Pending),
+		LagMSP99: stats.LagP99.Milliseconds(), QueueDepth: int64(stats.Pending), Ingest: ingest,
 		StoreBytes: in.storeBytes, QuotaBytes: quota,
 		Unprotected: counts, GapsRecent: st.recent + int64(len(st.backlog)),
 	}
@@ -469,6 +483,17 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		}
 	}
 	return res
+}
+
+// endIngest records that the initial ingest is done. A record that is
+// lost costs one more run at a later start, which reads no stored file.
+func (c *wsCapture) endIngest() {
+	c.ingesting.Store(false)
+	if err := os.WriteFile(filepath.Join(c.dir, ingestedName), nil, 0o600); err != nil {
+		c.log.Warn("cannot record that the initial ingest is done", "err", err)
+		return
+	}
+	c.log.Info("initial ingest done")
 }
 
 // statusLoop refreshes the status until statusStop is closed.

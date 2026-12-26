@@ -7,6 +7,7 @@ package daemon
 // object files are hard-linked instead (gitlink.go).
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/hex"
@@ -40,6 +41,10 @@ const (
 	// submitted and not handled yet. It is one full commit group.
 	marksInFlight = 256
 )
+
+// ingestedName is the file in the workspace store that says the initial
+// ingest of the workspace is done.
+const ingestedName = "ingested"
 
 // youngAge is how recent a file's ctime makes its read young (issue
 // #74). A var so tests can raise it.
@@ -94,6 +99,8 @@ type wsCapture struct {
 	diskFull     atomic.Bool
 	writeFailed  atomic.Bool // a write to the store failed, the disk not full
 	rootGone     atomic.Bool
+	// ingesting says the initial ingest of the workspace is not done.
+	ingesting atomic.Bool
 	// watcherFailed says the watcher stopped while the capture runs.
 	watcherFailed atomic.Bool
 
@@ -111,6 +118,11 @@ type wsCapture struct {
 	// overflows counts the queue overflows, and overflowDone how many of
 	// them a whole-workspace scan that has ended started after.
 	overflows, overflowDone int64
+	// ingestTotal is the number of files the ingest walk found, once they
+	// are all queued, and ingestGone the scheduler's count of those gone
+	// (capture.Stats.IngestGone) at that time.
+	ingestTotal, ingestGone int
+	ingestFed               bool
 	// denied holds the files that cannot be read, with the time each was
 	// first refused.
 	denied map[string]int64
@@ -143,7 +155,8 @@ type job struct {
 // opens the workspace store, starts the watcher, the scheduler and their
 // goroutines. The Path State Table is rebuilt from the store first
 // (rebuildTable), and a reconcile scan of the whole workspace compares the
-// disk with it. The caller holds r.mu.
+// disk with it. Until the initial ingest is done, the files that scan finds
+// new are queued as ingest instead (ingest). The caller holds r.mu.
 func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*wsCapture, error) {
 	storeID, reason, err := CheckStore(r.dataDir)
 	switch {
@@ -198,6 +211,12 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		return fail(err)
 	}
 	if c.young, err = rebuildTable(ctx, meta, c.table, c.log); err != nil {
+		return fail(err)
+	}
+	switch _, err := os.Stat(filepath.Join(dir, ingestedName)); {
+	case errors.Is(err, fs.ErrNotExist):
+		c.ingesting.Store(true)
+	case err != nil:
 		return fail(err)
 	}
 	c.sched = capture.NewScheduler(c.root, c.scope, c.table, c)
@@ -359,6 +378,9 @@ func (c *wsCapture) rescanner() {
 				return
 			}
 			res, err := capture.Scan(c.root, scope, d, c.table)
+			if d == "." && c.ingesting.Load() {
+				c.ingest(&res, err)
+			}
 			c.sched.Scanned(capture.Work{Kind: capture.WorkScan, Path: d}, res, err)
 			c.nudge()
 		}
@@ -369,6 +391,59 @@ func (c *wsCapture) rescanner() {
 		c.rescanBusy = false
 		c.mu.Unlock()
 	}
+}
+
+// ingest is the initial ingest (phase 1 section 5.3), from the walk res
+// of the whole workspace: it takes the files the walk found new out of res
+// and queues them by their Git class, the highest priority first. What
+// stays in res, the changes of files stored already, is handled as by any
+// scan. A walk that failed ends the ingest without recording it as done,
+// and the next start runs it again. The files stored before a restart are
+// in the table rebuilt from the store, so they are not new and not read
+// again: the versions rows are the cursor of the ingest.
+func (c *wsCapture) ingest(res *capture.ScanResult, err error) {
+	if err != nil {
+		c.ingesting.Store(false)
+		return
+	}
+	class, err := capture.ClassifyIngest(c.ctx, c.root)
+	if err != nil && c.ctx.Err() == nil {
+		c.log.Warn("cannot ask Git: the initial ingest goes in path order", "err", err)
+	}
+	type file struct {
+		capture.Change
+		class capture.IngestClass
+	}
+	var files []file
+	res.Changes = slices.DeleteFunc(res.Changes, func(ch capture.Change) bool {
+		if ch.Kind != capture.ChangeCreated {
+			return false
+		}
+		files = append(files, file{ch, class(ch.Path)})
+		return true
+	})
+	// Stable: within a class, the path order of the walk stays.
+	slices.SortStableFunc(files, func(a, b file) int { return cmp.Compare(a.class, b.class) })
+	total := len(res.State)
+	gone := c.sched.Stats().IngestGone
+	for _, f := range files {
+		if c.ctx.Err() != nil {
+			return
+		}
+		// Deleted since the walk: there is nothing to read.
+		if _, err := os.Lstat(filepath.Join(c.root, f.Path)); errors.Is(err, fs.ErrNotExist) {
+			total--
+			continue
+		}
+		if !c.sched.Ingest(f.Path, f.class, f.Stat) {
+			total-- // the scope took it out since the walk
+		}
+	}
+	c.nudge()
+	c.mu.Lock()
+	c.ingestTotal, c.ingestGone, c.ingestFed = total, gone, true
+	c.mu.Unlock()
+	c.log.Info("initial ingest queued", "files", total, "new", len(files))
 }
 
 // gained returns the subtrees that hold what next brings into scope and
@@ -415,6 +490,11 @@ func gained(root string, old, next *capture.Scope) []string {
 // Offer implements capture.Worker. It never blocks: when the queue is
 // full the scheduler keeps the item and offers it again.
 func (c *wsCapture) Offer(w capture.Work) bool {
+	// The queue is kept short of ingest reads, so a live change does not
+	// wait behind many of them.
+	if w.Ingest && len(c.work) >= captureWorkers {
+		return false
+	}
 	j := job{w: w}
 	if w.Kind != capture.WorkScan {
 		j.seq = c.seq.Add(1) // a refused item leaves a gap: seq is only monotonic
@@ -775,7 +855,7 @@ func (c *wsCapture) rename(j job) capture.Result {
 
 // mark stores a tombstone or a missed marker. It returns once the row is
 // submitted, without waiting for its group commit, so that many deletions
-// share commits and do not hold the workers (second review of PR #120);
+// share commits and do not hold the workers (first review of PR #120);
 // with marksInFlight of them not handled it waits for one. The path stays
 // in owed until marked has handled the outcome. The row's seq, not the
 // time of its commit, orders it among the versions of its path.
