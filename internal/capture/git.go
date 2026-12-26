@@ -82,14 +82,14 @@ func classifyGit(rel string) gitChange {
 // <paths> keep it closed while the message editor is open, and git
 // commit -p while it asks about each hunk, and changes made meanwhile are
 // not the commit's. Nor does a lock renamed into place, which is written
-// already (git commit -p refreshes its temporary index that way). A queue overflow, which may have
-// dropped the lock's close, ends this hold too. A run that
-// changes nothing but the index is not an operation: git status
-// refreshes the index and does not change the worktree. The label is the
-// message of the newest .git/logs/HEAD line, read when a line is appended
-// to that file during the run, so a run that appends none, such as a
-// rewrite of the reflog by git gc, has no label. The line is read when
-// the event is handled: if the event queue is behind and a later
+// already (git commit -p refreshes its temporary index that way). A queue
+// overflow, which may have dropped the lock's close, ends this hold too.
+// A run that changes nothing but the index is not an operation: git
+// status refreshes the index and does not change the worktree. The label
+// is the message of the newest .git/logs/HEAD line, read when a line is
+// appended to that file during the run, so a run that appends none, such
+// as a rewrite of the reflog by git gc, has no label. The line is read
+// when the event is handled: if the event queue is behind and a later
 // operation has appended its line already, the earlier run gets that
 // line.
 //
@@ -183,6 +183,14 @@ func (d *GitDetector) Ops(now time.Time) []store.GitOp {
 	ops := d.done
 	d.done = nil
 	return ops
+}
+
+// Pending returns the time of the first change of the open run, which may
+// still become an operation and then claims the changes made from that
+// time. ok is false when no run is open. Call it after Ops, which ends a
+// run that is over.
+func (d *GitDetector) Pending() (first time.Time, ok bool) {
+	return d.first, d.open
 }
 
 // ended reports whether the open run has ended at now.

@@ -40,6 +40,9 @@ type Change struct {
 	AtMS           int64  // when the file changed
 	RestoreID      int64  // the restore that wrote the version, else 0
 	EditorSave     bool   // the version is a save from VS Code
+	// NoEvent: no event of its own reported the change (a scan, the
+	// initial ingest, a second read), so AtMS is when it was stored.
+	NoEvent bool
 }
 
 // GitOp is a run of .git changes: the times of the first and the last one.
@@ -62,7 +65,11 @@ type Action struct {
 	Label                  string
 	StartedSeq, EndedSeq   int64
 	StartedAtMS, EndedAtMS int64
-	VersionIDs             []int64
+	// ClosesAtMS is the end of the action's window: no change at or after
+	// it can join the action. It is math.MaxInt64 while a command of it
+	// runs.
+	ClosesAtMS int64
+	VersionIDs []int64
 }
 
 // Group puts every change into exactly one action by the rules of
@@ -78,7 +85,9 @@ func Group(changes []Change, gitOps []GitOp, commands []Command) []Action {
 	gitOps = mergeGitOps(gitOps)
 
 	var actions []Action
+	actionOf := map[int64]int{} // version id to its action
 	add := func(i int, c Change) {
+		actionOf[c.VersionID] = i
 		a := &actions[i]
 		a.StartedSeq, a.EndedSeq = min(a.StartedSeq, c.Seq), max(a.EndedSeq, c.Seq)
 		a.EndedAtMS = c.AtMS
@@ -91,20 +100,25 @@ func Group(changes []Change, gitOps []GitOp, commands []Command) []Action {
 	}
 	// Restores, git operations and commands are found again by key.
 	keyed := map[string]int{}
-	join := func(key string, kind ActionKind, label string, c Change) {
+	join := func(key string, kind ActionKind, label string, closes int64, c Change) {
 		if i, ok := keyed[key]; ok {
 			add(i, c)
 		} else {
 			keyed[key] = open(kind, label, c)
+			actions[keyed[key]].ClosesAtMS = closes
 		}
 	}
 	sessions := map[string]int{} // path to its open editor session
 	burst := -1
 	burstPaths := map[string]bool{} // the paths of the open burst
+	// endedBy holds, for an editor session or a burst that another source
+	// ended, the version of the change that ended it.
+	endedBy := map[int]int64{}
 	// endBurst ends the open burst when another source changed one of its
 	// files, as for editor sessions below.
-	endBurst := func(path string) {
-		if burstPaths[path] {
+	endBurst := func(c Change) {
+		if burstPaths[c.Path] {
+			endedBy[burst] = c.VersionID
 			burst = -1
 			clear(burstPaths)
 		}
@@ -114,12 +128,14 @@ func Group(changes []Change, gitOps []GitOp, commands []Command) []Action {
 		git := slices.IndexFunc(gitOps, func(op GitOp) bool {
 			return op.FirstMS <= c.AtMS && c.AtMS <= op.LastMS+gitTailMS
 		})
+		// A command never claims a save, nor a change whose time is only
+		// when it was stored.
 		var cmds []int
-		if c.RestoreID == 0 && git < 0 {
+		if c.RestoreID == 0 && git < 0 && !c.EditorSave && !c.NoEvent {
 			cmds = commandsFor(commands, c)
 		}
-		if c.RestoreID == 0 && git < 0 && len(cmds) == 0 && c.EditorSave {
-			endBurst(c.Path)
+		if c.RestoreID == 0 && git < 0 && c.EditorSave {
+			endBurst(c)
 			if i, ok := sessions[c.Path]; ok && c.AtMS-actions[i].EndedAtMS < editorMergeMS {
 				add(i, c)
 			} else {
@@ -129,22 +145,36 @@ func Group(changes []Change, gitOps []GitOp, commands []Command) []Action {
 		}
 		// Any other source changed the file, so a later save starts a new
 		// session: undoing the old one must not take this change with it.
-		delete(sessions, c.Path)
+		if i, ok := sessions[c.Path]; ok {
+			endedBy[i] = c.VersionID
+			delete(sessions, c.Path)
+		}
 		if c.RestoreID != 0 || git >= 0 || len(cmds) > 0 {
-			endBurst(c.Path)
+			endBurst(c)
 		}
 
 		switch {
 		case c.RestoreID != 0:
-			join(fmt.Sprint("restore ", c.RestoreID), ActionRestore, "", c)
+			// The restore's versions are known exactly: set below.
+			join(fmt.Sprint("restore ", c.RestoreID), ActionRestore, "", 0, c)
 		case git >= 0:
-			join(fmt.Sprint("git ", git), ActionGitOp, gitOps[git].Label, c)
+			join(fmt.Sprint("git ", git), ActionGitOp, gitOps[git].Label, gitOps[git].LastMS+gitTailMS+1, c)
 		case len(cmds) > 0:
 			label := commands[cmds[0]].Line
 			if len(cmds) > 1 {
 				label = fmt.Sprintf("%d terminal commands", len(cmds))
 			}
-			join(fmt.Sprint("command ", cmds), ActionTerminalCommand, label, c)
+			// One command keeps its versions until the end of its tail;
+			// commands combined only while all of them run.
+			closes := int64(math.MaxInt64)
+			for _, i := range cmds {
+				if end := commands[i].EndMS; end != 0 && len(cmds) > 1 {
+					closes = min(closes, end+1)
+				} else if end != 0 {
+					closes = end + terminalTailMS + 1
+				}
+			}
+			join(fmt.Sprint("command ", cmds), ActionTerminalCommand, label, closes, c)
 		case burst >= 0 && c.AtMS-actions[burst].EndedAtMS < burstQuietMS && c.AtMS-actions[burst].StartedAtMS < burstMaxMS:
 			add(burst, c)
 			burstPaths[c.Path] = true
@@ -152,6 +182,30 @@ func Group(changes []Change, gitOps []GitOp, commands []Command) []Action {
 			burst = open(ActionExternalBurst, "", c)
 			clear(burstPaths)
 			burstPaths[c.Path] = true
+		}
+	}
+	for i := range actions {
+		a := &actions[i]
+		switch a.Kind {
+		case ActionRestore:
+			a.ClosesAtMS = a.EndedAtMS + 1
+		case ActionEditorSession:
+			a.ClosesAtMS = a.EndedAtMS + editorMergeMS
+		case ActionExternalBurst:
+			a.ClosesAtMS = min(a.EndedAtMS+burstQuietMS, a.StartedAtMS+burstMaxMS)
+		}
+	}
+	// Ended by another source: no change after that one joins it, so it
+	// closes with the action that ended it and is written together with
+	// it. That action's window closes after the change, so a save row
+	// stored late still has that window to come. An ender ended in turn
+	// passes its close on, so this runs until nothing changes.
+	for changed := true; changed; {
+		changed = false
+		for i, by := range endedBy {
+			if closes := actions[actionOf[by]].ClosesAtMS; closes < actions[i].ClosesAtMS {
+				actions[i].ClosesAtMS, changed = closes, true
+			}
 		}
 	}
 	slices.SortStableFunc(actions, func(a, b Action) int { return cmp.Compare(a.StartedSeq, b.StartedSeq) })
@@ -178,10 +232,10 @@ func mergeGitOps(ops []GitOp) []GitOp {
 	return out
 }
 
-// commandsFor returns the indexes of the commands c belongs to: every command
-// running at c.AtMS when two or more are, else the one whose window holds it,
-// preferring a cwd that holds the path, then the running one, then the one
-// that ended last.
+// commandsFor returns the indexes of the commands c belongs to, among those
+// whose cwd holds its path (a cwd "" holds none): every one running at
+// c.AtMS when two or more are, else the one whose window holds it,
+// preferring the running one, then the one that ended last.
 func commandsFor(commands []Command, c Change) []int {
 	end := func(i int) int64 {
 		if commands[i].EndMS == 0 {
@@ -194,6 +248,9 @@ func commandsFor(commands []Command, c Change) []int {
 		if c.AtMS < cmd.StartMS || (c.AtMS > end(i) && c.AtMS-end(i) > terminalTailMS) {
 			continue
 		}
+		if cmd.Cwd != "." && (cmd.Cwd == "" || !strings.HasPrefix(c.Path, cmd.Cwd+"/")) {
+			continue
+		}
 		window = append(window, i)
 		if c.AtMS <= end(i) {
 			running = append(running, i)
@@ -201,13 +258,6 @@ func commandsFor(commands []Command, c Change) []int {
 	}
 	if len(running) > 1 || len(window) == 0 {
 		return running
-	}
-	under := slices.DeleteFunc(slices.Clone(window), func(i int) bool {
-		cwd := commands[i].Cwd
-		return cwd != "." && (cwd == "" || !strings.HasPrefix(c.Path, cwd+"/"))
-	})
-	if len(under) > 0 {
-		window = under
 	}
 	// A running command has the latest end of all.
 	return []int{slices.MaxFunc(window, func(a, b int) int { return cmp.Compare(end(a), end(b)) })}

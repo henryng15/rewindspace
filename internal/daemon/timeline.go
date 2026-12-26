@@ -2,10 +2,13 @@ package daemon
 
 // This file is timeline.list (T1.3.6): the actions of a workspace, newest
 // first, one page at a time (docs/phases/phase-1-workspace-protection.md
-// section 6). It only reads, so it works on a paused workspace too.
+// section 6). It only reads, so it works on a paused workspace too. The
+// labels are stored encrypted (T1.3.7): it decrypts each one, then masks it.
 
 import (
 	"context"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 
@@ -39,18 +42,30 @@ func (r *registry) timeline(ctx context.Context, p proto.TimelineListParams) (pr
 	// long read holds up no other call.
 	r.mu.Lock()
 	meta, rerr := r.openReadable(ctx, p.WorkspaceID)
+	var labels *store.LabelCipher
+	if rerr == nil {
+		var err error
+		if labels, err = r.labelCipher(p.WorkspaceID); err != nil {
+			meta.Close()
+			r.log.Error("timeline.list: cannot open the label key", "workspace_id", p.WorkspaceID, "err", err)
+			rerr = internalError(err)
+		}
+	}
 	r.mu.Unlock()
 	if rerr != nil {
 		return none, rerr
 	}
 	defer meta.Close()
-	page, next, err := meta.Timeline(ctx, q)
+	page, next, err := meta.Timeline(ctx, labels, q)
 	if err != nil {
 		r.log.Error("timeline.list failed", "workspace_id", p.WorkspaceID, "err", err)
 		return none, internalError(err)
 	}
 	res := proto.TimelineListResult{Actions: make([]proto.TimelineAction, 0, len(page))}
 	for _, a := range page {
+		if a.LabelErr != nil {
+			r.log.Warn("an action label cannot be decrypted", "workspace_id", p.WorkspaceID, "action_id", a.ID, "err", a.LabelErr)
+		}
 		res.Actions = append(res.Actions, proto.TimelineAction{
 			ActionID: a.ID, Kind: a.Kind.String(), Label: store.MaskCommand(a.Label),
 			StartedSeq: a.StartedSeq, EndedSeq: a.EndedSeq, StartedAtMS: a.StartedAtMS, EndedAtMS: a.EndedAtMS,
@@ -62,4 +77,36 @@ func (r *registry) timeline(ctx context.Context, p proto.TimelineListParams) (pr
 		res.NextBeforeSeq = &next
 	}
 	return res, nil
+}
+
+// labelCipher returns the cipher of the action labels of the registered
+// workspace id: its capture's, or one made from the store key when no
+// capture runs. r.mu must be held.
+func (r *registry) labelCipher(id string) (*store.LabelCipher, error) {
+	if c := r.captures[id]; c != nil {
+		return c.labels, nil
+	}
+	storeID, reason, err := CheckStore(r.dataDir)
+	switch {
+	case err != nil:
+		return nil, err
+	case reason != "":
+		return nil, fmt.Errorf("store damaged: %s", reason)
+	case storeID == "":
+		return nil, errors.New("no store")
+	}
+	master, _, err := store.OpenMasterKey(r.dataDir, storeID, r.kc)
+	if err != nil {
+		return nil, err
+	}
+	return newLabelCipher(store.DeriveKeys(master), id)
+}
+
+// newLabelCipher returns the cipher of the action labels of workspace id.
+func newLabelCipher(keys store.DerivedKeys, id string) (*store.LabelCipher, error) {
+	var wsid [16]byte
+	if _, err := hex.Decode(wsid[:], []byte(id)); err != nil || len(id) != 2*len(wsid) {
+		return nil, fmt.Errorf("workspace id %q is not 32 hex digits", id)
+	}
+	return store.NewLabelCipher(keys.Label, wsid)
 }

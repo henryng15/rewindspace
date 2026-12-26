@@ -2,7 +2,8 @@ package store
 
 // Timeline queries (T1.3.6): the actions rows, newest first, one page at a
 // time, with the counts of each action (docs/phases/
-// phase-1-workspace-protection.md section 5.6, "Timeline queries").
+// phase-1-workspace-protection.md section 5.6, "Timeline queries"). The
+// rows are written by the timeline writer (T1.3.7, AddActions).
 
 import (
 	"context"
@@ -49,7 +50,7 @@ type TimelineQuery struct {
 type TimelineAction struct {
 	ID                     int64
 	Kind                   ActionKind
-	Label                  string // as stored (not encrypted until T1.3.7); the caller masks it
+	Label                  string // decrypted, not masked: the caller masks it
 	StartedSeq, EndedSeq   int64  // EndedSeq 0 while open
 	StartedAtMS, EndedAtMS int64  // EndedAtMS 0 while open
 	// Files counts the paths with a version in the action; Path is the one
@@ -62,6 +63,9 @@ type TimelineAction struct {
 	BytesChanged               int64
 	// Paused: started_at_ms is inside a gap with reason "paused".
 	Paused bool
+	// LabelErr says the stored label could not be decrypted
+	// (ErrLabelMalformed or ErrLabelAuth); Label is then empty.
+	LabelErr error
 }
 
 // Timeline returns the actions that match q, by started_seq then id, newest
@@ -69,8 +73,9 @@ type TimelineAction struct {
 // action of the page, 0 when there is no next page. The
 // actions that share a started_seq are never split across pages: when they
 // would cross the end of the page they start the next one, and when they
-// alone are more than q.Limit the page holds all of them.
-func (m *Meta) Timeline(ctx context.Context, q TimelineQuery) (page []TimelineAction, next int64, err error) {
+// alone are more than q.Limit the page holds all of them. Each label is
+// decrypted with labels.
+func (m *Meta) Timeline(ctx context.Context, labels *LabelCipher, q TimelineQuery) (page []TimelineAction, next int64, err error) {
 	if q.Limit <= 0 {
 		return nil, 0, fmt.Errorf("timeline: limit %d", q.Limit)
 	}
@@ -92,7 +97,7 @@ func (m *Meta) Timeline(ctx context.Context, q TimelineQuery) (page []TimelineAc
 			WHERE fv.action_id = a.id AND fp.rel_path GLOB ?)`)
 		args = append(args, q.Path)
 	}
-	page, err = m.timelinePage(ctx, strings.Join(where, " AND "), append(args, q.Limit+1))
+	page, err = m.timelinePage(ctx, labels, strings.Join(where, " AND "), append(args, q.Limit+1))
 	if err != nil || len(page) <= q.Limit {
 		return page, 0, err
 	}
@@ -105,7 +110,7 @@ func (m *Meta) Timeline(ctx context.Context, q TimelineQuery) (page []TimelineAc
 	}
 	// The actions of one started_seq fill more than the page: all of them.
 	where[0], args[0] = "a.started_seq = ?", s
-	page, err = m.timelinePage(ctx, strings.Join(where, " AND "), append(args, -1))
+	page, err = m.timelinePage(ctx, labels, strings.Join(where, " AND "), append(args, -1))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -136,7 +141,7 @@ WITH page AS MATERIALIZED (
 	LEFT JOIN versions b ON b.id = (SELECT id FROM versions WHERE path_id = l.pid AND seq < pg.started_seq
 		ORDER BY seq DESC LIMIT 1)
 )
-SELECT pg.id, pg.kind, coalesce(pg.label, ''), pg.started_seq, coalesce(pg.ended_seq, 0), pg.started_at_ms,
+SELECT pg.id, pg.kind, pg.label, pg.started_seq, coalesce(pg.ended_seq, 0), pg.started_at_ms,
 	coalesce(pg.ended_at_ms, 0),
 	count(f.pid),
 	CASE WHEN count(f.pid) = 1 THEN min(f.rel) ELSE '' END,
@@ -151,7 +156,7 @@ GROUP BY pg.id ORDER BY pg.started_seq DESC, pg.id DESC`
 
 // timelinePage runs timelineQuery with where as the filter of the actions
 // rows; the last argument is the LIMIT.
-func (m *Meta) timelinePage(ctx context.Context, where string, args []any) ([]TimelineAction, error) {
+func (m *Meta) timelinePage(ctx context.Context, labels *LabelCipher, where string, args []any) ([]TimelineAction, error) {
 	rows, err := m.db.QueryContext(ctx, fmt.Sprintf(timelineQuery, where), args...)
 	if err != nil {
 		return nil, fmt.Errorf("read timeline: %w", err)
@@ -160,12 +165,16 @@ func (m *Meta) timelinePage(ctx context.Context, where string, args []any) ([]Ti
 	var page []TimelineAction
 	for rows.Next() {
 		var a TimelineAction
-		if err := rows.Scan(&a.ID, &a.Kind, &a.Label, &a.StartedSeq, &a.EndedSeq, &a.StartedAtMS, &a.EndedAtMS,
+		var label []byte
+		if err := rows.Scan(&a.ID, &a.Kind, &label, &a.StartedSeq, &a.EndedSeq, &a.StartedAtMS, &a.EndedAtMS,
 			&a.Files, &a.Path, &a.Created, &a.Modified, &a.Deleted, &a.BytesChanged, &a.Paused); err != nil {
 			return nil, fmt.Errorf("read timeline: %w", err)
 		}
 		if a.Kind < 0 || int(a.Kind) >= len(actionKindNames) {
 			return nil, fmt.Errorf("read timeline: actions row %d has unknown kind %d", a.ID, int(a.Kind))
+		}
+		if label != nil {
+			a.Label, a.LabelErr = labels.Open(ActionRow{ID: a.ID, Kind: int64(a.Kind), StartedSeq: a.StartedSeq, StartedAtMS: a.StartedAtMS}, label)
 		}
 		page = append(page, a)
 	}
@@ -173,4 +182,115 @@ func (m *Meta) timelinePage(ctx context.Context, where string, args []any) ([]Ti
 		return nil, fmt.Errorf("read timeline: %w", err)
 	}
 	return page, nil
+}
+
+// AddActions writes closed actions, each with its versions, in one
+// transaction (T1.3.7): an actions row with ended_seq and ended_at_ms, its
+// label sealed with labels (none when it is empty), and the action_id of
+// each of its versions. A version that is gone (GC) or that has an action
+// already is skipped, and an action left with no version is not written,
+// so writing the same actions again, after a COMMIT that returned an
+// error but committed, changes nothing.
+func (m *Meta) AddActions(ctx context.Context, labels *LabelCipher, actions []Action) error {
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("write actions: %w", err)
+	}
+	defer tx.Rollback()
+	insert, err := tx.PrepareContext(ctx, `INSERT INTO actions(kind, started_seq, ended_seq, started_at_ms, ended_at_ms)
+		VALUES (?, ?, ?, ?, ?)`)
+	if err != nil {
+		return fmt.Errorf("write actions: %w", err)
+	}
+	label, err := tx.PrepareContext(ctx, `UPDATE actions SET label = ? WHERE id = ?`)
+	if err != nil {
+		return fmt.Errorf("write actions: %w", err)
+	}
+	version, err := tx.PrepareContext(ctx, `UPDATE versions SET action_id = ? WHERE id = ? AND action_id IS NULL`)
+	if err != nil {
+		return fmt.Errorf("write actions: %w", err)
+	}
+	remove, err := tx.PrepareContext(ctx, `DELETE FROM actions WHERE id = ?`)
+	if err != nil {
+		return fmt.Errorf("write actions: %w", err)
+	}
+	for _, a := range actions {
+		res, err := insert.ExecContext(ctx, int64(a.Kind), a.StartedSeq, a.EndedSeq, a.StartedAtMS, a.EndedAtMS)
+		if err != nil {
+			return fmt.Errorf("write actions: %w", err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			return fmt.Errorf("write actions: %w", err)
+		}
+		// The label is bound to the row's id, known only now.
+		if a.Label != "" {
+			row := ActionRow{ID: id, Kind: int64(a.Kind), StartedSeq: a.StartedSeq, StartedAtMS: a.StartedAtMS}
+			if _, err := label.ExecContext(ctx, labels.Seal(row, a.Label), id); err != nil {
+				return fmt.Errorf("write actions: %w", err)
+			}
+		}
+		var set int64
+		for _, v := range a.VersionIDs {
+			res, err := version.ExecContext(ctx, id, v)
+			if err != nil {
+				return fmt.Errorf("write actions: %w", err)
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("write actions: %w", err)
+			}
+			set += n
+		}
+		if set == 0 {
+			if _, err := remove.ExecContext(ctx, id); err != nil {
+				return fmt.Errorf("write actions: %w", err)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("write actions: %w", err)
+	}
+	return nil
+}
+
+// Ungrouped returns the versions that belong to no action, by seq, as
+// changes at their captured_at_ms: those of a daemon that stopped before
+// it grouped them (T1.3.7).
+func (m *Meta) Ungrouped(ctx context.Context) ([]Change, error) {
+	rows, err := m.db.QueryContext(ctx, `SELECT v.id, v.seq, p.rel_path, v.captured_at_ms
+		FROM versions v JOIN paths p ON p.id = v.path_id WHERE v.action_id IS NULL ORDER BY v.seq, v.id`)
+	if err != nil {
+		return nil, fmt.Errorf("read ungrouped versions: %w", err)
+	}
+	defer rows.Close()
+	var out []Change
+	for rows.Next() {
+		var c Change
+		if err := rows.Scan(&c.VersionID, &c.Seq, &c.Path, &c.AtMS); err != nil {
+			return nil, fmt.Errorf("read ungrouped versions: %w", err)
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read ungrouped versions: %w", err)
+	}
+	return out, nil
+}
+
+// EventIDBefore returns the afterID of Events that starts the read, of the
+// events rows after afterID, at the first one in id order whose at_ms is
+// at least atMS: the id before that row, or the highest id (at least
+// afterID) when no such row exists. The rows of an extension that was
+// behind are stored late, so at_ms does not grow with id, but every row
+// the read skips has an at_ms before atMS.
+func (m *Meta) EventIDBefore(ctx context.Context, afterID, atMS int64) (int64, error) {
+	var id int64
+	err := m.db.QueryRowContext(ctx, `SELECT coalesce(
+		(SELECT min(id) - 1 FROM events WHERE id > ?1 AND at_ms >= ?2),
+		max(?1, (SELECT coalesce(max(id), 0) FROM events)))`, afterID, atMS).Scan(&id)
+	if err != nil {
+		return 0, fmt.Errorf("find events row: %w", err)
+	}
+	return id, nil
 }

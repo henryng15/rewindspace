@@ -36,6 +36,7 @@ const (
 	ContextObjectID = "rewindspace 2026 object-id v1"
 	ContextAEAD     = "rewindspace 2026 aead v1"
 	ContextPayload  = "rewindspace 2026 payload v1"
+	ContextLabel    = "rewindspace 2026 label v1"
 )
 
 // Names inside $DATA_DIR/keys.
@@ -402,6 +403,7 @@ type DerivedKeys struct {
 	ObjectID [MasterKeySize]byte // keyed BLAKE3 object ids (T1.1.4)
 	AEAD     [MasterKeySize]byte // pack records (NewRecordCodec)
 	Payload  [MasterKeySize]byte // event payloads (P1-FR-82)
+	Label    [MasterKeySize]byte // action labels (T1.3.7)
 }
 
 // DeriveKeys derives the per-purpose keys from the master key with BLAKE3
@@ -411,6 +413,7 @@ func DeriveKeys(master [MasterKeySize]byte) DerivedKeys {
 	blake3.DeriveKey(ContextObjectID, master[:], k.ObjectID[:])
 	blake3.DeriveKey(ContextAEAD, master[:], k.AEAD[:])
 	blake3.DeriveKey(ContextPayload, master[:], k.Payload[:])
+	blake3.DeriveKey(ContextLabel, master[:], k.Label[:])
 	return k
 }
 
