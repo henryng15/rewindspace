@@ -71,11 +71,20 @@ func fillGCStore(t *testing.T, m *Meta, n int) {
 // runs. The store is big enough that one transaction for the whole GC
 // takes longer: 300k versions, 60k with the race detector, which slows
 // the store tenfold.
+//
+// Only the writers have the 1 s timeout: they write through a Meta of
+// their own. GC has a long one, as SQLite gives the lock to no waiter in
+// turn: when a slow fsync makes each write take tens of ms, this loop
+// holds the lock most of the time and could keep GC out for 1 s, a
+// failure of the test, not of GC (a busy GC run stops and runs again).
 func TestGCShortTransactions(t *testing.T) {
 	old := busyTimeoutMS
-	busyTimeoutMS = 1000
 	t.Cleanup(func() { busyTimeoutMS = old })
+	busyTimeoutMS = 60_000
 	g := newGCStore(t)
+	busyTimeoutMS = 1000
+	w := mustOpen(t, g.dir)
+	t.Cleanup(func() { mustClose(t, w) })
 	n := 150_000
 	if raceDetector {
 		n = 30_000
@@ -114,11 +123,11 @@ func TestGCShortTransactions(t *testing.T) {
 		}
 		start := time.Now()
 		seq++
-		if _, err := g.meta.AddCheckpoint(t.Context(), seq, gcNow.UnixMilli(), "test", true, nil); err != nil {
+		if _, err := w.AddCheckpoint(t.Context(), seq, gcNow.UnixMilli(), "test", true, nil); err != nil {
 			t.Fatalf("AddCheckpoint while GC runs: %v", err)
 		}
 		seq++
-		if err := g.meta.AddMissed(t.Context(), []Missed{{Path: fmt.Sprint("m", seq), Seq: seq, AtMS: gcNow.UnixMilli()}}); err != nil {
+		if err := w.AddMissed(t.Context(), []Missed{{Path: fmt.Sprint("m", seq), Seq: seq, AtMS: gcNow.UnixMilli()}}); err != nil {
 			t.Fatalf("AddMissed while GC runs: %v", err)
 		}
 		worst = max(worst, time.Since(start))
