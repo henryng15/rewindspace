@@ -52,6 +52,8 @@ Warm, default GC, incompressible content. Each pair is one process per size, rep
 
 ## The check chosen for T1.2.7
 
+**Superseded by issue #121** (see "Measurement changed for issue #121" below): the test no longer runs with the default GC, and the lower of two runs did not remove the noise on a busy machine. This section is the record of the first check.
+
 The owner approved checking the trend with the file size (option A) and then left the sizes and the threshold to these measurements, on the condition that no growth with the file size is hidden.
 
 **First version, 32 MiB against 400 MiB, limit 8 MiB.** It was not stable. In the trend runs above, the `GetWriter` rise was 6.5 to 7.7 MiB. In the test itself, one of three runs failed with 8.9 MiB. A 32 MiB run is too short for the default GC to reach the level it settles at, so the baseline moves.
@@ -86,7 +88,7 @@ Ten runs of the test, warm codec, default GC. Each figure is the lower of two, P
 
 `TestStreamMemoryTrend` failed on a busy machine. With the collector left to itself the peak is mostly garbage not yet reclaimed, how much of it depends on when the collector gets to run, and a 400 MiB run has four times as many chances as a 100 MiB run to hit a high peak. So the noise is larger for the larger size, and the lower of two runs does not remove it.
 
-**Change to the criterion:** "with the default GC" became "with a garbage collection forced every 4 MiB of content" (`chunkMax`, on `Read` and `Write`). The sizes, the two runs per size, the lower figure, the peak metric, the 1 ms sampler and the 16 MiB limit are unchanged. The collection points follow the content, not the clock, so the peak holds what is still referenced plus the garbage of at most 4 MiB of content.
+**Change to the criterion:** "with the default GC" became "with a garbage collection forced every 4 MiB of content" (`chunkMax`, on `Read` and `Write`) and none in between: the pacer is off (GC percent -1) during the measured calls. With the pacer on, it could reclaim an allocation made after the last `Read` before any sample saw it (review of PR #130: such an injected buffer passed 6 of 20 runs). The sizes, the two runs per size, the lower figure, the peak metric, the 1 ms sampler and the 16 MiB limit are unchanged. The collection points follow the content, not the clock, so the peak holds what is still referenced plus the garbage made since the last collection, at most that of 4 MiB of content and of the work after the last `Read` or `Write`.
 
 Conditions: REF-WSL as above, 16 CPUs, warm codec, `TestStreamMemoryTrend` alone, `-test.count`. "Load" is 24 busy loops (`yes >/dev/null`), started before the runs (load average 14 to 32).
 
@@ -95,26 +97,28 @@ Conditions: REF-WSL as above, 16 CPUs, warm codec, `TestStreamMemoryTrend` alone
 | old, idle | 20 | 20 | -1.2 to 3.4 | 0.3 to 5.0 | 5.4 to 6.0 |
 | old, load | 20 | 14 | -3.1 to 20.6 | -9.8 to 21.1 | 16 to 22 |
 | old, load, `-race` | 2 | 2 | 4.8 to 5.5 | 5.1 to 7.5 | 116 to 123 |
-| new, idle | 20 | 20 | 5.0 | 1.8 | 5.5 to 6.4 |
-| new, load | 20 | 20 | 5.0 | 1.8 | 20 to 32 |
-| new, idle, `-race` | 20 | 20 | 5.0 | 1.8 | 41 to 50 |
-| new, load, `-race` | 2 | 2 | 5.0 | 1.8 | 121 to 124 |
+| new, idle | 20 | 20 | 5.0 | 1.8 | 6.7 to 8.9 (two runs that overlapped the next load: up to 29) |
+| new, load | 20 | 20 | 5.0 | 1.8 | 21 to 27 |
+| new, idle, `-race` | 20 | 20 | 5.0 | 1.8 | 42 to 49 |
+| new, load, `-race` | 5 | 5 | 5.0 | 1.8 | 119 to 135 |
 
-The new figures are the same in every run: PutReader / GetWriter is 31.9 / 11.5 MiB at 100 MiB and 36.9 / 13.3 MiB at 400 MiB, against a limit of 16 MiB on the rise.
+In the "new" rows "idle" means no added load; other work on the machine put the load average between 1.5 and 30 during those runs.
 
-**The test still fails when memory grows with the file.** Temporary changes to `object.go`, not committed:
+In the new runs PutReader / GetWriter was 31.9 / 11.5 MiB at 100 MiB and 36.9 / 13.3 MiB at 400 MiB every time, against a limit of 16 MiB on the rise. They repeat because the content seeds and the CPU count are fixed, not because the peak has no spread: the PR #130 review saw the PutReader rise between 0.3 and 5.0 MiB at 1 to 16 CPUs, so the 5.0 MiB is not growth with the file.
+
+**The test still fails when memory grows with the file.** Temporary changes to `object.go`, not committed. The buffer after the last `Read` failed every run: 20 of 20 idle, 20 of 20 under load, 5 of 5 with `-race`, and with `-race` under load as in the pull request.
 
 | Injected | Rise, PutReader / GetWriter |
 |---|---|
 | a tenth of every chunk kept, in both | 38.8 / 31.6 |
 | a sixteenth of every chunk kept, in both | 26.7 / 20.5 |
-| `GetWriter` builds the whole object, then writes it | 5.0 / 601.6 |
-| `PutReader` allocates the whole size after the last `Read` and drops it | 311.2 / 1.9 |
+| `GetWriter` builds the whole object, then writes it | 5.0 / 902.7 to 902.9 |
+| `PutReader` allocates the whole size after the last `Read` and drops it | 311.5 to 311.6 / 1.8 |
 
 **Collector headroom is still there.** The test no longer counts it. With the default GC alone, idle, the peaks were 50 to 54 / 44 to 47 MiB at 100 MiB and 52 to 57 / 43 to 50 MiB at 400 MiB (20 runs); under load, 60 to 77 / 45 to 68 and 65 to 90 / 53 to 75 MiB (14 runs). A process that runs without forced collections uses that much.
 
 ## Reading
 
-- **No growth with file size:** with a warm codec at the default GC, the growth levels off from about 100 MiB on, near 52 to 56 MiB for put and 42 to 45 MiB for get.
+- **No growth with file size:** in these idle runs, with a warm codec at the default GC, the growth levelled off from about 100 MiB on, near 52 to 56 MiB for put and 42 to 45 MiB for get.
 - **What the default-GC figure counts:** mostly the pacer's headroom. The collector lets garbage grow to about the size of the live heap, and the codec is most of that heap. That is why it is above 32 MiB, cold or warm, with either codec setting.
-- **The rise from 100 MiB to 400 MiB is noise:** 6.3 MiB at most, against about 300 MiB for memory that grew with the file. The section above gives the numbers.
+- **The default-GC rise from 100 MiB to 400 MiB is noise:** 6.3 MiB at most in the ten idle runs above, but up to 21.1 MiB on a busy machine (issue #121), against about 300 MiB for memory that grew with the file. That is why the test no longer checks the default-GC figures.
