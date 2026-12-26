@@ -2252,6 +2252,116 @@ type workerFunc func(Work) bool
 
 func (f workerFunc) Offer(w Work) bool { return f(w) }
 
+// Issue #125: back-pressure drops waiting ingest files, so a file that is
+// not in the table is still left, not gone, while it is at or below a folder
+// in scan mode, until the scan of that folder ends.
+func TestSchedIngestBackpressure(t *testing.T) {
+	const n = 30
+	queued := func(t *testing.T) *sched {
+		h := newSched(t)
+		h.s.lowPaths, h.s.highPaths = 5, 20
+		h.w.room = 0
+		for i := range n {
+			h.s.Ingest(fmt.Sprintf("u/f%02d", i), IngestUntracked, Stat{Size: 1})
+		}
+		return h
+	}
+	want := func(t *testing.T, h *sched, left, gone int, when string) {
+		t.Helper()
+		st := h.s.Stats()
+		if st.IngestLeft != left || st.IngestHolding != left || st.IngestGone != gone || !st.IngestUntracked {
+			t.Errorf("%s: left %d, holding %d, gone %d, untracked %v; want %d, %d, %d, true",
+				when, st.IngestLeft, st.IngestHolding, st.IngestGone, st.IngestUntracked, left, left, gone)
+		}
+	}
+	rename := func(h *sched, from, to string, cookie uint32) {
+		h.move(OpMovedFrom, from, true, cookie)
+		h.move(OpMovedTo, to, true, cookie)
+	}
+	// found reports the scan of dir with all but one of the files, now
+	// below dir: that one is gone.
+	found := func(t *testing.T, h *sched, dir string, id int64) {
+		t.Helper()
+		var res ScanResult
+		for i := range n - 1 {
+			p := fmt.Sprintf("%s/f%02d", dir, i)
+			put(t, h.root, p, "x")
+			res.Changes = append(res.Changes, Change{Path: p, Kind: ChangeModified, Stat: diskStat(t, h.root, p)})
+		}
+		h.s.Scanned(modeScan(dir, id), res, nil)
+	}
+	t.Run("renamed folder", func(t *testing.T) {
+		h := queued(t)
+		rename(h, "u", "w", 1)
+		h.wantModeDirs("w")
+		want(t, h, n, 0, "in scan mode")
+		h.w.room = -1
+		h.s.Advance()
+		h.want(modeScan("w", 1), Work{Kind: WorkScan, Path: "w"})
+		want(t, h, n, 0, "while the scan runs")
+		h.w.room = 0
+		found(t, h, "w", 1)
+		h.wantModeDirs()
+		want(t, h, n-1, 1, "after the scan")
+	})
+	t.Run("events", func(t *testing.T) {
+		h := queued(t)
+		for i := range n {
+			h.ev(OpModify, fmt.Sprintf("u/f%02d", i))
+		}
+		h.wantModeDirs("u")
+		want(t, h, n, 0, "in scan mode")
+	})
+	t.Run("renamed again in scan mode", func(t *testing.T) {
+		h := queued(t)
+		rename(h, "u", "w", 1)
+		rename(h, "w", "x", 2)
+		want(t, h, n, 0, "after the second rename")
+		h.w.room = -1
+		h.s.Advance()
+		h.after(time.Second)
+		h.s.Scanned(modeScan("w", 1), ScanResult{}, nil) // nothing is there now
+		want(t, h, n, 0, "after the scan of the old name")
+	})
+	// Second review of PR #126: a scan offered before a rename may have
+	// passed the new name, so it does not end the scan mode there.
+	t.Run("renamed back while the scan is out", func(t *testing.T) {
+		h := queued(t)
+		rename(h, "u", "w", 1)
+		h.w.room = -1
+		h.s.Advance()
+		h.w.room = 0
+		rename(h, "w", "x", 2)
+		rename(h, "x", "w", 3)
+		h.s.Scanned(modeScan("w", 1), ScanResult{}, nil)
+		want(t, h, n, 0, "after the old scan")
+	})
+	t.Run("renamed inside a folder while its scan is out", func(t *testing.T) {
+		h := newSched(t)
+		h.s.lowPaths, h.s.highPaths = 5, 20
+		h.w.room = 0
+		for i := range n {
+			h.s.Ingest(fmt.Sprintf("u/a/f%02d", i), IngestUntracked, Stat{Size: 1})
+		}
+		rename(h, "u", "x", 1)
+		for i := range 21 { // x itself goes to scan mode too
+			h.ev(OpModify, fmt.Sprintf("x/g%02d", i))
+		}
+		h.wantModeDirs("x", "x/a")
+		h.w.room = -1
+		h.s.Advance()
+		out := h.w.got
+		h.w.room = 0
+		rename(h, "x/a", "x/b", 2)
+		for _, w := range out {
+			if w.Kind == WorkScan && w.Version != 0 {
+				h.s.Scanned(w, ScanResult{}, nil)
+			}
+		}
+		want(t, h, n, 0, "after the old scan")
+	})
+}
+
 // First review of PR #122, finding 1: a file renamed before its read stays
 // in the ingest in its class, also between the two halves of the rename,
 // and a file whose reads ran out of tries is still not done.

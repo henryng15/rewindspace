@@ -770,11 +770,13 @@ func (s *Scheduler) Ingest(path string, class IngestClass, st Stat) bool {
 
 // ingestStats fills the ingest counts of st and forgets the paths that
 // are done. A read that ran out of tries no longer holds the ingest up.
+// A path that back-pressure took out of the table is left to the scan of
+// its folder: it is not gone while that folder is in scan mode.
 func (s *Scheduler) ingestStats(st *Stats) {
 	for p, class := range s.ingest {
 		e, ok := s.table.Lookup(p)
 		switch {
-		case !ok && s.flights[p] == nil:
+		case !ok && s.flights[p] == nil && !s.inScanMode(p):
 			s.ingestGone++
 			delete(s.ingest, p)
 			continue
@@ -1493,7 +1495,7 @@ func (s *Scheduler) detachIngest(h *half) {
 			return
 		}
 		e, known := s.table.Lookup(p)
-		if !known {
+		if !known && !s.inScanMode(p) {
 			return // deleted already: ingestStats counts it
 		}
 		delete(s.ingest, p)
@@ -1525,6 +1527,13 @@ func (s *Scheduler) landIngest(from *half, to string) {
 			s.ingestGone++
 		}
 		s.ingest[q] = class
+		// A file that back-pressure dropped is not among the paths that
+		// moved: the folder's new name takes over its scan mode, also
+		// inside one, as a scan offered before the rename may have
+		// passed that name.
+		if _, known := s.table.Lookup(q); from.dir && !known && s.flights[q] == nil {
+			s.rescan(to, s.now())
+		}
 	}
 }
 
@@ -1795,6 +1804,22 @@ func (s *Scheduler) dropping(p string) bool {
 		}
 	}
 	return false
+}
+
+// inScanMode reports whether p is at or below a folder in scan mode,
+// whether or not its scan is out.
+func (s *Scheduler) inScanMode(p string) bool {
+	if len(s.modes) == 0 {
+		return false
+	}
+	for d := p; ; d = path.Dir(d) {
+		if s.modes[d] != nil {
+			return true
+		}
+		if d == "." {
+			return false
+		}
+	}
 }
 
 // paused reports whether low-priority work waits: the live queue holds

@@ -7,6 +7,7 @@ package capture
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -35,10 +36,11 @@ const gitTimeout = 2 * time.Minute
 // the files of .git/, and everything in a nested repository or a
 // submodule, which `git status` does not enter.
 //
-// git runs without writing the index, without the file system monitor and
-// the content filters a repository's configuration can name, and with
-// every transport refused, so nothing is fetched and no remote helper,
-// ssh command or proxy runs, since the daemon runs it unasked.
+// git runs without writing the index, without the file system monitor,
+// content filters, hooks, bundle URI, credential helpers and askpass
+// program a repository's configuration can name, and with every transport
+// refused, so nothing is fetched and no remote helper, ssh command or
+// proxy runs, since the daemon runs it unasked.
 func ClassifyIngest(ctx context.Context, root string) (func(rel string) IngestClass, error) {
 	all := func(string) IngestClass { return IngestUntracked }
 	if _, err := os.Lstat(filepath.Join(root, ".git")); errors.Is(err, fs.ErrNotExist) {
@@ -122,19 +124,24 @@ func runGit(ctx context.Context, root string, conf []string, args ...string) ([]
 	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
 	defer cancel()
 	all := []string{"--no-optional-locks", "--work-tree=."}
-	for _, c := range conf {
+	// A lazy fetch, with a git that does not know GIT_NO_LAZY_FETCH, reads
+	// fetch.bundleURI before it opens a transport: that can ask a proxy
+	// password of a helper or askpass program, and run hooks.
+	safe := []string{"core.hooksPath=/dev/null", "fetch.bundleURI=", "credential.helper=", "core.askPass="}
+	for _, c := range append(safe, conf...) {
 		all = append(all, "-c", c)
 	}
 	cmd := exec.CommandContext(ctx, "git", append(all, args...)...)
 	cmd.Dir = root
 	cmd.WaitDelay = time.Second
 	// No GIT_ variable of the daemon's own points git elsewhere, and a
-	// .git that is no repository does not borrow one above root. An empty
-	// list of transports overrides every protocol.* key, so a partial
-	// clone fetches nothing, also with a git that does not know
-	// GIT_NO_LAZY_FETCH.
+	// .git that is no repository does not borrow one above root. The list
+	// of allowed transports overrides every protocol.* key, so a partial
+	// clone fetches nothing. Its one name is random for each command: a
+	// repository can define a transport of any name it can predict,
+	// the empty one included, as an alias "remote-<name>".
 	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(e string) bool { return strings.HasPrefix(e, "GIT_") }),
-		"GIT_CEILING_DIRECTORIES="+filepath.Dir(root), "GIT_ALLOW_PROTOCOL=none", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0")
+		"GIT_CEILING_DIRECTORIES="+filepath.Dir(root), "GIT_ALLOW_PROTOCOL="+rand.Text(), "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
