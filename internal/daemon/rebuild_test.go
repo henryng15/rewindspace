@@ -419,7 +419,7 @@ func TestRebuild100k(t *testing.T) {
 	}
 }
 
-// Second review of PR #120: the tombstones of files deleted while the
+// First review of PR #120: the tombstones of files deleted while the
 // daemon was down do not wait for each other's commit, so they share group
 // commits and do not hold up file capture. A group here commits only when
 // it holds all of them (or after a window longer than the test waits), so

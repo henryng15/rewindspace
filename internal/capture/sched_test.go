@@ -50,6 +50,7 @@ func (w *fakeWorker) Offer(x Work) bool {
 	if w.room > 0 {
 		w.room--
 	}
+	x.Ingest = false // TestSchedIngest checks it
 	w.got = append(w.got, x)
 	return true
 }
@@ -2206,3 +2207,47 @@ func TestSchedScanFileReplacedByDir(t *testing.T) {
 	h.s.Scanned(scanOf("."), res, nil)
 	h.want(Work{Kind: WorkTombstone, Path: "a", Version: 3, Reconcile: true}, reconcile("a/b.txt"))
 }
+
+// T1.2.8: a path the table knows is not queued again, the reads of the
+// ingest are marked, the table holds the stat of the walk until the read,
+// and the counts follow the reads.
+func TestSchedIngest(t *testing.T) {
+	h := newSched(t)
+	var marked []bool
+	h.s.worker = workerFunc(func(w Work) bool {
+		if !h.w.Offer(w) {
+			return false
+		}
+		marked = append(marked, w.Ingest)
+		return true
+	})
+	h.w.room = 0
+	st := Stat{Mode: 0o100600, Size: 1, Inode: 1}
+	h.durable("known", 7)
+	h.s.Ingest("known", IngestClean, st)
+	h.s.Ingest("a", IngestUntracked, st)
+	h.s.Ingest("b", IngestClean, st)
+	got := h.s.Stats()
+	if got.IngestLeft != 2 || got.IngestHolding != 2 || !got.IngestUntracked || got.Pending != 2 {
+		t.Errorf("Stats after queueing = %+v, want 2 left, one untracked", got)
+	}
+	if e, _ := h.tab.Lookup("a"); e.Stat != st {
+		t.Errorf("table stat of a queued file = %+v, want the walk's", e.Stat)
+	}
+	h.w.room = -1
+	h.s.Advance()
+	h.want(read("a"), read("b"))
+	if !slices.Equal(marked, []bool{true, true}) {
+		t.Errorf("Ingest of the reads = %v, want both", marked)
+	}
+	h.s.Complete(read("a"), durableResult(st, 8))
+	h.s.Complete(read("b"), Result{Outcome: OutcomeVanished})
+	got = h.s.Stats()
+	if got.IngestLeft != 0 || got.IngestGone != 1 || got.IngestUntracked {
+		t.Errorf("Stats after the reads = %+v, want none left and one gone", got)
+	}
+}
+
+type workerFunc func(Work) bool
+
+func (f workerFunc) Offer(w Work) bool { return f(w) }

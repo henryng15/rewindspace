@@ -447,6 +447,11 @@ type Scheduler struct {
 	// whether the disk was full. Each has a pending read or one out, or
 	// is the target of a rename to be offered.
 	unstored map[string]bool
+	// ingest holds the paths handed to Ingest that have no durable
+	// version yet, and ingestGone counts those that left the table before
+	// they got one (Stats).
+	ingest     map[string]IngestClass
+	ingestGone int
 }
 
 // lagSample is the lag of one read, which ended at at.
@@ -496,6 +501,7 @@ func newScheduler(root string, scope *Scope, table *Table, worker Worker, now fu
 		modes:   map[string]*modeDir{},
 
 		unstored: map[string]bool{},
+		ingest:   map[string]IngestClass{},
 
 		committing: map[Work]int64{},
 		busy:       map[string]int{},
@@ -721,8 +727,11 @@ func (s *Scheduler) modeScan(dir string, due time.Duration) {
 }
 
 // Ingest queues path, an in-scope file of the initial ingest (phase 1
-// section 5.3), in its class. st is its stat from the walk. A path that
-// already waits or is being read is left alone.
+// section 5.3), in its class. st is its stat from the walk. A path the
+// table knows already, waiting, being read or captured, is left alone,
+// but counts as part of the ingest (Stats). Until the path is read, the
+// table holds st, so a scan reports it only if it changed since. The
+// caller queues the classes in priority order, as each call offers work.
 func (s *Scheduler) Ingest(path string, class IngestClass, st Stat) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -730,7 +739,8 @@ func (s *Scheduler) Ingest(path string, class IngestClass, st Stat) {
 		return
 	}
 	now := s.now()
-	if s.pending[path] == nil && s.flights[path] == nil {
+	_, known := s.table.Lookup(path)
+	if !known && s.flights[path] == nil && s.inScope(path, false) {
 		p := prioClean
 		switch class {
 		case IngestUntracked:
@@ -739,8 +749,40 @@ func (s *Scheduler) Ingest(path string, class IngestClass, st Stat) {
 			p = prioModified
 		}
 		s.enqueue(path, p, PathDirty, s.clock(now), now, st.Size, false, 0)
+		_ = s.table.Upsert(path, func(e *Entry) {
+			if e.State != 0 {
+				e.Stat = st
+			}
+		})
+	}
+	if _, ok := s.table.Lookup(path); ok {
+		s.ingest[path] = class
 	}
 	s.pump(now)
+}
+
+// ingestStats fills the ingest counts of st and forgets the paths that
+// are done. A read that ran out of tries no longer holds the ingest up.
+func (s *Scheduler) ingestStats(st *Stats) {
+	for p, class := range s.ingest {
+		e, ok := s.table.Lookup(p)
+		switch {
+		case !ok && s.flights[p] == nil:
+			s.ingestGone++
+			delete(s.ingest, p)
+			continue
+		case ok && e.Version != 0:
+			delete(s.ingest, p)
+			continue
+		}
+		st.IngestLeft++
+		if it, f := s.pending[p], s.flights[p]; it != nil && it.tried || f != nil && f.tried {
+			continue
+		}
+		st.IngestHolding++
+		st.IngestUntracked = st.IngestUntracked || class == IngestUntracked
+	}
+	st.IngestGone = s.ingestGone
 }
 
 // Complete reports how w, a WorkRead or a WorkRename the worker took,
@@ -1810,7 +1852,7 @@ func (s *Scheduler) pump(now time.Time) {
 					later = append(later, it)
 					continue
 				}
-				if !s.worker.Offer(Work{Kind: WorkRead, Path: it.path, Reconcile: it.reconcile}) {
+				if !s.worker.Offer(Work{Kind: WorkRead, Path: it.path, Reconcile: it.reconcile, Ingest: it.prio != prioLive}) {
 					for _, x := range later {
 						heap.Push(q, x)
 					}
@@ -1887,9 +1929,9 @@ type Stats struct {
 	// StoreFailedDiskFull counts those of them that found the disk full.
 	StoreFailed, StoreFailedDiskFull int
 	// LagP99 is the p99 of the time from the last event a read covers to
-	// its durable end, over the reads of events (not those of a
-	// scan, nor second reads) that ended in the last minute; 0 when there
-	// are none.
+	// its durable end, over the reads of events (not those of a scan, nor
+	// initial ingest reads, nor second reads) that ended in the last
+	// minute; 0 when there are none.
 	LagP99 time.Duration
 	// Slow says capture is running behind (`capture_slow`, spec 7).
 	Slow bool
@@ -1934,6 +1976,7 @@ func (s *Scheduler) Stats() Stats {
 	}
 	st.LagP99 = p99(lags)
 	st.Slow = s.slow(now, lags)
+	s.ingestStats(&st)
 	return st
 }
 
