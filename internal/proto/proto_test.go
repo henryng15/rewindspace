@@ -50,6 +50,8 @@ var goldens = []struct {
 	{MethodHistoryPurge + ".result.json", func() any { return new(HistoryPurgeResult) }},
 	{MethodTimelineList + ".params.json", func() any { return new(TimelineListParams) }},
 	{MethodTimelineList + ".result.json", func() any { return new(TimelineListResult) }},
+	{MethodEventsIngest + ".params.json", func() any { return new(EventsIngestParams) }},
+	{MethodEventsIngest + ".result.json", func() any { return new(EventsIngestResult) }},
 	{NotifyStatusChanged + ".params.json", func() any { return new(StatusChangedParams) }},
 	{"error.protocol_mismatch.data.json", func() any { return new(ProtocolMismatchData) }},
 	{"error.unsupported_filesystem.data.json", func() any { return new(UnsupportedFilesystemData) }},

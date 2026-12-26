@@ -71,7 +71,8 @@ type wsCapture struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup // every goroutine of the capture
-	// barriers are the barriers that run, and their scans.
+	// barriers are the barriers that run, and their scans, and the
+	// events.ingest calls that write (events.go).
 	barriers sync.WaitGroup
 	// markFailed counts the tombstones and missed markers not stored.
 	markFailed atomic.Int64
@@ -86,8 +87,11 @@ type wsCapture struct {
 	// marks holds a slot for each mark submitted and not handled yet.
 	marks chan struct{}
 
-	// seq is the last workspace sequence number given out (versions.seq).
+	// seq is the last workspace sequence number given out (versions.seq,
+	// events.seq).
 	seq atomic.Int64
+	// payload seals the events rows of the workspace (events.go).
+	payload *store.PayloadCipher
 
 	// protectSecrets is the protect_secrets of the scope asked for last.
 	// The registry reads and writes it with its lock held.
@@ -233,7 +237,15 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	}
 	c.pausedAt.Store(pausedAt)
 	c.idle = pausedAt > 0
-	if c.objs, err = store.OpenObjectStore(ctx, meta, store.PackDir(dir), sid, store.DeriveKeys(master)); err != nil {
+	keys := store.DeriveKeys(master)
+	var wid [16]byte
+	if _, err := hex.Decode(wid[:], []byte(id)); err != nil {
+		return fail(fmt.Errorf("workspace id %q: %w", id, err))
+	}
+	if c.payload, err = store.NewPayloadCipher(keys.Payload, wid); err != nil {
+		return fail(err)
+	}
+	if c.objs, err = store.OpenObjectStore(ctx, meta, store.PackDir(dir), sid, keys); err != nil {
 		return fail(err)
 	}
 	c.commit = store.NewCommitter(c.objs)

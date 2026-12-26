@@ -19,8 +19,11 @@ vi.mock("vscode", () => ({
   commands: {
     registerCommand: vi.fn(() => ({ dispose: vi.fn() })),
   },
-  workspace: { workspaceFolders: undefined },
+  workspace: { workspaceFolders: undefined, onDidSaveTextDocument: vi.fn(() => ({ dispose: vi.fn() })) },
+  extensions: { getExtension: vi.fn(() => undefined) },
   window: {
+    onDidStartTerminalShellExecution: vi.fn(() => ({ dispose: vi.fn() })),
+    onDidEndTerminalShellExecution: vi.fn(() => ({ dispose: vi.fn() })),
     createStatusBarItem: vi.fn(() => {
       const item: FakeItem = { text: "", show: vi.fn(), dispose: vi.fn() };
       items.push(item);
@@ -100,6 +103,22 @@ describe("activate", () => {
 
     activate(context);
     expect(vscode.commands.registerCommand).toHaveBeenCalledWith("rewindspace.purgeHistory", expect.any(Function));
+    await vi.waitFor(() => {
+      expect(vscode.window.showErrorMessage).toHaveBeenCalled();
+    });
+  });
+
+  it("starts the event sources (T1.3.1)", async () => {
+    const vscode = await import("vscode");
+    const bin = path.join(root, "ext", "bin", `${process.platform}-${process.arch}`, "rewindspaced");
+    mkdirSync(path.dirname(bin), { recursive: true });
+    writeFileSync(bin, "#!/bin/sh\nexit 1\n");
+    chmodSync(bin, 0o755);
+
+    activate(context);
+    expect(vscode.workspace.onDidSaveTextDocument).toHaveBeenCalledTimes(1);
+    expect(vscode.window.onDidStartTerminalShellExecution).toHaveBeenCalledTimes(1);
+    expect(vscode.window.onDidEndTerminalShellExecution).toHaveBeenCalledTimes(1);
     await vi.waitFor(() => {
       expect(vscode.window.showErrorMessage).toHaveBeenCalled();
     });

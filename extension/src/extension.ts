@@ -5,6 +5,7 @@ import { daemonPaths, locateDaemon } from "./daemon/paths";
 import { connectSocket, spawnDaemon } from "./daemon/spawn";
 import { StatusBar } from "./daemon/statusBar";
 import { purgeHistory } from "./purge";
+import { startEventSources } from "./sources";
 
 // Activation stays synchronous and cheap (P0-NFR-01, < 200 ms): it creates
 // the status bar item and starts the connection loop without waiting for it.
@@ -61,6 +62,8 @@ export function activate(context: vscode.ExtensionContext): void {
       }),
     ),
   );
+  // Saves, terminal commands and Git HEAD changes, sent with events.ingest (T1.3.1).
+  context.subscriptions.push(startEventSources((method, params) => client.request(method, params)));
   client.start();
 }
 

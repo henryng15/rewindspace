@@ -21,6 +21,7 @@ export const Method = {
   HistoryPurgePrepare: "history.purge.prepare",
   HistoryPurge: "history.purge",
   TimelineList: "timeline.list",
+  EventsIngest: "events.ingest",
 } as const;
 
 /** Notifications the daemon sends, with no id, after a successful daemon.hello. */
@@ -430,3 +431,57 @@ export interface TimelineAction {
   /** The action started while protection was paused. */
   paused: boolean;
 }
+
+// Event sources (T1.3.1).
+
+/** Limits of events.ingest; a call over any of them is refused whole with InvalidParams. */
+export const EVENTS_MAX_PER_CALL = 256;
+export const EVENTS_MAX_PATH_BYTES = 4096;
+export const EVENTS_MAX_LINE_BYTES = 16 * 1024;
+export const EVENTS_MAX_ID_BYTES = 64;
+export const EVENTS_MAX_BRANCH_BYTES = 1024;
+
+/** The events of one workspace folder, each list in the order they were seen. */
+export interface EventsIngestParams {
+  /** The workspace folder; it must be a protected (registered) folder. */
+  root: string;
+  saves?: EditorSaveEvent[];
+  commands?: TerminalCommandEvent[];
+  git?: GitStateEvent[];
+  /** Events of this folder dropped since the last accepted call because the queue was full. */
+  dropped?: number;
+}
+
+export interface EditorSaveEvent {
+  at_ms: number;
+  /** Relative to the root, with "/" separators. */
+  path: string;
+}
+
+/** The start or the end of a terminal command (shell integration); the end repeats the start's fields. */
+export interface TerminalCommandEvent {
+  /** The same in the start and the end of one command. */
+  id: string;
+  /** Cut to EVENTS_MAX_LINE_BYTES; empty when unknown. */
+  line: string;
+  /** Relative to the root, "." the root itself, "" outside the root or unknown. */
+  cwd: string;
+  start_ms: number;
+  /** Absent in the start of a command. */
+  end_ms?: number;
+  /** Absent in the start and when the shell reported none. */
+  exit_code?: number;
+}
+
+/** A HEAD change the VS Code Git extension reported. */
+export interface GitStateEvent {
+  at_ms: number;
+  /** Repository root relative to the root, "." the root itself, "" when it is above the root. */
+  repo: string;
+  /** "" when HEAD is detached or unknown. */
+  branch: string;
+  /** Hex commit id, "" when unknown. */
+  commit: string;
+}
+
+export type EventsIngestResult = Record<string, never>;

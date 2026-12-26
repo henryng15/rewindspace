@@ -505,3 +505,77 @@ type TimelineAction struct {
 	// Paused says the action started while protection was paused.
 	Paused bool `json:"paused"`
 }
+
+// Event sources (T1.3.1). Kept in a block of its own.
+
+// MethodEventsIngest stores the editor saves, terminal commands and Git
+// state changes the extension saw in one workspace folder.
+const MethodEventsIngest = "events.ingest"
+
+// Limits of events.ingest (docs/phases/phase-1-workspace-protection.md
+// section 5.6, "Event sources"). A call over any of them is refused whole,
+// except EventsMaxFutureMS, which clamps a time instead.
+const (
+	EventsMaxPerCall     = 256       // saves, commands and git together
+	EventsMaxPathBytes   = 4096      // path, cwd and repo
+	EventsMaxLineBytes   = 16 << 10  // a command line
+	EventsMaxIDBytes     = 64        // a command id
+	EventsMaxBranchBytes = 1024      // a branch name
+	EventsMaxFutureMS    = 60 * 1000 // a later time than the daemon's clock plus this is stored as that bound
+)
+
+// EventsIngestParams holds the events of one workspace folder, each list in
+// the order the extension saw them.
+type EventsIngestParams struct {
+	// Root is the workspace folder, resolved as workspace.register
+	// resolves it; it must be a registered root.
+	Root     string                 `json:"root"`
+	Saves    []EditorSaveEvent      `json:"saves,omitempty"`
+	Commands []TerminalCommandEvent `json:"commands,omitempty"`
+	Git      []GitStateEvent        `json:"git,omitempty"`
+	// Dropped counts the events of this folder the extension dropped
+	// since its last accepted call, because its queue was full.
+	Dropped int64 `json:"dropped,omitempty"`
+}
+
+// EditorSaveEvent is a save of a file in VS Code.
+type EditorSaveEvent struct {
+	AtMS int64 `json:"at_ms"`
+	// Path is relative to the root, with '/' separators.
+	Path string `json:"path"`
+}
+
+// TerminalCommandEvent is the start or the end of a terminal command seen
+// by VS Code shell integration. The end repeats what the start said, since
+// the start may have been dropped.
+type TerminalCommandEvent struct {
+	// ID is the same in the start and the end of one command.
+	ID string `json:"id"`
+	// Line is the command line as VS Code reports it, cut to
+	// EventsMaxLineBytes; empty when it is unknown.
+	Line string `json:"line"`
+	// Cwd is the working folder relative to the root, "." the root
+	// itself, "" outside the root or unknown.
+	Cwd     string `json:"cwd"`
+	StartMS int64  `json:"start_ms"`
+	// EndMS is absent in the start of a command; ExitCode is absent in
+	// the start and when the shell reported none.
+	EndMS    int64  `json:"end_ms,omitempty"`
+	ExitCode *int64 `json:"exit_code,omitempty"`
+}
+
+// GitStateEvent is a change of HEAD that the VS Code Git extension
+// reported for a repository.
+type GitStateEvent struct {
+	AtMS int64 `json:"at_ms"`
+	// Repo is the repository root relative to the root, "." the root
+	// itself, "" when the repository root is above the root.
+	Repo string `json:"repo"`
+	// Branch is the branch HEAD names, "" when it is detached or unknown;
+	// Commit is the commit HEAD points to in hex, "" when unknown.
+	Branch string `json:"branch"`
+	Commit string `json:"commit"`
+}
+
+// EventsIngestResult is empty: the events are stored.
+type EventsIngestResult struct{}
