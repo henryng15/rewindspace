@@ -1217,8 +1217,12 @@ func (s *ObjectStore) each(ctx context.Context, id [32]byte, emit func(p []byte,
 			// must not match ErrObjectNotFound.
 			return corrupt("chunk %d: %v", i, err)
 		}
-		if err != nil {
+		if errors.Is(err, ErrObjectCorrupt) {
 			return fmt.Errorf("%w: object %x: chunk %d: %w", ErrObjectCorrupt, id, i, err)
+		}
+		if err != nil {
+			// A failed lookup or a cancelled ctx, not damage.
+			return fmt.Errorf("object %x: chunk %d: %w", id, i, err)
 		}
 		if len(c) != e.len {
 			return corrupt("chunk %d has %d bytes, manifest says %d", i, len(c), e.len)
