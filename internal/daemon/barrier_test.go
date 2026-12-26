@@ -1113,6 +1113,10 @@ func TestBarrierFolderRename(t *testing.T) {
 			for i := range 40 { // read, then renamed
 				waitLatest(t, r, id, fmt.Sprintf("d%d/x%d", round, i), content(fmt.Sprintf("changed %d %d", round, i)))
 			}
+			// A stored version does not mean no further read is queued or
+			// out: one that starts after the rename finds no file.
+			time.Sleep(500 * time.Millisecond)
+			waitFor(t, "no read queued or out", func() bool { return captureOf(r, id).sched.Stats().Pending == 0 })
 			renameAll(t, from, to)
 		}
 		res := barrier(t, r, id, 10*time.Second)
