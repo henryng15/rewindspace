@@ -215,20 +215,32 @@ func lockHolder(f *os.File) int {
 	return 0
 }
 
+// bindHook, when set by a test, runs in listen right before the socket is
+// bound, so a test can do what another goroutine might do at that moment.
+var bindHook func()
+
 // listen binds the Unix socket with mode 0600. The caller holds the lock,
 // so a socket file left at path has no daemon behind it and is removed.
+// The directory of path must be private (privateDir).
 func listen(path string) (*net.UnixListener, error) {
 	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("remove stale socket: %w", err)
 	}
-	// bind creates the socket file with 0777 &^ umask. Narrow the umask so
-	// the file never exists with wider modes. The umask is process wide;
-	// no other goroutine creates files during startup.
-	old := syscall.Umask(0o177)
+	// bind creates the socket file with 0777 &^ umask; chmod narrows it
+	// right after. Nobody else can reach the file in between: its directory
+	// is 0700 and owned by this user. Narrowing the umask instead would
+	// change it for every goroutine, and capture goroutines that create
+	// 0700 folders run by now.
+	if bindHook != nil {
+		bindHook()
+	}
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
-	syscall.Umask(old)
 	if err != nil {
 		return nil, err
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		ln.Close()
+		return nil, fmt.Errorf("chmod socket: %w", err)
 	}
 	// Close unlinks the socket file; shutdown relies on that.
 	ln.SetUnlinkOnClose(true)

@@ -372,3 +372,41 @@ func TestShutdownForceClosesBusyConnection(t *testing.T) {
 		t.Errorf("draining the closed connection: %v", err)
 	}
 }
+
+// TestListenKeepsProcessUmask is the regression test for a capture
+// goroutine that created a 0700 folder (gitlinks/, packs/) while listen
+// had narrowed the process-wide umask to 0177: the folder came out 0600,
+// with no execute bit, and later links or packs into it failed. bindHook
+// makes that moment deterministic.
+func TestListenKeepsProcessUmask(t *testing.T) {
+	dir := t.TempDir()
+	made := filepath.Join(dir, "gitlinks")
+	bindHook = func() {
+		if err := os.Mkdir(made, 0o700); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { bindHook = nil })
+
+	sock := filepath.Join(dir, SocketName)
+	ln, err := listen(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	fi, err := os.Stat(made)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode().Perm(); got != 0o700 {
+		t.Errorf("folder created while listen binds: mode %o, want 700", got)
+	}
+	fi, err = os.Stat(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode(); got != os.ModeSocket|0o600 {
+		t.Errorf("socket mode %v, want %v", got, os.ModeSocket|0o600)
+	}
+}
