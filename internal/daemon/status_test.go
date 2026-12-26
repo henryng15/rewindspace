@@ -328,6 +328,8 @@ func TestStatusUnreadableFolder(t *testing.T) {
 // capture runs.
 func TestStatusStoreCauses(t *testing.T) {
 	fastStatus(t)
+	// 93% of the quota set below: over 110% no content would be stored.
+	measureWith(t, func(string) int64 { return 1000 })
 	r := testRegistry(t, rootExt4)
 	root := realTemp(t)
 	id := register(t, r, root, false)

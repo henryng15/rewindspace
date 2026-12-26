@@ -123,11 +123,34 @@ type wsCapture struct {
 	ingesting atomic.Bool
 	// watcherFailed says the watcher stopped while the capture runs.
 	watcherFailed atomic.Bool
+	// The quota policy (quota.go): refuseAt is the content size from
+	// which it refuses to store content, quotaOff while it refuses
+	// nothing; shortened is the retention in days its last run used, 0
+	// when that was the set one; largeFiles counts the files of the table
+	// at or over refuseAt at that run. pressure asks quotaLoop for a run;
+	// it is nil while paused.
+	refuseAt, shortened, largeFiles atomic.Int64
+	pressure                        chan struct{}
+	// quotaCtx is the context of quotaLoop, which stop cancels first.
+	quotaCtx    context.Context
+	quotaCancel context.CancelFunc
+	// Read and written by quotaLoop only: the newest capture time of the
+	// rows up to the id newestID (clockSuspect), and the back-off of each
+	// step of retention whose last GC removed nothing (gcDue), for the
+	// set retention gcDays.
+	newestID, newestMS int64
+	gcIdle             map[int64]*gcBackoff
+	gcDays             int64
+	// clock is the daemon's trusted point of the clocks (trustedNow),
+	// the registry's.
+	clock *trustedClock
 
 	mu sync.Mutex
-	// quotaGiB and protectGitDir are the settings the status reads.
+	// quotaGiB and protectGitDir are the settings the status reads, and
+	// retentionDays the one the quota policy reads.
 	quotaGiB      *float64
 	protectGitDir bool
+	retentionDays int64
 	// catchReason and catchFrom are the reason and start of the reconcile
 	// in progress, for the status and its gap; rescanPending, rescanBusy
 	// and the overflow counts say which of its scans are not done.
@@ -135,6 +158,8 @@ type wsCapture struct {
 	catchReason               string
 	catchFrom, catchGen       int64
 	rescanPending, rescanBusy bool
+	// quotaScanning says the scan of quotaRescan runs.
+	quotaScanning bool
 	// askGen is the barrier generation of the oldest request that the
 	// rescanner has not taken, which what its scans find inherits.
 	askGen int64
@@ -209,7 +234,7 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	}
 	c := &wsCapture{
 		id: id, root: st.root, log: r.log.With("workspace_id", id),
-		meta: meta, table: capture.NewTable(),
+		meta: meta, table: capture.NewTable(), clock: &r.clock,
 		work:   make(chan job, captureQueue),
 		wake:   make(chan struct{}, 1),
 		rescan: make(chan struct{}, 1),
@@ -219,9 +244,11 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		syncs: map[uint32]chan struct{}{},
 		reg:   r, dir: dir, keyInFile: keySrc == store.KeyInFile, defaultQuota: quotaFor(dir),
 		quotaGiB: st.settings.QuotaGiB, protectGitDir: st.settings.ProtectGitDir,
-		status:     wsStatus{open: map[gapKey]*openGap{}},
-		statusStop: make(chan struct{}), statusDone: make(chan struct{}),
+		retentionDays: st.settings.RetentionDays,
+		status:        wsStatus{open: map[gapKey]*openGap{}},
+		statusStop:    make(chan struct{}), statusDone: make(chan struct{}),
 	}
+	c.refuseAt.Store(quotaOff)
 	fail := func(err error) (*wsCapture, error) {
 		c.closeStore()
 		return nil, err
@@ -288,6 +315,15 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	// comes as an event. The scan finds what changed while the daemon
 	// did not run, or while the workspace was paused.
 	c.request(nil, true)
+	c.pressure = make(chan struct{}, 1)
+	c.quotaCtx, c.quotaCancel = context.WithCancel(context.Background())
+	// Over its quota, the store refuses content from the first read, as
+	// the last run before the start did; the first run of the policy
+	// lifts what GC no longer needs refused (review of T1.5.3 round 2).
+	if from := refuseFrom(measureStore(dir), c.quotaBytes(c.quotaGiB)); from != quotaOff {
+		c.largeFiles.Store(largeFiles(c.table, from))
+		c.refuseAt.Store(from)
+	}
 	// The gap of a pause that was resumed ends only here, where the gap of
 	// the reconcile scan has begun. The first status ends it, and tries
 	// again later when it cannot.
@@ -296,11 +332,12 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	// recorded.
 	c.refresh()
 	go c.statusLoop(statusTick)
-	c.wg.Add(captureWorkers + 4)
+	c.wg.Add(captureWorkers + 5)
 	for range captureWorkers {
 		go c.worker()
 	}
 	go c.run()
+	go c.quotaLoop()
 	go c.rescanner()
 	go func() {
 		defer c.wg.Done()
@@ -360,6 +397,9 @@ func (c *wsCapture) settle() {
 // deadline, what is left gets a gap record, and the store is closed.
 // Changes not read yet are found by the reconcile scan of the next start.
 func (c *wsCapture) stop(deadline time.Time) {
+	if c.quotaCancel != nil {
+		c.quotaCancel()
+	}
 	close(c.statusStop)
 	<-c.statusDone
 	c.refresh() // records the periods of scan mode that ended
@@ -839,6 +879,14 @@ func (c *wsCapture) read(j job) capture.Result {
 	if c.pausedAt.Load() > 0 || c.currentScope().Decide(w.Path, false).Class != capture.InScope {
 		return changed
 	}
+	if c.refuseAt.Load() != quotaOff {
+		// Checked from the size before the read: content that grows past
+		// the size refused during it is stored.
+		fi, err := os.Lstat(filepath.Join(c.root, w.Path))
+		if err == nil && (fi.Mode().IsRegular() || fi.Mode()&fs.ModeSymlink != 0) && c.quotaRefuses(fi.Size()) {
+			return capture.Result{Outcome: capture.OutcomeStoreFailed, Quota: true}
+		}
+	}
 	start := time.Now()
 	var storeErr error
 	// The store keeps what put stored from GC until it is released, at the
@@ -1153,6 +1201,7 @@ func (r *registry) scopeChanged(id string, cur, next *wsState) {
 	if c != nil {
 		c.mu.Lock()
 		c.quotaGiB, c.protectGitDir = next.settings.QuotaGiB, next.settings.ProtectGitDir
+		c.retentionDays = next.settings.RetentionDays
 		c.mu.Unlock()
 		c.stale.Store(true)
 	}

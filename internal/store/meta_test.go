@@ -819,9 +819,9 @@ func TestReadWorkspace(t *testing.T) {
 	}
 }
 
-func TestSchemaVersionIsSix(t *testing.T) {
-	if SchemaVersion != 6 {
-		t.Fatalf("SchemaVersion = %d, want 6", SchemaVersion)
+func TestSchemaVersionIsSeven(t *testing.T) {
+	if SchemaVersion != 7 {
+		t.Fatalf("SchemaVersion = %d, want 7", SchemaVersion)
 	}
 }
 
@@ -895,8 +895,8 @@ func TestMigrateV5RowToV6(t *testing.T) {
 
 	m = mustOpen(t, dir)
 	defer mustClose(t, m)
-	if rows := migrationRows(t, m.db); len(rows) != 6 || rows[5].version != 6 {
-		t.Fatalf("schema_migrations = %+v, want versions 1 to 6", rows)
+	if rows := migrationRows(t, m.db); len(rows) != 7 || rows[5].version != 6 {
+		t.Fatalf("schema_migrations = %+v, want versions 1 to 7", rows)
 	}
 	if info, ok, err := m.Workspace(ctx); err != nil || !ok || info != want {
 		t.Errorf("workspace row after migration 6 = %+v, %v, %v; want %+v", info, ok, err, want)
@@ -1100,5 +1100,47 @@ func TestLastCaptureMS(t *testing.T) {
 	}
 	if n, err := m.LastCaptureMS(ctx); err != nil || n != 900 {
 		t.Errorf("LastCaptureMS = %d, %v; want 900", n, err)
+	}
+}
+
+// Review of T1.5.3, finding 7: the newest capture time of the rows added
+// since an id, read without a scan of the whole table.
+func TestNewestCaptureSince(t *testing.T) {
+	ctx := context.Background()
+	m := mustOpen(t, t.TempDir())
+	defer mustClose(t, m)
+	if last, newest, err := m.NewestCaptureSince(ctx, 0); err != nil || last != 0 || newest != 0 {
+		t.Errorf("NewestCaptureSince of an empty database = %d, %d, %v; want 0, 0", last, newest, err)
+	}
+	id, err := m.PathID(ctx, "a", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	add := func(seq, at int64) {
+		t.Helper()
+		if _, err := m.db.ExecContext(ctx, `INSERT INTO versions(path_id, seq, kind, captured_at_ms) VALUES (?, ?, 1, ?)`, id, seq, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(1, 500)
+	add(2, 900)
+	add(3, 700)
+	last, newest, err := m.NewestCaptureSince(ctx, 0)
+	if err != nil || newest != 900 || last == 0 {
+		t.Fatalf("NewestCaptureSince(0) = %d, %d, %v; want 900 and the last id", last, newest, err)
+	}
+	if l, n, err := m.NewestCaptureSince(ctx, last); err != nil || l != last || n != 0 {
+		t.Errorf("NewestCaptureSince(%d) with nothing new = %d, %d, %v; want %d, 0", last, l, n, err, last)
+	}
+	add(4, 600)
+	if l, n, err := m.NewestCaptureSince(ctx, last); err != nil || l <= last || n != 600 {
+		t.Errorf("NewestCaptureSince(%d) after one row = %d, %d, %v; want a higher id and 600", last, l, n, err)
+	}
+	var plan string
+	if err := m.db.QueryRowContext(ctx, `EXPLAIN QUERY PLAN `+newestSinceQuery, last).Scan(new(int), new(int), new(int), &plan); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan, "INTEGER PRIMARY KEY") {
+		t.Errorf("query plan %q, want a search by the primary key", plan)
 	}
 }

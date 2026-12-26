@@ -33,7 +33,8 @@ type debt struct {
 	// event not handled yet may say that they read another file.
 	late []paid
 	// struck is the generation when the file was deleted, replaced or
-	// moved away, and refused when its last read was refused.
+	// moved away, and refused when its last read was refused or its
+	// content refused by the quota.
 	struck, refused int64
 	// ino is the inode a scan or first read found, 0 if none, and nextIno
 	// that of a file found while a read is out.
@@ -382,10 +383,13 @@ func (s *Scheduler) settle(p string, f *flight, r Result) (exposed bool) {
 		}
 	case d.struck != 0:
 		s.lose(out, at)
+	case r.Quota:
+		// The change leaves the queue: a barrier does not wait for it, and
+		// the refusal makes its answer not OK (Result.Quota).
 	default: // OutcomeChanged, OutcomeStoreFailed
 		d.unread = older(d.unread, out)
 	}
-	if r.Denied {
+	if r.Denied || r.Quota {
 		d.refused = s.gen
 	}
 	return exposed

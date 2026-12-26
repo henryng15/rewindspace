@@ -151,6 +151,12 @@ type ScanResult struct {
 // changes made after a directory was read come as watcher events or the
 // next scan.
 func Scan(root string, scope *Scope, dir string, known Known) (ScanResult, error) {
+	return ScanContext(context.Background(), root, scope, dir, known)
+}
+
+// ScanContext is Scan, which stops with ctx's error at the next directory
+// once ctx is done.
+func ScanContext(ctx context.Context, root string, scope *Scope, dir string, known Known) (ScanResult, error) {
 	if !fs.ValidPath(dir) {
 		return ScanResult{}, fmt.Errorf("capture: scan %s: invalid path %q", root, dir)
 	}
@@ -161,7 +167,7 @@ func Scan(root string, scope *Scope, dir string, known Known) (ScanResult, error
 	rootDir := os.NewFile(uintptr(fd), root)
 	defer rootDir.Close()
 
-	w := &scanner{scope: scope, state: map[string]Stat{}}
+	w := &scanner{ctx: ctx, scope: scope, state: map[string]Stat{}}
 	if err := w.start(rootDir, dir); err != nil {
 		return ScanResult{}, fmt.Errorf("capture: scan %s: %w", root, err)
 	}
@@ -173,6 +179,7 @@ func Scan(root string, scope *Scope, dir string, known Known) (ScanResult, error
 
 // scanner holds what one Scan found on disk.
 type scanner struct {
+	ctx        context.Context
 	scope      *Scope
 	state      map[string]Stat
 	unreadable []string
@@ -252,6 +259,9 @@ func (w *scanner) open(parent *os.File, name, rel string) (*os.File, error) {
 // walk records every entry of the open directory d, whose path is rel.
 func (w *scanner) walk(d *os.File, rel string) error {
 	scanHook("list", rel)
+	if err := w.ctx.Err(); err != nil {
+		return err
+	}
 	names, err := d.Readdirnames(-1)
 	if err != nil {
 		// A directory removed after it was opened fails getdents with
