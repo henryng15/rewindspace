@@ -3249,7 +3249,7 @@ func (h folderSwap) rename(from, to string) {
 	}
 }
 
-// PR 128: a folder above a file keeps the ctime of the file, so content
+// A folder above a file keeps the ctime of the file, so content
 // with an old ctime does not prove that the old file was read.
 func TestSchedBarrierFolderSwap(t *testing.T) {
 	// Each way takes the folder away on disk and returns its events.
@@ -3312,6 +3312,160 @@ func TestSchedBarrierFolderSwap(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// What happens to the swapped-in file before the events are handled does
+// not hide that it, and not the file that owed the change, was read.
+func TestSchedBarrierFolderSwapThen(t *testing.T) {
+	moveIn := func(h folderSwap) func() {
+		h.rename("dist", "../out")
+		h.rename("new.tmp", "dist")
+		return func() {
+			h.move(OpMovedFrom, "dist", true, 1)
+			h.move(OpMovedFrom, "new.tmp", true, 2)
+			h.move(OpMovedTo, "dist", true, 2)
+		}
+	}
+	remove := func(h folderSwap, p string) {
+		if err := os.RemoveAll(filepath.Join(h.root, p)); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+	// Each way is a swap and what follows it, on disk, with their events.
+	for _, c := range []struct {
+		name       string
+		swap, then func(h folderSwap) func()
+	}{
+		{"swapped again", moveIn, func(h folderSwap) func() {
+			put(h.t, h.root, "new2/b/x", "newer")
+			h.rename("dist", "../out2")
+			h.rename("new2", "dist")
+			return func() {
+				h.move(OpMovedFrom, "dist", true, 3)
+				h.move(OpMovedFrom, "new2", true, 4)
+				h.move(OpMovedTo, "dist", true, 4)
+			}
+		}},
+		{"deleted", moveIn, func(h folderSwap) func() {
+			remove(h, h.p)
+			return func() { h.ev(OpDelete, h.p) }
+		}},
+		{"renamed over", moveIn, func(h folderSwap) func() {
+			h.replaceSilently(h.p, "newer")
+			return func() {
+				h.move(OpMovedFrom, h.p+".new", false, 3)
+				h.move(OpMovedTo, h.p, false, 3)
+			}
+		}},
+		{"removed, then written in place", func(h folderSwap) func() {
+			remove(h, "dist")
+			h.rename("new.tmp", "dist")
+			return func() {
+				h.ev(OpDelete, h.p)
+				h.move(OpMovedFrom, "new.tmp", true, 2)
+				h.move(OpMovedTo, "dist", true, 2)
+			}
+		}, func(h folderSwap) func() {
+			put(h.t, h.root, h.p, "written")
+			return func() { h.ev(OpModify, h.p) }
+		}},
+		// The new folder has no watch yet when dist/b is moved into it.
+		{"made again, then deleted", func(h folderSwap) func() {
+			remove(h, "dist")
+			mkdirs(h.t, h.root, "dist")
+			h.rename("new.tmp/b", "dist/b")
+			return func() {
+				h.ev(OpDelete, h.p)
+				h.s.Event(Event{Op: OpCreate, Path: "dist", Dir: true})
+			}
+		}, func(h folderSwap) func() {
+			remove(h, h.p)
+			return func() { h.ev(OpDelete, h.p) }
+		}},
+	} {
+		for _, readFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s read first %v", c.name, readFirst), func(t *testing.T) {
+				h := newFolderSwap(t, "dist")
+				swapped := c.swap(h)
+				st := diskStat(t, h.root, h.p)
+				then := c.then(h)
+				if readFirst {
+					h.s.Complete(read(h.p), durableResult(st, 1))
+				}
+				swapped()
+				then()
+				if !readFirst {
+					h.s.Complete(read(h.p), durableResult(st, 1))
+				}
+				h.after(movePairWindow)
+				h.wantLost(h.mark, true)
+			})
+		}
+	}
+}
+
+// Two folders that change places in one call: the moved-to comes before
+// the moved-from of the folder that was there.
+func TestSchedBarrierFolderExchange(t *testing.T) {
+	for _, readFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("read first %v", readFirst), func(t *testing.T) {
+			h := newFolderSwap(t, "dist")
+			h.rename("dist", "tmp")
+			h.rename("new.tmp", "dist")
+			h.rename("tmp", "new.tmp")
+			done := func() { h.s.Complete(read(h.p), durableResult(diskStat(t, h.root, h.p), 1)) }
+			if readFirst {
+				done()
+			}
+			h.move(OpMovedFrom, "new.tmp", true, 1)
+			h.move(OpMovedTo, "dist", true, 1)
+			h.move(OpMovedFrom, "dist", true, 2)
+			h.move(OpMovedTo, "new.tmp", true, 2)
+			if !readFirst {
+				done()
+			}
+			if !h.s.Lost(h.mark) && !h.s.Owed(h.mark).Work {
+				t.Error("the change is neither lost nor owed")
+			}
+		})
+	}
+}
+
+// A file moved away whose place a new one took before the read, and left
+// again: the file that moved is still owed under its new name.
+func TestSchedBarrierMovedThenReplaced(t *testing.T) {
+	h := newSched(t)
+	h.reading("a")
+	mark := h.begin()
+	h.s.Complete(read("a"), durableResult(afterCall, 1))
+	if err := os.Rename(filepath.Join(h.root, "a"), filepath.Join(h.root, "b")); err != nil {
+		t.Fatal(err)
+	}
+	h.move(OpMovedFrom, "a", false, 7)
+	h.move(OpMovedTo, "b", false, 7)
+	h.wantLost(mark, false)
+	if !h.s.Owed(mark).Work {
+		t.Error("b is not owed")
+	}
+}
+
+// A read that pays after the events were drained asks for another drain.
+func TestSchedBarrierLateAgain(t *testing.T) {
+	h := newSched(t)
+	h.reading("a")
+	h.reading("b")
+	mark := h.begin()
+	h.s.Complete(read("a"), durableResult(beforeCall, 1))
+	if !h.s.Late(mark) {
+		t.Error("Late = false after a read")
+	}
+	if h.s.Late(mark) {
+		t.Error("Late = true with no read since")
+	}
+	h.s.Complete(read("b"), durableResult(beforeCall, 1))
+	if !h.s.Late(mark) {
+		t.Error("Late = false after another read")
 	}
 }
 

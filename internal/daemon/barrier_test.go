@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -917,57 +916,95 @@ func renameAll(t *testing.T, pairs ...string) {
 	}
 }
 
-// unstored counts the files of rel whose change of round has no version.
-func unstored(t *testing.T, r *registry, id, rel string, round int) (n int) {
-	t.Helper()
-	for i := range 40 {
-		want := content(fmt.Sprintf("changed %d %d", round, i))
-		if !slices.Contains(versionsOf(t, r, id, fmt.Sprintf("%s/x%d", rel, i)), want) {
-			n++
-		}
-	}
-	return n
-}
-
-// A folder swapped for another one during a barrier: it is ok only if
-// every change of the old folder was stored.
+// A folder swapped for another one during a barrier, and changed again at
+// once: the barrier is ok only if the change of the old folder was stored.
+// The delays of the read and between the two steps let the read fall
+// between them.
 func TestBarrierFolderSwap(t *testing.T) {
-	const rounds = 10
-	for name, top := range map[string]string{"the folder": "dist", "a grandparent": "a"} {
+	const rounds = 20
+	for name, way := range map[string]struct{ swap, then func(root, out string) error }{
+		"once":          {swapIn, nil},
+		"swapped again": {swapIn, func(root, out string) error { return swapFolder(root, "new2", out+"-2") }},
+		"deleted":       {swapIn, func(root, _ string) error { return os.Remove(filepath.Join(root, "dist/b/x")) }},
+		"renamed over": {swapIn, func(root, _ string) error {
+			return os.Rename(filepath.Join(root, "new2/b/x"), filepath.Join(root, "dist/b/x"))
+		}},
+		"removed, then written in place": {func(root, _ string) error {
+			return errors.Join(os.RemoveAll(filepath.Join(root, "dist")), os.Rename(filepath.Join(root, "new.tmp"), filepath.Join(root, "dist")))
+		}, func(root, _ string) error {
+			return os.WriteFile(filepath.Join(root, "dist/b/x"), []byte("written"), 0o600)
+		}},
+		"made again, then deleted": {func(root, _ string) error {
+			return errors.Join(os.RemoveAll(filepath.Join(root, "dist")), os.Mkdir(filepath.Join(root, "dist"), 0o700),
+				os.Rename(filepath.Join(root, "new.tmp/b"), filepath.Join(root, "dist/b")))
+		}, func(root, _ string) error { return os.Remove(filepath.Join(root, "dist/b/x")) }},
+	} {
 		t.Run(name, func(t *testing.T) {
-			r, id, root := idle(t)
-			rel := path.Join(top, "b/c")
-			if top == "dist" {
-				rel = "dist"
+			fastStatus(t)
+			r := testRegistry(t, rootExt4)
+			root, out := realTemp(t), realTemp(t)
+			spin := func(d time.Duration) {
+				for at := time.Now(); time.Since(at) < d; {
+				}
 			}
-			out := realTemp(t)
-			var falseOK int
+			var delay atomic.Int64 // of the read
+			r.holdWork = func(_ context.Context, w capture.Work) {
+				if w.Kind == capture.WorkRead && w.Path == "dist/b/x" {
+					spin(time.Duration(delay.Load()))
+				}
+			}
+			id := register(t, r, root, false)
+			waitStatus(t, r, id, inState(proto.StateProtected))
+			falseOK, oks := 0, 0
 			for round := range rounds {
-				tmp := filepath.Join(root, "new.tmp")
-				buildFolder(t, filepath.Join(tmp, strings.TrimPrefix(rel, top)), "next", round)
-				buildFolder(t, filepath.Join(root, rel), "old", round)
-				wantOK(t, barrier(t, r, id, 10*time.Second))
-				buildFolder(t, filepath.Join(root, rel), "changed", round)
-				away := filepath.Join(out, fmt.Sprint(round))
-				r.holdMarked = func() {
-					renameAll(t, filepath.Join(root, top), away, tmp, filepath.Join(root, top))
+				for _, d := range []string{"dist", "new.tmp", "new2"} {
+					if err := os.RemoveAll(filepath.Join(root, d)); err != nil {
+						t.Fatal(err)
+					}
+					writeFile(t, filepath.Join(root, d, "b/x"), fmt.Sprintf("%s %d", d, round))
 				}
-				res := barrier(t, r, id, 10*time.Second)
-				r.holdMarked = nil
-				if res.BarrierOK && unstored(t, r, id, rel, round) != 0 {
-					falseOK++
-				}
-				if err := os.RemoveAll(filepath.Join(root, top)); err != nil {
+				// With no earlier read of the file that changes, its inode is
+				// not known.
+				if err := os.Remove(filepath.Join(root, "dist/b/x")); err != nil {
 					t.Fatal(err)
 				}
 				barrier(t, r, id, 10*time.Second)
+				changed := fmt.Sprintf("changed %d", round)
+				writeFile(t, filepath.Join(root, "dist/b/x"), changed)
+				delay.Store(int64(round%7) * int64(100*time.Microsecond))
+				r.holdMarked = func() {
+					err := way.swap(root, filepath.Join(out, fmt.Sprint(round)))
+					spin(time.Duration(round%10) * 50 * time.Microsecond)
+					if way.then != nil {
+						err = errors.Join(err, way.then(root, filepath.Join(out, fmt.Sprint(round))))
+					}
+					if err != nil {
+						t.Error(err)
+					}
+				}
+				res := barrier(t, r, id, 10*time.Second)
+				r.holdMarked = nil
+				if res.BarrierOK {
+					oks++
+					if !slices.Contains(versionsOf(t, r, id, "dist/b/x"), content(changed)) {
+						falseOK++
+					}
+				}
 			}
+			t.Logf("%d rounds: ok %d, false ok %d", rounds, oks, falseOK)
 			if falseOK != 0 {
 				t.Errorf("%d of %d rounds: ok with a change not stored", falseOK, rounds)
 			}
 		})
 	}
 }
+
+// swapFolder moves dist to away and the folder from in its place.
+func swapFolder(root, from, away string) error {
+	return errors.Join(os.Rename(filepath.Join(root, "dist"), away), os.Rename(filepath.Join(root, from), filepath.Join(root, "dist")))
+}
+
+func swapIn(root, out string) error { return swapFolder(root, "new.tmp", out) }
 
 // A folder renamed during a barrier, after its files were read, does not
 // fail it.
