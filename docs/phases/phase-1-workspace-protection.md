@@ -463,7 +463,8 @@ stateDiagram-v2
    - Every checkpoint younger than 30 days counts as a manual one, and keeps the state of every path at its `seq`.
    - While any restore is unfinished, nothing is removed, since the plan does not yet say which versions it needs (M1.4).
    - A path keeps its newest row while it keeps any row. The rows with the highest `seq` and `id` stay, so neither number is used again. `paths` rows stay.
-   - A hold is released when a versions row of its object commits. Content stored without one stays held until the store is closed.
+   - A hold belongs to one writer. A group commit releases its own when it ends, committed or failed. `Put` and `PutReader` give theirs to the caller, which releases it (`Release`) once its version committed or will not; capture does so at the end of each read. A rename's row takes and releases none.
+   - Retention compares wall clock times (`captured_at_ms`) and assumes the clock is right. After a clock set back, or forward by more than the retention period, versions can be kept or expired wrongly, a predecessor of a recent tombstone included. Whatever wires GC into the daemon (T1.5.3) decides on a guard first.
    - A versions row whose object is not stored fails its commit.
 4. **Compaction** of a sealed pack with live ratio < 50%, and of every damaged pack (`<seq>.pack.damaged`, T1.1.9) whatever its live ratio, since it has no footer and holds a hole or a record that fails authentication:
    1. copy live records into a new pack, `fsync` it and its directory;

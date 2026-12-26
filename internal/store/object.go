@@ -485,7 +485,7 @@ func (s *ObjectStore) Put(ctx context.Context, content []byte) ([32]byte, error)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var b batch
-	if err := s.stage(ctx, &b, id, content); err != nil {
+	if err := s.stage(ctx, &b, id, content, true); err != nil {
 		return [32]byte{}, err
 	}
 	if err := s.commit(ctx, &b); err != nil {
@@ -516,7 +516,7 @@ func (s *ObjectStore) Put(ctx context.Context, content []byte) ([32]byte, error)
 // knows the id only at the end, so it looks each chunk up as it goes. A
 // chunk that is stored already is not written again, so content stored
 // already costs no new record, as with Put.
-func (s *ObjectStore) PutReader(ctx context.Context, r io.Reader) ([32]byte, error) {
+func (s *ObjectStore) PutReader(ctx context.Context, r io.Reader) (_ [32]byte, err error) {
 	whole := s.idHash.Clone()
 	// One byte more than a chunk: FastCDC cuts within chunkMax bytes, and
 	// the byte after them, or io.EOF, tells a one-chunk content from the
@@ -524,6 +524,11 @@ func (s *ObjectStore) PutReader(ctx context.Context, r io.Reader) ([32]byte, err
 	buf := make([]byte, 0, chunkMax+1)
 	eof := false
 	var b batch
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.endBatch(&b, err != nil)
+	}()
 	var entries []manifestEntry
 	var total int64
 	seen := map[[32]byte]bool{}
@@ -598,10 +603,12 @@ func (s *ObjectStore) stageStreamed(ctx context.Context, b *batch, r newRecord) 
 	known, corrupt, err := false, false, errStoreClosed
 	if !s.closed {
 		// A chunk is held until b commits, which puts it in the manifest's
-		// chunks rows; a whole content until its version commits.
+		// chunks rows; a whole content until its caller releases it.
 		s.hold(r.id)
 		if r.kind == KindChunk {
-			b.chunkHolds = append(b.chunkHolds, r.id)
+			b.holds = append(b.holds, r.id)
+		} else {
+			b.kept = append(b.kept, r.id)
 		}
 		known, corrupt, err = s.lookup(ctx, r.id)
 	}
@@ -647,8 +654,11 @@ type batch struct {
 	versions  []batchVersion
 	confirms  []int64           // versions rows whose young mark is cleared
 	ids       map[[32]byte]bool // ids in placed: a batch stores an id once
-	// chunkHolds are the chunks held until the batch commits.
-	chunkHolds [][32]byte
+	// holds are the holds (gc.go) that end with the batch, committed or
+	// not: its chunks, and the contents its own versions rows reference.
+	// kept are those of the contents its callers were given, which stay
+	// with them when it commits.
+	holds, kept [][32]byte
 }
 
 // manifestRows are the chunks rows of manifest id.
@@ -669,14 +679,24 @@ type batchVersion struct {
 // and adds them to b, unless the objects table or b already has id. A row
 // with corrupt = 1 does not count: the content is stored again and the
 // row is pointed at the new record when b commits. It
-// does not sync. On error b is unchanged: any record already appended for
-// content stays unreferenced. The caller holds s.mu.
-func (s *ObjectStore) stage(ctx context.Context, b *batch, id [32]byte, content []byte) error {
+// does not sync. On error b stores nothing more: any record already appended
+// for content stays unreferenced. id is held for this write (gc.go), for
+// the caller when keep, else until b ends. The caller holds s.mu.
+func (s *ObjectStore) stage(ctx context.Context, b *batch, id [32]byte, content []byte, keep bool) (err error) {
 	if s.closed {
 		return errStoreClosed
 	}
-	// Once per write, so that every versions row releases its own hold.
 	s.hold(id)
+	defer func() {
+		switch {
+		case err != nil:
+			s.release(id)
+		case keep:
+			b.kept = append(b.kept, id)
+		default:
+			b.holds = append(b.holds, id)
+		}
+	}()
 	if b.ids[id] {
 		return nil
 	}
@@ -694,7 +714,7 @@ func (s *ObjectStore) stage(ctx context.Context, b *batch, id [32]byte, content 
 	// Chunks stored already are needed until the manifest's rows commit.
 	for _, e := range entries {
 		s.hold(e.id)
-		b.chunkHolds = append(b.chunkHolds, e.id)
+		b.holds = append(b.holds, e.id)
 	}
 	// The last record is id's own: a blob or the manifest. A row marked
 	// corrupt is not a dedup hit; the new record replaces it (issue #35).
@@ -722,10 +742,9 @@ func (s *ObjectStore) stage(ctx context.Context, b *batch, id [32]byte, content 
 // (Sync does nothing then), and a new pack's header and directory entry
 // were synced when it was created (step 2). An empty batch commits
 // nothing. The caller holds s.mu.
-func (s *ObjectStore) commit(ctx context.Context, b *batch) error {
+func (s *ObjectStore) commit(ctx context.Context, b *batch) (err error) {
+	defer func() { s.endBatch(b, err != nil) }()
 	if len(b.placed) == 0 && len(b.versions) == 0 && len(b.confirms) == 0 {
-		// Everything is stored already, the manifest's chunks rows too.
-		s.releaseChunks(b)
 		return nil
 	}
 	if s.closed {
@@ -750,12 +769,6 @@ func (s *ObjectStore) commit(ctx context.Context, b *batch) error {
 	if err := s.insert(ctx, b); err != nil {
 		return err
 	}
-	for _, bv := range b.versions {
-		if bv.hasObj {
-			s.release(bv.obj)
-		}
-	}
-	s.releaseChunks(b)
 	if s.bloom.full() {
 		// The filter keeps no false negatives when full, only more false
 		// positives, so a failed rebuild keeps it and is tried again on

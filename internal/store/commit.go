@@ -194,13 +194,15 @@ func (c *Committer) Submit(ctx context.Context, w Write) (*Pending, error) {
 	p := &Pending{done: make(chan struct{}), res: Committed{ObjectID: id}, version: -1}
 	if hasObj && w.Object == nil {
 		c.s.mu.Lock()
-		err := c.s.stage(ctx, &c.b, id, w.Content)
+		err := c.s.stage(ctx, &c.b, id, w.Content, w.Version == nil)
 		c.s.mu.Unlock()
 		if err != nil {
 			return nil, err
 		}
 		if w.Version == nil && !c.b.ids[id] {
-			// Already durable, and no row to add: nothing to wait for.
+			// Already durable, and no row to add: nothing to wait for,
+			// so no group failure releases the caller's hold.
+			c.b.kept = c.b.kept[:len(c.b.kept)-1]
 			close(p.done)
 			return p, nil
 		}

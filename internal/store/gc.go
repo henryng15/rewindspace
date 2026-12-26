@@ -230,11 +230,10 @@ func (s *ObjectStore) sweep(ctx context.Context, tx *sql.Tx) (objects int, size 
 const countLiveBytes = `UPDATE packs SET live_bytes =
 	(SELECT coalesce(sum(stored_len + ?), 0) FROM objects WHERE pack_id = packs.id)`
 
-// hold keeps id from GC: a writer was given it, and its row, or the row
-// that references it, may not be committed yet. A committed versions row
-// releases one hold of its object. A hold that is never released, such as
-// for content that got no version, lasts until the store is closed. The
-// caller holds s.mu.
+// hold keeps id from GC: its row, or the row that references it, may not be
+// committed yet. Each hold has one owner, which releases it: the batch for
+// the records of one commit (batch.holds), or the caller of the store for an
+// object it was given (Release). The caller of hold holds s.mu.
 func (s *ObjectStore) hold(id [32]byte) {
 	if s.held == nil {
 		s.held = map[[32]byte]int{}
@@ -242,25 +241,39 @@ func (s *ObjectStore) hold(id [32]byte) {
 	s.held[id]++
 }
 
-// release undoes one hold of id. The caller holds s.mu.
+// release undoes one hold of id, if it has one. The caller holds s.mu.
 func (s *ObjectStore) release(id [32]byte) {
-	if s.held[id]--; s.held[id] <= 0 {
+	switch n := s.held[id]; {
+	case n > 1:
+		s.held[id] = n - 1
+	case n == 1:
 		delete(s.held, id)
 	}
 }
 
-// releaseChunks releases the chunk holds of b. The caller holds s.mu.
-func (s *ObjectStore) releaseChunks(b *batch) {
-	for _, id := range b.chunkHolds {
-		s.release(id)
-	}
-	b.chunkHolds = nil
+// Release gives up the hold on id that Put, PutReader or a committed write
+// without a version took for its caller. The caller calls it once it has
+// committed a versions row of id (Write.Object), or will not. A hold that is
+// never released keeps its object until the store is closed.
+func (s *ObjectStore) Release(id [32]byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.release(id)
 }
 
-// Release gives up the hold on id that Put, PutReader or a write without
-// a version took for its caller. The caller calls it once it has committed
-// a versions row of id, or will not.
-func (s *ObjectStore) Release(id [32]byte) {}
+// endBatch releases the holds that b owns, and, when b failed, also those
+// that its callers would have got. The caller holds s.mu.
+func (s *ObjectStore) endBatch(b *batch, failed bool) {
+	for _, id := range b.holds {
+		s.release(id)
+	}
+	if failed {
+		for _, id := range b.kept {
+			s.release(id)
+		}
+	}
+	b.holds, b.kept = nil, nil
+}
 
 // errObjectGone: a versions row would name an object with no objects row.
 var errObjectGone = errors.New("object store: the object of a version is not stored")

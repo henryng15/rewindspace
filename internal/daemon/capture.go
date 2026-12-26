@@ -672,8 +672,20 @@ func (c *wsCapture) read(j job) capture.Result {
 	}
 	start := time.Now()
 	var storeErr error
+	// The store keeps what put stored from GC until it is released, at the
+	// return: by then the version of this read committed, or there is none.
+	var held [][32]byte
+	defer func() {
+		for _, id := range held {
+			c.objs.Release(id)
+		}
+	}()
 	res, err := capture.ReadFile(c.root, w.Path, func(r io.Reader) ([32]byte, error) {
-		return c.put(w.Path, r, &storeErr)
+		id, err := c.put(w.Path, r, &storeErr)
+		if err == nil {
+			held = append(held, id)
+		}
+		return id, err
 	})
 	if err == nil && res.Status == capture.ReadNotRegular {
 		// A symlink is recorded as its target (P1-FR-21). Anything else
