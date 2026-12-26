@@ -326,10 +326,14 @@ func (b *builder) add(c change) {
 }
 
 // finish drops the deletes that go with a path left as it is, a file that
-// became a folder or the reverse: alone they would leave neither side. It
-// then counts the items.
-func (b *builder) finish() Plan {
+// became a folder or the reverse: alone they would leave neither side.
+// unselected are paths of the action that the plan was not asked for, which
+// are left as they are too. It then counts the items.
+func (b *builder) finish(unselected ...string) Plan {
 	refused := slices.Clone(b.plan.NotRestorable)
+	for _, rel := range unselected {
+		refused = append(refused, Entry{Path: rel})
+	}
 	b.plan.Items = slices.DeleteFunc(b.plan.Items, func(it Item) bool {
 		swap := it.Target == nil && slices.ContainsFunc(refused, func(e Entry) bool {
 			return e.Path != it.Path && (under(e.Path, it.Path) || under(it.Path, e.Path))
@@ -535,7 +539,13 @@ func (p *Planner) UndoAction(ctx context.Context, versionIDs []int64, paths []st
 		}
 		b.add(change{path: rel, target: target, expected: after})
 	}
-	return b.finish(), nil
+	var unselected []string
+	for rel := range touched {
+		if !slices.Contains(selected, rel) {
+			unselected = append(unselected, rel)
+		}
+	}
+	return b.finish(unselected...), nil
 }
 
 // UndoPausedAction plans the undo of an action taken while paused: every

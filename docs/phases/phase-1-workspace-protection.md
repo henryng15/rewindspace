@@ -486,7 +486,7 @@ The task that serves `restore.plan` over IPC has to provide that seq; until then
 **Refused paths:**
 
 - **Path:** a parent that is a link or a file, a directory, FIFO, socket or device at the path, an unsupported subtree, or a path that cannot be checked or read (`permission_denied`).
-- **File and folder swapped:** a delete above or below a refused path is refused too (`file_folder_swap`), so that an apply never removes one side and leaves the other unrestored. Restoring both sides in one apply is not built: it needs ordered deletes and writes (T1.4.2).
+- **File and folder swapped:** a delete above or below a refused path is refused too (`file_folder_swap`), so that an apply never removes one side and leaves the other unrestored. A selection of one side of the swap refuses the delete the same way. Restoring both sides in one apply is not built: it needs ordered deletes and writes.
 - **Version:** a missed marker or a corrupt copy as the wanted state; a missed marker as the state an action recorded; in an exact restore, a path missing at the checkpoint whose newest version is a missed marker.
 - **Undo, another writer:** a version of the path outside the action, taken since the action started (issue #136, combined commands).
 - **Undo, retention:** when the action's first version of a path is older than the retention period, GC may have removed the version before it.
@@ -494,6 +494,15 @@ The task that serves `restore.plan` over IPC has to provide that seq; until then
 - **Checkpoint:** one past the checkpoint retention of section 5.8 is refused. Without `barrier_ok`, a path under a gap of that moment is not restored.
 
 A content target under a gap may be older than the state right before the action or at the moment asked for: the gap is shown on the Timeline, and the expected state still stops apply from overwriting a change the plan did not see.
+
+#### 5.7.6 Apply engine (T1.4.2, `internal/restore/apply.go`)
+
+The engine takes the pre-restore checkpoint through a `Snapshotter` (T1.4.4) and records through a `Journal` (T1.4.3); it has no other state. Items are applied by path order.
+
+- **Paths:** every path is resolved from the workspace root with no link followed (`openat2`), and again right before its `rename` or `unlink`; the check and the change use one directory descriptor. A path expected absent is renamed with `RENAME_NOREPLACE`.
+- **Skipped items** are reported with a reason: `conflict`, the checkpoint's reason (`quota_reached`, `store_disk_full`, `unstable` and so on), or what keeps the path from being read or written. A full or failing workspace disk skips nothing: the batch fails.
+- **A done item** that the checkpoint should have covered and could not keeps its mode and mtime.
+- **Not closed:** a write between the check of a path and its `rename` or `unlink`, or a folder moved between its resolution and that call, is not detected.
 
 `restore to a copy` takes a workspace-relative destination that does not exist. Not built yet: restore to a time, a destination outside the workspace, the conflict count of the summary (the apply check of T1.4.2 compares content), and the `restore.plan` IPC method with plan ids and the pause check.
 

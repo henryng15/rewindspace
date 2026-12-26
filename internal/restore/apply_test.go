@@ -1,0 +1,490 @@
+package restore
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/unix"
+	"pgregory.net/rapid"
+)
+
+// stateAt is the state of what is at rel, as the checkpoint would see it.
+func (e *env) stateAt(rel string) State {
+	e.t.Helper()
+	full := filepath.Join(e.root, rel)
+	fi, err := os.Lstat(full)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ENOTDIR) {
+		return State{Absent: true}
+	}
+	e.must(err)
+	var content []byte
+	link := fi.Mode()&fs.ModeSymlink != 0
+	if link {
+		s, err := os.Readlink(full)
+		e.must(err)
+		content = []byte(s)
+	} else {
+		content, err = os.ReadFile(full)
+		e.must(err)
+	}
+	id, err := e.objs.ObjectID(strings.NewReader(string(content)))
+	e.must(err)
+	return State{Symlink: link, Object: id}
+}
+
+// fake is the checkpoint and the journal of a test apply.
+type fake struct {
+	e        *env
+	fail     map[string]Reason // paths the checkpoint cannot capture
+	captured func()            // called once the checkpoint is taken
+	id       int64
+	batches  []int
+	failed   *BatchError
+	done     bool
+}
+
+func (f *fake) Snapshot(_ context.Context, paths []string) ([]Snapshot, error) {
+	var out []Snapshot
+	for _, p := range paths {
+		if why := f.fail[p]; why != "" {
+			out = append(out, Snapshot{Reason: why})
+			continue
+		}
+		s := Snapshot{}
+		if fs.ValidPath(p) {
+			s.State = f.e.stateAt(p)
+		}
+		out = append(out, s)
+	}
+	if f.captured != nil {
+		f.captured()
+	}
+	return out, nil
+}
+
+func (f *fake) Begin(context.Context, Plan, ConflictPolicy, []Snapshot) (int64, error) {
+	f.id = 7
+	return f.id, nil
+}
+func (f *fake) BatchDone(_ context.Context, _ int64, n int) error {
+	f.batches = append(f.batches, n)
+	return nil
+}
+func (f *fake) Failed(_ context.Context, _ int64, e *BatchError) error { f.failed = e; return nil }
+func (f *fake) Committed(context.Context, int64) error                 { f.done = true; return nil }
+
+func (e *env) applier() (*Applier, *fake) {
+	f := &fake{e: e, fail: map[string]Reason{}}
+	root, err := filepath.EvalSymlinks(e.root)
+	e.must(err)
+	return &Applier{Root: root, Objects: e.objs, Snapshots: f, Journal: f}, f
+}
+
+// target is a version with content, mode 0600 and mtime 9.
+func (e *env) target(content string) *Version {
+	return &Version{Object: e.id(content), Size: int64(len(content)), Mode: 0o100600, MtimeNS: 9}
+}
+
+// write is the item that replaces old ("" for no file) with content.
+func (e *env) write(rel, old, content string) Item {
+	it := Item{Path: rel, Target: e.target(content), Expected: State{Absent: true}}
+	if old != "" {
+		e.disk(rel, old)
+		it.Expected = State{Object: e.id(old)}
+	}
+	return it
+}
+
+func (e *env) remove(rel, old string) Item {
+	e.disk(rel, old)
+	return Item{Path: rel, Expected: State{Object: e.id(old)}}
+}
+
+// read is the content at rel, "-" when there is nothing.
+func (e *env) read(rel string) string {
+	b, err := os.ReadFile(filepath.Join(e.root, rel))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "-"
+	}
+	e.must(err)
+	return string(b)
+}
+
+func (e *env) noTemps() {
+	e.t.Helper()
+	e.must(filepath.WalkDir(e.root, func(p string, _ fs.DirEntry, err error) error {
+		if strings.Contains(filepath.Base(p), ".rws-tmp-") {
+			e.t.Errorf("temporary file left: %s", p)
+		}
+		return err
+	}))
+}
+
+// hook makes fn run at the n-th call of syncfs, whose error it returns.
+func hook(t *testing.T, fn func(n int) error) *int {
+	old, n := syncfs, new(int)
+	t.Cleanup(func() { syncfs = old })
+	syncfs = func(fd int) error {
+		*n++
+		if err := fn(*n); err != nil {
+			return err
+		}
+		return old(fd)
+	}
+	return n
+}
+
+func (e *env) apply(a *Applier, policy ConflictPolicy, items ...Item) map[string]string {
+	e.t.Helper()
+	res, err := a.Apply(context.Background(), Plan{Items: items}, policy)
+	e.must(err)
+	return outcomes(res)
+}
+
+func outcomes(res []Result) map[string]string {
+	m := map[string]string{}
+	for _, r := range res {
+		m[r.Path] = strings.TrimSpace(string(r.Outcome) + " " + string(r.Reason))
+	}
+	return m
+}
+
+func wantOutcomes(t *testing.T, got, want map[string]string) {
+	t.Helper()
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("outcomes = %v, want %v", got, want)
+	}
+}
+
+func TestApplyWritesAndDeletes(t *testing.T) {
+	e := newEnv(t)
+	a, f := e.applier()
+	link := Item{Path: "l", Target: e.target("a"), Expected: State{Absent: true}}
+	link.Target.Symlink = true
+	got := e.apply(a, PolicySkip, e.write("a", "old", "new"), e.write("d/e/new", "", "made"), e.remove("z", "bye"), link)
+	wantOutcomes(t, got, map[string]string{"a": "applied", "d/e/new": "applied", "l": "applied", "z": "applied"})
+	if e.read("a") != "new" || e.read("d/e/new") != "made" || e.read("z") != "-" {
+		t.Errorf("content: %q %q %q", e.read("a"), e.read("d/e/new"), e.read("z"))
+	}
+	if to, err := os.Readlink(filepath.Join(e.root, "l")); err != nil || to != "a" {
+		t.Errorf("link = %q, %v", to, err)
+	}
+	fi, err := os.Stat(filepath.Join(e.root, "a"))
+	e.must(err)
+	if fi.Mode().Perm() != 0o600 || fi.ModTime().UnixNano() != 9 {
+		t.Errorf("mode %v, mtime %d", fi.Mode(), fi.ModTime().UnixNano())
+	}
+	if !f.done || !slices.Equal(f.batches, []int{4}) {
+		t.Errorf("committed %v, batches %v", f.done, f.batches)
+	}
+	e.noTemps()
+}
+
+func TestApplyOneItemCallsNoSyncfs(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.applier()
+	n := hook(t, func(int) error { return nil })
+	syncs, old := 0, fsync
+	t.Cleanup(func() { fsync = old })
+	fsync = func(fd int) error { syncs++; return old(fd) }
+	wantOutcomes(t, e.apply(a, PolicySkip, e.write("a", "old", "new")), map[string]string{"a": "applied"})
+	if syncs != 2 { // the temporary file, then the directory
+		t.Errorf("fsync calls = %d, want 2", syncs)
+	}
+	syncs = 0
+	wantOutcomes(t, e.apply(a, PolicySkip, e.remove("z", "bye")), map[string]string{"z": "applied"})
+	if *n != 0 || syncs != 1 || e.read("a") != "new" || e.read("z") != "-" {
+		t.Errorf("syncfs %d, fsync %d, a %q, z %q", *n, syncs, e.read("a"), e.read("z"))
+	}
+}
+
+func TestApplySkipsChangeAfterFirstSync(t *testing.T) {
+	for _, policy := range []ConflictPolicy{PolicySkip, PolicyOverwrite} {
+		t.Run(string(policy), func(t *testing.T) {
+			e := newEnv(t)
+			a, _ := e.applier()
+			items := []Item{e.write("a", "old", "new"), e.write("b", "old", "new"), e.remove("c", "old"), e.write("d", "", "new")}
+			hook(t, func(n int) error {
+				if n == 1 {
+					e.disk("a", "mine")
+					e.disk("c", "mine")
+					e.disk("d", "mine")
+				}
+				return nil
+			})
+			wantOutcomes(t, e.apply(a, policy, items...), map[string]string{
+				"a": "skipped conflict", "b": "applied", "c": "skipped conflict", "d": "skipped conflict"})
+			if e.read("a") != "mine" || e.read("c") != "mine" || e.read("d") != "mine" {
+				t.Errorf("overwritten: %q %q %q", e.read("a"), e.read("c"), e.read("d"))
+			}
+			e.noTemps()
+		})
+	}
+}
+
+func TestApplyConflictPolicy(t *testing.T) {
+	e := newEnv(t)
+	a, f := e.applier()
+	items := []Item{e.write("a", "old", "new"), e.write("b", "old", "new"), e.write("c", "old", "new"), e.write("q", "old", "new")}
+	for _, p := range []string{"a", "b", "c"} {
+		e.disk(p, "mine")
+	}
+	f.fail["b"] = StoreFull
+	f.fail["q"] = QuotaReached // covered, unchanged, not captured
+	f.captured = func() { e.disk("c", "later") }
+	wantOutcomes(t, e.apply(a, PolicyOverwrite, items...), map[string]string{
+		"a": "applied", "b": "skipped store_disk_full", "c": "skipped conflict", "q": "skipped quota_reached"})
+	if e.read("a") != "new" || e.read("b") != "mine" || e.read("c") != "later" || e.read("q") != "old" {
+		t.Errorf("content: %q %q %q %q", e.read("a"), e.read("b"), e.read("c"), e.read("q"))
+	}
+	e.noTemps()
+}
+
+func TestApplyUncovered(t *testing.T) {
+	e := newEnv(t)
+	a, f := e.applier()
+	items := []Item{e.write("a", "old", "new"), e.write("b", "old", "new")}
+	e.disk("b", "mine")
+	f.fail["a"], f.fail["b"] = OverSize, OverSize
+	res, err := a.Apply(context.Background(), Plan{Items: items, Uncovered: []Entry{{"a", OverSize}, {"b", OverSize}}}, PolicyOverwrite)
+	e.must(err)
+	wantOutcomes(t, outcomes(res), map[string]string{"a": "applied", "b": "skipped conflict"})
+	if e.read("a") != "new" || e.read("b") != "mine" {
+		t.Errorf("content: %q %q", e.read("a"), e.read("b"))
+	}
+}
+
+func TestApplyDoneItems(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.applier()
+	items := []Item{e.write("a", "old", "new"), e.remove("z", "bye")}
+	e.disk("a", "new")
+	e.must(os.Remove(filepath.Join(e.root, "z")))
+	wantOutcomes(t, e.apply(a, PolicySkip, items...), map[string]string{"a": "done", "z": "done"})
+	fi, err := os.Stat(filepath.Join(e.root, "a"))
+	e.must(err)
+	if fi.Mode().Perm() != 0o600 || fi.ModTime().UnixNano() != 9 {
+		t.Errorf("mode %v, mtime %d", fi.Mode(), fi.ModTime().UnixNano())
+	}
+	e.noTemps()
+}
+
+// outside is a directory with one file, which nothing may change.
+func outside(t *testing.T) (string, func()) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir, func() {
+		t.Helper()
+		names, _ := os.ReadDir(dir)
+		b, err := os.ReadFile(filepath.Join(dir, "f"))
+		if err != nil || string(b) != "old" || len(names) != 1 {
+			t.Errorf("outside the workspace: %q, %v, %d entries", b, err, len(names))
+		}
+	}
+}
+
+func TestApplyStaysInTheWorkspace(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.applier()
+	out, check := outside(t)
+	e.must(os.Symlink(out, filepath.Join(e.root, "link")))
+	old := State{Object: e.id("old")}
+	rel, err := filepath.Rel(e.root, filepath.Join(out, "f"))
+	e.must(err)
+	got := e.apply(a, PolicyOverwrite,
+		Item{Path: "link/f", Target: e.target("new"), Expected: old},
+		Item{Path: "link/sub/g", Target: e.target("new"), Expected: State{Absent: true}},
+		Item{Path: rel, Expected: old},
+		Item{Path: filepath.Join(out, "f"), Expected: old})
+	for p, o := range got {
+		if !strings.HasPrefix(o, "skipped") {
+			t.Errorf("%s: %s", p, o)
+		}
+	}
+	check()
+}
+
+func TestApplyParentChangesAfterFirstSync(t *testing.T) {
+	for _, how := range []string{"symlink", "moved"} {
+		t.Run(how, func(t *testing.T) {
+			e := newEnv(t)
+			a, _ := e.applier()
+			out, check := outside(t)
+			items := []Item{e.write("d/f", "old", "new"), e.remove("d/g", "old")}
+			e.must(os.WriteFile(filepath.Join(out, "g"), []byte("old"), 0o644))
+			e.must(os.Remove(filepath.Join(out, "g")))
+			hook(t, func(n int) error {
+				if n == 1 {
+					e.must(os.Rename(filepath.Join(e.root, "d"), filepath.Join(e.root, "moved")))
+					if how == "symlink" {
+						e.must(os.Symlink(out, filepath.Join(e.root, "d")))
+					}
+				}
+				return nil
+			})
+			got := e.apply(a, PolicySkip, items...)
+			if !strings.HasPrefix(got["d/f"], "skipped") {
+				t.Errorf("d/f: %s", got["d/f"])
+			}
+			if e.read("moved/f") != "old" || e.read("moved/g") != "old" {
+				t.Errorf("changed in the moved folder: %q %q", e.read("moved/f"), e.read("moved/g"))
+			}
+			check()
+		})
+	}
+}
+
+func TestApplySyncfsError(t *testing.T) {
+	for _, failAt := range []int{1, 2} {
+		t.Run(fmt.Sprint(failAt), func(t *testing.T) {
+			e := newEnv(t)
+			a, f := e.applier()
+			items := []Item{e.write("a", "old", "new"), e.write("b", "old", "new")}
+			hook(t, func(n int) error {
+				if n == failAt {
+					return unix.EIO
+				}
+				return nil
+			})
+			_, err := a.Apply(context.Background(), Plan{Items: items}, PolicySkip)
+			var be *BatchError
+			if !errors.As(err, &be) || !be.Redo || be.Start != 0 || be.End != 2 || f.failed != be || f.done || len(f.batches) != 0 {
+				t.Fatalf("err %v, journal %+v", err, f)
+			}
+			want := map[int]string{1: "old", 2: "new"}[failAt]
+			if e.read("a") != want || e.read("b") != want {
+				t.Errorf("content: %q %q, want %q", e.read("a"), e.read("b"), want)
+			}
+			e.noTemps()
+		})
+	}
+}
+
+func TestApplyBatches(t *testing.T) {
+	e := newEnv(t)
+	a, f := e.applier()
+	v := e.target("x")
+	var items []Item
+	for i := range batchItems + 1 {
+		items = append(items, Item{Path: fmt.Sprintf("f%04d", i), Target: v, Expected: State{Absent: true}})
+	}
+	n := hook(t, func(int) error { return nil })
+	if got := e.apply(a, PolicySkip, items...); len(got) != batchItems+1 {
+		t.Fatalf("%d results", len(got))
+	}
+	if !slices.Equal(f.batches, []int{batchItems, batchItems + 1}) || *n != 4 {
+		t.Errorf("batches %v, syncfs %d", f.batches, *n)
+	}
+}
+
+func TestApplyLongNameAndCorruptObject(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.applier()
+	long := strings.Repeat("n", 255)
+	gone := e.write("gone", "old", "new")
+	gone.Target = &Version{Object: [32]byte{9}, Mode: 0o100644}
+	wantOutcomes(t, e.apply(a, PolicySkip, gone, e.write(long, "old", "new")),
+		map[string]string{"gone": "skipped corrupt", long: "applied"})
+	if e.read("gone") != "old" || e.read(long) != "new" {
+		t.Error("wrong content")
+	}
+	e.noTemps()
+}
+
+// Invariant 3: a path is changed only when it holds what the checkpoint
+// captured and, unless the policy is overwrite, what the plan expected.
+func TestApplyInvariantConflictSafety(t *testing.T) {
+	e := newEnv(t)
+	root := e.root
+	states := []string{"-", "old", "mine", "new"}
+	set := func(rel, content string) {
+		if content == "-" {
+			_ = os.Remove(filepath.Join(e.root, rel))
+		} else {
+			e.disk(rel, content)
+		}
+	}
+	rapid.Check(t, func(rt *rapid.T) {
+		e.root = filepath.Join(root, "w")
+		e.must(os.RemoveAll(e.root))
+		e.must(os.MkdirAll(e.root, 0o755))
+		a, f := e.applier()
+		policy := rapid.SampledFrom([]ConflictPolicy{PolicySkip, PolicyOverwrite}).Draw(rt, "policy")
+		type path struct{ expected, target, captured, now string }
+		var plan Plan
+		paths := map[string]*path{}
+		for i := range rapid.IntRange(1, 5).Draw(rt, "n") {
+			rel := fmt.Sprintf("d%d/f%d", i%2, i)
+			draw := func(label string) string { return rapid.SampledFrom(states).Draw(rt, rel+label) }
+			p := &path{expected: draw("expected"), target: draw("target"), captured: draw("captured"), now: draw("now")}
+			paths[rel] = p
+			it := Item{Path: rel, Expected: State{Absent: true}}
+			if p.expected != "-" {
+				it.Expected = State{Object: e.id(p.expected)}
+			}
+			if p.target != "-" {
+				it.Target = e.target(p.target)
+			}
+			plan.Items = append(plan.Items, it)
+			switch rapid.IntRange(0, 3).Draw(rt, rel+"cover") {
+			case 0:
+				f.fail[rel] = QuotaReached
+			case 1:
+				f.fail[rel] = OverSize
+				plan.Uncovered = append(plan.Uncovered, Entry{rel, OverSize})
+			}
+			set(rel, p.captured)
+		}
+		f.captured = func() {
+			for rel, p := range paths {
+				set(rel, p.now)
+			}
+		}
+		res, err := a.Apply(context.Background(), plan, policy)
+		e.must(err)
+		for _, r := range res {
+			p, got := paths[r.Path], e.read(r.Path)
+			uncovered := f.fail[r.Path] == OverSize
+			captured := f.fail[r.Path] == ""
+			mayChange := f.fail[r.Path] != QuotaReached &&
+				(!captured || p.now == p.captured) &&
+				(captured && policy == PolicyOverwrite || p.now == p.expected) &&
+				(captured || uncovered)
+			want, outcome := p.now, Skipped
+			switch {
+			case p.now == p.target:
+				outcome = Done
+			case mayChange:
+				want, outcome = p.target, Applied
+			}
+			if got != want || r.Outcome != outcome {
+				rt.Fatalf("%s %+v policy %s fail %q: %s %s, content %q, want %s %q",
+					r.Path, *p, policy, f.fail[r.Path], r.Outcome, r.Reason, got, outcome, want)
+			}
+		}
+		e.noTemps()
+	})
+}
+
+// A selection of one side of a file and folder swap removes neither.
+func TestUndoSelectionOfOneSideOfASwap(t *testing.T) {
+	e := newEnv(t)
+	e.file("a", "file")
+	e.p.CompleteSince = e.seq
+	ids := []int64{e.gone("a"), e.file("a/b", "inner")}
+	e.disk("a/b", "inner")
+	p, err := e.p.UndoAction(context.Background(), ids, []string{"a/b"})
+	e.must(err)
+	if len(p.Items) != 0 || !slices.Contains(p.NotRestorable, Entry{"a/b", FileFolderSwap}) {
+		t.Errorf("items %v, not restorable %v", p.Items, p.NotRestorable)
+	}
+}
