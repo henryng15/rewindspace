@@ -24,7 +24,11 @@ const statusTexts: string[] = [];
 vi.mock("vscode", () => ({
   StatusBarAlignment: { Left: 1, Right: 2 },
   commands: { registerCommand: () => ({ dispose: () => undefined }) },
+  workspace: { workspaceFolders: undefined, onDidSaveTextDocument: () => ({ dispose: () => undefined }) },
+  extensions: { getExtension: () => undefined },
   window: {
+    onDidStartTerminalShellExecution: () => ({ dispose: () => undefined }),
+    onDidEndTerminalShellExecution: () => ({ dispose: () => undefined }),
     createStatusBarItem: () => ({
       set text(t: string) {
         statusTexts.push(t);

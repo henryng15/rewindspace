@@ -7,6 +7,8 @@ import {
   PROTOCOL_VERSION,
   type CheckpointBarrierParams,
   type CheckpointBarrierResult,
+  type EventsIngestParams,
+  type EventsIngestResult,
   type RestoreApplyingData,
   type WorkspacePauseParams,
   type WorkspacePauseResult,
@@ -220,6 +222,23 @@ const samples: Record<string, unknown> = {
     ],
     next_before_seq: 1180,
   } satisfies DeepRequired<TimelineListResult>,
+  [`${Method.EventsIngest}.params.json`]: {
+    root: "/home/dev/app",
+    saves: [{ at_ms: 1766677200000, path: "src/main.go" }],
+    commands: [
+      {
+        id: "5f3a9c1e-17",
+        line: "rm -rf dist/ data/",
+        cwd: ".",
+        start_ms: 1766677201000,
+        end_ms: 1766677201500,
+        exit_code: 0,
+      },
+    ],
+    git: [{ at_ms: 1766677202000, repo: ".", branch: "fix", commit: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a3743f2a9c4e" }],
+    dropped: 3,
+  } satisfies DeepRequired<EventsIngestParams>,
+  [`${Method.EventsIngest}.result.json`]: {} satisfies DeepRequired<EventsIngestResult>,
 };
 
 function readGolden(file: string): unknown {

@@ -593,18 +593,19 @@ func (m *Meta) Version(ctx context.Context, id int64) (v VersionRow, ok bool, er
 	return v, true, nil
 }
 
-// LastSeq returns the highest seq stored in the versions, checkpoints and
-// paths rows, 0 when there are none: capture's workspace sequence goes on
-// after it at start, so no later version shares the seq of a checkpoint.
-// The paths rows count for stores written before a new path's row joined
-// its first version's group commit: such a store can hold a row whose
-// first version failed (invariant 4 of docs/03-engineering-standards.md
-// section 2.1).
+// LastSeq returns the highest seq stored in the versions, checkpoints,
+// events and paths rows, 0 when there are none: capture's workspace
+// sequence goes on after it at start, so no later version shares the seq
+// of a checkpoint or an event. The paths rows count for stores written
+// before a new path's row joined its first version's group commit: such a
+// store can hold a row whose first version failed (invariant 4 of
+// docs/03-engineering-standards.md section 2.1).
 func (m *Meta) LastSeq(ctx context.Context) (int64, error) {
 	var n int64
 	if err := m.db.QueryRowContext(ctx, `SELECT max(
 		(SELECT coalesce(max(seq), 0) FROM versions),
 		(SELECT coalesce(max(seq), 0) FROM checkpoints),
+		(SELECT coalesce(max(seq), 0) FROM events),
 		(SELECT coalesce(max(first_seen_seq), 0) FROM paths))`).Scan(&n); err != nil {
 		return 0, fmt.Errorf("read the last seq: %w", err)
 	}
