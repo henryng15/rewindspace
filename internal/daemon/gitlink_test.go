@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,16 +35,29 @@ func linkedNow(r *registry, id, root, rel string) bool {
 	return errA == nil && errB == nil && os.SameFile(a, b)
 }
 
+// linkWait is how long waitLinked waits for a new link. A var so a test
+// can shorten it.
+var linkWait = captureTimeout
+
+// waitLinked waits until every rel is linked. It fails only after linkWait
+// without a new link: the linker links one object at a time and syncs
+// folders for each, so many objects take long on a busy disk.
 func waitLinked(t *testing.T, r *registry, id, root string, rels ...string) {
 	t.Helper()
-	end := time.Now().Add(captureTimeout)
-	for _, rel := range rels {
-		for !linkedNow(r, id, root, rel) {
-			if time.Now().After(end) {
-				t.Fatalf("%s is not linked", rel)
-			}
-			time.Sleep(10 * time.Millisecond)
+	left := slices.Clone(rels)
+	end := time.Now().Add(linkWait)
+	for {
+		n := len(left)
+		left = slices.DeleteFunc(left, func(rel string) bool { return linkedNow(r, id, root, rel) })
+		switch {
+		case len(left) == 0:
+			return
+		case len(left) < n:
+			end = time.Now().Add(linkWait)
+		case time.Now().After(end):
+			t.Fatalf("%s is not linked (%d of %d)", left[0], len(left), len(rels))
 		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -111,6 +125,44 @@ func TestGitObjectsLinkedAsCreated(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitLinked(t, r, id, root, graph)
+}
+
+// A linker slower than linkWait for all the objects together, under
+// load, is still waited for while it links them: only linkWait without a
+// new link fails (flake of TestGitObjectsLinkedAsCreated, 2026-12-26: a
+// new link syncs two folders, so on a busy disk 300 links took over 15 s).
+func TestWaitLinkedWhileLinking(t *testing.T) {
+	old := linkWait
+	linkWait = 5 * time.Second
+	t.Cleanup(func() { linkWait = old })
+	r := testRegistry(t, rootExt4)
+	// The first link of each object is slow. A walk of .git/ links again
+	// the objects already linked, which shows no new link: those stay fast.
+	var mu sync.Mutex
+	held := map[string]bool{}
+	r.holdLink = func(ctx context.Context, rel string) {
+		mu.Lock()
+		first := !held[rel]
+		held[rel] = true
+		mu.Unlock()
+		if !first {
+			return
+		}
+		select {
+		case <-time.After(300 * time.Millisecond):
+		case <-ctx.Done():
+		}
+	}
+	root := realTemp(t)
+	id := register(t, r, root, false)
+	settle(t, r, id, root)
+	var rels []string
+	for i := range 30 { // 9 s of links at least
+		rel := fmt.Sprintf(".git/objects/ab/%04d", i)
+		writeFile(t, filepath.Join(root, rel), rel)
+		rels = append(rels, rel)
+	}
+	waitLinked(t, r, id, root, rels...)
 }
 
 // A real repository: the linked objects keep their bytes after git gc
