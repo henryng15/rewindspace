@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"sync"
 	"testing"
 	"time"
 
@@ -146,6 +148,132 @@ func TestScrubReadErrorMarksNothing(t *testing.T) {
 	}
 }
 
+// hookWriter runs f at its first Write and counts the bytes.
+type hookWriter struct {
+	f    func()
+	once sync.Once
+	n    int
+}
+
+func (w *hookWriter) Write(p []byte) (int, error) {
+	if w.f != nil {
+		w.once.Do(w.f)
+	}
+	w.n += len(p)
+	return len(p), nil
+}
+
+// A chunk that cannot be read holds back the check time of the pack with
+// its manifest, not the marks proved there.
+func TestScrubReadErrorInAChunkPack(t *testing.T) {
+	old := MaxPackSize
+	t.Cleanup(func() { MaxPackSize = old })
+	MaxPackSize = PackHeaderSize + 1 // a pack for each record
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	id := mustPut(t, s, goldenInput(6<<20))
+	MaxPackSize = old
+	bad := mustPut(t, s, blob(0)) // in the manifest's pack
+	seq := readObjectRow(t, s.meta, id).packID
+	if readObjectRow(t, s.meta, bad).packID != seq {
+		t.Fatal("the blob is not in the manifest's pack")
+	}
+	flipRecord(t, s, bad)
+	chunk := readObjectRow(t, s.meta, chunkRows(t, s.meta, id)[0])
+	path := filepath.Join(objPacksDir(s.dir), PackFileName(uint64(chunk.packID), true))
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.Scrub(t.Context(), scrubNow, week)
+	if !ioFailure(err) {
+		t.Errorf("Scrub error = %v, want an I/O failure", err)
+	}
+	wantMarked(t, s.meta, bad)
+	if len(r.Corrupt) != 1 {
+		t.Errorf("%d corrupt in the report, want 1", len(r.Corrupt))
+	}
+	if n := queryInt(t, s.meta, `SELECT count(*) FROM packs WHERE scrubbed_at_ms IS NULL AND id IN (?, ?)`,
+		chunk.packID, seq); n != 2 {
+		t.Errorf("%d of the two packs left unstamped, want 2", n)
+	}
+}
+
+// A pack that Compact retires during a run is not damage.
+func TestScrubPackRetiredDuringRun(t *testing.T) {
+	smallPacks(t)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	ids := putBlobs(t, s, 12) // packs 1 and 2 sealed, pack 3 open
+	sweptRows(t, s, ids[5:10]...)
+	s.scrubSink = &hookWriter{f: func() { compact(t, s.ObjectStore) }}
+	r := scrub(t, s, scrubNow, week)
+	if packExists(s, 2, SealedPackExt) {
+		t.Fatal("pack 2 was not compacted")
+	}
+	if len(r.PackProblems) != 0 || r.Packs != 2 {
+		t.Errorf("Scrub = %+v, want 2 packs and no problem", r)
+	}
+}
+
+// The read under the store lock covers the failing record only, so writes
+// do not wait for the whole content to be streamed again.
+func TestScrubSecondReadIsTheFailingRecord(t *testing.T) {
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	const size = 6 << 20
+	id := mustPut(t, s, goldenInput(size))
+	chunks := chunkRows(t, s.meta, id)
+	last := chunks[len(chunks)-1]
+	n := int(readObjectRow(t, s.meta, last).plainLen)
+	flipRecord(t, s, last)
+	w := &hookWriter{}
+	s.scrubSink = w
+	scrub(t, s, scrubNow, week)
+	wantMarked(t, s.meta, id, last)
+	// Each healthy chunk once, and once through the manifest.
+	if want := 2 * (size - n); w.n != want {
+		t.Errorf("Scrub streamed %d bytes, want %d", w.n, want)
+	}
+}
+
+// An object that reads well again under the store lock is not marked.
+func TestScrubRepairedBeforeSecondRead(t *testing.T) {
+	for name, content := range map[string][]byte{"blob": blob(0), "chunk": goldenInput(6 << 20)} {
+		t.Run(name, func(t *testing.T) {
+			s := openObjStore(t, t.TempDir(), testKeys(1))
+			id := mustPut(t, s, content)
+			bad := id
+			if name == "chunk" {
+				chunks := chunkRows(t, s.meta, id)
+				bad = chunks[len(chunks)-1]
+			}
+			later := mustPut(t, s, blob(1))
+			r := readObjectRow(t, s.meta, bad)
+			flip := func() { flipByte(t, openPackPath(s.dir, r), r.offset+RecordHeaderSize+5) }
+			flip()
+			// The first Write after bad and its manifest failed is later's.
+			var repaired bool
+			s.scrubSink = writerFunc(func(p []byte) (int, error) {
+				if !repaired && bytes.Equal(p, blob(1)) {
+					repaired = true
+					flip()
+				}
+				return len(p), nil
+			})
+			rep := scrub(t, s, scrubNow, week)
+			if !repaired || len(rep.Corrupt) != 0 {
+				t.Errorf("repaired %v, corrupt %v", repaired, rep.Corrupt)
+			}
+			wantMarked(t, s.meta)
+			mustGet(t, s, later, blob(1))
+		})
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
 // cancelWriter cancels a context at its first Write.
 type cancelWriter struct{ cancel context.CancelFunc }
 
@@ -203,8 +331,8 @@ func TestScrubAlongsideGCAndCompact(t *testing.T) {
 		done <- err
 	}()
 	for range 5 {
-		if r := scrub(t, s, scrubNow, 0); len(r.Corrupt) != 0 {
-			t.Errorf("corrupt %v", r.Corrupt)
+		if r := scrub(t, s, scrubNow, 0); len(r.Corrupt) != 0 || len(r.PackProblems) != 0 {
+			t.Errorf("corrupt %v, pack problems %v", r.Corrupt, r.PackProblems)
 		}
 	}
 	if err := <-done; err != nil {
