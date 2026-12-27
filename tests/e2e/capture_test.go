@@ -168,10 +168,9 @@ func TestS13WatchLimit(t *testing.T) {
 	dir := r.Coverage.Unwatched[len(r.Coverage.Unwatched)-1]
 	var i int
 	fmt.Sscanf(dir, "d%d", &i)
-	// S-13 asks that the change is captured. A file of an unwatched
-	// folder can also get a second version of the same content, against
-	// section 5.4 Young-file second read: the subtest "one version" below
-	// checks that, skipped until fix/duplicate-version lands.
+	// S-13 asks that the change is captured. The subtest "one version"
+	// below also checks that a rescan of the unwatched folder during the
+	// read stores no second version of the same content (section 5.4).
 	if !e.captured(dir+"/f.txt", content("d", i)) {
 		t.Fatalf("%s/f.txt, made in an unwatched folder, is not captured after a barrier: %+v", dir, e.history(dir+"/f.txt"))
 	}
@@ -183,7 +182,6 @@ func TestS13WatchLimit(t *testing.T) {
 	}
 	h := e.history(dir + "/f.txt").Versions
 	t.Run("one version", func(t *testing.T) {
-		t.Skip("a file of an unwatched folder gets a second version of the same content (section 5.4); fix in progress on fix/duplicate-version")
 		if len(h) != 1 {
 			t.Errorf("%s/f.txt has %d versions, want 1: %+v", dir, len(h), h)
 		}

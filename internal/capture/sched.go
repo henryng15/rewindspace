@@ -358,6 +358,11 @@ type flight struct {
 	// byScan says a scan, not an event, dirtied the path or found it
 	// gone: the re-read or the tombstone is reconcile work (P1-FR-19).
 	byScan bool
+	// scanned says that only scans dirtied the path, each finding the file
+	// with the stat seen, which lstat still gave when the scan reported: a
+	// read that ends durable with seen read what they found (covered).
+	scanned bool
+	seen    Stat
 	// subtree is item.subtree when the read started; a read tried again
 	// keeps it. goneFound is the found time of deleted.
 	subtree   bool
@@ -863,6 +868,11 @@ func (s *Scheduler) Scanned(w Work, res ScanResult, err error) {
 				s.lose(s.cur(), s.gen)
 			}
 			if err == nil {
+				if !f.dirtied {
+					f.scanned, f.seen = cur == c.Stat, c.Stat
+				} else if cur != c.Stat || c.Stat != f.seen {
+					f.scanned = false
+				}
 				f.dirtied, f.gone, f.last, f.byScan = true, false, now, true
 				s.found(c.Path, c.Stat.Inode)
 			}
@@ -1182,7 +1192,7 @@ func (s *Scheduler) keepUnstored(p string, why storeFail, now time.Time) {
 // out, or at due.
 func (s *Scheduler) requeue(p string, due time.Duration, now time.Time) {
 	if f := s.flights[p]; f != nil {
-		f.dirtied, f.last = true, now
+		f.dirtied, f.last, f.scanned = true, now, false
 		s.owe(p)
 		return
 	}
@@ -1225,6 +1235,18 @@ func (s *Scheduler) setVersion(p string, old, v int64) {
 	})
 }
 
+// covered reports whether the read f of p, which ended with r, read what
+// the scans that dirtied it found: only scans did, each found the stat the
+// read ended with and lstat still gave it when the scan reported, and the
+// file stayed at p. Any change after the scan reported has an event or a
+// later scan of its own, as for a clean path whose stat a scan finds equal.
+func (s *Scheduler) covered(p string, f *flight, r Result) bool {
+	d := f.d
+	return f.dirtied && f.scanned && r.Outcome == OutcomeDurable && r.Stat == f.seen &&
+		!f.gone && !f.moved && f.lost.IsZero() && len(f.missed) == 0 && f.over == 0 &&
+		d != nil && s.debts[p] == d && !d.moving && !d.over && d.struck == 0
+}
+
 // redirty queues p again after a change that came during its read f; a
 // change a scan found keeps its reconcile source. since is the first
 // event that no durable version covers (item.since).
@@ -1256,6 +1278,15 @@ func earliest(a, b time.Time) time.Time {
 // finish ends the read of p.
 func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 	exposed := s.settle(p, f, r)
+	if s.covered(p, f, r) {
+		// The scans that dirtied p found the file this read read: it is
+		// not read again, which would store the same content once more.
+		f.dirtied = false
+		if d := f.d; d.unread != 0 {
+			s.pay(d, paid{path: p, gen: d.unread, ctime: r.Stat.CtimeNs})
+			d.unread = 0
+		}
+	}
 	// What a read that stored nothing was for is still not covered.
 	uncovered := earliest(f.since, f.next)
 	// The tombstone and marker of this read are of the oldest change.
@@ -1689,7 +1720,7 @@ func (s *Scheduler) dirty(p string, at time.Time, delay time.Duration) {
 	if f := s.flights[p]; f != nil {
 		// at is in the past for a moved-in file whose window ended: a
 		// later event keeps its time.
-		f.dirtied, f.gone, f.last, f.byScan = true, false, later(f.last, at), false
+		f.dirtied, f.gone, f.last, f.byScan, f.scanned = true, false, later(f.last, at), false, false
 		if !f.lost.IsZero() {
 			s.newFile(p, f) // a file made after the delete
 		}
@@ -2286,7 +2317,7 @@ func (s *Scheduler) landFile(from *half, h held, q string, now time.Time, checkS
 	s.landDebt(from, h.path, q)
 	if f := s.flights[q]; f != nil {
 		// q is being read: its reader sees a new file. h ends here.
-		f.dirtied, f.gone, f.last = true, false, now
+		f.dirtied, f.gone, f.last, f.scanned = true, false, now, false
 		s.owe(q)
 		f.next = now // replaced cleared the clocks; carry may move it back
 		if h.entry.Version != 0 {

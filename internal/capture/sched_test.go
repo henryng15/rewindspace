@@ -2207,6 +2207,115 @@ func TestSchedScanReadReconcile(t *testing.T) {
 	})
 }
 
+// TestSchedScanSeesWhatReadRead is the regression test of the duplicate
+// versions in folders with no watch (found by the S-13 scenario, T1.8.1):
+// a second scan of a folder (the rescan of a folder left without a watch)
+// finds a file while its read is out. When the read ends durable with the
+// stat that scan found, and the file still had it when the scan reported,
+// the read covered what the scan found: the path is not read again, which
+// would store a second version of the same content, and a barrier does not
+// wait for it. A young file still gets its second read (section 5.4).
+func TestSchedScanSeesWhatReadRead(t *testing.T) {
+	// start makes d/f.txt, which a first scan of d finds, and lets its read
+	// go out; then a second scan of d finds it again while it is read.
+	start := func(t *testing.T) (*sched, Stat, int64) {
+		h := newSched(t)
+		put(t, h.root, "d/f.txt", "made in a folder with no watch")
+		res, err := Scan(h.root, scopeFor(t, h.root), "d", h.tab)
+		h.s.Scanned(scanOf("d"), res, err)
+		h.want(reconcile("d/f.txt"))
+		res, err = Scan(h.root, scopeFor(t, h.root), "d", h.tab)
+		if err != nil || len(res.Changes) != 1 {
+			t.Fatalf("second scan = %+v, %v; want d/f.txt found again", res, err)
+		}
+		h.s.Scanned(scanOf("d"), res, nil)
+		return h, diskStat(t, h.root, "d/f.txt"), h.begin()
+	}
+	t.Run("same stat", func(t *testing.T) {
+		h, st, mark := start(t)
+		h.s.Complete(reconcile("d/f.txt"), durableResult(st, 1))
+		h.wantState("d/f.txt", PathClean)
+		if h.s.Owed(mark).Work {
+			t.Error("the barrier waits for a read of what the read out read")
+		}
+		h.after(time.Second)
+		h.want() // no second version of the same content
+	})
+	t.Run("young file keeps its second read", func(t *testing.T) {
+		h, st, _ := start(t)
+		h.s.Complete(reconcile("d/f.txt"), youngResult(st, 1))
+		h.after(settleDelay)
+		h.want()
+		h.after(RecheckDelay)
+		h.want(recheck("d/f.txt", 1))
+	})
+	t.Run("changed after the scan", func(t *testing.T) {
+		h, _, mark := start(t)
+		put(t, h.root, "d/f.txt", "written again, longer, after the scan")
+		h.s.Complete(reconcile("d/f.txt"), durableResult(diskStat(t, h.root, "d/f.txt"), 1))
+		if !h.s.Owed(mark).Work {
+			t.Error("the barrier does not wait for the change the scan found")
+		}
+		h.after(settleDelay)
+		h.want(reconcile("d/f.txt")) // the read did not read what the scan saw
+	})
+	t.Run("event during the read", func(t *testing.T) {
+		h, st, _ := start(t)
+		h.ev(OpModify, "d/f.txt")
+		h.s.Complete(reconcile("d/f.txt"), durableResult(st, 1))
+		h.after(settleDelay)
+		h.want(read("d/f.txt"))
+	})
+	// readOut makes d/f.txt, which a first scan of d finds, and lets its
+	// read go out.
+	readOut := func(t *testing.T) *sched {
+		h := newSched(t)
+		put(t, h.root, "d/f.txt", "made in a folder with no watch")
+		res, err := Scan(h.root, scopeFor(t, h.root), "d", h.tab)
+		h.s.Scanned(scanOf("d"), res, err)
+		h.want(reconcile("d/f.txt"))
+		return h
+	}
+	t.Run("changed between the walk and the report", func(t *testing.T) {
+		// The walk saw S1, the file was written to S2 with no event, then
+		// the scan reported; the read out had taken S1 and ends with it.
+		h := readOut(t)
+		s1 := diskStat(t, h.root, "d/f.txt")
+		res, err := Scan(h.root, scopeFor(t, h.root), "d", h.tab)
+		if err != nil || len(res.Changes) != 1 {
+			t.Fatalf("second scan = %+v, %v; want d/f.txt found again", res, err)
+		}
+		put(t, h.root, "d/f.txt", "written again, longer, before the scan reported")
+		h.s.Scanned(scanOf("d"), res, nil)
+		mark := h.begin()
+		h.s.Complete(reconcile("d/f.txt"), durableResult(s1, 1))
+		if !h.s.Owed(mark).Work {
+			t.Error("the barrier does not wait for the change made before the scan reported")
+		}
+		h.after(settleDelay)
+		h.want(reconcile("d/f.txt"))
+	})
+	t.Run("two scans with different stats", func(t *testing.T) {
+		// A scan finds S1, the file is written to S2, another scan finds
+		// S2; the read out ended with S1 before the write. Only the first
+		// scan found what it read.
+		h := readOut(t)
+		s1 := diskStat(t, h.root, "d/f.txt")
+		res, err := Scan(h.root, scopeFor(t, h.root), "d", h.tab)
+		h.s.Scanned(scanOf("d"), res, err)
+		put(t, h.root, "d/f.txt", "written again, longer, between the two scans")
+		res, err = Scan(h.root, scopeFor(t, h.root), "d", h.tab)
+		h.s.Scanned(scanOf("d"), res, err)
+		mark := h.begin()
+		h.s.Complete(reconcile("d/f.txt"), durableResult(s1, 1))
+		if !h.s.Owed(mark).Work {
+			t.Error("the barrier does not wait for the change the second scan found")
+		}
+		h.after(settleDelay)
+		h.want(reconcile("d/f.txt"))
+	})
+}
+
 // modelStore is the write path of TestSchedRenameModel: the versions it
 // committed and the last live version of each path.
 type modelStore struct {
