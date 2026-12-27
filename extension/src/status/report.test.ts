@@ -56,6 +56,20 @@ describe("reportHtml (DESIGN report webview, P1-FR-92)", () => {
     expect(html).toContain(`<style nonce="n0nce">`);
   });
 
+  it("opened at a section, allows one script with the nonce that scrolls to it, and nothing else (T1.7.6)", () => {
+    for (const section of ["status", "coverage", "storage"] as const) {
+      const page = reportHtml([summarize({ name: "app", path: "/home/dev/app", status: degraded }, true, NOW)], {
+        ...opts,
+        section,
+      });
+      expect(page).toContain(
+        `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-n0nce'; script-src 'nonce-n0nce';">`,
+      );
+      expect(page.match(/<script/g)).toHaveLength(1);
+      expect(page).toContain(`<script nonce="n0nce">document.getElementById("${section}").scrollIntoView();</script>`);
+    }
+  });
+
   it("has the sections Status, Coverage, Gaps and Storage in order, with ids for links", () => {
     const ids = [...html.matchAll(/<h2 id="([a-z]+)">([^<]+)<\/h2>/g)].map((m) => [m[1], m[2]]);
     expect(ids).toEqual([

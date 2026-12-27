@@ -293,6 +293,35 @@ describe("StatusUi Protection Report", () => {
   });
 });
 
+describe("StatusUi report at a section (T1.7.6)", () => {
+  it("opens a new panel at the section with scripts on, for the page's one nonce script", () => {
+    const { ui, statuses } = setup();
+    statuses.set("/w/app", st());
+    ui.showReport("coverage");
+    const panel = panels[0] as FakePanel;
+    expect(panel.options).toMatchObject({ enableScripts: true });
+    expect(panel.webview.html).toContain(`document.getElementById("coverage").scrollIntoView();`);
+    ui.dispose();
+  });
+
+  it("moves an open panel to the section, and scrolls again when the same section is asked again", () => {
+    const { ui, statuses } = setup();
+    statuses.set("/w/app", st());
+    ui.showReport();
+    const panel = panels[0] as FakePanel;
+    expect(panel.webview.html).not.toContain("<script");
+    ui.showReport("storage");
+    expect(panels).toHaveLength(1);
+    expect(panel.reveal).toHaveBeenCalled();
+    expect((panel.webview as unknown as { options?: unknown }).options).toMatchObject({ enableScripts: true });
+    expect(panel.webview.html).toContain(`document.getElementById("storage").scrollIntoView();`);
+    const sets = panel.webview.sets;
+    ui.showReport("storage");
+    expect(panel.webview.sets).toBe(sets + 1);
+    ui.dispose();
+  });
+});
+
 describe("StatusUi Storage view", () => {
   it("shows the rows in the Storage view and refreshes them on render", () => {
     const { ui, statuses } = setup();

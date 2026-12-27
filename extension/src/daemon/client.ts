@@ -37,6 +37,10 @@ export class DaemonClient {
   private disposed = false;
   private readonly backoff = new Backoff();
   private wake: (() => void) | undefined;
+  /** Set by restart(): the next attempt may spawn the daemon; cleared once connected. */
+  private respawn = false;
+  /** True while the connection loop runs; it ends after a protocol mismatch. */
+  private running = false;
 
   constructor(
     private readonly clientVersion: string,
@@ -48,9 +52,14 @@ export class DaemonClient {
   }
 
   start(): void {
-    this.run().catch((err: unknown) => {
-      this.deps.onError(`Rewindspace stopped connecting to its background service: ${String(err)}`);
-    });
+    this.running = true;
+    this.run()
+      .catch((err: unknown) => {
+        this.deps.onError(`Rewindspace stopped connecting to its background service: ${String(err)}`);
+      })
+      .finally(() => {
+        this.running = false;
+      });
   }
 
   request<R>(method: string, params: unknown = {}, timeoutMs?: number): Promise<R> {
@@ -58,6 +67,20 @@ export class DaemonClient {
       return Promise.reject(new Error("not connected to the background service"));
     }
     return this.rpc.request<R>(method, params, timeoutMs);
+  }
+
+  /**
+   * Starts the daemon again while it is not running (the Restart button of
+   * EXPERIENCE, service stopped): the next attempt may spawn it.
+   */
+  restart(): void {
+    if (this.disposed || this.current !== "not running") return;
+    this.respawn = true;
+    this.backoff.reset();
+    // After a protocol mismatch the loop has ended: run it again, and it
+    // tells why if the mismatch is still there.
+    if (this.running) this.wake?.();
+    else this.start();
   }
 
   /** Stops reconnecting and closes the connection. The daemon keeps running. */
@@ -70,6 +93,10 @@ export class DaemonClient {
   private async run(): Promise<void> {
     let maySpawn = true;
     while (!this.disposed) {
+      if (this.respawn) {
+        this.respawn = false;
+        maySpawn = true;
+      }
       let sock = await this.deps.connect();
       if (sock === undefined && maySpawn && !this.stopped()) {
         this.setState("starting");
@@ -140,6 +167,9 @@ export class DaemonClient {
     }
     this.rpc = rpc;
     this.backoff.reset();
+    // A press of Restart made while this attempt was under way is spent:
+    // a later drop only reconnects.
+    this.respawn = false;
     this.setState("connected");
     await rpc.closed;
     this.rpc = undefined;

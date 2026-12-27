@@ -4,6 +4,7 @@
 
 import type { ActionRiskyParams } from "../protocol";
 import { formatBytes } from "../purge";
+import type { ReportSection } from "./status";
 
 /** What a button of the notification asks for. */
 export type RiskyButton = "restore" | "show" | "why" | "resume" | "resumeAndReview";
@@ -36,6 +37,8 @@ export interface RiskyActDeps {
   info(message: string): void;
   /** Reveals the action in the Timeline view (T1.7.2). */
   show(note: ActionRiskyParams): void;
+  /** Opens the Protection Report at section (T1.7.5, T1.7.6). */
+  report(section: ReportSection): void;
 }
 
 /** Acts on a button of the notification of note. */
@@ -50,9 +53,13 @@ export function riskyAct(button: RiskyButton, note: ActionRiskyParams, d: RiskyA
       d.info("Rewindspace: restoring from a notification is not available yet.");
       return;
     case "show":
-    case "why":
       // The expanded row lists each file with why it cannot be restored.
       d.show(note);
+      return;
+    case "why":
+      // None of the files were captured: Coverage explains what is not
+      // protected (EXPERIENCE: Why and How to fix, T1.7.6).
+      d.report("coverage");
       return;
   }
 }

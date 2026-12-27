@@ -12,6 +12,7 @@ import type { ExtensionContext } from "vscode";
 import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { activate } from "../extension";
+import { StatusNotifier } from "../notify/status";
 import { type Decision, Registrar } from "../register";
 import { SETTING_KEYS, SettingsSync } from "../settings";
 
@@ -42,6 +43,8 @@ const fake = vi.hoisted(() => ({
   configListeners: [] as ((e: { affectsConfiguration(section: string): boolean }) => void)[],
   folderListeners: [] as ((e: { added: unknown[]; removed: { uri: { fsPath: string } }[] }) => void)[],
   warnings: [] as string[],
+  // Error messages, which a test expects one by one (T1.7.6: the service stopped).
+  errors: [] as string[],
   // The Storage view's tree provider, as activate gives it (T1.7.5).
   storage: undefined as { getChildren(): { label: string }[] } | undefined,
   /** The tree data providers of the views activate creates (T1.7.2). */
@@ -123,7 +126,8 @@ vi.mock("vscode", () => ({
       return Promise.resolve(undefined);
     },
     showErrorMessage: (m: string) => {
-      throw new Error(`unexpected error message: ${m}`);
+      fake.errors.push(m);
+      return Promise.resolve(undefined);
     },
     createTreeView: (id: string, opts: { treeDataProvider: unknown }) => {
       fake.views.set(id, opts.treeDataProvider);
@@ -172,6 +176,12 @@ afterAll(() => {
 const pids = new Set<number>();
 const clients: DaemonClient[] = [];
 const dirs: string[] = [];
+
+// An error message no test expects fails the test that showed it (T1.7.6 review S1).
+afterEach(() => {
+  const unexpected = fake.errors.splice(0);
+  expect(unexpected).toEqual([]);
+});
 
 afterEach(() => {
   for (const c of clients.splice(0)) c.dispose();
@@ -586,6 +596,8 @@ describe.skipIf(!hasGo)("activate wires registration and settings to the real da
       [one]: { decision: "protect", protectSecrets: false },
       [two]: { decision: "protect", protectSecrets: false },
     };
+    // The notifications remembered across window sessions (T1.7.6 decisions).
+    let notified: unknown;
     fake.folders = [folder(one)];
     fake.config = new Map([
       [
@@ -599,6 +611,7 @@ describe.skipIf(!hasGo)("activate wires registration and settings to the real da
     fake.configListeners.length = 0;
     fake.folderListeners.length = 0;
     fake.warnings.length = 0;
+    fake.errors.length = 0;
     const refused = (key: string) => fake.warnings.some((w) => w.includes(`rewindspace.${key}:`));
     const change = () => {
       for (const l of fake.configListeners) l({ affectsConfiguration: (s) => s === "rewindspace" });
@@ -616,9 +629,10 @@ describe.skipIf(!hasGo)("activate wires registration and settings to the real da
       extensionPath: ext,
       extension: { packageJSON: { version: "0.0.0" } },
       globalState: {
-        get: () => decisions,
-        update: (_key: string, value: unknown) => {
-          decisions = value;
+        get: (key: string) => (key === "rewindspace.folders" ? decisions : notified),
+        update: (key: string, value: unknown) => {
+          if (key === "rewindspace.folders") decisions = value;
+          else notified = value;
           return Promise.resolve();
         },
       },
@@ -632,6 +646,12 @@ describe.skipIf(!hasGo)("activate wires registration and settings to the real da
       // On connect: registered, then every setting sent (the last key is refused).
       await waitUntil("the folder registered on connect", () => isRegistered(socket, one), 10_000);
       await waitUntil("every setting sent", () => refused("riskyAction.minChangedMiB"), 10_000);
+      // Without a session bus the daemon keeps its key in a file: told once and
+      // remembered in globalState (T1.7.6 decisions).
+      const keyFile = "Rewindspace stores its encryption key in a 0600 file because no OS keychain was found.";
+      await waitUntil("the key file warning", () => fake.warnings.includes(keyFile), 15_000);
+      expect(fake.warnings.filter((w) => w === keyFile)).toHaveLength(1);
+      expect(notified).toEqual([`${one}\0key_file`]);
       const { status } = await helloAndStatus(socket);
       pids.add(status.pid);
       // The registered folder reaches the status bar (T1.7.5).
@@ -679,8 +699,13 @@ describe.skipIf(!hasGo)("activate wires registration and settings to the real da
 
       // A reconnect registers the window's folders again.
       fake.folders = [folder(two)];
+      expect(fake.errors).toEqual([]);
       process.kill(status.pid, "SIGKILL");
       await waitUntil("the daemon gone", () => !alive(status.pid), 5000);
+      // The service stopping reaches the user through activate (T1.7.6).
+      await waitUntil("the service stopped error", () => fake.errors.length > 0, 5000);
+      expect(fake.errors).toEqual(["Rewindspace is not capturing changes: the background service stopped."]);
+      fake.errors.length = 0;
       track(spawnDaemon(daemonBin, env));
       await waitUntil("the folder registered on reconnect", () => isRegistered(socket, two), 15_000);
     } finally {
@@ -822,4 +847,98 @@ describe.skipIf(!hasGo)("Timeline view against the real daemon (T1.7.2)", () => 
     }
     await shutdown(socket);
   }, 40_000);
+});
+
+describe.skipIf(!hasGo)("notifications against the real daemon (T1.7.6)", () => {
+  it("notifies the quota cause once, the service stopping once, and not the same cause again after a reconnect", async (ctx) => {
+    const env = tempEnv();
+    // Never touch the developer's keychain: without a bus the key goes to a 0600 file.
+    env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${path.join(env.HOME ?? "", "no-bus")}`;
+    const { socket } = daemonPaths(env);
+    const errors: string[] = [];
+    const shown: { severity: string; message: string }[] = [];
+    let folder = "";
+    const notifier = new StatusNotifier({
+      show: (severity, message) => {
+        shown.push({ severity, message });
+        return Promise.resolve(undefined);
+      },
+      act: () => undefined,
+      memory: new Set<string>(),
+    });
+    const tracker: StatusTracker = new StatusTracker({
+      request: (m, p) => c.request(m, p),
+      changed: () => {
+        notifier.update([{ path: folder, status: tracker.status(folder) }]);
+      },
+    });
+    const c = new DaemonClient("0.0.0-test", {
+      connect: () => connectSocket(socket),
+      spawn: () => track(spawnDaemon(daemonBin, env)),
+      onState: (s) => {
+        tracker.setConnection(s);
+        notifier.connection(s);
+      },
+      onError: (e) => errors.push(e),
+      onNotification: (method, params) => {
+        if (method === "status.changed") tracker.notify(params as never);
+      },
+    });
+    clients.push(c);
+    c.start();
+    await waitUntil("connected", () => c.state === "connected", 10_000);
+
+    folder = mkdtempSync(path.join(env.HOME ?? "", "app-"));
+    writeFileSync(path.join(folder, "main.go"), "package main\n");
+    const probe = await c.request<WorkspaceProbeResult>(Method.WorkspaceProbe, { root: folder });
+    if (!probe.supported) {
+      console.warn(`Skipping: ${folder} is on ${probe.fs_type}, which registration refuses.`);
+      tracker.dispose();
+      ctx.skip();
+    }
+    const { workspace_id: id } = await c.request<WorkspaceRegisterResult>(Method.WorkspaceRegister, {
+      root: folder,
+      protect_secrets: false,
+    });
+    tracker.track(folder, id);
+    await waitUntil("Protected", () => tracker.status(folder)?.state === "protected", 15_000);
+    // Only the warnings of causes that do not change the state, such as the key file without a bus.
+    expect(shown.filter((x) => x.severity === "error")).toEqual([]);
+
+    // A quota far below the store's size: the folder is Unprotected by quota_reached.
+    await c.request(Method.SettingsSet, { workspace_id: id, key: "quotaGiB", value: 1e-6 });
+    const quota = /^Rewindspace history (reached|is over) its [0-9.]+ (bytes|KiB) quota\. New changes/;
+    await waitUntil("the quota notification", () => shown.some((x) => quota.test(x.message)), 20_000);
+    const quotaShown = shown.filter((x) => quota.test(x.message));
+    expect(quotaShown).toHaveLength(1);
+    expect(quotaShown[0]?.severity).toBe("error");
+    expect(tracker.status(folder)?.reasons.map((r) => r.cause)).toContain("quota_reached");
+
+    // The service stops: one error.
+    const { status } = await helloAndStatus(socket);
+    pids.add(status.pid);
+    const before = shown.length;
+    process.kill(status.pid, "SIGKILL");
+    await waitUntil("the daemon gone", () => !alive(status.pid), 5000);
+    await waitUntil("the service stopped notification", () => shown.length > before, 5000);
+    expect(shown.slice(before)).toEqual([
+      { severity: "error", message: "Rewindspace is not capturing changes: the background service stopped." },
+    ]);
+
+    // Restarted: the folder is still over its quota, which is not shown again.
+    c.restart();
+    await waitUntil("connected again", () => c.state === "connected", 15_000);
+    tracker.track(folder, id);
+    await waitUntil(
+      "quota_reached again",
+      () => tracker.status(folder)?.reasons.some((r) => r.cause === "quota_reached") === true,
+      20_000,
+    );
+    expect(shown.filter((x) => quota.test(x.message))).toHaveLength(1);
+    expect(shown.filter((x) => x.message.includes("background service stopped"))).toHaveLength(1);
+    expect(errors).toEqual([]);
+
+    tracker.dispose();
+    await c.request(Method.Shutdown, {});
+  }, 60_000);
 });

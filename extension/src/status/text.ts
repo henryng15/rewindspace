@@ -88,6 +88,11 @@ const CAUSE_STATE: Partial<Record<StatusCause, "degraded" | "unprotected">> = {
   unregistered: "unprotected",
 };
 
+/** The state a cause sets, or undefined for a cause that does not change the state. */
+export function causeState(cause: StatusCause): "degraded" | "unprotected" | undefined {
+  return CAUSE_STATE[cause];
+}
+
 /** `{reason}` of a cause that changes the state, or undefined for one that does not. */
 export function reasonText(r: StatusReason, s: WorkspaceStatusResult): string | undefined {
   const n = r.count ?? 0;
