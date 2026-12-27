@@ -386,6 +386,11 @@ type flight struct {
 	// the read counts as one of the new file.
 	over      uint64
 	overCtime int64
+	// from is the moved-from, still waiting for its moved-to, that took the
+	// file away while the read was out (detachMoved), nil if none or once
+	// it ended: a read reported before it ends is judged when it ends
+	// (half.finished).
+	from *half
 	// d is the record of the file being read (barrier.go), nil once the
 	// read pays nothing: the scope took the file out, or its debts moved
 	// to its new name. took is what the read went out for, and goneGen the
@@ -436,6 +441,30 @@ type half struct {
 	// covered says, for a moved-to file, that a read of it went out for
 	// an event after it, so ending it adds no change (pump).
 	covered bool
+	// finished are the reads of files there reported before the half ended
+	// whose markers and tombstone wait for its end (settleFinished).
+	finished []finished
+}
+
+// finished is a durable read of a file that a moved-from still waiting
+// for its moved-to took away, whose file was not made again at its path
+// as far as the scheduler heard (flight.over), reported before the half
+// ended (review of T1.2.22). here says it read the file at its path
+// (readHere), checked when it was reported, since that file may be gone
+// by the time the half ends; whether that loses the change it went out
+// for is told when the half ends: a rename inside the workspace takes the
+// change to the new name, where it is read. missed are the markers finish
+// found besides that one, gen their generation, and version, byScan and
+// found the tombstone's.
+type finished struct {
+	path    string
+	here    bool
+	lost    time.Time
+	missed  []time.Time
+	gen     int64
+	version int64
+	byScan  bool
+	found   time.Time
 }
 
 // scanReq is a scan waiting to be offered.
@@ -1235,6 +1264,10 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 	// during the read, and the one that this read's outcome tells. Two
 	// equal times are the same change.
 	missed := slices.Clone(f.missed)
+	// Reported while the moved-from that took its file away still waits,
+	// with nothing else telling the marker of its outcome: whether it read
+	// the file at p now is judged when that half ends.
+	wait := r.Outcome == OutcomeDurable && f.gone && f.from != nil && f.over == 0 && !f.lost.IsZero() && !f.moved && !f.dirtied
 	switch {
 	case f.moved:
 	case r.Outcome == OutcomeVanished || f.gone && (r.Outcome == OutcomeChanged || r.Outcome == OutcomeStoreFailed):
@@ -1245,6 +1278,8 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 		missed = append(missed, f.last) // a change after the read, gone with the file
 	case r.Outcome == OutcomeDurable && !f.lost.IsZero() && f.over != 0 && r.Stat.Inode == f.over && r.Stat.CtimeNs >= f.overCtime:
 		missed = append(missed, f.lost) // it read a file that took the place of its own
+	case r.Outcome == OutcomeDurable && !f.lost.IsZero() && f.over == 0 && f.gone && !wait && s.readHere(p, r.Stat):
+		missed = append(missed, f.lost) // it read a file of a folder that took the place of its own
 	}
 	slices.SortFunc(missed, time.Time.Compare)
 	missed = slices.CompactFunc(missed, time.Time.Equal)
@@ -1301,6 +1336,11 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 	}
 	switch r.Outcome {
 	case OutcomeDurable:
+		if wait {
+			f.from.finished = append(f.from.finished, finished{path: p, here: s.readHere(p, r.Stat), lost: f.lost, missed: missed, gen: gen, version: r.Version, byScan: f.byScan, found: f.goneFound})
+			s.table.Delete(p)
+			return
+		}
 		mark()
 		if f.gone {
 			s.table.Delete(p)
@@ -2018,6 +2058,9 @@ func (s *Scheduler) detachMoved(h *half) {
 	}
 	if !h.dir {
 		if f := s.flights[h.path]; f != nil {
+			if !f.gone {
+				f.from = h
+			}
 			f.gone = true
 			f.goneGen = older(f.goneGen, s.gen)
 			f.keepLost()
@@ -2035,6 +2078,9 @@ func (s *Scheduler) detachMoved(h *half) {
 	}
 	for p, f := range s.flights {
 		if inSubtree(p, h.path) {
+			if !f.gone {
+				f.from = h
+			}
 			f.gone = true
 			f.goneGen = older(f.goneGen, s.gen)
 			f.keepLost()
@@ -2112,6 +2158,7 @@ func (s *Scheduler) landIngest(from *half, to string) {
 
 // land completes the rename of from to the path to.
 func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
+	s.settleFinished(from, func(p string) bool { return toInScope && s.inScope(to+p[len(from.path):], false) })
 	if !toInScope {
 		// Moved to an excluded name: out of scope, as a delete.
 		for p, d := range from.recs {
@@ -2234,6 +2281,14 @@ func (s *Scheduler) landFile(from *half, h held, q string, now time.Time, checkS
 		}
 		return
 	}
+	if h.raced != 0 {
+		// The version stored for h is of the file made at h since
+		// (racedRead), not of the file moved to q: q gets no version of
+		// it, and is read for the change h owes (T1.2.22).
+		s.note(Work{Kind: WorkTombstone, Path: h.path, Version: h.entry.Version})
+		s.dirty(q, now, settleDelay)
+		return
+	}
 	if h.entry.Version == 0 {
 		s.dirty(q, now, settleDelay)
 		return
@@ -2316,11 +2371,7 @@ func (s *Scheduler) racedRead(p string) int64 {
 	if !ok || e.State != PathClean || e.Version <= 0 || e.Event == 0 {
 		return 0
 	}
-	st, birth, err := s.born(p)
-	if err != nil || st.Inode != e.Stat.Inode {
-		return 0
-	}
-	if birth != 0 && birth > e.Stat.CtimeNs || birth == 0 && st.CtimeNs > e.Stat.CtimeNs {
+	if !s.readHere(p, e.Stat) {
 		return 0
 	}
 	_ = s.table.Upsert(p, func(e *Entry) { e.Event = 0 })
@@ -2333,10 +2384,27 @@ func (s *Scheduler) racedRead(p string) int64 {
 	return e.Event
 }
 
+// readHere tells that a read with the stat st read the file at p now: p
+// holds the inode read, and that file was not born after the ctime read
+// (with no birth time, its ctime is not after it), the rule of racedRead.
+// finish asks it for a read whose file was deleted or moved away while it
+// was out, with no file made at p since that the scheduler heard of
+// (flight.over): a file of a folder moved in or made above p gives no
+// event of its own (T1.2.22).
+func (s *Scheduler) readHere(p string, st Stat) bool {
+	cur, birth, err := s.born(p)
+	if err != nil || cur.Inode != st.Inode {
+		return false
+	}
+	return !(birth != 0 && birth > st.CtimeNs || birth == 0 && cur.CtimeNs > st.CtimeNs)
+}
+
 // racedMoved runs racedRead for the paths that the moved-from h takes
 // away: its file, or the files of its folder that are clean with an event
 // time, the only ones racedRead can tell. It returns the times of the
-// changes lost by path.
+// changes lost by path. A folder with no folder left at its old path has
+// no file there for racedRead to find: one lstat tells it, not one per
+// file (T1.2.22).
 func (s *Scheduler) racedMoved(h *half) map[string]int64 {
 	var raced map[string]int64
 	check := func(p string) {
@@ -2350,6 +2418,9 @@ func (s *Scheduler) racedMoved(h *half) map[string]int64 {
 	if !h.dir {
 		check(h.path)
 		return raced
+	}
+	if st, err := s.lstat(h.path); err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return nil
 	}
 	var paths []string
 	for p, e := range s.table.Subtree(h.path) {
@@ -2411,6 +2482,36 @@ func (s *Scheduler) newFile(p string, f *flight) {
 	}
 }
 
+// settleFinished ends the moved-from h for the reads it kept (finished)
+// and for those still out: moved tells whether the file at p went to a
+// name in scope. There the change a read went out for is read under the
+// new name, and only the markers of the files that left during the read
+// are noted, as finish does for a moved read; elsewhere the read gets the
+// marker of that change too if it read the file at p (finished.here). The
+// markers come before the tombstone.
+func (s *Scheduler) settleFinished(h *half, moved func(p string) bool) {
+	for _, p := range h.flown {
+		if f := s.flights[p]; f != nil && f.from == h {
+			f.from = nil
+		}
+	}
+	for _, r := range h.finished {
+		missed := r.missed
+		if !moved(r.path) && r.here {
+			missed = append(slices.Clone(missed), r.lost)
+			slices.SortFunc(missed, time.Time.Compare)
+			missed = slices.CompactFunc(missed, time.Time.Equal)
+		}
+		for _, at := range missed {
+			s.noteAt(r.gen, Work{Kind: WorkMissed, Path: r.path, LastEvent: at})
+		}
+		if r.version != 0 {
+			s.noteAt(r.gen, Work{Kind: WorkTombstone, Path: r.path, Version: r.version, Reconcile: r.byScan, LastEvent: r.found})
+		}
+	}
+	h.finished = nil
+}
+
 // keepLost keeps the time of the change the read f is for as lost, when
 // the file it reads is deleted or replaced, unless an earlier one was
 // kept.
@@ -2426,6 +2527,7 @@ func (f *flight) keepLost() {
 func (s *Scheduler) unpaired(h *half) {
 	defer s.stamped(h.gen)()
 	if h.op == OpMovedFrom {
+		s.settleFinished(h, func(string) bool { return false })
 		for p, d := range h.recs {
 			s.loseMoved(p, d)
 		}
