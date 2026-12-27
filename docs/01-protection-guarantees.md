@@ -74,7 +74,7 @@ Every restorable version and every time range carries a level. The UI MUST show 
 | **L3** | **Durable** | Version content and metadata committed to stable storage (section 3) | Restorable byte-for-byte, verified by hash |
 | **L2** | **Barrier** | Applies to the moment just before an integrated action (Phase 2), when its barrier returned `barrier_ok = true` | The workspace state at that moment is fully L3 for every in-scope file the daemon knew about |
 | **L1** | **Best-effort** | Changes from non-integrated sources (user terminal, other apps, unintegrated agents) | The latest version that the daemon captured before a deletion or overwrite is L3. Intermediate versions may be missed |
-| **L0** | **Unprotected** | Out of scope, excluded, over size, budget exhausted, daemon not running, workspace paused, unsupported filesystem | Nothing |
+| **L0** | **Unprotected** | Out of scope, excluded, over size, budget exhausted, daemon not running, workspace paused, protection turned off (`rewindspace.enabled` false), unsupported filesystem | Nothing |
 
 ### 2.1 The loss window (L1)
 
@@ -238,7 +238,7 @@ The extension MUST show one of these states, computed by the daemon:
 | **Catching up** | Initial ingest or reconcile scan in progress, including the walk that links the Git objects there (section 1.5); shows progress and what is already protected |
 | **Degraded** | Unwatched subtrees, unsupported subtrees (section 6.3), queue backpressure or a scan that failed or could not read a folder, capture running behind (below), budget near limit (store at or above 90% of the disk quota), or stored copies failed verification (found by the scrubber, `rws fsck` or when the store opens) |
 | **Paused** | User paused protection (see below) |
-| **Unprotected** | Daemon down, unsupported filesystem, budget exhausted, a write to the store failed (section 8), or the folder was unregistered with its history kept (cause `unregistered`) |
+| **Unprotected** | Daemon down, unsupported filesystem, budget exhausted, a write to the store failed (section 8), the folder was unregistered with its history kept (cause `unregistered`), or protection is turned off for it (cause `disabled`, below) |
 
 **Capture running behind** (`capture_slow`, owner decision of 2026-12-25, issue #106) is a live warning over the last 60 s. A sample is the time from the last event a durable read covers to its commit, or, for a file with a change not yet durable, its age since the first event no durable version covers. The state is Degraded exactly while the p99 of the samples is over 1 s and at least 3 samples are over 1 s, or one such file has waited over 10 s (the 3 and the 10 s are provisional). It does not replace, and is not evidence for, the target of section 2.1 or P1-NFR-03, which the benchmark measures from the last write.
 
@@ -253,6 +253,13 @@ Every period that was not **Protected** is stored as a **gap** with start, end a
 - `checkpoint.create` and `checkpoint.barrier` fail with error `workspace_paused` instead of returning a checkpoint that protects nothing. `restore.plan`, `restore.apply` and `restore.undo` fail the same way, because while paused the daemon reads no workspace content, so it can neither take the pre-restore checkpoint nor check conflicts. A `to_copy` restore needs neither, but is refused too so that the rule has one form: the user resumes first, which the risky-action button does in one step.
 - A pause is refused (error `restore_applying`) while a restore of the workspace is `applying`, and allowed while one is `failed`.
 - On resume, a reconcile scan runs (Catching up) before the state can return to Protected.
+
+**Turned off** (`rewindspace.enabled` false; owner decision of 2026-12-27, T1.2.23):
+
+- It applies to one workspace and survives a daemon restart. No content is read or stored, so every change is L0, and unlike a pause nothing is recorded: no action, no risky-action notification.
+- The state is Unprotected with the cause `disabled`, and the time it lasts is a gap with reason `disabled`.
+- `checkpoint.create`, `checkpoint.barrier`, `restore.plan`, `restore.apply` and `restore.undo` fail with `workspace_paused`, as while paused.
+- When it is set back to `true`, a reconcile scan runs (Catching up) before the state can return to Protected, and the gap ends.
 
 ## 8. Failure model
 

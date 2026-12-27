@@ -381,6 +381,12 @@ func (s *Scheduler) settle(p string, f *flight, r Result) (exposed bool) {
 		} else {
 			s.pay(d, paid{path: p, gen: out, ctime: math.MaxInt64})
 		}
+	case r.Outcome == OutcomeOverSize:
+		// Out of scope (spec 1.1): nothing is owed for it, unless
+		// another file took the place of the one the read was for.
+		if d.struck != 0 && (d.over || f.over != 0) {
+			s.lose(out, at)
+		}
 	case d.struck != 0:
 		s.lose(out, at)
 	case r.Quota:

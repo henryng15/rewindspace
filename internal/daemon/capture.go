@@ -132,9 +132,14 @@ type wsCapture struct {
 
 	// pausedAt is when the workspace was paused, 0 while it is not
 	// (P1-FR-93). It is set on a running capture as the pause takes
-	// effect. idle says the capture started paused: it only watches.
-	pausedAt atomic.Int64
-	idle     bool
+	// effect. idle says the capture started paused or disabled: it only
+	// watches. disabled says the setting enabled is false (T1.2.23):
+	// nothing is recorded, not even the actions of a paused capture, and
+	// disabledAt is the start of its gap.
+	pausedAt   atomic.Int64
+	idle       bool
+	disabled   bool
+	disabledAt int64
 
 	// The status engine (status.go).
 	reg          *registry
@@ -160,6 +165,10 @@ type wsCapture struct {
 	// it is nil while paused.
 	refuseAt, shortened, largeFiles atomic.Int64
 	pressure                        chan struct{}
+	// maxBytes is the per-file limit (maxFileSizeMiB), and oversize the
+	// files found over it (oversize.go, T1.2.23).
+	maxBytes atomic.Int64
+	oversize overSize
 	// quotaCtx is the context of quotaLoop, which stop cancels first.
 	quotaCtx    context.Context
 	quotaCancel context.CancelFunc
@@ -308,6 +317,7 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		ownWrites: restoreWrites{wake: make(chan struct{}, 1)},
 	}
 	c.refuseAt.Store(quotaOff)
+	c.maxBytes.Store(st.settings.MaxFileSizeMiB << 20)
 	// The mount points inside the workspace, before anything is scanned
 	// or restored (spec 6.3).
 	c.readFence()
@@ -327,7 +337,8 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		return fail(err)
 	}
 	c.pausedAt.Store(pausedAt)
-	c.idle = pausedAt > 0
+	c.disabled = !st.settings.Enabled
+	c.idle = pausedAt > 0 || c.disabled
 	c.resumeScan = r.resuming && !c.idle
 	keys := store.DeriveKeys(master)
 	var wid [16]byte
@@ -347,6 +358,13 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	c.commit = store.NewCommitter(c.objs)
 	if err := c.recoverGaps(ctx, r.swapping); err != nil {
 		return fail(err)
+	}
+	if c.disabled {
+		// Opened here, at each start of a disabled capture, so a crash
+		// after settings.set stored the value still records it.
+		if c.disabledAt, err = meta.OpenDisabledGap(ctx, time.Now().UnixMilli()); err != nil {
+			return fail(err)
+		}
 	}
 	if r.starting || !c.idle {
 		c.recoverRestores(ctx)
@@ -386,18 +404,20 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		c.links.hold = func(rel string) { hold(c.ctx, rel) }
 	}
 	if c.idle {
-		w, err := newPausedWriter(ctx, c.root, meta, c.labels, c.payload, c.log, time.Now())
-		if err != nil {
-			return fail(err)
+		var w *timelineWriter // a disabled capture records no action and sends no risky notification
+		if !c.disabled {
+			if w, err = newPausedWriter(ctx, c.root, meta, c.labels, c.payload, c.log, time.Now()); err != nil {
+				return fail(err)
+			}
+			w.risky(c.root, c.id, c.sendRisky, c.riskLimits)
+			w.inScope(func(rel string) bool { return c.currentScope().Decide(rel, false).Class == capture.InScope })
 		}
-		w.risky(c.root, c.id, c.sendRisky, c.riskLimits)
-		w.inScope(func(rel string) bool { return c.currentScope().Decide(rel, false).Class == capture.InScope })
 		c.refresh()
 		go c.statusLoop(statusTick)
 		c.wg.Add(2)
 		go c.watchPaused(w)
 		go c.scrubLoop()
-		c.log.Info("capture paused: watching only", "root", c.root)
+		c.log.Info("capture paused or disabled: watching only", "root", c.root, "disabled", c.disabled)
 		return c, nil
 	}
 	// The watcher watches already, so a change after this scan's walk
@@ -413,7 +433,8 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		c.largeFiles.Store(largeFiles(c.table, from))
 		c.refuseAt.Store(from)
 	}
-	// The gap of a pause that was resumed ends only here, where the gap of
+	// The gap of a pause that was resumed, or of a disabled capture
+	// enabled again (T1.2.23), ends only here, where the gap of
 	// the reconcile scan has begun. The first status ends it, and tries
 	// again later when it cannot.
 	c.status.pauseEnd = time.Now().UnixMilli()
@@ -451,6 +472,9 @@ func (c *wsCapture) watchPaused(w *timelineWriter) {
 	t := time.NewTicker(timelineTick)
 	defer t.Stop()
 	write := func(final bool) error {
+		if w == nil {
+			return nil
+		}
 		err := w.write(context.Background(), time.Now(), time.Time{}, false, final)
 		if err != nil {
 			c.log.Error("checking the actions taken while paused failed", "err", err)
@@ -478,7 +502,9 @@ func (c *wsCapture) watchPaused(w *timelineWriter) {
 				c.log.Warn("the workspace root is gone", "root", c.root)
 				c.rootGone.Store(true)
 			}
-			w.pausedEvent(ev, time.Now())
+			if w != nil {
+				w.pausedEvent(ev, time.Now())
+			}
 		}
 	}
 }
@@ -1095,13 +1121,17 @@ func (c *wsCapture) read(j job) capture.Result {
 	if c.restoreTemp(w.Path) { // a scan found it (T1.4.5)
 		return capture.Result{Outcome: capture.OutcomeNotFile}
 	}
-	if c.refuseAt.Load() != quotaOff {
-		// Checked from the size before the read: content that grows past
-		// the size refused during it is stored.
-		fi, err := os.Lstat(filepath.Join(c.root, w.Path))
-		if err == nil && (fi.Mode().IsRegular() || fi.Mode()&fs.ModeSymlink != 0) && c.quotaRefuses(fi.Size()) {
-			return capture.Result{Outcome: capture.OutcomeStoreFailed, Quota: true}
-		}
+	fi, err := os.Lstat(filepath.Join(c.root, w.Path))
+	if err != nil {
+		fi = nil
+	}
+	if c.over(w.Path, fi) { // out of scope (spec 1.1): not read
+		return capture.Result{Outcome: capture.OutcomeOverSize}
+	}
+	// Checked from the size before the read: content that grows past the
+	// size refused during it is stored.
+	if fi != nil && (fi.Mode().IsRegular() || fi.Mode()&fs.ModeSymlink != 0) && c.quotaRefuses(fi.Size()) {
+		return capture.Result{Outcome: capture.OutcomeStoreFailed, Quota: true}
 	}
 	start := time.Now()
 	var storeErr error
@@ -1118,6 +1148,9 @@ func (c *wsCapture) read(j job) capture.Result {
 		ctx = store.WithLockRunner(ctx, c.reg.res.normal)
 	}
 	res, err := capture.ReadFile(c.root, w.Path, func(r io.Reader) ([32]byte, error) {
+		// A file that grows past the limit during the read is not stored
+		// whole: the read ends at the limit (review of T1.2.23, nit 6).
+		r = &limitReader{r: r, left: c.maxBytes.Load()}
 		if w.Ingest {
 			r = c.reg.res.paced(c.ctx, r, c.hurried)
 		}
@@ -1144,6 +1177,10 @@ func (c *wsCapture) read(j job) capture.Result {
 		if c.ctx.Err() != nil { // the capture stops
 			return changed
 		}
+		if errors.Is(err, errOverSize) {
+			c.noteOverSize(w.Path, true)
+			return capture.Result{Outcome: capture.OutcomeOverSize}
+		}
 		c.log.Error("read failed", "path", w.Path, "err", err)
 		if storeErr != nil {
 			c.noteStore(storeErr)
@@ -1154,6 +1191,12 @@ func (c *wsCapture) read(j job) capture.Result {
 	c.setDenied(w.Path, res.Status == capture.ReadDenied)
 	switch res.Status {
 	case capture.ReadDone:
+		if res.Stat.Mode&syscall.S_IFMT == syscall.S_IFREG && res.Stat.Size > c.maxBytes.Load() {
+			// It grew over the limit after the lstat above: what put
+			// stored is released, with no version.
+			c.noteOverSize(w.Path, true)
+			return capture.Result{Outcome: capture.OutcomeOverSize}
+		}
 	case capture.ReadVanished:
 		return capture.Result{Outcome: capture.OutcomeVanished}
 	case capture.ReadDenied:
@@ -1457,8 +1500,9 @@ func (r *registry) captureRegistered(ctx context.Context, id string) {
 
 // scopeChanged applies the scope of next to the running capture of
 // workspace id when its exclude, protect_secrets or protectGitDir differ
-// from cur: the subtrees it brings into scope are scanned (issue #90).
-// The caller holds r.mu.
+// from cur: the subtrees it brings into scope are scanned (issue #90). A
+// higher maxFileSizeMiB scans the whole workspace (T1.2.23). The caller
+// holds r.mu.
 func (r *registry) scopeChanged(id string, cur, next *wsState) {
 	c := r.captures[id]
 	if c != nil {
@@ -1467,14 +1511,24 @@ func (r *registry) scopeChanged(id string, cur, next *wsState) {
 		c.retentionDays = next.settings.RetentionDays
 		c.risky = riskLimits{minDeleted: next.settings.RiskyMinDeletedFiles, minChangedMiB: next.settings.RiskyMinChangedMiB}
 		c.mu.Unlock()
+		// A lower limit applies to the next read; the status takes the
+		// stored files now over it at once (checkOverSize).
+		c.maxBytes.Store(next.settings.MaxFileSizeMiB << 20)
 		c.stale.Store(true)
 	}
+	// A higher limit brings into scope files that were over the old one:
+	// a scan of the whole workspace reads them. Their table entry holds
+	// their last durable stat, or none, so the scan finds them changed.
+	raised := next.settings.MaxFileSizeMiB > cur.settings.MaxFileSizeMiB
 	if c == nil || cur.protectSecrets == next.protectSecrets && cur.settings.ProtectGitDir == next.settings.ProtectGitDir &&
 		slices.Equal(cur.settings.Exclude, next.settings.Exclude) {
+		if c != nil && raised {
+			c.request(nil, true)
+		}
 		return
 	}
 	c.protectSecrets = next.protectSecrets
-	c.request(next.scope, false)
+	c.request(next.scope, raised)
 }
 
 // stopCapture stops the capture of workspace id, if it runs. The caller

@@ -476,15 +476,15 @@
           "type": "boolean",
           "default": true,
           "scope": "resource",
-          "markdownDescription": "Protect this folder. Stored by the background service; capture does not apply it yet."
+          "markdownDescription": "Protect this folder. `false` turns protection off: nothing is captured and no risky action is reported until it is `true` again."
         },
         "rewindspace.maxFileSizeMiB": {
           "type": "integer",
           "default": 32,
           "minimum": 1,
-          "maximum": 2147483647,
+          "maximum": 1024,
           "scope": "resource",
-          "markdownDescription": "Largest file, in MiB, that Rewindspace saves. Stored by the background service; capture does not apply it yet."
+          "markdownDescription": "Largest file, in MiB, that Rewindspace saves (at most 1024, 1 GiB). A larger file is not captured and is counted as over size."
         },
         "rewindspace.quotaGiB": {
           "type": [

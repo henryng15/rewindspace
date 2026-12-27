@@ -169,8 +169,8 @@ export function causeNote(r: StatusReason, s: WorkspaceStatusResult, root: strin
         "status",
       );
     default:
-      // store_deleted, unregistered, user_excluded and workspace_unreadable
-      // have no notification here (EXPERIENCE; workspace_unreadable is told
+      // store_deleted, unregistered, disabled, user_excluded and
+      // workspace_unreadable have no notification here (EXPERIENCE; workspace_unreadable is told
       // when a registration is refused, T1.7.1).
       return undefined;
   }

@@ -158,7 +158,7 @@ func (r *registry) restoreCapture(ctx context.Context, id string) (*wsCapture, *
 	c := r.captures[id]
 	var pausedAt int64
 	if c != nil {
-		pausedAt = c.pausedAt.Load()
+		pausedAt = c.refusedAt()
 	} else {
 		pausedAt = r.storedPause(ctx, id)
 	}
@@ -467,7 +467,7 @@ func (r *registry) restoreApply(ctx context.Context, p proto.RestoreApplyParams)
 	case err := <-op.failed:
 		// The goroutine has released the capture.
 		if errors.Is(err, errSnapshotPaused) {
-			return none, pausedError(ip.ws, c.pausedAt.Load())
+			return none, pausedError(ip.ws, c.refusedAt())
 		}
 		r.log.Error("restore.apply failed", "workspace_id", ip.ws, "err", err)
 		return none, internalError(err)

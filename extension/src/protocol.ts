@@ -241,7 +241,8 @@ export type StatusCause =
   | "workspace_unreadable"
   | "unsupported_subtree"
   | "unsupported_fs"
-  | "unregistered";
+  | "unregistered"
+  | "disabled";
 
 /** A folder a status reason names. */
 export interface StatusItem {

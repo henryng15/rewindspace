@@ -86,6 +86,7 @@ const CAUSE_STATE: Partial<Record<StatusCause, "degraded" | "unprotected">> = {
   store_damaged: "unprotected",
   unsupported_fs: "unprotected",
   unregistered: "unprotected",
+  disabled: "unprotected",
 };
 
 /** The state a cause sets, or undefined for a cause that does not change the state. */
@@ -134,6 +135,8 @@ export function reasonText(r: StatusReason, s: WorkspaceStatusResult): string | 
       return "The history store is damaged: its store.toml is missing or not valid. Nothing in it was changed";
     case "unregistered":
       return "This folder is no longer protected. Its earlier history is kept";
+    case "disabled":
+      return "Protection is turned off for this folder (rewindspace.enabled). New changes are not captured";
     case "unsupported_fs":
       // The daemon does not send the class or the mount point yet, so the
       // copy of EXPERIENCE unsupported filesystems cannot be picked.

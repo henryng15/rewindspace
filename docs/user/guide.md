@@ -87,8 +87,8 @@ All settings are per folder, under `rewindspace.*` in the Settings editor.
 | `rewindspace.quotaGiB` | `null` | Disk space the history of the folder may use; `null` means 5 GiB or 10% of the free space when the folder was protected, whichever is smaller |
 | `rewindspace.riskyAction.minDeletedFiles` | `20` | Warn about an action that deletes at least this many files |
 | `rewindspace.riskyAction.minChangedMiB` | `50` | Warn about an action that changes at least this many MiB |
-| `rewindspace.maxFileSizeMiB` | `32` | The per-file size limit. Stored, but capture does not apply it yet: see [Large files](limitations.md#large-files) |
-| `rewindspace.enabled` | `true` | Stored, but capture does not apply it yet. Use Pause Protection instead |
+| `rewindspace.maxFileSizeMiB` | `32` | The per-file size limit, from 1 to 1024 (1 GiB): see [Large files](limitations.md#large-files) |
+| `rewindspace.enabled` | `true` | `false` turns protection off for the folder: nothing is captured, no risky action is reported and the status is Unprotected, until you set it back to `true`. For a short break, Pause Protection keeps reporting risky actions |
 
 A change of `exclude` applies a moment after you make it. Versions stored before it stay in history until they expire or you purge the history.
 

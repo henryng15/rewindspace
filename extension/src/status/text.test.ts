@@ -71,6 +71,7 @@ describe("reasonText (EXPERIENCE status reasons)", () => {
         "The history store is damaged: its store.toml is missing or not valid. Nothing in it was changed",
       ],
       [reason("unregistered"), "This folder is no longer protected. Its earlier history is kept"],
+      [reason("disabled"), "Protection is turned off for this folder (rewindspace.enabled). New changes are not captured"],
       [reason("unsupported_fs"), "This folder is on a filesystem Rewindspace does not support"],
       [
         reason("unsupported_subtree", 2, [

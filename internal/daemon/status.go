@@ -58,6 +58,7 @@ const (
 	causeKeyFile             = "key_file"
 	causeWorkspaceUnreadable = "workspace_unreadable"
 	causeUnregistered        = "unregistered" // T1.2.17
+	causeDisabled            = "disabled"     // T1.2.23, rewindspace.enabled false
 )
 
 // Gap reasons that are not cause ids.
@@ -101,6 +102,7 @@ type statusInput struct {
 	unwatched, scanMode []string // folders without a watch, and in scan mode
 	captureSlow         bool     // capture is running behind
 	excludedFolders     int64    // folders excluded by a user rule
+	oversize            int64    // in-scope files over the per-file limit (T1.2.23)
 
 	storeBytes, quotaBytes int64
 	corrupt                int64 // stored copies that failed verification
@@ -115,6 +117,7 @@ type statusInput struct {
 	unsupported                                     []proto.StatusItem // unsupported subtrees (spec 6.3)
 	unsupportedFS                                   bool
 	unregistered                                    bool // T1.2.17
+	disabled                                        bool // T1.2.23
 }
 
 // quotaCount is the count of quota_reached: none while all content is
@@ -158,6 +161,7 @@ func evaluate(in statusInput) (string, []proto.StatusReason, proto.UnprotectedCo
 		add(in.unsupportedFS, causeUnsupportedFS, 0),
 		add(in.quotaReached > 0 || in.quotaAll, causeQuotaReached, quotaCount(in)),
 		add(in.unregistered, causeUnregistered, 0),
+		add(in.disabled, causeDisabled, 0),
 	} {
 		unprotected = unprotected || on
 	}
@@ -184,7 +188,7 @@ func evaluate(in statusInput) (string, []proto.StatusReason, proto.UnprotectedCo
 	add(in.gitObjects, capture.GitObjectsUnprotected, 0)
 	add(in.unreadableDB, causeWorkspaceUnreadable, 0)
 
-	counts := proto.UnprotectedCounts{Excluded: in.excludedFolders, UnwatchedDirs: int64(len(unwatched))}
+	counts := proto.UnprotectedCounts{Excluded: in.excludedFolders, Oversize: in.oversize, UnwatchedDirs: int64(len(unwatched))}
 	switch {
 	case unprotected:
 		return proto.StateUnprotected, reasons, counts
@@ -422,6 +426,7 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		refreshed = true
 		st.slowAt = now
 		st.excluded = excludedFolders(c.root, scope, protectGitDir)
+		c.checkOverSize(scope)
 		st.storeBytes = measureStore(c.dir)
 		c.trustedNow(wallClock(), bootClock()) // moves the trusted point of the clocks
 		if n, err := c.meta.CorruptObjects(context.Background()); err == nil {
@@ -446,8 +451,10 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 	}
 	in := statusInput{
 		pausedAt:        c.pausedAt.Load(),
+		disabled:        c.disabled,
 		catchingUp:      catching,
 		excludedFolders: st.excluded,
+		oversize:        c.overSizeCount(),
 		storeBytes:      st.storeBytes, quotaBytes: quota, corrupt: st.corrupt,
 		keyFile: c.keyInFile,
 		gitObjects: protectGitDir &&
@@ -527,8 +534,12 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 	}
 	c.flushGaps()
 	if st.pauseEnd != 0 {
-		if err := c.meta.EndPauseGap(context.Background(), st.pauseEnd); err != nil {
-			c.log.Warn("cannot end the gap of the pause", "err", err)
+		err := c.meta.EndPauseGap(context.Background(), st.pauseEnd)
+		if err == nil {
+			err = c.meta.EndDisabledGap(context.Background(), st.pauseEnd) // T1.2.23
+		}
+		if err != nil {
+			c.log.Warn("cannot end the gap of the pause or of the disabled capture", "err", err)
 		} else {
 			st.pauseEnd = 0
 		}

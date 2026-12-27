@@ -30,7 +30,7 @@ A system service that starts at login (`rws service install`) may come later, if
 
 ## Large files
 
-The per-file size limit (`rewindspace.maxFileSizeMiB`, 32 MiB by default) is stored, but capture does not apply it yet. A file over the limit may still be captured today, and it uses quota space. It is not counted as over size in the status or the Protection Report.
+A file over the per-file size limit (`rewindspace.maxFileSizeMiB`, 32 MiB by default, at most 1 GiB) is not captured. The versions it had before it grew over the limit are kept. The status and the Protection Report count it as over size. When it shrinks under the limit, or you raise the limit, it is captured again at once.
 
 The restore engine already uses the limit: a file over it is not covered by the copy taken before a restore, so that restore cannot be undone for that file.
 
@@ -97,7 +97,7 @@ The second line keeps it across restarts on a distribution with systemd.
 ## Settings
 
 - A change of `rewindspace.exclude` or `rewindspace.protectGitDir` applies a moment after you make it. What was stored before stays in history until it expires or you purge it.
-- `rewindspace.enabled` is stored but not applied yet. Use **Rewindspace: Pause Protection** to stop capture.
+- `rewindspace.enabled` set to `false` turns protection off for the folder: nothing is captured and no risky action is reported until it is `true` again. It is refused while a restore is being applied, as Pause Protection is.
 
 ## Timeline grouping
 
