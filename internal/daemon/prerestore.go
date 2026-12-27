@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -134,6 +135,20 @@ func (c *wsCapture) snapshotOne(ctx context.Context, scope *capture.Scope, maxSi
 		return skip(restore.SecretFile)
 	case d.Class == capture.Unsupported: // never read (spec 6.3)
 		return skip(restore.UnsupportedFilesystem)
+	case d.Class == capture.GitObjects:
+		// A Git object is restored from its link only where nothing is
+		// (T1.4.8): that is captured as absent, so the undo removes it.
+		// An object file that is there is never stored.
+		switch _, err := c.statBeneath(rel); {
+		case errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR):
+			return restore.Snapshot{State: restore.State{Absent: true}}, store.Write{}, nil
+		case err == nil:
+			return skip(restore.Excluded) // there
+		case errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM):
+			return skip(restore.PermissionDenied)
+		default:
+			return skip(restore.CannotCheck)
+		}
 	case d.Class != capture.InScope:
 		return skip(restore.Excluded)
 	}
@@ -239,7 +254,7 @@ func (c *wsCapture) statBeneath(rel string) (unix.Stat_t, error) {
 // checkpoint, its journal and the unsupported subtrees of the mount table
 // in force, which every apply, resume, rollback and undo skips (spec 6.3).
 func (c *wsCapture) applier() *restore.Applier {
-	return &restore.Applier{Root: c.root, Objects: c.objs, Snapshots: c,
+	return &restore.Applier{Root: c.root, Objects: c.objs, GitLinks: filepath.Join(c.dir, gitlinksDir), Snapshots: c,
 		Journal:     restoreJournal{MetaJournal: &restore.MetaJournal{Meta: c.meta}, c: c},
 		Unsupported: c.unsupportedDirs(), OnSkip: c.restoreSkipped}
 }

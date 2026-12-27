@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -136,6 +137,9 @@ func (e *BatchError) Unwrap() error { return e.Err }
 type Applier struct {
 	Root    string // the workspace root, with no link in it
 	Objects *store.ObjectStore
+	// GitLinks is the gitlinks folder of the workspace store, where the
+	// Git objects of a plan are linked from (Version.GitLink).
+	GitLinks string
 	// Unsupported are the folders of the unsupported subtrees, as in
 	// Planner; nothing in them is written.
 	Unsupported []string
@@ -159,6 +163,7 @@ var (
 	fsync    = unix.Fsync
 	renameat = unix.Renameat
 	unlinkat = unix.Unlinkat // of an item, not of a temporary file
+	linkat   = unix.Linkat   // of a Git object from its link (T1.4.8)
 )
 
 // run is one apply in the making.
@@ -547,7 +552,11 @@ func (r *run) prepare(ctx context.Context, i int, devs map[uint64]int, temps map
 	if err := failpoint.Inject("restore.temp"); err != nil {
 		return "", err
 	}
-	if err := r.writeTemp(ctx, fd, r.tempName(i), *it.Target); err != nil {
+	temp := func() error { return r.writeTemp(ctx, fd, r.tempName(i), *it.Target) }
+	if it.Target.GitLink {
+		temp = func() error { return r.linkTemp(ctx, fd, r.tempName(i), it.Path, *it.Target) }
+	}
+	if err := temp(); err != nil {
 		// A failed sync in the cleanup of the temporary file fails the
 		// batch, whatever else went wrong.
 		var be *BatchError
@@ -622,6 +631,81 @@ func (r *run) writeTemp(ctx context.Context, fd int, name string, v Version) (er
 	defer func() { err = errors.Join(err, f.Close()) }()
 	dst := &destination{w: f}
 	if err := r.a.Objects.GetWriter(ctx, v.Object, dst); err != nil {
+		if dst.err != nil {
+			return dst.err
+		}
+		return fmt.Errorf("%w: %w", errStore, err)
+	}
+	if err := unix.Fchmod(tfd, uint32(v.Mode)&0o7777); err != nil {
+		return err
+	}
+	if err := unix.UtimesNanoAt(fd, name, times(v.MtimeNS), unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	if r.single {
+		return syncFD(tfd)
+	}
+	return nil
+}
+
+// linkTemp makes the temporary file name in fd a hard link of the Git
+// object file rel in gitlinks/ (or its v.Link there, T1.4.8), or, when the link fails, a copy
+// of it with its mode and mtime, synced for a one-item restore. A link
+// that is gone, or is no longer the file the plan saw (another size or
+// mtime), is a missing copy.
+func (r *run) linkTemp(ctx context.Context, fd int, name, rel string, v Version) (err error) {
+	missing := fmt.Errorf("%w: Git link %s: %w", errStore, rel, store.ErrObjectNotFound)
+	if r.a.GitLinks == "" {
+		return missing
+	}
+	if v.Link != "" {
+		rel = v.Link
+	}
+	src, err := os.OpenFile(filepath.Join(r.a.GitLinks, filepath.FromSlash(rel)), os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	switch {
+	case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ELOOP), errors.Is(err, unix.ENOTDIR):
+		return missing
+	case err != nil:
+		return fmt.Errorf("%w: %w", errStore, err)
+	}
+	defer src.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(int(src.Fd()), &st); err != nil {
+		return fmt.Errorf("%w: %w", errStore, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size != v.Size || st.Mtim.Nano() != v.MtimeNS {
+		return missing
+	}
+	err = linkat(unix.AT_FDCWD, "/proc/self/fd/"+strconv.Itoa(int(src.Fd())), fd, name, unix.AT_SYMLINK_FOLLOW)
+	switch {
+	case err == nil && r.single:
+		// The content is what Git wrote, which Git may not have synced.
+		if err := syncFD(int(src.Fd())); err != nil {
+			_ = unix.Unlinkat(fd, name, 0)
+			return errors.Join(err, syncFD(fd))
+		}
+		return nil
+	case err == nil, errors.Is(err, unix.EEXIST):
+		return err
+	}
+	created := false
+	defer func() {
+		if err != nil && created {
+			_ = unix.Unlinkat(fd, name, 0)
+			if r.single {
+				err = errors.Join(err, syncFD(fd))
+			}
+		}
+	}()
+	tfd, err := unix.Openat(fd, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return err
+	}
+	created = true
+	f := os.NewFile(uintptr(tfd), name)
+	defer func() { err = errors.Join(err, f.Close()) }()
+	dst := &destination{w: f}
+	if _, err := io.Copy(dst, cancelable{ctx, src}); err != nil {
 		if dst.err != nil {
 			return dst.err
 		}
@@ -750,7 +834,9 @@ func (r *run) replace(ctx context.Context, i int, devs map[uint64]int, temps map
 	// or unlinked again (spec section 4.3 step 3).
 	rewrite := done && r.redo && fd >= 0 && blocked == ""
 	if done && !rewrite {
-		if fd >= 0 && it.Target != nil && blocked == "" {
+		// A Git object that is there is never touched: its mode and mtime
+		// are those of its link, or Git's.
+		if fd >= 0 && it.Target != nil && blocked == "" && !it.Target.GitLink {
 			if err := r.setMeta(fd, name, *it.Target); err != nil {
 				return skip(err)
 			}
@@ -758,7 +844,12 @@ func (r *run) replace(ctx context.Context, i int, devs map[uint64]int, temps map
 		return Done, "", nil
 	}
 	if !done {
-		if blocked != "" {
+		switch {
+		case blocked != "" && it.Target != nil && it.Target.GitLink:
+			// Another file at a Git object's path, which the checkpoint
+			// does not capture (it stores no Git object).
+			return Skipped, Conflict, nil
+		case blocked != "":
 			return Skipped, blocked, nil
 		}
 		captured := pre.Reason == ""
@@ -783,6 +874,12 @@ func (r *run) replace(ctx context.Context, i int, devs map[uint64]int, temps map
 	}
 	if err != nil {
 		return skip(err)
+	}
+	if it.Target != nil && it.Target.GitLink {
+		// rename(2) does nothing when both names are links of one file
+		// (a redo of an object this restore linked), so the temporary
+		// name may still be there.
+		_ = unix.Unlinkat(fd, r.tempName(i), 0)
 	}
 	delete(temps, i)
 	if r.single {

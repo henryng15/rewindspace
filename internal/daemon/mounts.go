@@ -90,9 +90,18 @@ func (c *wsCapture) unsupportedDirs() []string {
 }
 
 // planner returns the restore planner of the workspace. Nothing in its
-// unsupported subtrees is ever a plan item (spec 4.3 and 6.3).
+// unsupported subtrees is ever a plan item (spec 4.3 and 6.3). Git objects
+// come from its gitlinks folder (T1.4.8), unprotected as the status says
+// (git_objects_unprotected); with the root .git/objects gone, the root
+// stands in for it to tell another filesystem.
 func (c *wsCapture) planner() *restore.Planner {
-	return &restore.Planner{Meta: c.meta, Objects: c.objs, Unsupported: c.unsupportedDirs()}
+	objects := filepath.Join(c.root, ".git", "objects")
+	if _, err := os.Stat(objects); err != nil {
+		objects = c.root
+	}
+	return &restore.Planner{Meta: c.meta, Objects: c.objs, Unsupported: c.unsupportedDirs(),
+		GitLinks:              filepath.Join(c.dir, gitlinksDir),
+		GitObjectsUnprotected: c.links.failing() || otherDevice(objects, c.dir)}
 }
 
 // mountsFile, in the workspace directory, holds the mount points inside

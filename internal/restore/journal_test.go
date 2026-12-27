@@ -101,7 +101,8 @@ func (e *env) journaled() (*Applier, *spy) {
 	root, err := filepath.EvalSymlinks(e.root)
 	e.must(err)
 	j := &spy{MetaJournal: &MetaJournal{Meta: e.meta}, log: new([]string)}
-	return &Applier{Root: root, Objects: e.objs, Snapshots: &storing{e: e}, Journal: j}, j
+	return &Applier{Root: root, Objects: e.objs, GitLinks: filepath.Join(e.dir, "gitlinks"), Snapshots: &storing{e: e},
+		Journal: j}, j
 }
 
 func (e *env) load(j Journal, id int64) Record {
