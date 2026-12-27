@@ -3,6 +3,7 @@ package restore
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -586,5 +587,43 @@ func TestWhatIsAtThePath(t *testing.T) {
 	e.wantTargets(p, err, map[string]int64{"l": link})
 	if it := p.Items[0]; !it.Target.Symlink || it.Expected != (State{Symlink: true, Object: e.id("target")}) {
 		t.Errorf("symlink item = %+v", it)
+	}
+}
+
+// T1.4.6 review 2 follow-up: RestorableMany reads the store once for many
+// actions and gives what Restorable gives for each.
+func TestRestorableMany(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	e.file("mod", "1")
+	e.file("del", "1")
+	e.missed("lost")
+	e.file("seed", "s")
+	e.p.CompleteSince = e.seq
+	a1 := []int64{e.file("mod", "2"), e.file("mod", "3"), e.gone("del"), e.file("new", "n"), e.file("lost", "l")}
+	e.file("b", "0")
+	first := e.file("b", "burst")
+	e.file("a", "command")
+	a2 := []int64{first, e.file("a", "burst")}
+	at := time.Now().UnixMilli()
+	_, err := e.meta.OpenGap(ctx, at-1000, 0, "d", "unwatched_dirs")
+	e.must(err)
+	a3 := []int64{e.file("d/f", "1"), e.file("mod", "4")}
+	e.add("old", store.VersionContent, "1", 30*24*time.Hour)
+	a4 := []int64{e.add("old", store.VersionContent, "2", 8*24*time.Hour)}
+	groups := [][]int64{a1, a2, nil, a3, a4}
+	got, err := e.p.RestorableMany(ctx, groups)
+	e.must(err)
+	if len(got) != len(groups) {
+		t.Fatalf("%d results for %d groups", len(got), len(groups))
+	}
+	for i, g := range groups {
+		if len(g) == 0 {
+			wantEntries(t, "empty group", got[i])
+			continue
+		}
+		want, err := e.p.Restorable(ctx, g)
+		e.must(err)
+		wantEntries(t, fmt.Sprintf("group %d", i), got[i], want...)
 	}
 }

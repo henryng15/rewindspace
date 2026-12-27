@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/zeebo/blake3"
 
@@ -94,6 +95,8 @@ type ObjectStore struct {
 	bloom   *bloomFilter
 	closed  bool
 	held    map[[32]byte]int // objects GC must keep, by hold count (gc.go)
+	// claimed says a restore is about to start (SetRestoreClaim, gc.go).
+	claimed atomic.Pointer[func() bool]
 	// pending counts, by pack, the records of batches that have not ended:
 	// no row names them yet, so Compact keeps their packs.
 	pending map[uint64]int

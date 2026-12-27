@@ -1,0 +1,30 @@
+{
+  "action": {
+    "action_id": 17,
+    "kind": "terminal_command",
+    "label": "sed -i s/a/b/ data/users.csv",
+    "started_seq": 1180,
+    "ended_seq": 1199,
+    "started_at_ms": 1766677200000,
+    "ended_at_ms": 1766677201500,
+    "files": 1,
+    "path": "data/users.csv",
+    "created": 0,
+    "modified": 1,
+    "deleted": 0,
+    "bytes_changed": 40055,
+    "paused": false,
+    "risky": false,
+    "restorable": 1
+  },
+  "files": [
+    {
+      "path": "data/users.csv",
+      "change": "modified",
+      "before": 1170,
+      "after": 1195,
+      "restorable": false,
+      "reason": "history_expired"
+    }
+  ]
+}

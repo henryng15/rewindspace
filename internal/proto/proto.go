@@ -553,6 +553,12 @@ type TimelineAction struct {
 	// Risky says the risky action detector found the action risky when it
 	// was written (T1.3.4).
 	Risky bool `json:"risky"`
+	// Restorable counts the files of the action whose history holds what
+	// an undo of the action puts back (P1-FR-41); for an action taken
+	// while paused, the files with a copy from before the pause. Absent
+	// from timeline.list while not known yet (the daemon computes it in
+	// the background); action.get always gives it.
+	Restorable *int64 `json:"restorable,omitempty"`
 }
 
 // Event sources (T1.3.1). Kept in a block of its own.
@@ -628,3 +634,182 @@ type GitStateEvent struct {
 
 // EventsIngestResult is empty: the events are stored.
 type EventsIngestResult struct{}
+
+// Restore (T1.4.6). Kept in a block of its own.
+
+// The restore methods and their notification (docs/phases/
+// phase-1-workspace-protection.md section 6).
+const (
+	// MethodRestorePlan builds a restore plan and keeps it in the daemon's
+	// memory under its plan_id until it is applied or the daemon stops.
+	MethodRestorePlan = "restore.plan"
+	// MethodRestoreApply takes the pre-restore checkpoint and applies a
+	// plan, or resumes its failed restore.
+	MethodRestoreApply = "restore.apply"
+	// MethodRestoreUndo plans the undo of a committed or failed restore.
+	MethodRestoreUndo = "restore.undo"
+	// MethodActionGet returns one action of the Timeline with its files.
+	MethodActionGet = "action.get"
+
+	// NotifyRestoreProgress carries a RestoreProgressParams after each
+	// batch of a restore and when it ends.
+	NotifyRestoreProgress = "restore.progress"
+)
+
+// CodeRestoreInProgress: restore.apply or restore.undo while a restore
+// operation of the workspace runs (provisional decision of 2026-12-26).
+// The error data is a RestoreInProgressData.
+const CodeRestoreInProgress = -32007
+
+// RestoreInProgressData is the error data of CodeRestoreInProgress.
+type RestoreInProgressData struct {
+	WorkspaceID string `json:"workspace_id"`
+}
+
+// Plan kinds of RestorePlanParams.Kind.
+const (
+	RestoreKindFile        = "file"
+	RestoreKindActionUndo  = "action_undo"
+	RestoreKindSelection   = "selection"
+	RestoreKindCheckpoint  = "checkpoint"
+	RestoreKindToCopy      = "to_copy"
+	RestoreKindRestoreUndo = "restore_undo" // only from restore.undo
+	// RestoreKindResume names a failed restore by its RestoreID; applied,
+	// it resumes that restore with its conflict policy.
+	RestoreKindResume = "resume"
+)
+
+// RestorePlanParams asks for a restore plan of one workspace. Kind says
+// which other fields it needs: file a VersionID; action_undo an ActionID;
+// selection an ActionID and Paths; checkpoint a CheckpointID, with Subtree
+// and Exact optional; to_copy a VersionID and Dest; resume a RestoreID.
+type RestorePlanParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	Kind        string `json:"kind"`
+	VersionID   int64  `json:"version_id,omitempty"`
+	ActionID    int64  `json:"action_id,omitempty"`
+	// Paths are workspace-relative paths of the action.
+	Paths        []string `json:"paths,omitempty"`
+	CheckpointID int64    `json:"checkpoint_id,omitempty"`
+	// Subtree is a workspace-relative folder or file; absent for the
+	// whole workspace.
+	Subtree string `json:"subtree,omitempty"`
+	// Exact also deletes the files created after the checkpoint.
+	Exact bool `json:"exact,omitempty"`
+	// Dest is the workspace-relative path to write the copy to; it must
+	// not exist.
+	Dest string `json:"dest,omitempty"`
+	// RestoreID is the failed restore a resume plan names.
+	RestoreID int64 `json:"restore_id,omitempty"`
+}
+
+// RestorePlanResult is a plan for the preview.
+type RestorePlanResult struct {
+	PlanID  string         `json:"plan_id"`
+	Summary RestoreSummary `json:"summary"`
+	// PausedAction: the undo of an action taken while paused.
+	PausedAction bool `json:"paused_action"`
+	// ItemsPreview lists every item, by path.
+	ItemsPreview []RestoreItem `json:"items_preview"`
+	// NotRestorable lists the paths left as they are, Uncovered the items
+	// whose current content cannot be saved first. Empty, not null, when
+	// none.
+	NotRestorable []RestorePath `json:"not_restorable"`
+	Uncovered     []RestorePath `json:"uncovered"`
+}
+
+// RestoreSummary counts the items of a plan.
+type RestoreSummary struct {
+	Files   int64 `json:"files"`   // items that write a file
+	Bytes   int64 `json:"bytes"`   // size of the content to write
+	Deletes int64 `json:"deletes"` // items that delete a path
+}
+
+// RestoreItem is one path a plan changes.
+type RestoreItem struct {
+	Path   string `json:"path"`
+	Change string `json:"change"` // "write" or "delete"
+}
+
+// RestorePath is a path and why it is listed.
+type RestorePath struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
+// RestoreApplyParams applies a plan.
+type RestoreApplyParams struct {
+	PlanID         string `json:"plan_id"`
+	ConflictPolicy string `json:"conflict_policy"` // "skip" or "overwrite"
+}
+
+// RestoreApplyResult names the restore once the pre-restore checkpoint is
+// taken and the restore recorded; restore.progress notifications follow.
+type RestoreApplyResult struct {
+	RestoreID int64 `json:"restore_id"`
+}
+
+// RestoreUndoParams asks for the plan that undoes a restore.
+type RestoreUndoParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	RestoreID   int64  `json:"restore_id"`
+}
+
+// RestoreUndoResult is the plan to apply with restore.apply.
+type RestoreUndoResult struct {
+	PlanID string `json:"plan_id"`
+}
+
+// States of RestoreProgressParams.State.
+const (
+	RestoreApplying   = "applying"
+	RestoreCommitted  = "committed"
+	RestoreFailed     = "failed"
+	RestoreRolledBack = "rolled_back"
+)
+
+// RestoreProgressParams is the progress of a restore that restore.apply
+// started.
+type RestoreProgressParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	RestoreID   int64  `json:"restore_id"`
+	PlanID      string `json:"plan_id"`
+	State       string `json:"state"` // one of the restore states above
+	// Done counts the items done with, out of Total.
+	Done  int64 `json:"done"`
+	Total int64 `json:"total"`
+	// Skipped lists, once the restore ends, the items left as they were
+	// with their reason.
+	Skipped []RestorePath `json:"skipped,omitempty"`
+	// Error says why a restore failed.
+	Error string `json:"error,omitempty"`
+}
+
+// ActionGetParams asks for one action of a workspace.
+type ActionGetParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ActionID    int64  `json:"action_id"`
+}
+
+// ActionGetResult is an action and its files.
+type ActionGetResult struct {
+	Action TimelineAction `json:"action"`
+	Files  []ActionFile   `json:"files"` // by path
+}
+
+// ActionFile is one file of an action.
+type ActionFile struct {
+	Path string `json:"path"`
+	// Change is "created", "modified", "deleted" or "temporary" (created
+	// and deleted inside the action), as the Timeline counts it.
+	Change string `json:"change"`
+	// Before and After are the versions of the file right before the
+	// action and at its end, absent when there is no content then.
+	Before int64 `json:"before,omitempty"`
+	After  int64 `json:"after,omitempty"`
+	// Restorable says the history holds what an undo of the action puts
+	// back; for an action taken while paused, a copy from before the
+	// pause. Reason says why not.
+	Restorable bool   `json:"restorable"`
+	Reason     string `json:"reason,omitempty"`
+}

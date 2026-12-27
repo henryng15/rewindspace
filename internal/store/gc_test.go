@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -644,4 +645,22 @@ func TestGCSafetyProperty(t *testing.T) {
 			}
 		}
 	})
+}
+
+// T1.4.6 review 2 follow-up: from restore.apply's claim, before its
+// restore is recorded, GC removes nothing; without the claim it does.
+func TestGCRestoreClaimKeepsEverything(t *testing.T) {
+	g := newGCStore(t)
+	g.content(t, "a", detBytes(1, 100), ago(90))
+	g.content(t, "a", detBytes(2, 100), ago(60))
+	var claimed atomic.Bool
+	claimed.Store(true)
+	g.SetRestoreClaim(claimed.Load)
+	if r := g.gc(t, 7*day); r.Versions != 0 || r.Objects != 0 || !r.Busy {
+		t.Fatalf("GC with a restore claimed = %+v, want nothing removed and Busy", r)
+	}
+	claimed.Store(false)
+	if r := g.gc(t, 7*day); r.Versions != 1 || r.Busy {
+		t.Fatalf("GC once the claim ended = %+v, want 1 version expired", r)
+	}
 }

@@ -183,11 +183,21 @@ func TestUndoPausedActionThenUndoRestore(t *testing.T) {
 // captured and the capture caught up. It returns the id of the version v1.
 func failingStore(t *testing.T) (r *registry, id, root string, arm func(map[string]error), v1 int64) {
 	t.Helper()
+	return failingStoreHook(t, nil)
+}
+
+// failingStoreHook is failingStore with hook, when not nil, called first
+// at each store write of a file's content.
+func failingStoreHook(t *testing.T, hook func(rel string)) (r *registry, id, root string, arm func(map[string]error), v1 int64) {
+	t.Helper()
 	fastStatus(t)
 	r = testRegistry(t, rootExt4)
 	var mu sync.Mutex
 	var fail map[string]error
 	r.failPut = func(rel string) error {
+		if hook != nil {
+			hook(rel)
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		return fail[rel]

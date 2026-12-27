@@ -385,6 +385,17 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		if !catching && st.open[gapKey{reason: reason}] == nil {
 			st.backlog = append(st.backlog, store.Gap{FromMS: from, ToMS: ms, Reason: reason})
 		}
+		if !catching && !c.ingesting.Load() && c.refuseAt.Load() == quotaOff {
+			// Every file found by the reconcile is stored (section 5.7.5,
+			// Delete). The seq is taken, so it is above every version before
+			// and below every one after, and never 0 (unknown). A reconcile
+			// started since reset it to 0 under c.mu.
+			c.mu.Lock()
+			if c.catchGen == gen {
+				c.complete.Store(c.seq.Add(1))
+			}
+			c.mu.Unlock()
+		}
 	}
 
 	refreshed := false
@@ -395,6 +406,11 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		st.storeBytes = measureStore(c.dir)
 		c.trustedNow(wallClock(), bootClock()) // moves the trusted point of the clocks
 		if n, err := c.meta.CorruptObjects(context.Background()); err == nil {
+			if n > st.corrupt {
+				// A stored copy marked corrupt (store open, scrub)
+				// changes what an undo can restore (T1.4.6).
+				c.reg.summaries.drop(c.id)
+			}
 			st.corrupt = n
 		}
 		m, _, rerr := c.reg.mountFor(c.root)

@@ -1,0 +1,8 @@
+{
+  "plan_id": "9b1c0e7a2f4d4c8e8a6b5d3f1e0c2a47",
+  "summary": { "files": 198, "bytes": 40055001, "deletes": 2 },
+  "paused_action": false,
+  "items_preview": [{ "path": "data/users.csv", "change": "write" }],
+  "not_restorable": [{ "path": "data/cache.bin", "reason": "missed_version" }],
+  "uncovered": [{ "path": "data/dump.sql", "reason": "over_size" }]
+}

@@ -39,3 +39,19 @@ func TestSetRejectsBadArguments(t *testing.T) {
 		t.Error("hit 0 accepted")
 	}
 }
+
+func TestAlsoKeepsArmed(t *testing.T) {
+	t.Cleanup(Reset)
+	if err := Set("a", Error, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := Inject("b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Also("b", Error, 1); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(Inject("a"), ErrInjected) || !errors.Is(Inject("b"), ErrInjected) || Inject("b") != nil {
+		t.Fatal("want a and b to fail once each")
+	}
+}

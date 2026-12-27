@@ -43,12 +43,16 @@ func (r *registry) timeline(ctx context.Context, p proto.TimelineListParams) (pr
 	r.mu.Lock()
 	meta, rerr := r.openReadable(ctx, p.WorkspaceID)
 	var labels *store.LabelCipher
+	var since int64
 	if rerr == nil {
 		var err error
 		if labels, err = r.labelCipher(p.WorkspaceID); err != nil {
 			meta.Close()
 			r.log.Error("timeline.list: cannot open the label key", "workspace_id", p.WorkspaceID, "err", err)
 			rerr = internalError(err)
+		}
+		if c := r.captures[p.WorkspaceID]; c != nil {
+			since = c.completeSince()
 		}
 	}
 	r.mu.Unlock()
@@ -61,22 +65,40 @@ func (r *registry) timeline(ctx context.Context, p proto.TimelineListParams) (pr
 		r.log.Error("timeline.list failed", "workspace_id", p.WorkspaceID, "err", err)
 		return none, internalError(err)
 	}
+	st, err := stampOf(ctx, meta, since)
+	if err != nil {
+		r.log.Error("timeline.list failed", "workspace_id", p.WorkspaceID, "err", err)
+		return none, internalError(err)
+	}
+	counts, missing, gen, err := r.summaries.page(ctx, meta, p.WorkspaceID, st, page)
+	if err != nil {
+		r.log.Error("timeline.list failed", "workspace_id", p.WorkspaceID, "err", err)
+		return none, internalError(err)
+	}
+	r.fillSummaries(p.WorkspaceID, st, gen, missing)
 	res := proto.TimelineListResult{Actions: make([]proto.TimelineAction, 0, len(page))}
-	for _, a := range page {
+	for i, a := range page {
 		if a.LabelErr != nil {
 			r.log.Warn("an action label cannot be decrypted", "workspace_id", p.WorkspaceID, "action_id", a.ID, "err", a.LabelErr)
 		}
-		res.Actions = append(res.Actions, proto.TimelineAction{
-			ActionID: a.ID, Kind: a.Kind.String(), Label: store.MaskCommand(a.Label),
-			StartedSeq: a.StartedSeq, EndedSeq: a.EndedSeq, StartedAtMS: a.StartedAtMS, EndedAtMS: a.EndedAtMS,
-			Files: a.Files, Path: a.Path, Created: a.Created, Modified: a.Modified, Deleted: a.Deleted,
-			BytesChanged: a.BytesChanged, Paused: a.Paused,
-		})
+		ta := timelineAction(a)
+		ta.Restorable = counts[i]
+		res.Actions = append(res.Actions, ta)
 	}
 	if next != 0 {
 		res.NextBeforeSeq = &next
 	}
 	return res, nil
+}
+
+// timelineAction is the protocol form of a, its label masked.
+func timelineAction(a store.TimelineAction) proto.TimelineAction {
+	return proto.TimelineAction{
+		ActionID: a.ID, Kind: a.Kind.String(), Label: store.MaskCommand(a.Label),
+		StartedSeq: a.StartedSeq, EndedSeq: a.EndedSeq, StartedAtMS: a.StartedAtMS, EndedAtMS: a.EndedAtMS,
+		Files: a.Files, Path: a.Path, Created: a.Created, Modified: a.Modified, Deleted: a.Deleted,
+		BytesChanged: a.BytesChanged, Paused: a.Paused,
+	}
 }
 
 // labelCipher returns the cipher of the action labels of the registered

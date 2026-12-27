@@ -151,3 +151,37 @@ func TestRollBackRestoreReopens(t *testing.T) {
 		t.Errorf("rollback of an unknown restore: %v, want ErrNoRestore", err)
 	}
 }
+
+// T1.4.6 review 2, nit 4: FailRestore records failed only over an
+// applying restore; a committed one stays committed with its redo.
+func TestFailRestoreOnlyApplying(t *testing.T) {
+	ctx := context.Background()
+	m := mustOpen(t, t.TempDir())
+	defer mustClose(t, m)
+	committed, err := m.AddRestore(ctx, []byte("plan"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.FinishRestore(ctx, committed, RestoreCommitted, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.FailRestore(ctx, committed, 0); !errors.Is(err, ErrRestoreNotApplying) {
+		t.Errorf("FailRestore of a committed restore: %v, want ErrRestoreNotApplying", err)
+	}
+	if r, err := m.Restore(ctx, committed); err != nil || r.State != RestoreCommitted || r.RedoBatch != -1 {
+		t.Errorf("committed restore after FailRestore: %+v, %v; want committed with no redo", r, err)
+	}
+	if err := m.FailRestore(ctx, committed+100, 0); !errors.Is(err, ErrNoRestore) {
+		t.Errorf("FailRestore of an unknown restore: %v, want ErrNoRestore", err)
+	}
+	applying, err := m.AddRestore(ctx, []byte("plan"), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.FailRestore(ctx, applying, 0); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := m.Restore(ctx, applying); err != nil || r.State != RestoreFailed || r.RedoBatch != 0 {
+		t.Errorf("applying restore after FailRestore: %+v, %v; want failed with redo 0", r, err)
+	}
+}

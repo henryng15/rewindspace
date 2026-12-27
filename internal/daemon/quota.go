@@ -64,6 +64,9 @@ var (
 	}
 	// runGC is the GC that the policy runs. A var so tests can fail it.
 	runGC = (*store.ObjectStore).GC
+	// runCompact is the compaction that the policy runs. A var so tests
+	// can report a loss.
+	runCompact = (*resources).compact
 	// gcWait is the first back-off of a step of retention whose GC removed
 	// nothing; it doubles at each such run up to gcWaitMax, and ends at a
 	// run that removes something (review of T1.5.3 round 2, finding 1).
@@ -181,6 +184,11 @@ func (c *wsCapture) relieve(ctx context.Context) {
 		for i, d := range retentionSteps(days) {
 			if c.gcDue(d) {
 				rep, err := runGC(c.objs, ctx, now, time.Duration(d)*24*time.Hour)
+				if rep.Versions > 0 {
+					// Also after an error: the batches before it removed
+					// versions (the protection summaries, T1.4.6).
+					c.reg.summaries.drop(c.id)
+				}
 				if err != nil {
 					if ctx.Err() == nil {
 						c.log.Error("quota: GC failed", "err", err)
@@ -200,7 +208,11 @@ func (c *wsCapture) relieve(ctx context.Context) {
 				}
 				c.gcDone(d, rep.Versions+rep.Objects+released > 0)
 				// A pack that could not be compacted is kept; the others are.
-				if _, err := c.reg.res.compact(ctx, c.objs); err != nil && ctx.Err() == nil {
+				crep, err := runCompact(c.reg.res, ctx, c.objs)
+				if crep.Lost > 0 {
+					c.reg.summaries.drop(c.id) // stored copies marked corrupt (T1.4.6)
+				}
+				if err != nil && ctx.Err() == nil {
 					c.log.Warn("quota: compaction failed", "err", err)
 				}
 				if ctx.Err() != nil {
@@ -247,6 +259,9 @@ func (c *wsCapture) canRelease() bool {
 // walks (T1.4.6). A store that cannot say counts as restoring.
 func (c *wsCapture) restoring(ctx context.Context) func() bool {
 	return func() bool {
+		if c.restoreRun.Load() { // claimed by restore.apply, maybe not recorded yet (T1.4.6)
+			return true
+		}
 		busy, err := c.meta.Restoring(ctx)
 		return busy || err != nil
 	}

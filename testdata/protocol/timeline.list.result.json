@@ -15,7 +15,8 @@
       "deleted": 1,
       "bytes_changed": 40055,
       "paused": false,
-      "risky": true
+      "risky": true,
+      "restorable": 1
     }
   ],
   "next_before_seq": 1180

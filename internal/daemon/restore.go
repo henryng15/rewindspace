@@ -6,13 +6,13 @@ import (
 	"github.com/henryng15/rewindspace/internal/restore"
 )
 
-// recoverRestores runs at daemon start, before the capture of the
-// workspace starts: it removes the temporary files of the unfinished
+// recoverRestores runs at daemon start and at each start of a capture
+// that is not paused (a restart after a mount change or a refused
+// permission), before the capture runs: it removes the temporary files of the unfinished
 // restores, resumes those a crash interrupted and rolls back one whose
 // resume fails (spec sections 4.1 and 4.3 step 5). A failed restore is not
 // resumed. It runs under r.mu, so no pause is taken meanwhile. Each item
-// the resume or the rollback skipped is logged with its path and reason;
-// the report to the client comes with the restore IPC methods.
+// the resume or the rollback skipped is logged with its path and reason.
 func (c *wsCapture) recoverRestores(ctx context.Context) {
 	got, err := c.applier().Recover(ctx)
 	if err != nil {

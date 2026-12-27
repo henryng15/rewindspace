@@ -22,12 +22,17 @@ export const Method = {
   HistoryPurge: "history.purge",
   TimelineList: "timeline.list",
   EventsIngest: "events.ingest",
+  RestorePlan: "restore.plan",
+  RestoreApply: "restore.apply",
+  RestoreUndo: "restore.undo",
+  ActionGet: "action.get",
 } as const;
 
 /** Notifications the daemon sends, with no id, after a successful daemon.hello. */
 export const Notification = {
   StatusChanged: "status.changed",
   ActionRisky: "action.risky",
+  RestoreProgress: "restore.progress",
 } as const;
 
 /**
@@ -54,6 +59,8 @@ export const ErrorCode = {
   StoreDamaged: -32005,
   /** The store is open to other users and not used (P1-FR-81); error data is a StorePermissionsData. */
   StorePermissions: -32006,
+  /** restore.apply or restore.undo while a restore of the workspace runs; error data is a RestoreInProgressData. */
+  RestoreInProgress: -32007,
 } as const;
 
 export interface HelloParams {
@@ -461,6 +468,11 @@ export interface TimelineAction {
   risky: boolean;
   /** The action started while protection was paused. */
   paused: boolean;
+  /**
+   * Files whose history holds what an undo puts back (P1-FR-41); while paused, those with a copy from before the pause.
+   * Absent from timeline.list while the daemon has not computed it yet; action.get always gives it.
+   */
+  restorable?: number;
 }
 
 // Event sources (T1.3.1).
@@ -516,3 +528,126 @@ export interface GitStateEvent {
 }
 
 export type EventsIngestResult = Record<string, never>;
+
+// Restore (T1.4.6).
+
+/** Error data of ErrorCode.RestoreInProgress. */
+export interface RestoreInProgressData {
+  workspace_id: string;
+}
+
+export type RestoreKind = "file" | "action_undo" | "selection" | "checkpoint" | "to_copy" | "resume";
+
+/**
+ * Asks for a restore plan. kind says which other fields it needs: file a
+ * version_id; action_undo an action_id; selection an action_id and paths;
+ * checkpoint a checkpoint_id, with subtree and exact optional; to_copy a
+ * version_id and dest; resume a restore_id (a failed restore, resumed with
+ * its conflict policy).
+ */
+export interface RestorePlanParams {
+  workspace_id: string;
+  kind: RestoreKind;
+  version_id?: number;
+  action_id?: number;
+  /** Workspace-relative paths of the action. */
+  paths?: string[];
+  checkpoint_id?: number;
+  /** Workspace-relative folder or file; absent for the whole workspace. */
+  subtree?: string;
+  /** Also delete the files created after the checkpoint. */
+  exact?: boolean;
+  /** Workspace-relative path that must not exist. */
+  dest?: string;
+  /** The failed restore a resume plan names. */
+  restore_id?: number;
+}
+
+export interface RestorePlanResult {
+  /** Kept by the daemon until the plan is applied or the daemon stops. */
+  plan_id: string;
+  summary: RestoreSummary;
+  /** The undo of an action taken while paused. */
+  paused_action: boolean;
+  /** Every item, by path. */
+  items_preview: RestoreItem[];
+  not_restorable: RestorePath[];
+  /** Items whose current content cannot be saved first. */
+  uncovered: RestorePath[];
+}
+
+export interface RestoreSummary {
+  files: number;
+  bytes: number;
+  deletes: number;
+}
+
+export interface RestoreItem {
+  path: string;
+  change: "write" | "delete";
+}
+
+export interface RestorePath {
+  path: string;
+  reason: string;
+}
+
+export interface RestoreApplyParams {
+  plan_id: string;
+  conflict_policy: "skip" | "overwrite";
+}
+
+/** Returned once the pre-restore checkpoint is taken; restore.progress notifications follow. */
+export interface RestoreApplyResult {
+  restore_id: number;
+}
+
+export interface RestoreUndoParams {
+  workspace_id: string;
+  restore_id: number;
+}
+
+export interface RestoreUndoResult {
+  plan_id: string;
+}
+
+export type RestoreState = "applying" | "committed" | "failed" | "rolled_back";
+
+/** Sent after each batch of a restore and when it ends. */
+export interface RestoreProgressParams {
+  workspace_id: string;
+  restore_id: number;
+  plan_id: string;
+  state: RestoreState;
+  done: number;
+  total: number;
+  /** Once the restore ends: the items left as they were. */
+  skipped?: RestorePath[];
+  /** Why the restore failed. */
+  error?: string;
+}
+
+export interface ActionGetParams {
+  workspace_id: string;
+  action_id: number;
+}
+
+export interface ActionGetResult {
+  action: TimelineAction;
+  /** By path. */
+  files: ActionFile[];
+}
+
+export interface ActionFile {
+  path: string;
+  /** "temporary": created and deleted inside the action. */
+  change: "created" | "modified" | "deleted" | "temporary";
+  /** Version right before the action; absent when there was no content. */
+  before?: number;
+  /** Version at the end of the action; absent when there is no content. */
+  after?: number;
+  /** The history holds what an undo of the action puts back. */
+  restorable: boolean;
+  /** Why it is not restorable. */
+  reason?: string;
+}
