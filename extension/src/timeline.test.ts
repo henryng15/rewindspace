@@ -17,6 +17,7 @@ const action: TimelineAction = {
   deleted: 0,
   bytes_changed: 300,
   paused: false,
+  risky: false,
 };
 
 describe("protectionBadge", () => {
