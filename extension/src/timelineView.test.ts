@@ -18,6 +18,7 @@ import {
   type TimelineAction,
   type TimelineListParams,
   type TimelineListResult,
+  type WorkspaceStatusResult,
 } from "./protocol";
 import { type Request } from "./timeline";
 import { POLL_MS, TIMELINE_VIEW, type TimelineNode, type TimelineView, registerTimeline } from "./timelineView";
@@ -255,13 +256,39 @@ function listPage(byWs: Record<string, TimelineAction[]>, p: TimelineListParams)
 }
 
 let views: TimelineView[] = [];
+/** paused_at by workspace id, as the status tracker has it. */
+const pausedAt = new Map<string, number>();
+/** Statuses by workspace id, as the status tracker has them; a paused_at above makes one Paused. */
+const statuses = new Map<string, Partial<WorkspaceStatusResult>>();
+function statusOf(id: string): WorkspaceStatusResult | undefined {
+  const at = pausedAt.get(id);
+  const s = statuses.get(id) ?? (at === undefined ? undefined : { state: "paused" as const, paused_at: at });
+  if (s === undefined) return undefined;
+  return {
+    state: "protected",
+    reasons: [],
+    lag_ms_p99: 0,
+    queue_depth: 0,
+    store_bytes: 0,
+    quota_bytes: 0,
+    unprotected: { excluded: 0, oversize: 0, unwatched_dirs: 0 },
+    gaps_recent: 0,
+    ...s,
+  };
+}
 
 function open(
   request: Request,
   workspaces = [{ id: WS, name: "app", path: "/home/ana/app" }],
   opened: () => void = () => undefined,
 ) {
-  const tv = registerTimeline({ request, workspaces: () => workspaces, now: () => now, opened });
+  const tv = registerTimeline({
+    request,
+    workspaces: () => workspaces,
+    status: (w) => statusOf(w.id),
+    now: () => now,
+    opened,
+  });
   views.push(tv);
   const fake = mock.views.at(-1) as FakeView;
   return { tv, view: fake, provider: fake.provider };
@@ -289,6 +316,8 @@ beforeEach(() => {
   mock.quickPicks.length = 0;
   mock.inputs.length = 0;
   mock.progress = 0;
+  pausedAt.clear();
+  statuses.clear();
 });
 
 afterEach(() => {
@@ -560,6 +589,125 @@ describe("Timeline workspaces", () => {
     const { provider } = open(d.request);
     expect(await children(provider)).toEqual([]);
     expect(mock.context.get("rewindspace.timelineEmpty")).toBe(true);
+  });
+});
+
+describe("Timeline Paused row (EXPERIENCE, T1.7.8 review S2b)", () => {
+  it("shows the Paused row first while the folder is paused, with the Resume inline context", async () => {
+    pausedAt.set(WS, at(15, 2));
+    const d = fakeDaemon({ [WS]: [risky] });
+    const { provider } = open(d.request);
+    const nodes = await children(provider);
+    expect(nodes.map((n) => n.type)).toEqual(["paused", "action"]);
+    const row = await item(provider, nodes[0] as TimelineNode);
+    expect(row.label).toBe("Paused at 15:02. New changes are not captured.");
+    expect(row.iconPath).toEqual({ id: "debug-pause", color: undefined });
+    expect(row.contextValue).toBe("paused");
+    expect(row.collapsibleState).toBe(0);
+    expect(row.accessibilityInformation?.label).toBe("Paused at 15:02. New changes are not captured.");
+    // The inline Resume runs Resume Protection with the row, which names the workspace.
+    expect(nodes[0]).toMatchObject({ type: "paused", ws: WS });
+  });
+
+  it("shows the Paused row above a load error", async () => {
+    pausedAt.set(WS, at(15, 2));
+    const d = fakeDaemon({ [WS]: [] });
+    d.fail(new Error("not connected to the background service"));
+    const { provider } = open(d.request);
+    expect((await children(provider)).map((n) => n.type)).toEqual(["paused", "error"]);
+  });
+
+  it("puts the Paused row in its own folder of a multi-root window", async () => {
+    pausedAt.set(WS2, at(15, 2));
+    const d = fakeDaemon({ [WS]: [risky], [WS2]: [checkpoint] });
+    const { provider } = open(d.request, [
+      { id: WS, name: "app", path: "/home/ana/app" },
+      { id: WS2, name: "lib", path: "/home/ana/lib" },
+    ]);
+    const [app, lib] = (await children(provider)) as [TimelineNode, TimelineNode];
+    expect((await children(provider, app)).map((n) => n.type)).toEqual(["action"]);
+    expect((await children(provider, lib)).map((n) => n.type)).toEqual(["paused", "action"]);
+  });
+
+  it("redraws when a folder is paused or resumed, and only then", async () => {
+    const d = fakeDaemon({ [WS]: [risky] });
+    const { tv, provider } = open(d.request);
+    expect((await children(provider)).map((n) => n.type)).toEqual(["action"]);
+    const fired = vi.fn();
+    provider.onDidChangeTreeData?.(fired);
+    tv.statusChanged();
+    expect(fired).not.toHaveBeenCalled();
+    pausedAt.set(WS, at(15, 2));
+    tv.statusChanged();
+    expect(fired).toHaveBeenCalledTimes(1);
+    tv.statusChanged();
+    expect(fired).toHaveBeenCalledTimes(1);
+    expect((await children(provider)).map((n) => n.type)).toEqual(["paused", "action"]);
+    pausedAt.delete(WS);
+    tv.statusChanged();
+    expect(fired).toHaveBeenCalledTimes(2);
+    expect((await children(provider)).map((n) => n.type)).toEqual(["action"]);
+  });
+});
+
+describe("Timeline Catching up row (EXPERIENCE, T1.7.8)", () => {
+  const CAUGHT = "Files not yet captured cannot be restored.";
+
+  it("shows the Catching up row first with the counts of workspace.status ingest", async () => {
+    statuses.set(WS, { state: "catching_up", ingest: { files_total: 20_000, files_protected: 12_400, untracked_done: false } });
+    const d = fakeDaemon({ [WS]: [risky] });
+    const { provider } = open(d.request);
+    const nodes = await children(provider);
+    expect(nodes.map((n) => n.type)).toEqual(["catchingUp", "action"]);
+    const row = await item(provider, nodes[0] as TimelineNode);
+    expect(row.label).toBe(`Catching up: 12,400 of 20,000 files captured. ${CAUGHT}`);
+    expect(row.iconPath).toEqual({ id: "sync~spin", color: undefined });
+    expect(row.contextValue).toBe("catchingUp");
+    expect(row.collapsibleState).toBe(0);
+    expect(row.accessibilityInformation?.label).toBe(`Catching up: 12,400 of 20,000 files captured. ${CAUGHT}`);
+  });
+
+  it("drops the total the daemon does not give, and the counts it does not send", async () => {
+    statuses.set(WS, { state: "catching_up", ingest: { files_total: 0, files_protected: 5, untracked_done: false } });
+    statuses.set(WS2, { state: "catching_up" });
+    const d = fakeDaemon({ [WS]: [], [WS2]: [] });
+    const { provider } = open(d.request, [
+      { id: WS, name: "app", path: "/home/ana/app" },
+      { id: WS2, name: "lib", path: "/home/ana/lib" },
+    ]);
+    const [app, lib] = (await children(provider)) as [TimelineNode, TimelineNode];
+    expect((await items(provider, app)).map((r) => r.label)).toEqual([`Catching up: 5 files captured. ${CAUGHT}`]);
+    expect((await items(provider, lib)).map((r) => r.label)).toEqual([`Catching up. ${CAUGHT}`]);
+  });
+
+  it("shows only the Paused row when the folder is paused too", async () => {
+    statuses.set(WS, {
+      state: "catching_up",
+      paused_at: at(15, 2),
+      ingest: { files_total: 10, files_protected: 1, untracked_done: false },
+    });
+    const d = fakeDaemon({ [WS]: [risky] });
+    const { provider } = open(d.request);
+    expect((await children(provider)).map((n) => n.type)).toEqual(["paused", "action"]);
+  });
+
+  it("redraws when the counts change, and drops the row once the folder is caught up", async () => {
+    statuses.set(WS, { state: "catching_up", ingest: { files_total: 10, files_protected: 1, untracked_done: false } });
+    const d = fakeDaemon({ [WS]: [risky] });
+    const { tv, provider } = open(d.request);
+    expect((await items(provider)).map((r) => r.label)[0]).toBe(`Catching up: 1 of 10 files captured. ${CAUGHT}`);
+    const fired = vi.fn();
+    provider.onDidChangeTreeData?.(fired);
+    tv.statusChanged();
+    expect(fired).not.toHaveBeenCalled();
+    statuses.set(WS, { state: "catching_up", ingest: { files_total: 10, files_protected: 7, untracked_done: true } });
+    tv.statusChanged();
+    expect(fired).toHaveBeenCalledTimes(1);
+    expect((await items(provider)).map((r) => r.label)[0]).toBe(`Catching up: 7 of 10 files captured. ${CAUGHT}`);
+    statuses.set(WS, { state: "protected" });
+    tv.statusChanged();
+    expect(fired).toHaveBeenCalledTimes(2);
+    expect((await children(provider)).map((n) => n.type)).toEqual(["action"]);
   });
 });
 

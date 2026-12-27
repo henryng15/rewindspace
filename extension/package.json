@@ -36,6 +36,17 @@
         "category": "Rewindspace"
       },
       {
+        "command": "rewindspace.pauseProtection",
+        "title": "Pause Protection",
+        "category": "Rewindspace"
+      },
+      {
+        "command": "rewindspace.resumeProtection",
+        "title": "Resume Protection",
+        "category": "Rewindspace",
+        "icon": "$(debug-continue)"
+      },
+      {
         "command": "rewindspace.timeline.filter",
         "title": "Filter Timeline...",
         "category": "Rewindspace",
@@ -113,6 +124,13 @@
           "command": "rewindspace.timeline.refresh",
           "when": "view == rewindspace.timeline",
           "group": "navigation@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "rewindspace.resumeProtection",
+          "when": "view == rewindspace.timeline && viewItem == paused",
+          "group": "inline"
         }
       ],
       "commandPalette": [

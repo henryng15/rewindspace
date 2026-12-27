@@ -9,6 +9,7 @@ import { connectSocket, spawnDaemon } from "./daemon/spawn";
 import { RiskyNotifier, resolveFolders, riskyAct } from "./notify/risky";
 import { StatusNotifier, statusAct } from "./notify/status";
 import { type ActionRiskyParams, Method, Notification, type StatusChangedParams } from "./protocol";
+import { type PauseDeps, pauseProtection, resumeProtection } from "./pause";
 import { purgeHistory } from "./purge";
 import { type Decision, type Folder, Registrar } from "./register";
 import { SETTING_DEFAULTS, SettingsSync } from "./settings";
@@ -84,11 +85,15 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
     (vscode.workspace.workspaceFolders ?? [])
       .filter((f) => f.uri.scheme === "file")
       .map((f) => ({ name: f.name, path: f.uri.fsPath }));
+  // The Timeline's Paused and Catching up rows follow the status too
+  // (T1.7.8); the view is created further down, once registration exists.
+  let statusChanged: () => void = () => undefined;
   const tracker = new StatusTracker({
     request: (method, params) => client.request(method, params),
     changed: () => {
       ui.render();
       statusNotes.update(windowFolders().map((f) => ({ name: f.name, path: f.path, status: tracker.status(f.path) })));
+      statusChanged();
     },
   });
   const ui = new StatusUi({
@@ -211,12 +216,16 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
         const id = f.uri.scheme === "file" ? registrar.workspaceId(f.uri.fsPath) : undefined;
         return id === undefined ? [] : [{ id, name: f.name, path: f.uri.fsPath }];
       }),
+    status: (w) => tracker.status(w.path),
     now: () => Date.now(),
     opened: () => {
       risky.timelineOpened();
     },
   });
   context.subscriptions.push(timeline);
+  statusChanged = () => {
+    timeline.statusChanged();
+  };
   const syncFolders = () => {
     if (client.state !== "connected") return;
     registrar.sync().catch((err: unknown) => {
@@ -281,6 +290,37 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
         info: (message) => void vscode.window.showInformationMessage(message),
         error: (message) => void vscode.window.showErrorMessage(message),
       }),
+    ),
+  );
+  // Pause Protection and Resume Protection (P1-FR-93, T1.7.8).
+  const pauseDeps: PauseDeps = {
+    folders: () =>
+      (vscode.workspace.workspaceFolders ?? [])
+        .filter((f) => f.uri.scheme === "file")
+        .map((f) => ({ name: f.name, path: f.uri.fsPath })),
+    workspaceId: (p) => registrar.workspaceId(p),
+    connected: () => client.state === "connected",
+    remembered: (p) => context.globalState.get<Record<string, Decision>>(DECISIONS_KEY)?.[p]?.decision === "protect",
+    activeFolder: () => {
+      const uri = vscode.window.activeTextEditor?.document.uri;
+      return uri === undefined ? undefined : vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath;
+    },
+    pick: async (folders, placeHolder) =>
+      (
+        await vscode.window.showQuickPick(
+          folders.map((f) => ({ label: f.name, description: f.path, folder: f })),
+          { placeHolder },
+        )
+      )?.folder,
+    request: (method, params) => client.request(method, params),
+    info: (message, buttons) => Promise.resolve(vscode.window.showInformationMessage(message, ...buttons)),
+    error: (message) => void vscode.window.showErrorMessage(message),
+  };
+  context.subscriptions.push(
+    vscode.commands.registerCommand("rewindspace.pauseProtection", () => pauseProtection(pauseDeps)),
+    // The Timeline's Paused row runs it inline with the row, which names the workspace.
+    vscode.commands.registerCommand("rewindspace.resumeProtection", (row?: { type?: unknown; ws?: unknown }) =>
+      resumeProtection(pauseDeps, row?.type === "paused" && typeof row.ws === "string" ? row.ws : undefined),
     ),
   );
   // Saves, terminal commands and Git HEAD changes, sent with events.ingest (T1.3.1).
