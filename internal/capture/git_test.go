@@ -293,6 +293,53 @@ func TestGitDetectorReflogRewriteNoLabel(t *testing.T) {
 	}
 }
 
+// S-16, review of T1.4.8: rm -rf .git deletes the files of .git/ in
+// readdir order, the reflogs, COMMIT_EDITMSG and the hooks before
+// packed-refs, the index, the refs and HEAD (the order rm took with ext4
+// and Git 2.43). When those first deletes were received a millisecond
+// before the first ref delete, the git_op began at the ref delete and
+// the earlier ones went to an external_burst, so the undo of either one
+// alone left .git broken. Git never deletes a ref without creating its
+// lock first (git branch -D creates refs/heads/<name>.lock), so a run of
+// deletes alone is the repository being removed, not a Git operation:
+// the whole rm is one action.
+func TestGitDetectorRepoRemovedNoOp(t *testing.T) {
+	root := t.TempDir()
+	mkdirs(t, root, ".git/logs")
+	t0 := time.UnixMilli(1_000_000)
+	d := NewGitDetector(root)
+	var changes []store.Change
+	for i, e := range []struct {
+		path string
+		ms   int64
+		dir  bool
+	}{
+		{".git/logs/refs/heads/main", 0, false}, {".git/logs/refs/heads", 0, true}, {".git/logs/refs", 0, true},
+		{".git/logs/HEAD", 0, false}, {".git/logs", 0, true}, {".git/branches", 0, true},
+		{".git/COMMIT_EDITMSG", 0, false}, {".git/hooks/pre-commit.sample", 0, false},
+		{".git/hooks/pre-push.sample", 1, false}, {".git/hooks", 1, true},
+		{".git/packed-refs", 2, false}, {".git/index", 2, false}, {".git/refs/tags", 2, true},
+		{".git/refs/heads/main", 2, false}, {".git/refs/heads", 2, true}, {".git/refs", 2, true},
+		{".git/HEAD", 2, false}, {".git/info/exclude", 2, false}, {".git/info", 2, true},
+		{".git/description", 2, false}, {".git/config", 2, false}, {".git/objects", 3, true},
+	} {
+		at := t0.Add(time.Duration(e.ms) * time.Millisecond)
+		d.Event(Event{Op: OpDelete, Path: e.path, Dir: e.dir}, at)
+		if !e.dir {
+			n := int64(i + 1)
+			changes = append(changes, store.Change{VersionID: n, Seq: n, Path: e.path, AtMS: at.UnixMilli()})
+		}
+	}
+	ops := d.Ops(t0.Add(10 * time.Second))
+	if len(ops) != 0 {
+		t.Errorf("ops of rm -rf .git = %+v, want none", ops)
+	}
+	actions := store.Group(changes, ops, nil)
+	if len(actions) != 1 || actions[0].Kind != store.ActionExternalBurst || len(actions[0].VersionIDs) != len(changes) {
+		t.Fatalf("actions = %+v, want one external_burst of all %d deletes", actions, len(changes))
+	}
+}
+
 // gitRepo makes a repository at a new root with one commit on main that
 // holds files, each with its name as content.
 func gitRepo(t *testing.T, files ...string) string {
@@ -551,3 +598,42 @@ func TestGitOpCommitPatch(t *testing.T) {
 }
 
 func byAt(a, b store.Change) int { return cmp.Compare(a.AtMS, b.AtMS) }
+
+// S-16: a real rm -rf .git, also with protectGitDir false, is no Git
+// operation, so its deletes are one action whatever their timing.
+func TestGitOpRmGitDir(t *testing.T) {
+	if _, err := exec.LookPath("rm"); err != nil {
+		t.Skip("rm not installed")
+	}
+	for _, protect := range []bool{true, false} {
+		t.Run(fmt.Sprintf("protectGitDir=%v", protect), func(t *testing.T) {
+			root := gitRepo(t, "a.txt")
+			gitIn(t, root, "branch", "fix")
+			ops, changes := watchGitOp(t, root, protect, func() {
+				cmd := exec.Command("rm", "-rf", ".git")
+				cmd.Dir = root
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("rm -rf .git: %v\n%s", err, out)
+				}
+			})
+			if len(ops) != 0 {
+				t.Errorf("ops of rm -rf .git = %+v, want none", ops)
+			}
+			if protect && !slices.ContainsFunc(changes, func(c store.Change) bool { return c.Path == ".git/HEAD" }) {
+				t.Errorf("no change of .git/HEAD among %+v", changes)
+			}
+			if actions := store.Group(changes, ops, nil); len(changes) > 0 && len(actions) != 1 {
+				t.Fatalf("actions = %+v, want one of all %d changes", actions, len(changes))
+			}
+		})
+	}
+}
+
+// Review of the S-16 fix: Git deletes a ref by creating its lock first,
+// so git branch -D, which deletes refs only, is still a git_op.
+func TestGitOpBranchDelete(t *testing.T) {
+	root := gitRepo(t, "a.txt")
+	gitIn(t, root, "branch", "fix")
+	ops, changes := watchGitOp(t, root, true, func() { gitIn(t, root, "branch", "-q", "-D", "fix") })
+	wantGitOp(t, ops, changes, "", ".git/refs/heads/fix")
+}

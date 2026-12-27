@@ -85,7 +85,11 @@ func classifyGit(rel string) gitChange {
 // already (git commit -p refreshes its temporary index that way). A queue
 // overflow, which may have dropped the lock's close, ends this hold too.
 // A run that changes nothing but the index is not an operation: git
-// status refreshes the index and does not change the worktree. The label
+// status refreshes the index and does not change the worktree. Nor is a
+// run whose ref changes are all deletes: Git creates a ref's lock before
+// it deletes the ref, so only the removal of the repository (rm -rf
+// .git) deletes refs alone, and its deletes then stay in one action of
+// the other sources instead of being split at the first ref. The label
 // is the message of the newest .git/logs/HEAD line, read when a line is
 // appended to that file during the run, so a run that appends none, such
 // as a rewrite of the reflog by git gc, has no label. The line is read
@@ -164,7 +168,12 @@ func (d *GitDetector) Event(e Event, at time.Time) {
 	}
 	switch c {
 	case gitRef:
-		d.moved = true
+		// Git deletes a ref only after creating its lock, so a run of
+		// ref deletes alone is the repository being removed (rm -rf
+		// .git), not an operation, and its deletes stay one action.
+		if e.Op != OpDelete {
+			d.moved = true
+		}
 	case gitReflog:
 		d.moved = true
 		if msg, ok := reflogMessage(d.root); ok {
