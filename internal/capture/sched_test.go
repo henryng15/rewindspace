@@ -3247,11 +3247,14 @@ func TestSchedBarrierRecheckDueInRename(t *testing.T) {
 	h := exposedRecheck(t)
 	mark := h.begin()
 	h.after(RecheckDelay - movePairWindow/2)
-	h.move(OpMovedFrom, "a", false, 1)
-	h.after(movePairWindow / 2)
+	// The rename is made before its events, as the kernel does: a moved-from
+	// handled with the file still at a would be a read that raced it, and b
+	// would get no version of a (T1.2.22).
 	if err := os.Rename(filepath.Join(h.root, "a"), filepath.Join(h.root, "b")); err != nil {
 		t.Fatal(err)
 	}
+	h.move(OpMovedFrom, "a", false, 1)
+	h.after(movePairWindow / 2)
 	h.move(OpMovedTo, "b", false, 1)
 	h.want(renamed("a", "b", 1))
 	h.s.Complete(renamed("a", "b", 1), Result{Outcome: OutcomeDurable, Version: 2})
@@ -3864,17 +3867,46 @@ type folderSwap struct {
 	*sched
 	p, top string
 	mark   int64
+	at     time.Time // the change of p
 }
 
-func newFolderSwap(t *testing.T, top string) folderSwap {
+func newFolderSwap(t *testing.T, top string, exclude ...string) folderSwap {
 	t.Helper()
-	h := newSched(t)
+	h := newSched(t, exclude...)
 	p := path.Join(top, "b/x")
 	put(t, h.root, path.Join("new.tmp", "b/x"), "new")
+	at := h.clock.now()
 	h.reading(p)
 	time.Sleep(20 * time.Millisecond) // past the tick of the ctimes
 	mark, _ := h.s.Begin(CoarseNow())
-	return folderSwap{sched: h, p: p, top: top, mark: mark}
+	return folderSwap{sched: h, p: p, top: top, mark: mark, at: at}
+}
+
+// wantOneMarker checks that the work offered since the last check holds
+// one missed marker of p, for the change at, and that it comes before the
+// tombstone of p.
+func (h folderSwap) wantOneMarker() {
+	h.t.Helper()
+	var marks []Work
+	tombAt := -1
+	for i, w := range h.w.got {
+		switch {
+		case w.Path == h.p && w.Kind == WorkMissed:
+			marks = append(marks, w)
+		case w.Path == h.p && w.Kind == WorkTombstone && tombAt < 0:
+			tombAt = i
+			if len(marks) == 0 {
+				h.t.Errorf("the tombstone of %s comes before its missed marker", h.p)
+			}
+		}
+	}
+	if !slices.Equal(marks, []Work{missed(h.p, h.at)}) {
+		h.t.Errorf("offered:\n%s\nwant one %+v", workList(h.w.got), missed(h.p, h.at))
+	}
+	if tombAt < 0 {
+		h.t.Errorf("offered:\n%s\nwant a tombstone of %s", workList(h.w.got), h.p)
+	}
+	h.w.got = nil
 }
 
 func (h folderSwap) rename(from, to string) {
@@ -3940,25 +3972,206 @@ func TestSchedBarrierFolderSwap(t *testing.T) {
 						// The old file is read where it is now. A read
 						// reported first read the file that came in, with
 						// its inode and ctime: racedRead tells it, and what
-						// it paid moves with the old file, whose read waits
-						// for the scan of its folder (T1.2.20).
+						// it paid moves with the old file, which is read
+						// after the settle delay (T1.2.20). The old name
+						// gets no version of the file that came in, which
+						// it never held (T1.2.22).
 						h.wantLost(h.mark, false)
-						h.after(settleDelay)
 						old := path.Join("old", strings.TrimPrefix(h.p, h.top))
-						if readFirst {
-							if h.s.pending[old] == nil || h.s.debts[old] == nil || h.s.debts[old].unread == 0 {
-								t.Errorf("%s: no read owed for the old file", old)
+						if !h.s.Owed(h.mark).Work {
+							t.Errorf("the barrier owes nothing before %s is read", old)
+						}
+						h.after(settleDelay)
+						for _, w := range h.w.got {
+							if w.Kind == WorkRename && w.Path == old {
+								t.Errorf("%s gets a version of the file that came in: %+v", old, w)
 							}
-							return
+						}
+						if readFirst && !slices.Contains(h.w.got, tomb(h.p, 1)) {
+							t.Errorf("offered:\n%s\nwant also %+v", workList(h.w.got), tomb(h.p, 1))
 						}
 						h.offered(read(old))
+						h.s.Complete(read(old), durableResult(diskStat(t, h.root, old), 2))
+						for _, w := range h.w.scans {
+							h.s.Scanned(w, ScanResult{}, nil)
+						}
+						if h.s.Owed(h.mark).Work {
+							t.Errorf("the barrier still owes work once %s is read", old)
+						}
+						h.wantLost(h.mark, false)
 						return
 					}
+					// The change of p is lost, also with the read still
+					// out when the folder is swapped (T1.2.22): it gets
+					// one marker.
+					h.wantOneMarker()
 					h.wantLost(h.mark, true)
 				})
 			}
 		}
 	}
+}
+
+// A folder moved away with nothing left at its old path costs one lstat,
+// not one per file below it, while the scheduler lock is held (T1.2.22;
+// the third review of T1.2.20 measured 195 ms for 100k files).
+func TestSchedRacedMovedFolderGone(t *testing.T) {
+	h := newSched(t)
+	const files = 100_000
+	for i := range files {
+		set(t, h.tab, fmt.Sprintf("d/f%06d", i), Entry{Stat: Stat{Mode: 0o100600, Size: 1, Inode: uint64(i + 1)}, Version: int64(i + 1), State: PathClean, Event: t0.UnixNano()})
+	}
+	calls := 0
+	lstat, born := h.s.lstat, h.s.born
+	h.s.lstat = func(rel string) (Stat, error) { calls++; return lstat(rel) }
+	h.s.born = func(rel string) (Stat, int64, error) { calls++; return born(rel) }
+	best := time.Duration(1 << 62)
+	for range 3 {
+		calls = 0
+		start := time.Now()
+		raced := h.s.racedMoved(&half{op: OpMovedFrom, path: "d", dir: true, inScope: true})
+		best = min(best, time.Since(start))
+		if len(raced) != 0 {
+			t.Fatalf("raced = %v, want none", raced)
+		}
+	}
+	t.Logf("racedMoved of %d files, folder gone: %v, %d lstat", files, best, calls)
+	if calls > 1 {
+		t.Errorf("racedMoved made %d lstat calls, want at most 1", calls)
+	}
+	if best > 50*time.Millisecond {
+		t.Errorf("racedMoved took %v, want under 50ms", best)
+	}
+}
+
+// A read of a file whose folder is swapped, reported between the two
+// halves of the folder's rename, waits for the half to end before it is
+// judged (review of T1.2.22): a rename inside the workspace takes the
+// change to the new name, where it is read, so it gets no marker; a move
+// out, ended by the moved-to of the folder that comes in or by the end of
+// the pair window, gives one before the tombstone.
+func TestSchedBarrierFolderSwapBetween(t *testing.T) {
+	for _, top := range []string{"dist", "a"} {
+		t.Run("kept inside "+top, func(t *testing.T) {
+			h := newFolderSwap(t, top)
+			h.rename(h.top, "old")
+			h.rename("new.tmp", h.top)
+			h.move(OpMovedFrom, h.top, true, 1)
+			h.s.Complete(read(h.p), durableResult(diskStat(t, h.root, h.p), 1))
+			h.move(OpMovedTo, "old", true, 1)
+			h.move(OpMovedFrom, "new.tmp", true, 2)
+			h.move(OpMovedTo, h.top, true, 2)
+			h.after(movePairWindow)
+			h.after(settleDelay)
+			old := path.Join("old", strings.TrimPrefix(h.p, h.top))
+			for _, w := range h.w.got {
+				if w.Kind == WorkMissed {
+					t.Errorf("a move inside the workspace gives a missed marker: %+v", w)
+				}
+			}
+			if !slices.Contains(h.w.got, tomb(h.p, 1)) {
+				t.Errorf("offered:\n%s\nwant also %+v", workList(h.w.got), tomb(h.p, 1))
+			}
+			h.offered(read(old))
+		})
+		for name, end := range map[string]func(h folderSwap){
+			"moved out, ended by the moved-to": func(h folderSwap) {
+				h.move(OpMovedFrom, "new.tmp", true, 2)
+				h.move(OpMovedTo, h.top, true, 2)
+				h.after(movePairWindow)
+			},
+			"moved out, ended by the window": func(h folderSwap) {
+				h.after(movePairWindow)
+				h.move(OpMovedFrom, "new.tmp", true, 2)
+				h.move(OpMovedTo, h.top, true, 2)
+			},
+			// The file read is gone before the half ends: the check was
+			// made when the read was reported (second review of T1.2.22).
+			"moved out, file gone before the end": func(h folderSwap) {
+				if err := os.Remove(filepath.Join(h.root, h.p)); err != nil {
+					h.t.Fatal(err)
+				}
+				h.move(OpMovedFrom, "new.tmp", true, 2)
+				h.move(OpMovedTo, h.top, true, 2)
+				h.after(movePairWindow)
+			},
+		} {
+			t.Run(name+" "+top, func(t *testing.T) {
+				h := newFolderSwap(t, top)
+				h.rename(h.top, "../out")
+				h.rename("new.tmp", h.top)
+				h.move(OpMovedFrom, h.top, true, 1)
+				h.s.Complete(read(h.p), durableResult(diskStat(t, h.root, h.p), 1))
+				end(h)
+				h.wantOneMarker()
+				h.wantLost(h.mark, true)
+			})
+		}
+		// A half that Close ends, or that pairs with an excluded name, ends
+		// as a move out: the waiting read gets its marker before the
+		// tombstone (second review of T1.2.22, nit 2).
+		t.Run("ended by Close "+top, func(t *testing.T) {
+			h := newFolderSwap(t, top)
+			h.rename(h.top, "../out")
+			h.rename("new.tmp", h.top)
+			h.move(OpMovedFrom, h.top, true, 1)
+			h.s.Complete(read(h.p), durableResult(diskStat(t, h.root, h.p), 1))
+			h.s.Close()
+			h.after(movePairWindow)
+			h.wantOneMarker()
+		})
+		t.Run("moved to an excluded name "+top, func(t *testing.T) {
+			h := newFolderSwap(t, top, "skip")
+			h.rename(h.top, "skip")
+			h.rename("new.tmp", h.top)
+			h.move(OpMovedFrom, h.top, true, 1)
+			h.s.Complete(read(h.p), durableResult(diskStat(t, h.root, h.p), 1))
+			h.move(OpMovedTo, "skip", true, 1)
+			h.move(OpMovedFrom, "new.tmp", true, 2)
+			h.move(OpMovedTo, h.top, true, 2)
+			h.after(movePairWindow)
+			h.wantOneMarker()
+			h.wantLost(h.mark, true)
+		})
+	}
+}
+
+// A file renamed inside the workspace after a read of the file made at its
+// old name since was reported gives its new name no version of that
+// content (review of T1.2.22, nit 3): the old name gets a plain tombstone,
+// both names are read, and the barrier loses nothing once they are.
+func TestSchedRacedFileRename(t *testing.T) {
+	h := newSched(t)
+	h.reading("a")
+	time.Sleep(20 * time.Millisecond) // past the tick of the ctimes
+	mark, _ := h.s.Begin(CoarseNow())
+	if err := os.Rename(filepath.Join(h.root, "a"), filepath.Join(h.root, "b")); err != nil {
+		t.Fatal(err)
+	}
+	put(t, h.root, "a", "new")
+	h.s.Complete(read("a"), durableResult(diskStat(t, h.root, "a"), 1))
+	h.move(OpMovedFrom, "a", false, 1)
+	h.move(OpMovedTo, "b", false, 1)
+	h.ev(OpCreate, "a")
+	h.after(settleDelay)
+	got := h.w.got
+	for _, w := range got {
+		if w.Kind == WorkRename || w.Kind == WorkMissed {
+			t.Errorf("offered %+v", w)
+		}
+	}
+	for _, w := range []Work{tomb("a", 1), read("a"), read("b")} {
+		if !slices.Contains(got, w) {
+			t.Errorf("offered:\n%s\nwant also %+v", workList(got), w)
+		}
+	}
+	h.w.got = nil
+	h.s.Complete(read("a"), durableResult(diskStat(t, h.root, "a"), 2))
+	h.s.Complete(read("b"), durableResult(diskStat(t, h.root, "b"), 3))
+	if h.s.Owed(mark).Work {
+		t.Error("the barrier still owes work once a and b are read")
+	}
+	h.wantLost(mark, false)
 }
 
 // What happens to the swapped-in file before the events are handled does
