@@ -57,6 +57,15 @@ import {
   type WorkspaceUnregisterResult,
   type WorkspaceStatusParams,
   type WorkspaceStatusResult,
+  type WorkspaceReportParams,
+  type WorkspaceReportResult,
+  type StorageUsageParams,
+  type StorageUsageResult,
+  type StorageGCParams,
+  type StorageGCResult,
+  type StorageGCFinishedParams,
+  type GCInProgressData,
+  type CaptureNotRunningData,
   Notification,
 } from "./protocol";
 
@@ -387,6 +396,60 @@ const samples: Record<string, unknown> = {
   "error.restore_in_progress.data.json": {
     workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
   } satisfies DeepRequired<RestoreInProgressData>,
+  [`${Method.WorkspaceReport}.params.json`]: {
+    workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
+  } satisfies DeepRequired<WorkspaceReportParams>,
+  [`${Method.WorkspaceReport}.result.json`]: {
+    coverage: {
+      in_scope: 1840,
+      protected: 1838,
+      excluded: [
+        { class: "excluded_default", rule: "node_modules/", folders: 3, files: 0 },
+        { class: "excluded_secret", rule: ".env", folders: 0, files: 1 },
+      ],
+      max_file_bytes: 33554432,
+      oversize: [{ path: "data/dump.sql", size: 52428800 }],
+      oversize_total: 1,
+      unwatched: ["vendor/big"],
+      unwatched_total: 1,
+      partial: false,
+    },
+    last_durable_ms: 1766677201500,
+    gaps: [{ from_ms: 1766670000000, to_ms: 1766670004000, scope: "vendor/big", reason: "backpressure" }],
+    gaps_total: 1,
+  } satisfies DeepRequired<WorkspaceReportResult>,
+  [`${Method.StorageUsage}.params.json`]: {
+    workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
+  } satisfies DeepRequired<StorageUsageParams>,
+  [`${Method.StorageUsage}.result.json`]: {
+    total_bytes: 52690944,
+    pack_bytes: 50331648,
+    content_bytes: 20971520,
+    chunk_bytes: 25165824,
+    manifest_bytes: 4096,
+    unreferenced_bytes: 4190208,
+    metadata_bytes: 2097152,
+    git_link_bytes: 262144,
+    other_bytes: 0,
+    top_paths: [{ path: "data/dump.sql", bytes: 25169920, versions: 3 }],
+  } satisfies DeepRequired<StorageUsageResult>,
+  [`${Method.StorageGC}.params.json`]: {
+    workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
+    aggressive: true,
+  } satisfies DeepRequired<StorageGCParams>,
+  [`${Method.StorageGC}.result.json`]: {} satisfies DeepRequired<StorageGCResult>,
+  [`${Notification.StorageGCFinished}.params.json`]: {
+    workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
+    freed_bytes: 8388608,
+    busy: true,
+    error: "storage.gc stopped: the capture of the workspace stopped, its history was purged or the daemon stopped; what it removed stays removed",
+  } satisfies DeepRequired<StorageGCFinishedParams>,
+  "error.gc_in_progress.data.json": {
+    workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
+  } satisfies DeepRequired<GCInProgressData>,
+  "error.capture_not_running.data.json": {
+    workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
+  } satisfies DeepRequired<CaptureNotRunningData>,
 };
 
 function readGolden(file: string): unknown {
@@ -449,6 +512,8 @@ describe("protocol constants", () => {
       StoreDamaged: -32005,
       StorePermissions: -32006,
       RestoreInProgress: -32007,
+      GCInProgress: -32008,
+      CaptureNotRunning: -32009,
     });
   });
 

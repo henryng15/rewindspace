@@ -914,3 +914,201 @@ type ObjectReadResult struct {
 	// Size is the length of the whole content.
 	Size int64 `json:"size"`
 }
+
+// Report and storage (T1.5.9). Kept in a block of its own.
+
+// The report and storage methods (docs/phases/
+// phase-1-workspace-protection.md section 6).
+const (
+	// MethodWorkspaceReport returns the Protection Report of a workspace
+	// (P1-FR-92).
+	MethodWorkspaceReport = "workspace.report"
+	// MethodStorageUsage returns what the history of a workspace uses on
+	// disk (P1-FR-74).
+	MethodStorageUsage = "storage.usage"
+	// MethodStorageGC starts the retention sweep and compaction of a
+	// workspace now (P1-FR-74, Free space now) and returns at once.
+	MethodStorageGC = "storage.gc"
+
+	// NotifyStorageGCFinished carries a StorageGCFinishedParams when a run
+	// that storage.gc started ends.
+	NotifyStorageGCFinished = "storage.gc.finished"
+)
+
+// CodeGCInProgress: storage.gc while a run of storage.gc for the
+// workspace goes on (provisional decision of 2026-12-27). The error data
+// is a GCInProgressData.
+const CodeGCInProgress = -32008
+
+// GCInProgressData is the error data of CodeGCInProgress.
+type GCInProgressData struct {
+	WorkspaceID string `json:"workspace_id"`
+}
+
+// CodeCaptureNotRunning: storage.gc on a registered workspace whose
+// capture does not run, as it failed to start (provisional decision of
+// 2026-12-27); workspace.status says why. The error data is a
+// CaptureNotRunningData.
+const CodeCaptureNotRunning = -32009
+
+// CaptureNotRunningData is the error data of CodeCaptureNotRunning.
+type CaptureNotRunningData struct {
+	WorkspaceID string `json:"workspace_id"`
+}
+
+// Bounds of the lists of the report and of storage.usage.
+const (
+	// ReportMaxItems bounds the over-size and unwatched lists.
+	ReportMaxItems = 20
+	// ReportMaxGaps bounds the gap list.
+	ReportMaxGaps = 50
+	// UsageMaxPaths bounds the top paths.
+	UsageMaxPaths = 20
+)
+
+// WorkspaceReportParams asks for the report of one workspace.
+type WorkspaceReportParams struct {
+	WorkspaceID string `json:"workspace_id"`
+}
+
+// WorkspaceReportResult is the Protection Report of a workspace.
+type WorkspaceReportResult struct {
+	// Coverage is absent while no capture of the workspace runs: a
+	// workspace unregistered with its history kept, or one whose capture
+	// is stopped (its status says why).
+	Coverage *ReportCoverage `json:"coverage,omitempty"`
+	// LastDurableMS is the capture time of the newest version stored, 0
+	// when there is none.
+	LastDurableMS int64 `json:"last_durable_ms"`
+	// Gaps are the gaps open now or ended in the last 7 days, newest start
+	// first, at most ReportMaxGaps of GapsTotal.
+	Gaps      []ReportGap `json:"gaps"`
+	GapsTotal int64       `json:"gaps_total"`
+}
+
+// ReportCoverage is what a walk of the workspace found, as the scope of
+// its capture decides.
+type ReportCoverage struct {
+	// InScope counts the regular files at or below the per-file limit and
+	// the symlinks that are in scope (spec 1.1). Git object files, which
+	// Git protection links (spec 1.5), are not counted.
+	InScope int64 `json:"in_scope"`
+	// Protected counts, of those, the files whose content on disk now has
+	// a durable version: same stat tuple as the last read the capture
+	// committed. Absent while paused, when nothing is read.
+	Protected *int64 `json:"protected,omitempty"`
+	// Excluded counts what is out of scope, by class and rule, sorted.
+	Excluded []ReportExclusion `json:"excluded"`
+	// MaxFileBytes is the per-file limit (maxFileSizeMiB).
+	MaxFileBytes int64 `json:"max_file_bytes"`
+	// Oversize lists the in-scope regular files over MaxFileBytes, largest
+	// first, at most ReportMaxItems of OversizeTotal.
+	Oversize      []ReportFile `json:"oversize"`
+	OversizeTotal int64        `json:"oversize_total"`
+	// Unwatched lists the folders without a watch, sorted, at most
+	// ReportMaxItems of UnwatchedTotal.
+	Unwatched      []string `json:"unwatched"`
+	UnwatchedTotal int64    `json:"unwatched_total"`
+	// Partial says the walk stopped at its time budget or could not read
+	// a folder: every count above is then a lower bound.
+	Partial bool `json:"partial"`
+}
+
+// ReportExclusion counts what one rule keeps out of scope.
+type ReportExclusion struct {
+	// Class is excluded_default, excluded_user, excluded_secret or
+	// unsupported_subtree.
+	Class string `json:"class"`
+	// Rule is the default rule, the rewindspace.exclude entry, the secret
+	// pattern, rewindspace.protectGitDir, or the filesystem type of an
+	// unsupported subtree.
+	Rule string `json:"rule"`
+	// Folders and Files count the topmost folders and the files the rule
+	// decides; nothing below an excluded folder is counted.
+	Folders int64 `json:"folders"`
+	Files   int64 `json:"files"`
+}
+
+// ReportFile is a file and its size in bytes.
+type ReportFile struct {
+	Path string `json:"path"` // relative to the workspace root
+	Size int64  `json:"size"`
+}
+
+// ReportGap is one gap record (spec section 7).
+type ReportGap struct {
+	FromMS int64 `json:"from_ms"`
+	ToMS   int64 `json:"to_ms,omitempty"` // absent while open
+	// Scope is the folder the gap covers, absent for the whole workspace.
+	Scope  string `json:"scope,omitempty"`
+	Reason string `json:"reason"`
+}
+
+// StorageUsageParams asks for the storage use of one workspace.
+type StorageUsageParams struct {
+	WorkspaceID string `json:"workspace_id"`
+}
+
+// StorageUsageResult is what the history of a workspace uses on disk.
+type StorageUsageResult struct {
+	// TotalBytes is the size of the workspace store, as store_bytes.
+	TotalBytes int64 `json:"total_bytes"`
+	// PackBytes is the size of the pack files, which hold the content.
+	PackBytes int64 `json:"pack_bytes"`
+	// ContentBytes, ChunkBytes and ManifestBytes are the bytes of the
+	// pack records of the stored objects: whole contents, chunks of large
+	// contents, and the manifests that list those chunks.
+	ContentBytes  int64 `json:"content_bytes"`
+	ChunkBytes    int64 `json:"chunk_bytes"`
+	ManifestBytes int64 `json:"manifest_bytes"`
+	// UnreferencedBytes is PackBytes less those records: records no
+	// stored object needs and pack headers, which compaction frees.
+	UnreferencedBytes int64 `json:"unreferenced_bytes"`
+	// MetadataBytes is the size of the database and its journal files.
+	MetadataBytes int64 `json:"metadata_bytes"`
+	// GitLinkBytes is the size of the Git object links, counted as
+	// store_bytes counts them: a link costs nothing while its object is
+	// still in the workspace.
+	GitLinkBytes int64 `json:"git_link_bytes"`
+	// OtherBytes is the rest of TotalBytes.
+	OtherBytes int64 `json:"other_bytes"`
+	// TopPaths are the paths with the largest history, largest first, at
+	// most UsageMaxPaths.
+	TopPaths []UsagePath `json:"top_paths"`
+}
+
+// UsagePath is the history size of one path.
+type UsagePath struct {
+	Path string `json:"path"` // relative to the workspace root
+	// Bytes are the pack bytes of the objects its versions name, each
+	// counted once for the path; an object two paths share counts for
+	// both.
+	Bytes    int64 `json:"bytes"`
+	Versions int64 `json:"versions"` // versions rows of the path
+}
+
+// StorageGCParams asks for GC and compaction of one workspace now.
+type StorageGCParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	// Aggressive also compacts the sealed packs that are half live or
+	// more. It never shortens retention.
+	Aggressive bool `json:"aggressive"`
+}
+
+// StorageGCResult is empty: the run goes on after the reply, and
+// storage.gc.finished says how it ended.
+type StorageGCResult struct{}
+
+// StorageGCFinishedParams says how a run of storage.gc ended.
+type StorageGCFinishedParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	// FreedBytes is how much the pack files shrank over the run; content
+	// stored meanwhile counts against it.
+	FreedBytes int64 `json:"freed_bytes"`
+	// Busy is set when a failed restore held GC back: the versions it may
+	// resume from are kept until it is resumed or undone.
+	Busy bool `json:"busy"`
+	// Error says why the run failed or stopped; what it removed before
+	// stays removed.
+	Error string `json:"error,omitempty"`
+}

@@ -64,9 +64,16 @@ var goldens = []struct {
 	{MethodFileHistory + ".result.json", func() any { return new(FileHistoryResult) }},
 	{MethodObjectRead + ".params.json", func() any { return new(ObjectReadParams) }},
 	{MethodObjectRead + ".result.json", func() any { return new(ObjectReadResult) }},
+	{MethodWorkspaceReport + ".params.json", func() any { return new(WorkspaceReportParams) }},
+	{MethodWorkspaceReport + ".result.json", func() any { return new(WorkspaceReportResult) }},
+	{MethodStorageUsage + ".params.json", func() any { return new(StorageUsageParams) }},
+	{MethodStorageUsage + ".result.json", func() any { return new(StorageUsageResult) }},
+	{MethodStorageGC + ".params.json", func() any { return new(StorageGCParams) }},
+	{MethodStorageGC + ".result.json", func() any { return new(StorageGCResult) }},
 	{NotifyStatusChanged + ".params.json", func() any { return new(StatusChangedParams) }},
 	{NotifyActionRisky + ".params.json", func() any { return new(ActionRiskyParams) }},
 	{NotifyRestoreProgress + ".params.json", func() any { return new(RestoreProgressParams) }},
+	{NotifyStorageGCFinished + ".params.json", func() any { return new(StorageGCFinishedParams) }},
 	{"error.protocol_mismatch.data.json", func() any { return new(ProtocolMismatchData) }},
 	{"error.unsupported_filesystem.data.json", func() any { return new(UnsupportedFilesystemData) }},
 	{"error.store_damaged.data.json", func() any { return new(StoreDamagedData) }},
@@ -74,6 +81,8 @@ var goldens = []struct {
 	{"error.workspace_paused.data.json", func() any { return new(WorkspacePausedData) }},
 	{"error.restore_applying.data.json", func() any { return new(RestoreApplyingData) }},
 	{"error.restore_in_progress.data.json", func() any { return new(RestoreInProgressData) }},
+	{"error.gc_in_progress.data.json", func() any { return new(GCInProgressData) }},
+	{"error.capture_not_running.data.json", func() any { return new(CaptureNotRunningData) }},
 }
 
 func TestGoldenFiles(t *testing.T) {
@@ -241,6 +250,9 @@ func TestErrorCodes(t *testing.T) {
 		{"CodeStoreDamaged", CodeStoreDamaged, -32005},
 		{"CodeWorkspacePaused", CodeWorkspacePaused, -32002},
 		{"CodeRestoreApplying", CodeRestoreApplying, -32003},
+		{"CodeRestoreInProgress", CodeRestoreInProgress, -32007},
+		{"CodeGCInProgress", CodeGCInProgress, -32008},
+		{"CodeCaptureNotRunning", CodeCaptureNotRunning, -32009},
 	}
 	for _, c := range codes {
 		if c.got != c.want {
@@ -248,7 +260,7 @@ func TestErrorCodes(t *testing.T) {
 		}
 	}
 	// Codes we define ourselves stay in the JSON-RPC server error range.
-	for _, code := range []int{CodeProtocolMismatch, CodeUnsupportedFilesystem, CodeStoreDamaged, CodeWorkspacePaused, CodeRestoreApplying} {
+	for _, code := range []int{CodeProtocolMismatch, CodeUnsupportedFilesystem, CodeStoreDamaged, CodeWorkspacePaused, CodeRestoreApplying, CodeRestoreInProgress, CodeGCInProgress, CodeCaptureNotRunning} {
 		if code < -32099 || code > -32000 {
 			t.Errorf("custom code %d outside -32099..-32000", code)
 		}

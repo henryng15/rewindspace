@@ -28,6 +28,9 @@ export const Method = {
   ActionGet: "action.get",
   FileHistory: "file.history",
   ObjectRead: "object.read",
+  WorkspaceReport: "workspace.report",
+  StorageUsage: "storage.usage",
+  StorageGC: "storage.gc",
 } as const;
 
 /** Notifications the daemon sends, with no id, after a successful daemon.hello. */
@@ -35,6 +38,7 @@ export const Notification = {
   StatusChanged: "status.changed",
   ActionRisky: "action.risky",
   RestoreProgress: "restore.progress",
+  StorageGCFinished: "storage.gc.finished",
 } as const;
 
 /**
@@ -63,6 +67,10 @@ export const ErrorCode = {
   StorePermissions: -32006,
   /** restore.apply or restore.undo while a restore of the workspace runs; error data is a RestoreInProgressData. */
   RestoreInProgress: -32007,
+  /** storage.gc while a run for the workspace goes on; error data is a GCInProgressData. */
+  GCInProgress: -32008,
+  /** storage.gc on a registered workspace whose capture failed to start; error data is a CaptureNotRunningData. */
+  CaptureNotRunning: -32009,
 } as const;
 
 export interface HelloParams {
@@ -722,4 +730,120 @@ export interface ObjectReadResult {
   eof: boolean;
   /** Length of the whole content. */
   size: number;
+}
+
+/** Bounds of the lists of workspace.report and storage.usage. */
+export const REPORT_MAX_ITEMS = 20;
+export const REPORT_MAX_GAPS = 50;
+export const USAGE_MAX_PATHS = 20;
+
+export interface WorkspaceReportParams {
+  workspace_id: string;
+}
+
+/** The Protection Report of a workspace (P1-FR-92). */
+export interface WorkspaceReportResult {
+  /** Absent while no capture of the workspace runs (kept history, a stopped capture). */
+  coverage?: ReportCoverage;
+  /** Capture time of the newest version stored; 0 when none. */
+  last_durable_ms: number;
+  /** Open now or ended in the last 7 days, newest start first, at most REPORT_MAX_GAPS of gaps_total. */
+  gaps: ReportGap[];
+  gaps_total: number;
+}
+
+export interface ReportCoverage {
+  /** In-scope regular files at or below the per-file limit, and symlinks. */
+  in_scope: number;
+  /** Of those, the files whose content on disk now has a durable version. Absent while paused. */
+  protected?: number;
+  /** Out of scope, by class and rule. */
+  excluded: ReportExclusion[];
+  max_file_bytes: number;
+  /** Largest first, at most REPORT_MAX_ITEMS of oversize_total. */
+  oversize: ReportFile[];
+  oversize_total: number;
+  /** Folders without a watch, sorted, at most REPORT_MAX_ITEMS of unwatched_total. */
+  unwatched: string[];
+  unwatched_total: number;
+  /** The walk stopped at its time budget or could not read a folder: the counts are lower bounds. */
+  partial: boolean;
+}
+
+export type ExclusionClass = "excluded_default" | "excluded_user" | "excluded_secret" | "unsupported_subtree";
+
+export interface ReportExclusion {
+  class: ExclusionClass;
+  rule: string;
+  folders: number;
+  files: number;
+}
+
+export interface ReportFile {
+  path: string;
+  size: number;
+}
+
+export interface ReportGap {
+  from_ms: number;
+  /** Absent while open. */
+  to_ms?: number;
+  /** Absent for the whole workspace. */
+  scope?: string;
+  reason: string;
+}
+
+export interface StorageUsageParams {
+  workspace_id: string;
+}
+
+/** What the history of a workspace uses on disk (P1-FR-74). */
+export interface StorageUsageResult {
+  total_bytes: number;
+  pack_bytes: number;
+  content_bytes: number;
+  chunk_bytes: number;
+  manifest_bytes: number;
+  unreferenced_bytes: number;
+  metadata_bytes: number;
+  git_link_bytes: number;
+  other_bytes: number;
+  /** Largest first, at most USAGE_MAX_PATHS. */
+  top_paths: UsagePath[];
+}
+
+export interface UsagePath {
+  path: string;
+  bytes: number;
+  versions: number;
+}
+
+export interface StorageGCParams {
+  workspace_id: string;
+  /** Also compact the sealed packs that are half live or more; never shortens retention. */
+  aggressive: boolean;
+}
+
+/** Returned once the run started; storage.gc.finished follows. */
+export type StorageGCResult = Record<string, never>;
+
+/** Sent when a run of storage.gc ends. */
+export interface StorageGCFinishedParams {
+  workspace_id: string;
+  /** How much the pack files shrank over the run. */
+  freed_bytes: number;
+  /** A failed restore held GC back. */
+  busy: boolean;
+  /** Why the run failed or stopped; what it removed stays removed. */
+  error?: string;
+}
+
+/** Error data of ErrorCode.GCInProgress. */
+export interface GCInProgressData {
+  workspace_id: string;
+}
+
+/** Error data of ErrorCode.CaptureNotRunning. */
+export interface CaptureNotRunningData {
+  workspace_id: string;
 }

@@ -116,6 +116,8 @@ func newServer(version string, log *slog.Logger, reg *registry) *server {
 		reg.notifyRisky.Store(&risky)
 		notifyRestore := s.notifyRestore
 		reg.notifyRestore.Store(&notifyRestore)
+		notifyGC := s.notifyGC
+		reg.notifyGC.Store(&notifyGC)
 	}
 	return s
 }
@@ -133,6 +135,11 @@ func (s *server) notifyRisky(p proto.ActionRiskyParams) {
 // notifyRestore sends restore.progress to every client that said hello.
 func (s *server) notifyRestore(p proto.RestoreProgressParams) {
 	s.broadcast(proto.NotifyRestoreProgress, p)
+}
+
+// notifyGC sends storage.gc.finished to every client that said hello.
+func (s *server) notifyGC(p proto.StorageGCFinishedParams) {
+	s.broadcast(proto.NotifyStorageGCFinished, p)
 }
 
 // broadcast sends the notification method with params to every client
@@ -495,6 +502,39 @@ func (s *server) dispatch(method string, params json.RawMessage) (any, *rpcError
 			return nil, err
 		}
 		res, rerr := s.reg.purge(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
+
+	case proto.MethodWorkspaceReport:
+		var p proto.WorkspaceReportParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.report(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
+
+	case proto.MethodStorageUsage:
+		var p proto.StorageUsageParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.storageUsage(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
+
+	case proto.MethodStorageGC:
+		var p proto.StorageGCParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.storageGC(context.Background(), p)
 		if rerr != nil {
 			return nil, rerr
 		}

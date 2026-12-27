@@ -21,13 +21,15 @@ import (
 )
 
 // ipcClient is a connection to a daemon serving a registry on a real Unix
-// socket, which keeps the restore.progress notifications it gets.
+// socket, which keeps the restore.progress and storage.gc.finished
+// notifications it gets.
 type ipcClient struct {
 	t        *testing.T
 	conn     net.Conn
 	id       int
 	replies  chan ipcReply
 	progress chan proto.RestoreProgressParams
+	gcDone   chan proto.StorageGCFinishedParams
 	// seen holds the applying notifications ended read.
 	seen []proto.RestoreProgressParams
 }
@@ -61,7 +63,8 @@ func newIPCClient(t *testing.T, r *registry) *ipcClient {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cl := &ipcClient{t: t, conn: conn, replies: make(chan ipcReply, 1), progress: make(chan proto.RestoreProgressParams, 1024)}
+	cl := &ipcClient{t: t, conn: conn, replies: make(chan ipcReply, 1), progress: make(chan proto.RestoreProgressParams, 1024),
+		gcDone: make(chan proto.StorageGCFinishedParams, 64)}
 	read := make(chan struct{})
 	go func() {
 		defer close(read)
@@ -91,6 +94,12 @@ func newIPCClient(t *testing.T, r *registry) *ipcClient {
 					t.Errorf("restore.progress %s: %v", msg.Params, err)
 				}
 				cl.progress <- p
+			case msg.Method == proto.NotifyStorageGCFinished:
+				var p proto.StorageGCFinishedParams
+				if err := json.Unmarshal(msg.Params, &p); err != nil {
+					t.Errorf("storage.gc.finished %s: %v", msg.Params, err)
+				}
+				cl.gcDone <- p
 			}
 		}
 	}()

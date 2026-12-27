@@ -454,6 +454,7 @@ func (r *registry) removeStore(id string) (moved bool, err error) {
 		return false, err
 	}
 	r.stopCapture(id)
+	r.stopGC(id) // a storage.gc run no longer uses the store
 	tmp := filepath.Join(r.dataDir, workspacesDir, newPrefix+newID())
 	err = os.Rename(dir, tmp)
 	if errors.Is(err, fs.ErrNotExist) {

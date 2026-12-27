@@ -61,6 +61,19 @@ func (e sourceError) Unwrap() error { return e.error }
 // the size of that pack, and stops with the error pace returns. A nil
 // pace is Compact.
 func (s *ObjectStore) CompactPaced(ctx context.Context, pace func(context.Context, int64) error) (CompactReport, error) {
+	return s.compactPaced(ctx, pace, false)
+}
+
+// CompactAllPaced is CompactPaced that also compacts every sealed pack
+// holding a record no objects row names, whatever its live ratio
+// (storage.gc with aggressive, T1.5.9). A pack whose records are all live
+// is left as it is.
+func (s *ObjectStore) CompactAllPaced(ctx context.Context, pace func(context.Context, int64) error) (CompactReport, error) {
+	return s.compactPaced(ctx, pace, true)
+}
+
+// compactPaced is CompactPaced, and with all CompactAllPaced.
+func (s *ObjectStore) compactPaced(ctx context.Context, pace func(context.Context, int64) error, all bool) (CompactReport, error) {
 	var rep CompactReport
 	files, err := listPackFiles(s.dir)
 	if err != nil {
@@ -71,7 +84,7 @@ func (s *ObjectStore) CompactPaced(ctx context.Context, pace func(context.Contex
 		if err := ctx.Err(); err != nil {
 			return rep, errors.Join(append(unreadable, err)...)
 		}
-		read, err := s.compactPack(ctx, seq, files[seq], &rep)
+		read, err := s.compactPack(ctx, seq, files[seq], &rep, all)
 		if err != nil {
 			err = fmt.Errorf("compact pack %d: %w", seq, err)
 			var source sourceError
@@ -100,9 +113,11 @@ type copyRecord struct {
 	off int64        // in the pack being compacted
 }
 
-// compactPack compacts pack seq, the file name, if it is due. read is the
-// size of the pack when it was opened to be read, else 0.
-func (s *ObjectStore) compactPack(ctx context.Context, seq uint64, name string, rep *CompactReport) (int64, error) {
+// compactPack compacts pack seq, the file name, if it is due: a sealed
+// pack less than half live, or with all any sealed pack not all live, and
+// a damaged pack. read is the size of the pack when it was opened to be
+// read, else 0.
+func (s *ObjectStore) compactPack(ctx context.Context, seq uint64, name string, rep *CompactReport, all bool) (int64, error) {
 	var read int64
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -130,7 +145,8 @@ func (s *ObjectStore) compactPack(ctx context.Context, seq uint64, name string, 
 		for _, row := range rows {
 			live += row.storedLen.Int64 + RecordHeaderSize + RecordTagSize
 		}
-		if len(rows) > 0 && live*2 >= fi.Size()-PackHeaderSize-PackFooterSize {
+		records := fi.Size() - PackHeaderSize - PackFooterSize
+		if len(rows) > 0 && (!all && live*2 >= records || all && live >= records) {
 			return read, nil
 		}
 	}
