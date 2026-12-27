@@ -51,6 +51,16 @@ type registry struct {
 	kc      store.Keychain
 	log     *slog.Logger
 
+	// tmpDir holds the temp files of object.read, $STATE_DIR/tmp; empty
+	// when it is not known (T1.4.7).
+	tmpDir string
+	// holdRead is a seam for tests: object.read calls it with the context
+	// of its read once it holds the store, before it reads.
+	holdRead func(context.Context)
+	// tempMu makes object.read write its temp files one at a time, so
+	// their cap holds.
+	tempMu sync.Mutex
+
 	// Seams for tests: the mount table, the root of /proc for the watch
 	// count, and the uid and pid whose watches count.
 	readMounts func() ([]mounts.Mount, error)
@@ -192,6 +202,12 @@ func (r *registry) start(ctx context.Context) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.tmpDir != "" {
+		// No client reads a temp file of object.read a stopped daemon left.
+		if err := cleanObjectTemps(r.tmpDir); err != nil {
+			r.log.Warn("cannot remove the temp files left in the runtime directory", "dir", r.tmpDir, "err", err)
+		}
+	}
 	if r.dataDir == "" {
 		r.log.Warn("no data directory: workspace registration is not available")
 		return

@@ -185,6 +185,25 @@ func TestFile(t *testing.T) {
 	}
 }
 
+// T1.4.7 review, S2: a file plan refuses a version past retention (it and
+// the next version of its path were captured before the cutoff) with
+// history_expired, as file.history and object.read do; the newest version
+// is kept however old.
+func TestFileRefusesExpired(t *testing.T) {
+	e := newEnv(t)
+	old := e.add("x", store.VersionContent, "1", 30*24*time.Hour)
+	newest := e.add("x", store.VersionContent, "2", 8*24*time.Hour)
+	e.disk("x", "now")
+	p, err := e.p.File(context.Background(), old)
+	e.must(err)
+	if len(p.Items) != 0 {
+		t.Errorf("items %v, want none", p.Items)
+	}
+	wantEntries(t, "not restorable", p.NotRestorable, Entry{"x", HistoryExpired})
+	p, err = e.p.File(context.Background(), newest)
+	e.wantTargets(p, err, map[string]int64{"x": newest})
+}
+
 // An over-size target is still restored, and listed as not undoable.
 func TestUncovered(t *testing.T) {
 	e := newEnv(t)
