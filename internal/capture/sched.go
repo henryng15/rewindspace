@@ -769,7 +769,10 @@ func (s *Scheduler) Event(e Event) {
 			if err != nil {
 				break // gone: its delete event follows
 			}
-			if old, ok := s.table.Lookup(e.Path); ok && old.Stat.Mode == st.Mode {
+			// The table holds the last durable stat, not the one of a
+			// read in progress, which may have seen the mode before
+			// this change: that read hears of it.
+			if old, ok := s.table.Lookup(e.Path); ok && old.Stat.Mode == st.Mode && s.flights[e.Path] == nil {
 				break
 			}
 			s.dirty(e.Path, now, settleDelay)

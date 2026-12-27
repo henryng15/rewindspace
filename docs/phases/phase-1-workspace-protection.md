@@ -246,7 +246,7 @@ The daemon keeps at most a few ingest reads waiting for its workers, and the sch
 |---|---|
 | `IN_CREATE` (dir) | Add watch, then scan the new directory (files may have been created before the watch existed) |
 | `IN_CREATE`, `IN_CLOSE_WRITE`, `IN_MODIFY` (file) | Mark Dirty; `IN_CLOSE_WRITE` shortens settle to 50 ms |
-| `IN_ATTRIB` | Mark Dirty only if mode changed (stat compare). On a directory: scan it, since a `chmod` may have made it unreadable (T1.2.9) |
+| `IN_ATTRIB` | Mark Dirty only if mode changed (stat compare), or always while the path is being read, since the read may have taken its stat before the change. On a directory: scan it, since a `chmod` may have made it unreadable (T1.2.9) |
 | `IN_DELETE` | If last durable version exists: tombstone; if Dirty with no durable version: missed marker |
 | `IN_DELETE_SELF` / `IN_IGNORED` (dir) | Drop watch; descendants without explicit delete events get tombstones after a 200 ms grace scan |
 | `IN_MOVED_FROM` + `IN_MOVED_TO` (same cookie, ≤ 100 ms) | Rename: new path gets a content version pointing to the same object; old path gets a tombstone with `renamed_to` |
