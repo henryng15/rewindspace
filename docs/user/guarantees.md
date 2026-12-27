@@ -53,7 +53,7 @@ A checkpoint checks the whole folder before it records a moment: it handles ever
 
 A checkpoint covers changes that the kernel reported or that a scan can see. It does not cover a file written with no notification outside the folders it scans; on a supported filesystem with healthy watches, that does not happen.
 
-Checkpoints are refused while protection is paused. The command to create one, **Rewindspace: Create Checkpoint**, is coming.
+Checkpoints are refused while protection is paused. **Rewindspace: Create Checkpoint** creates one ([user guide](guide.md#create-a-checkpoint)).
 
 ## Restore
 

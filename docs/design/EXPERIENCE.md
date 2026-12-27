@@ -78,6 +78,11 @@ Honest, short, numeric. The UI states facts the daemon can prove and nothing mor
 | Pause Protection | information | `Protection paused for app. New changes are not captured until you resume.` | `Resume` |
 | Resume Protection | information | `Protection resumed for app. Checking for changes made while paused.` | none |
 | Checkpoint while paused | information | `Protection is paused for app, so no checkpoint was created.` | `Resume` |
+| Create Checkpoint label (T1.7.9, provisional) | `showInputBox` | Prompt `Label of the checkpoint of app (optional)`, placeholder `For example: before the refactor`. Escape cancels; an empty label is no label | none |
+| Create Checkpoint progress (T1.7.9, provisional) | `withProgress`, Notification location | Title `Creating a checkpoint of app...` while `checkpoint.create` runs (up to the 5 s barrier and the store write). Running the command again for the same folder meanwhile does nothing | none |
+| Create Checkpoint (T1.7.9, provisional) | information | `Created checkpoint "before refactor" for app. Level: checkpoint.` (`Created a checkpoint for app. Level: checkpoint.` with no label) | none |
+| Create Checkpoint, not every file checked (T1.7.9, provisional) | warning | `Created checkpoint "before refactor" for app. Level: best-effort.` followed by the [Barrier gap](#state-patterns) lines, at most 5, then `and {n} more.`; a gap on the folder root names the folder (`Checkpoint incomplete: app could not be scanned.`) | none |
+| Create Checkpoint failed (T1.7.9, provisional) | error | `Rewindspace could not create a checkpoint for app: {message}`, with the daemon's reason, for example for a label over 256 bytes or with a control character | none |
 | Restore while paused | information | `Protection is paused for app. Resume it to restore files.` | `Resume` |
 | Pause refused during a restore (T1.7.8, provisional) | error | `Rewindspace cannot pause protection for app while a restore is being applied.` (daemon `restore_applying` or `restore_in_progress`) | none |
 | Resume, folder not paused (T1.7.8, provisional) | information | `Protection is not paused for app.` | none |
@@ -170,7 +175,7 @@ One row per class that registration refuses (spec 6.3, P1-FR-02): every type tha
 - **Diff editor:** read-only left side from the `rewindspace:` scheme. Title `auth.py (15:40:12) ↔ current`.
 - **Restore defaults:** conflicts skipped, files created after the point kept. `Exact` and `Overwrite` are explicit choices with their own confirmation.
 - **Undo restore** sits on the completion notification and on the restore row. It covers the paths the pre-restore checkpoint captured (spec 4.3).
-- **Pause Protection and Resume Protection** act on the workspace folder of the active editor. In a multi-root workspace with no active editor in a registered folder, they ask with a QuickPick of the registered folders.
+- **Pause Protection, Resume Protection and Create Checkpoint** act on the workspace folder of the active editor. In a multi-root workspace with no active editor in a registered folder, they ask with a QuickPick of the registered folders.
 - **Settings** live under `rewindspace.*` in the native Settings editor. No custom settings UI.
 
 ## Accessibility Floor
