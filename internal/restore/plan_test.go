@@ -371,6 +371,14 @@ func TestUndoPausedAction(t *testing.T) {
 	if !p.PausedAction || p.Kind != KindActionUndo {
 		t.Errorf("plan = %+v", p)
 	}
+	// PausedRestorable gives the rule of the plan from the store alone.
+	got, _, _, err := e.p.PausedRestorable(context.Background(), PausedAction{
+		Paths: []string{"edited", "removed", "same", "made"}, PausedSeq: paused, ResumedSeq: resumed})
+	e.must(err)
+	want := []Entry{{"edited", ""}, {"made", NoCopyBeforePause}, {"removed", ""}, {"same", ""}}
+	if !slices.Equal(got, want) {
+		t.Errorf("PausedRestorable = %v, want %v", got, want)
+	}
 	for path, want := range map[string]State{
 		"edited": {Object: e.object(reconciled)}, "removed": {Absent: true},
 	} {

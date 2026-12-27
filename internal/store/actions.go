@@ -68,6 +68,13 @@ type TimelineAction struct {
 	// Risky: the risky action detector found the action risky
 	// (actions.risky, T1.3.4).
 	Risky bool
+	// PausedRow: the paused writer stored it (actions.paused, T1.3.8). It
+	// has no versions, its paths are in paused_paths, and StartedSeq is
+	// the seq after the last one stored before the pause. ResumedSeq is a
+	// seq above every version of the first reconcile scan after the pause,
+	// set once it ended, 0 until then.
+	PausedRow  bool
+	ResumedSeq int64
 	// LabelErr says the stored label could not be decrypted
 	// (ErrLabelMalformed or ErrLabelAuth); Label is then empty.
 	LabelErr error
@@ -98,9 +105,10 @@ func (m *Meta) Timeline(ctx context.Context, labels *LabelCipher, q TimelineQuer
 		where, args = append(where, "a.started_at_ms < ?"), append(args, q.UntilMS)
 	}
 	if q.Path != "" {
-		where = append(where, `EXISTS (SELECT 1 FROM versions fv JOIN paths fp ON fp.id = fv.path_id
-			WHERE fv.action_id = a.id AND fp.rel_path GLOB ?)`)
-		args = append(args, q.Path)
+		where = append(where, `(EXISTS (SELECT 1 FROM versions fv JOIN paths fp ON fp.id = fv.path_id
+			WHERE fv.action_id = a.id AND fp.rel_path GLOB ?) OR EXISTS (SELECT 1 FROM paused_paths fpp
+			WHERE fpp.action_id = a.id AND fpp.rel_path GLOB ?))`)
+		args = append(args, q.Path, q.Path)
 	}
 	page, err = m.timelinePage(ctx, labels, strings.Join(where, " AND "), append(args, q.Limit+1))
 	if err != nil || len(page) <= q.Limit {
@@ -131,32 +139,43 @@ func (m *Meta) Timeline(ctx context.Context, labels *LabelCipher, q TimelineQuer
 // holds for actions within retention; for an older action the tombstone
 // just before it can be gone, so a file it recreated counts as modified
 // (phase 1 section 5.6, "Timeline queries"). A missed marker counts as an
-// existing file whose content is not known.
+// existing file whose content is not known. A paused action (T1.3.8) has
+// no versions: each of its paused_paths rows says whether the path existed
+// before and after it, its size before is that of its newest version below
+// the action's started_seq (all from before the pause), and its size after
+// is not known (nothing was read).
 const timelineQuery = `
 WITH page AS MATERIALIZED (
-	SELECT a.id, a.kind, a.label, a.started_seq, a.ended_seq, a.started_at_ms, a.ended_at_ms, a.risky FROM actions a
+	SELECT a.id, a.kind, a.label, a.started_seq, a.ended_seq, a.started_at_ms, a.ended_at_ms, a.risky, a.paused,
+		a.resumed_seq FROM actions a
 	WHERE %s ORDER BY a.started_seq DESC, a.id DESC LIMIT ?
 ), last AS MATERIALIZED (
 	SELECT v.action_id AS aid, v.path_id AS pid, max(v.seq) AS seq, v.kind AS kind, v.size AS size
 	FROM versions v WHERE v.action_id IN (SELECT id FROM page) GROUP BY v.action_id, v.path_id
 ), files AS (
-	SELECT l.aid, l.pid, p.rel_path AS rel, l.size AS after_size, b.size AS before_size, l.kind IN (0, 2, 3) AS after,
+	SELECT l.aid, p.rel_path AS rel, l.size AS after_size, b.size AS before_size, l.kind IN (0, 2, 3) AS after,
 		CASE WHEN b.id IS NULL THEN p.first_seen_seq < pg.started_seq ELSE b.kind IN (0, 2, 3) END AS before
 	FROM last l JOIN page pg ON pg.id = l.aid JOIN paths p ON p.id = l.pid
 	LEFT JOIN versions b ON b.id = (SELECT id FROM versions WHERE path_id = l.pid AND seq < pg.started_seq
 		ORDER BY seq DESC LIMIT 1)
+	UNION ALL
+	SELECT pp.action_id, pp.rel_path, 0, b.size, pp.change IN (2, 3), pp.existed
+	FROM paused_paths pp JOIN page pg ON pg.id = pp.action_id
+	LEFT JOIN paths p ON p.rel_path = pp.rel_path
+	LEFT JOIN versions b ON b.id = (SELECT id FROM versions WHERE path_id = p.id AND seq < pg.started_seq
+		ORDER BY seq DESC LIMIT 1)
 )
 SELECT pg.id, pg.kind, pg.label, pg.started_seq, coalesce(pg.ended_seq, 0), pg.started_at_ms,
 	coalesce(pg.ended_at_ms, 0),
-	count(f.pid),
-	CASE WHEN count(f.pid) = 1 THEN min(f.rel) ELSE '' END,
+	count(f.rel),
+	CASE WHEN count(f.rel) = 1 THEN min(f.rel) ELSE '' END,
 	coalesce(sum(NOT f.before AND f.after), 0),
 	coalesce(sum(f.before AND f.after), 0),
 	coalesce(sum(f.before AND NOT f.after), 0),
 	coalesce(sum(CASE WHEN f.after THEN coalesce(f.after_size, 0) WHEN f.before THEN coalesce(f.before_size, 0) ELSE 0 END), 0),
-	EXISTS (SELECT 1 FROM gaps g WHERE g.reason = 'paused' AND g.from_ms <= pg.started_at_ms
+	pg.paused OR EXISTS (SELECT 1 FROM gaps g WHERE g.reason = 'paused' AND g.from_ms <= pg.started_at_ms
 		AND (g.to_ms IS NULL OR pg.started_at_ms < g.to_ms)),
-	pg.risky
+	pg.risky, pg.paused, coalesce(pg.resumed_seq, 0)
 FROM page pg LEFT JOIN files f ON f.aid = pg.id
 GROUP BY pg.id ORDER BY pg.started_seq DESC, pg.id DESC`
 
@@ -173,7 +192,8 @@ func (m *Meta) timelinePage(ctx context.Context, labels *LabelCipher, where stri
 		var a TimelineAction
 		var label []byte
 		if err := rows.Scan(&a.ID, &a.Kind, &label, &a.StartedSeq, &a.EndedSeq, &a.StartedAtMS, &a.EndedAtMS,
-			&a.Files, &a.Path, &a.Created, &a.Modified, &a.Deleted, &a.BytesChanged, &a.Paused, &a.Risky); err != nil {
+			&a.Files, &a.Path, &a.Created, &a.Modified, &a.Deleted, &a.BytesChanged, &a.Paused, &a.Risky,
+			&a.PausedRow, &a.ResumedSeq); err != nil {
 			return nil, fmt.Errorf("read timeline: %w", err)
 		}
 		if a.Kind < 0 || int(a.Kind) >= len(actionKindNames) {

@@ -33,6 +33,7 @@ var migrations = [...]string{
 	migrationV7,
 	migrationV8,
 	migrationV9,
+	migrationV10,
 }
 
 // SchemaVersion is the newest metadata schema version this binary knows.
@@ -192,6 +193,21 @@ ALTER TABLE versions ADD COLUMN no_event INTEGER NOT NULL DEFAULT 0; -- 1: no ev
 const migrationV9 = `
 ALTER TABLE versions ADD COLUMN restore_id INTEGER;  -- NULL: not a restore's; 0: a pre-restore copy of a restore not recorded
 CREATE INDEX versions_restore ON versions(restore_id) WHERE restore_id IS NOT NULL;  -- the action of a restore
+`
+
+// migrationV10 stores the actions taken while paused (T1.3.8): an actions
+// row marked paused, with no version, and the paths of each,
+// docs/02-architecture.md section 4.2 "Migration 10".
+const migrationV10 = `
+ALTER TABLE actions ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;  -- 1: taken while paused: no versions, its paths in paused_paths
+ALTER TABLE actions ADD COLUMN resumed_seq INTEGER;                -- of a paused action: the seq when the first reconcile scan after the pause ended
+CREATE TABLE paused_paths(
+  action_id INTEGER NOT NULL REFERENCES actions(id),
+  rel_path TEXT NOT NULL,                -- workspace-relative, as paths.rel_path
+  change INTEGER NOT NULL,               -- its last change in the action: 0 deleted, 1 moved away, 2 created, 3 moved in
+  existed INTEGER NOT NULL,              -- 1: its first change was a delete or a move away, so it existed before the action
+  PRIMARY KEY(action_id, rel_path)
+) WITHOUT ROWID;
 `
 
 // busyTimeoutMS is how long a connection waits for a lock before SQLITE_BUSY.

@@ -706,7 +706,8 @@ func (p *Planner) decideUndo(versionIDs []int64, find func(int64) (store.PathHis
 }
 
 // UndoPausedAction plans the undo of an action taken while paused: every
-// path goes back to its copy from before the pause.
+// path goes back to its copy from before the pause, by the rule of
+// decidePaused, which PausedRestorable shares.
 func (p *Planner) UndoPausedAction(ctx context.Context, a PausedAction) (Plan, error) {
 	if a.ResumedSeq < a.PausedSeq {
 		return Plan{}, errors.New("restore plan: the reconcile scan of the resume has not ended")
@@ -716,33 +717,101 @@ func (p *Planner) UndoPausedAction(ctx context.Context, a PausedAction) (Plan, e
 		return Plan{}, err
 	}
 	b.plan.PausedAction = true
-	for _, rel := range slices.Compact(slices.Sorted(slices.Values(a.Paths))) {
-		h, _, err := p.Meta.History(ctx, rel)
-		if err != nil {
-			return Plan{}, err
-		}
-		n := upTo(h.Rows, a.PausedSeq)
-		if n == 0 || h.Rows[n-1].Kind == store.VersionTombstone {
-			b.refuse(rel, NoCopyBeforePause)
+	paths, hs, err := p.pausedHistories(ctx, a)
+	if err != nil {
+		return Plan{}, err
+	}
+	for _, rel := range paths {
+		d, now, _ := decidePaused(hs[rel], a, b.cutoffMS)
+		if d.why != "" {
+			b.refuse(rel, d.why)
 			continue
 		}
-		if n < len(h.Rows) && h.Rows[n].CapturedAtMS < b.cutoffMS {
-			b.refuse(rel, HistoryExpired)
-			continue
-		}
-		target, why := wanted(h.Rows[n-1])
-		resumed := h.Rows[upTo(h.Rows, a.ResumedSeq)-1]
-		expected, ok := state(resumed)
-		if why == "" && !ok {
-			why = MissedVersion
-		}
-		if why != "" {
-			b.refuse(rel, why)
-			continue
-		}
-		b.add(change{path: rel, target: target, expected: expected, now: &resumed})
+		b.add(change{path: rel, target: d.target, expected: d.expected, now: &now})
 	}
 	return b.finish(), nil
+}
+
+// PausedRestorable says, for each path of the paused action a, by path,
+// whether its undo restores it and if not why: the rule of
+// UndoPausedAction, from the store alone (action.get and the protection
+// summary of timeline.list, section 5.6). Before the reconcile scan of the
+// resume ended (a.ResumedSeq below a.PausedSeq) the state the resume found
+// is not known, so missed_version is not given yet. minMS and maxMS bound
+// the capture times the rule compared with the retention cutoff that were
+// not past it, both 0 when there were none: the answer stays the same
+// until the cutoff passes one of them (a capture time past it stays past).
+func (p *Planner) PausedRestorable(ctx context.Context, a PausedAction) (out []Entry, minMS, maxMS int64, err error) {
+	s, err := p.Meta.Settings(ctx)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	paths, hs, err := p.pausedHistories(ctx, a)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	cut := cutoff(s)
+	out = make([]Entry, 0, len(paths))
+	for _, rel := range paths {
+		d, _, atMS := decidePaused(hs[rel], a, cut)
+		if atMS >= cut {
+			if minMS == 0 || atMS < minMS {
+				minMS = atMS
+			}
+			maxMS = max(maxMS, atMS)
+		}
+		out = append(out, Entry{Path: rel, Reason: d.why})
+	}
+	return out, minMS, maxMS, nil
+}
+
+// pausedHistories returns the paths of a, sorted without repeats, and the
+// history of each that has versions, in one query, from its newest version
+// up to a.PausedSeq on: the rows decidePaused reads.
+func (p *Planner) pausedHistories(ctx context.Context, a PausedAction) ([]string, map[string]store.PathHistory, error) {
+	paths := slices.Compact(slices.Sorted(slices.Values(a.Paths)))
+	list, err := p.Meta.PathHistories(ctx, paths, a.PausedSeq)
+	if err != nil {
+		return nil, nil, err
+	}
+	hs := make(map[string]store.PathHistory, len(list))
+	for _, h := range list {
+		hs[h.Path] = h
+	}
+	return paths, hs, nil
+}
+
+// decidePaused is what the undo of the paused action a does with the path
+// of history h (empty when the path has no versions), with cutoffMS the
+// retention cutoff: the copy from before the pause, refused when there is
+// none, when the first version after it may have been removed
+// (history_expired), when it cannot be read, or when the reconcile scan of
+// the resume recorded a missed marker. now is the version at a.ResumedSeq
+// and atMS the capture time compared with cutoffMS, 0 when none was.
+func decidePaused(h store.PathHistory, a PausedAction, cutoffMS int64) (d undoDecision, now store.HistoryRow, atMS int64) {
+	n := upTo(h.Rows, a.PausedSeq)
+	if n == 0 || h.Rows[n-1].Kind == store.VersionTombstone {
+		d.why = NoCopyBeforePause
+		return d, now, 0
+	}
+	if n < len(h.Rows) {
+		atMS = h.Rows[n].CapturedAtMS
+		if atMS < cutoffMS {
+			d.why = HistoryExpired
+			return d, now, atMS
+		}
+	}
+	d.target, d.why = wanted(h.Rows[n-1])
+	if a.ResumedSeq < a.PausedSeq {
+		return d, now, atMS
+	}
+	now = h.Rows[upTo(h.Rows, a.ResumedSeq)-1]
+	expected, ok := state(now)
+	d.expected = expected
+	if d.why == "" && !ok {
+		d.why = MissedVersion
+	}
+	return d, now, atMS
 }
 
 // Checkpoint plans a restore to the checkpoint id (section 5.7.3).

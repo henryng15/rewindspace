@@ -425,18 +425,25 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 }
 
 // watchPaused takes the events of a paused workspace. Nothing is read or
-// stored for them; w groups the deletes among them and checks them for
-// risk (T1.3.4), every timelineTick and at the stop.
+// stored for them; w groups them, checks them for risk (T1.3.4) and stores
+// the actions (T1.3.8), every timelineTick and at the stop.
 func (c *wsCapture) watchPaused(w *timelineWriter) {
 	defer c.wg.Done()
 	t := time.NewTicker(timelineTick)
 	defer t.Stop()
-	write := func(final bool) {
-		if err := w.write(context.Background(), time.Now(), time.Time{}, false, final); err != nil {
+	write := func(final bool) error {
+		err := w.write(context.Background(), time.Now(), time.Time{}, false, final)
+		if err != nil {
 			c.log.Error("checking the actions taken while paused failed", "err", err)
 		}
+		return err
 	}
-	defer write(true)
+	defer func() {
+		// No round follows the stop, so a failed last write is tried once more.
+		if write(true) != nil {
+			_ = write(true)
+		}
+	}()
 	for {
 		select {
 		case <-c.ctx.Done():

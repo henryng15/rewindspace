@@ -778,7 +778,7 @@ func keptSummary(t *testing.T, r *registry, id string) func() bool {
 	now := time.Now().UnixMilli()
 	a := store.TimelineAction{ID: 999_999, StartedSeq: 1, EndedSeq: 2, StartedAtMS: now, EndedAtMS: now}
 	_, gen, _ := r.summaries.get(id, st, a)
-	r.summaries.put(id, gen, st, a.ID, 1, st.cutoffMS(), now, now)
+	r.summaries.put(id, gen, st, a, 1, st.cutoffMS(), now, now)
 	kept := func() bool {
 		_, _, ok := r.summaries.get(id, st, a)
 		return ok

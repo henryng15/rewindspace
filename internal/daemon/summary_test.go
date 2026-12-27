@@ -19,7 +19,7 @@ func TestSummaryCache(t *testing.T) {
 		t.Fatal("empty cache gave a summary")
 	}
 	_, gen, _ := c.get("w", st, a)
-	c.put("w", gen, st, a.ID, 3, st.cutoffMS(), a.StartedAtMS, a.EndedAtMS)
+	c.put("w", gen, st, a, 3, st.cutoffMS(), a.StartedAtMS, a.EndedAtMS)
 	if n, _, ok := c.get("w", st, a); !ok || n != 3 {
 		t.Fatalf("kept summary %d, %v; want 3", n, ok)
 	}
@@ -36,12 +36,12 @@ func TestSummaryCache(t *testing.T) {
 	if _, _, ok := c.get("w", st, a); ok {
 		t.Fatal("a summary held after a drop")
 	}
-	c.put("w", gen, st, a.ID, 9, st.cutoffMS(), a.StartedAtMS, a.EndedAtMS)
+	c.put("w", gen, st, a, 9, st.cutoffMS(), a.StartedAtMS, a.EndedAtMS)
 	if _, _, ok := c.get("w", st, a); ok {
 		t.Fatal("a put from before the drop was kept")
 	}
 	_, gen, _ = c.get("w", st, a)
-	c.put("w", gen, st, a.ID, 4, st.cutoffMS(), a.StartedAtMS, a.EndedAtMS)
+	c.put("w", gen, st, a, 4, st.cutoffMS(), a.StartedAtMS, a.EndedAtMS)
 	if n, _, ok := c.get("w", st, a); !ok || n != 4 {
 		t.Fatalf("summary after the drop %d, %v; want 4", n, ok)
 	}
@@ -50,14 +50,27 @@ func TestSummaryCache(t *testing.T) {
 	// the summary was made: read again. Once made with the cutoff past
 	// its end, it holds.
 	old := store.TimelineAction{ID: 8, StartedAtMS: st.cutoffMS() - 1000, EndedAtMS: st.cutoffMS() + 60_000}
-	c.put("w", gen, st, old.ID, 1, st.cutoffMS(), old.StartedAtMS, old.EndedAtMS)
+	c.put("w", gen, st, old, 1, st.cutoffMS(), old.StartedAtMS, old.EndedAtMS)
 	if _, _, ok := c.get("w", st, old); ok {
 		t.Fatal("a summary held while the cutoff crosses the action")
 	}
 	past := store.TimelineAction{ID: 9, StartedAtMS: st.cutoffMS() - 2000, EndedAtMS: st.cutoffMS() - 1000}
-	c.put("w", gen, st, past.ID, 2, st.cutoffMS(), past.StartedAtMS, past.EndedAtMS)
+	c.put("w", gen, st, past, 2, st.cutoffMS(), past.StartedAtMS, past.EndedAtMS)
 	if n, _, ok := c.get("w", st, past); !ok || n != 2 {
 		t.Fatalf("summary of an action past the cutoff %d, %v; want 2", n, ok)
+	}
+
+	// T1.3.8 review, should-fix 2: the summary of an action taken while
+	// paused, made before its resumed_seq was set, is computed again once
+	// it is (the missed_version check).
+	paused := store.TimelineAction{ID: 10, StartedAtMS: now, EndedAtMS: now, PausedRow: true}
+	c.put("w", gen, st, paused, 5, st.cutoffMS(), 0, 0)
+	if n, _, ok := c.get("w", st, paused); !ok || n != 5 {
+		t.Fatalf("summary of a paused action %d, %v; want 5", n, ok)
+	}
+	paused.ResumedSeq = 21
+	if _, _, ok := c.get("w", st, paused); ok {
+		t.Fatal("a summary made before the resume held after it")
 	}
 }
 
@@ -72,13 +85,13 @@ func TestSummaryCacheCaptureTimes(t *testing.T) {
 	// Changed before the cutoff, captured after it (capture lag).
 	a := store.TimelineAction{ID: 1, StartedAtMS: cut - 5000, EndedAtMS: cut - 4000}
 	_, gen, _ := c.get("w", st, a)
-	c.put("w", gen, st, a.ID, 2, cut, cut-3000, cut+60_000)
+	c.put("w", gen, st, a, 2, cut, cut-3000, cut+60_000)
 	if _, _, ok := c.get("w", st, a); ok {
 		t.Fatal("a summary held while the cutoff lies within the action's capture times")
 	}
 	// Captured wholly before the cutoff when made: it holds.
 	b := store.TimelineAction{ID: 2, StartedAtMS: cut - 5000, EndedAtMS: cut - 4000}
-	c.put("w", gen, st, b.ID, 3, cut, cut-3500, cut-3000)
+	c.put("w", gen, st, b, 3, cut, cut-3500, cut-3000)
 	if n, _, ok := c.get("w", st, b); !ok || n != 3 {
 		t.Fatalf("summary of an action captured before the cutoff %d, %v; want 3", n, ok)
 	}

@@ -95,11 +95,16 @@ type timelineWriter struct {
 	scanDeletes    map[int64]bool
 	// paused says the writer is a paused workspace's (newPausedWriter):
 	// pending holds the changes the watcher reported, under ids of their
-	// own (lastID, pausedPaths), and nothing is written. cookies maps
-	// the cookie of a move away to the id of its change; pausedScope
-	// says which paths count (inScope). lastID, pausedPaths, cookies and
-	// pausedScope are guarded by mu.
+	// own (lastID, pausedPaths), and each closed action is written as a
+	// paused row at pausedSeq, the seq after the last one stored before
+	// the pause (T1.3.8).
+	// cookies maps the cookie of a move away to the id of its change;
+	// pausedScope says which paths count (inScope). lastID, pausedPaths,
+	// cookies and pausedScope are guarded by mu; only write uses
+	// pausedIDs, the row of each change written in its round.
 	paused      bool
+	pausedSeq   int64
+	pausedIDs   map[int64]int64
 	lastID      int64
 	pausedPaths map[int64]pausedChange
 	cookies     map[uint32]int64
@@ -252,8 +257,9 @@ func (w *timelineWriter) add(c store.Change) {
 // last call. final writes every action, open ones included: the capture
 // stops, so their windows end here. A write that fails keeps its versions
 // pending, to be written by a later call. Then it checks the actions for
-// risk (checkRisk). A paused writer writes nothing and only checks. Calls
-// of write must not overlap.
+// risk (checkRisk). A paused writer writes its closed actions as paused
+// rows with their paths and no version (writePaused). Calls of write must
+// not overlap.
 func (w *timelineWriter) write(ctx context.Context, now time.Time, unread time.Time, ok bool, final bool) error {
 	if err := w.readEvents(ctx); err != nil {
 		return err
@@ -299,12 +305,19 @@ func (w *timelineWriter) write(ctx context.Context, now time.Time, unread time.T
 		}
 	}
 
-	if len(closed) > 0 && !w.paused {
-		if err := w.meta.AddActions(ctx, w.labels, closed); err != nil {
+	if len(closed) > 0 {
+		var err error
+		if w.paused {
+			err = w.writePaused(ctx, closed, paths)
+		} else {
+			err = w.meta.AddActions(ctx, w.labels, closed)
+		}
+		if err != nil {
 			return err
 		}
 	}
 	w.checkRisk(ctx, now, groups, horizon, paths, found)
+	w.pausedIDs = nil
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
