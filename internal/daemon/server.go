@@ -606,6 +606,17 @@ func (s *server) dispatch(method string, params json.RawMessage) (any, *rpcError
 		}
 		return res, nil
 
+	case proto.MethodCheckpointCreate:
+		var p proto.CheckpointCreateParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.checkpointCreate(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
+
 	case proto.MethodFileHistory:
 		var p proto.FileHistoryParams
 		if err := decodeParams(params, &p); err != nil {

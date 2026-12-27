@@ -445,6 +445,14 @@ func (p *Planner) version(ctx context.Context, id int64) (store.PathHistory, sto
 	return store.PathHistory{}, store.HistoryRow{}, err
 }
 
+// nextRow is the version of h after the row id, nil when id is the newest.
+func nextRow(h store.PathHistory, id int64) *store.HistoryRow {
+	if i := slices.IndexFunc(h.Rows, func(r store.HistoryRow) bool { return r.ID == id }); i >= 0 && i+1 < len(h.Rows) {
+		return &h.Rows[i+1]
+	}
+	return nil
+}
+
 // File plans the restore of one path to the version versionID. A
 // version past retention is refused (VersionReason), as file.history and
 // object.read refuse it.
@@ -457,12 +465,8 @@ func (p *Planner) File(ctx context.Context, versionID int64) (Plan, error) {
 	if err != nil {
 		return Plan{}, err
 	}
-	var next *store.HistoryRow
-	if i := slices.IndexFunc(h.Rows, func(r store.HistoryRow) bool { return r.ID == versionID }); i+1 < len(h.Rows) {
-		next = &h.Rows[i+1]
-	}
 	target, _ := wanted(row)
-	if why := VersionReason(row, next, b.cutoffMS); why != "" {
+	if why := VersionReason(row, nextRow(h, versionID), b.cutoffMS); why != "" {
 		b.refuse(h.Path, why)
 	} else {
 		now, _ := current(h.Rows) // row itself is durable
@@ -908,8 +912,9 @@ func (p *Planner) ToCopy(ctx context.Context, versionID int64, dest string) (Pla
 	if row.Kind == store.VersionTombstone {
 		return Plan{}, fmt.Errorf("%w: version %d of %q is a deletion, with no content to copy", ErrInvalid, versionID, h.Path)
 	}
-	target, why := wanted(row)
-	if why != "" {
+	target, _ := wanted(row)
+	// A version past retention is refused as by File (VersionReason).
+	if why := VersionReason(row, nextRow(h, versionID), b.cutoffMS); why != "" {
 		b.refuse(h.Path, why)
 		return b.finish(), nil
 	}

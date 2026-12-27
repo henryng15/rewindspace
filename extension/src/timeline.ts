@@ -16,13 +16,6 @@ import { formatBytes } from "./purge";
 /** Protection levels of docs/01-protection-guarantees.md section 2. */
 export type Level = 0 | 1 | 2 | 3;
 
-/**
- * An action, with the barrier result of a checkpoint. The daemon does not
- * send barrier_ok yet: checkpoint.create (P1-FR-45) is to add it to
- * timeline.list.
- */
-export type LevelAction = TimelineAction & { barrier_ok?: boolean };
-
 /** User copy names a level in words; the codes L0 to L3 appear only in tooltips. */
 export const LEVEL_WORDS: Record<Level, string> = {
   0: "not copied",
@@ -37,7 +30,7 @@ export const LEVEL_WORDS: Record<Level, string> = {
  * returned barrier_ok = true, L1 for every other action, since Phase 1
  * integrates no source. A checkpoint without barrier_ok claims only L1.
  */
-export function actionLevel(a: LevelAction): Level {
+export function actionLevel(a: TimelineAction): Level {
   if (a.paused) return 0;
   return a.kind === "manual_checkpoint" && a.barrier_ok === true ? 2 : 1;
 }
@@ -132,7 +125,7 @@ function subject(a: TimelineAction): string {
 }
 
 /** A row of the Timeline, as DESIGN.md "Timeline row". */
-export function actionRow(a: LevelAction, now: number): ActionRow {
+export function actionRow(a: TimelineAction, now: number): ActionRow {
   const kind = kindWords(a.kind);
   const time = formatTime(a.started_at_ms, now);
   const what = subject(a);

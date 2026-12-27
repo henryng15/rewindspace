@@ -98,7 +98,7 @@ func timelineAction(a store.TimelineAction) proto.TimelineAction {
 		ActionID: a.ID, Kind: a.Kind.String(), Label: store.MaskCommand(a.Label),
 		StartedSeq: a.StartedSeq, EndedSeq: a.EndedSeq, StartedAtMS: a.StartedAtMS, EndedAtMS: a.EndedAtMS,
 		Files: a.Files, Path: a.Path, Created: a.Created, Modified: a.Modified, Deleted: a.Deleted,
-		BytesChanged: a.BytesChanged, Paused: a.Paused, Risky: a.Risky,
+		BytesChanged: a.BytesChanged, Paused: a.Paused, Risky: a.Risky, BarrierOK: a.BarrierOK,
 	}
 	return ta
 }

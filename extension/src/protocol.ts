@@ -31,6 +31,7 @@ export const Method = {
   WorkspaceReport: "workspace.report",
   StorageUsage: "storage.usage",
   StorageGC: "storage.gc",
+  CheckpointCreate: "checkpoint.create",
 } as const;
 
 /** Notifications the daemon sends, with no id, after a successful daemon.hello. */
@@ -483,6 +484,8 @@ export interface TimelineAction {
    * Absent from timeline.list while the daemon has not computed it yet; action.get always gives it.
    */
   restorable?: number;
+  /** A manual_checkpoint only: its barrier found every covered path durable (L2); absent for other kinds. */
+  barrier_ok?: boolean;
 }
 
 // Event sources (T1.3.1).
@@ -845,4 +848,24 @@ export interface GCInProgressData {
 /** Error data of ErrorCode.CaptureNotRunning. */
 export interface CaptureNotRunningData {
   workspace_id: string;
+}
+
+// Manual checkpoints (T1.4.7).
+
+/** Longest label of checkpoint.create, in bytes of UTF-8, after trimming. */
+export const CHECKPOINT_MAX_LABEL_BYTES = 256;
+
+export interface CheckpointCreateParams {
+  workspace_id: string;
+  /** Names the checkpoint on the Timeline; empty for none. Trimmed; at most CHECKPOINT_MAX_LABEL_BYTES bytes, no control character. */
+  label: string;
+}
+
+export interface CheckpointCreateResult {
+  checkpoint_id: number;
+  /** The started_seq of its manual_checkpoint action on the Timeline. */
+  seq: number;
+  barrier_ok: boolean;
+  /** Empty when barrier_ok. */
+  gaps: BarrierGap[];
 }

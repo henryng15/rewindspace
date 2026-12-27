@@ -156,7 +156,7 @@ describe("action rows (DESIGN timeline row)", () => {
     expect(row.tooltip).toContain("Level L2: checkpoint.");
     expect(row.accessibility).toBe("15:40, checkpoint before refactor, checkpoint");
 
-    // Without barrier_ok (all Phase 1 rows so far) it claims no more than L1.
+    // Without barrier_ok it claims no more than L1.
     const plain = actionRow(checkpoint, now);
     expect(plain.description).toBe("best-effort");
     expect(plain.tooltip).toContain("Level L1: best-effort.");

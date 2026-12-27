@@ -561,6 +561,10 @@ type TimelineAction struct {
 	// undo puts back. Absent from timeline.list while not known yet (the
 	// daemon computes it in the background); action.get always gives it.
 	Restorable *int64 `json:"restorable,omitempty"`
+	// BarrierOK is set for a manual_checkpoint only: its barrier found
+	// everything changed before it durable (spec section 2.2), so the
+	// checkpoint is L2; false, it is best-effort (T1.4.7).
+	BarrierOK *bool `json:"barrier_ok,omitempty"`
 }
 
 // Event sources (T1.3.1). Kept in a block of its own.
@@ -1111,4 +1115,36 @@ type StorageGCFinishedParams struct {
 	// Error says why the run failed or stopped; what it removed before
 	// stays removed.
 	Error string `json:"error,omitempty"`
+}
+
+// Manual checkpoints (T1.4.7). Kept in a block of its own.
+
+// MethodCheckpointCreate stores a manual checkpoint with a label
+// (P1-FR-45) after a barrier.
+const MethodCheckpointCreate = "checkpoint.create"
+
+// CheckpointMaxLabelBytes is the longest label of checkpoint.create, in
+// bytes of UTF-8 (provisional decision of 2026-12-27).
+const CheckpointMaxLabelBytes = 256
+
+// CheckpointCreateParams asks for a manual checkpoint of a workspace.
+type CheckpointCreateParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	// Label names the checkpoint on the Timeline; empty for none. It is
+	// trimmed of surrounding white space and must then be at most
+	// CheckpointMaxLabelBytes bytes with no control character. JSON
+	// decoding has replaced any byte that is not UTF-8 with U+FFFD.
+	Label string `json:"label"`
+}
+
+// CheckpointCreateResult is the checkpoint stored, with its barrier.
+type CheckpointCreateResult struct {
+	CheckpointID int64 `json:"checkpoint_id"`
+	// Seq is the checkpoint's place in the workspace's history: the
+	// started_seq of its manual_checkpoint action on the Timeline.
+	Seq int64 `json:"seq"`
+	// BarrierOK says every path the barrier covers is durable (L2); Gaps
+	// lists what it does not cover, as checkpoint.barrier gives them.
+	BarrierOK bool         `json:"barrier_ok"`
+	Gaps      []BarrierGap `json:"gaps"` // empty, not null, when BarrierOK
 }

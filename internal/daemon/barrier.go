@@ -50,19 +50,38 @@ func (r *registry) barrier(ctx context.Context, p proto.CheckpointBarrierParams)
 		timeout = time.Duration(min(p.TimeoutMS, maxBarrierTimeout.Milliseconds())) * time.Millisecond
 	}
 	start := time.Now()
+	id, _, gaps, rpcErr := r.barrierCheckpoint(ctx, p.WorkspaceID, timeout,
+		func(c *wsCapture, seq, at int64, ok bool, rows []store.Gap) (int64, error) {
+			return c.meta.AddCheckpoint(c.ctx, seq, at, barrierReason, ok, rows)
+		})
+	if rpcErr != nil {
+		return none, rpcErr
+	}
+	return proto.CheckpointBarrierResult{
+		CheckpointID: id, BarrierOK: len(gaps) == 0, DurationMS: time.Since(start).Milliseconds(), Gaps: gaps,
+	}, nil
+}
 
+// barrierCheckpoint runs the barrier of the workspace id, whose id is
+// valid, within timeout, and stores its checkpoint with record, which gets
+// the capture, the checkpoint's seq and time, whether the barrier is OK,
+// and the gap rows. It returns the checkpoint's id and seq and the gaps,
+// empty when everything is durable. checkpoint.barrier and
+// checkpoint.create share it.
+func (r *registry) barrierCheckpoint(ctx context.Context, wsID string, timeout time.Duration,
+	record func(c *wsCapture, seq, at int64, ok bool, rows []store.Gap) (int64, error)) (int64, int64, []proto.BarrierGap, *rpcError) {
 	r.mu.Lock()
-	c := r.captures[p.WorkspaceID]
+	c := r.captures[wsID]
 	var pausedAt int64
 	if c != nil {
 		c.barriers.Add(1) // stop waits for it before it closes the store
 		pausedAt = c.pausedAt.Load()
 	} else {
-		pausedAt = r.storedPause(ctx, p.WorkspaceID)
+		pausedAt = r.storedPause(ctx, wsID)
 	}
-	registered := slices.Contains(r.unreadable, p.WorkspaceID)
+	registered := slices.Contains(r.unreadable, wsID)
 	for _, id := range r.roots {
-		registered = registered || id == p.WorkspaceID
+		registered = registered || id == wsID
 	}
 	r.mu.Unlock()
 	switch {
@@ -70,11 +89,11 @@ func (r *registry) barrier(ctx context.Context, p proto.CheckpointBarrierParams)
 		if c != nil {
 			c.barriers.Done()
 		}
-		return none, pausedError(p.WorkspaceID, pausedAt)
+		return 0, 0, nil, pausedError(wsID, pausedAt)
 	case c == nil && registered:
-		return none, internalError(errors.New("no capture runs for the workspace"))
+		return 0, 0, nil, internalError(errors.New("no capture runs for the workspace"))
 	case c == nil:
-		return none, invalidParams(fmt.Errorf("workspace_id %s is not registered", p.WorkspaceID))
+		return 0, 0, nil, invalidParams(fmt.Errorf("workspace_id %s is not registered", wsID))
 	}
 	defer c.barriers.Done()
 
@@ -82,10 +101,10 @@ func (r *registry) barrier(ctx context.Context, p proto.CheckpointBarrierParams)
 	// Paused while it waited: its checkpoint would promise what the pause
 	// ended.
 	if at := c.pausedAt.Load(); at > 0 {
-		return none, pausedError(p.WorkspaceID, at)
+		return 0, 0, nil, pausedError(wsID, at)
 	}
 	if c.ctx.Err() != nil {
-		return none, internalError(errCaptureStopped)
+		return 0, 0, nil, internalError(errCaptureStopped)
 	}
 	rows := make([]store.Gap, 0, len(gaps))
 	at := time.Now().UnixMilli()
@@ -96,18 +115,17 @@ func (r *registry) barrier(ctx context.Context, p proto.CheckpointBarrierParams)
 		}
 		rows = append(rows, store.Gap{FromMS: at, ToMS: at, Scope: gapScope(g.Path), Reason: reason})
 	}
-	id, err := c.meta.AddCheckpoint(c.ctx, c.seq.Add(1), at, barrierReason, len(gaps) == 0, rows)
+	seq := c.seq.Add(1)
+	id, err := record(c, seq, at, len(gaps) == 0, rows)
 	if err != nil {
 		c.noteStore(err)
 		c.log.Error("barrier: cannot store the checkpoint", "err", err)
-		return none, internalError(err)
+		return 0, 0, nil, internalError(err)
 	}
 	// This barrier reported what had failed until now.
 	c.markReported.Store(marksFailed)
 	c.noteStore(nil)
-	return proto.CheckpointBarrierResult{
-		CheckpointID: id, BarrierOK: len(gaps) == 0, DurationMS: time.Since(start).Milliseconds(), Gaps: gaps,
-	}, nil
+	return id, seq, gaps, nil
 }
 
 // syncEvents returns a channel that is closed once every event the kernel
