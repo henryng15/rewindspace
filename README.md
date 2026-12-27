@@ -13,7 +13,7 @@ Rewindspace is a VS Code extension backed by a local daemon. It lets you and you
 
 Local-first. No cloud. No AI API required.
 
-> **Status:** Phase 1 (workspace protection), in development and not released. The development version captures the folders you protect, shows them on a Timeline and reports their status honestly; File History, the restore preview and checkpoints are still being built. Read the [user guide](docs/user/guide.md) and the [limitations](docs/user/limitations.md) before you rely on it. Project docs start at [docs/](docs/README.md).
+> **Status:** Phase 1 (workspace protection), in development and not released. The development version captures the folders you protect, shows them on a Timeline and reports their status honestly; checkpoints are still being built. Read the [user guide](docs/user/guide.md) and the [limitations](docs/user/limitations.md) before you rely on it. Project docs start at [docs/](docs/README.md).
 
 ## Build
 

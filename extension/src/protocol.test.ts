@@ -311,6 +311,11 @@ const samples: Record<string, unknown> = {
   } satisfies DeepRequired<RestoreUndoParams>,
   [`${Method.RestoreUndo}.result.json`]: {
     plan_id: "5e2a7c9b0d1f4e6a8c3b2d4f6a8e0c1b",
+    summary: { files: 196, bytes: 40050001, deletes: 0 },
+    paused_action: false,
+    items_preview: [{ path: "data/users.csv", change: "write" }],
+    not_restorable: [{ path: "data/big.bin", reason: "quota_reached" }],
+    uncovered: [{ path: "data/dump.sql", reason: "over_size" }],
   } satisfies DeepRequired<RestoreUndoResult>,
   [`${Notification.RestoreProgress}.params.json`]: {
     workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",

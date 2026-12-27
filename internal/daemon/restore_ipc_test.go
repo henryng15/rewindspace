@@ -180,9 +180,15 @@ func (cl *ipcClient) apply(planID, policy string) int64 {
 // undo is restore.undo; it returns the plan id.
 func (cl *ipcClient) undo(ws string, restoreID int64) string {
 	cl.t.Helper()
+	return cl.undoPlan(ws, restoreID).PlanID
+}
+
+// undoPlan is restore.undo; it returns the plan with its preview.
+func (cl *ipcClient) undoPlan(ws string, restoreID int64) proto.RestoreUndoResult {
+	cl.t.Helper()
 	var res proto.RestoreUndoResult
 	cl.must(proto.MethodRestoreUndo, proto.RestoreUndoParams{WorkspaceID: ws, RestoreID: restoreID}, &res)
-	return res.PlanID
+	return res
 }
 
 // ended waits for the restore.progress notification that says restore id
@@ -308,7 +314,15 @@ func TestRestoreIPCActionThenUndo(t *testing.T) {
 		t.Fatalf("g after the undo of the action that created it: %v", err)
 	}
 
-	cl.applied(cl.undo(id, restored))
+	// restore.undo returns the preview restore.plan returns (T1.7.4): the
+	// undo writes f and g back from the pre-restore checkpoint.
+	undo := cl.undoPlan(id, restored)
+	if want := []proto.RestoreItem{{Path: "f", Change: "write"}, {Path: "g", Change: "write"}}; !slices.Equal(undo.ItemsPreview, want) ||
+		undo.Summary != (proto.RestoreSummary{Files: 2, Bytes: int64(len("after") + len("g"))}) || undo.PausedAction ||
+		len(undo.NotRestorable) != 0 || len(undo.Uncovered) != 0 {
+		t.Fatalf("undo plan %+v, want items %+v", undo, want)
+	}
+	cl.applied(undo.PlanID)
 	wantFile(t, f, "after")
 	wantFile(t, g, "g")
 }

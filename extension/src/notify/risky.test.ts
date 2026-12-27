@@ -280,16 +280,16 @@ describe("RiskyNotifier", () => {
 });
 
 describe("riskyAct", () => {
-  const deps = () => ({ resume: vi.fn(), info: vi.fn(), show: vi.fn(), report: vi.fn() });
+  const deps = () => ({ resume: vi.fn(), show: vi.fn(), report: vi.fn(), restore: vi.fn(), review: vi.fn() });
 
-  it("resumes for both resume buttons", () => {
+  it("resumes for Resume, and resumes then reviews for Resume and review (T1.7.4)", () => {
     const d = deps();
-    riskyAct("resume", pausedNote(), d);
-    riskyAct("resumeAndReview", pausedNote(), d);
-    expect(d.resume).toHaveBeenCalledTimes(2);
-    expect(d.resume).toHaveBeenCalledWith("ws1");
-    expect(d.info).not.toHaveBeenCalled();
-    expect(d.show).not.toHaveBeenCalled();
+    const n = pausedNote();
+    riskyAct("resume", n, d);
+    riskyAct("resumeAndReview", n, d);
+    expect(d.resume.mock.calls).toEqual([["ws1"]]);
+    expect(d.review.mock.calls).toEqual([[n]]);
+    expect(d.restore).not.toHaveBeenCalled();
   });
 
   it("shows the action in the Timeline for show (T1.7.2)", () => {
@@ -297,8 +297,8 @@ describe("riskyAct", () => {
     const n = note();
     riskyAct("show", n, d);
     expect(d.show.mock.calls).toEqual([[n]]);
-    expect(d.info).not.toHaveBeenCalled();
     expect(d.report).not.toHaveBeenCalled();
+    expect(d.restore).not.toHaveBeenCalled();
   });
 
   it("opens the Protection Report at Coverage for Why, which explains never-captured files (T1.7.6)", () => {
@@ -306,16 +306,16 @@ describe("riskyAct", () => {
     riskyAct("why", note({ restorable: 0 }), d);
     expect(d.report).toHaveBeenCalledWith("coverage");
     expect(d.show).not.toHaveBeenCalled();
-    expect(d.info).not.toHaveBeenCalled();
   });
 
-  it("says that restore is not available yet", () => {
+  it("opens the restore preview for Restore (T1.7.4)", () => {
     const d = deps();
-    riskyAct("restore", note(), d);
+    const n = note();
+    riskyAct("restore", n, d);
+    expect(d.restore.mock.calls).toEqual([[n]]);
     expect(d.resume).not.toHaveBeenCalled();
     expect(d.show).not.toHaveBeenCalled();
     expect(d.report).not.toHaveBeenCalled();
-    expect(d.info.mock.calls).toEqual([["Rewindspace: restoring from a notification is not available yet."]]);
   });
 });
 

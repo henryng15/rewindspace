@@ -2,7 +2,7 @@ import { Duplex } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ErrorCode, Method } from "../protocol";
-import { MAX_LINE_BYTES, RpcClient, RpcError } from "./rpc";
+import { MAX_INCOMING_LINE_BYTES, MAX_LINE_BYTES, RpcClient, RpcError } from "./rpc";
 
 // A fake socket: what the client writes is recorded, what the test pushes is
 // what the client reads.
@@ -96,14 +96,29 @@ describe("RpcClient framing", () => {
     rpc.close();
   });
 
-  it("closes the connection when a response line grows past 1 MiB", async () => {
+  it("accepts a response line over 1 MiB, as a restore plan of 20k files gives (T1.7.4 review B1)", async () => {
+    const { socket, reply } = fakeSocket();
+    const rpc = new RpcClient(socket);
+    const p = rpc.request<string>(Method.Status, {});
+    const big = "x".repeat(2 * MAX_LINE_BYTES);
+    // In chunks, as a socket delivers it.
+    const line = result(1, big);
+    for (let i = 0; i < line.length; i += 65536) reply(line.slice(i, i + 65536));
+    await expect(p).resolves.toHaveLength(big.length);
+    expect(socket.destroyed).toBe(false);
+    rpc.close();
+  });
+
+  it("closes the connection when a response line grows past 64 MiB", async () => {
     const { socket, reply } = fakeSocket();
     const rpc = new RpcClient(socket);
     const p = rpc.request(Method.Status, {});
 
-    reply("x".repeat(MAX_LINE_BYTES));
+    expect(MAX_INCOMING_LINE_BYTES).toBe(64 * MAX_LINE_BYTES);
+    const chunk = "x".repeat(MAX_LINE_BYTES);
+    for (let i = 0; i < 64; i++) reply(chunk);
     reply("y"); // one byte over, still no newline
-    await expect(p).rejects.toThrow(/longer than 1 MiB/);
+    await expect(p).rejects.toThrow(/longer than 64 MiB/);
     await rpc.closed;
     expect(socket.destroyed).toBe(true);
   });

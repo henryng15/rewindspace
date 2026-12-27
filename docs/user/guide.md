@@ -128,18 +128,32 @@ Open the Rewindspace icon in the activity bar. The **Timeline** view lists actio
 | `Restore` | The files a restore wrote |
 | `Checkpoint` | A checkpoint you created (coming, with Create Checkpoint) |
 
-Each row says how many files were created, modified and deleted, and how many can be restored. Expand a row to see each file. A file that cannot be restored shows why, for example `never captured`, `excluded` or `over the size limit`.
+Each row says how many files were created, modified and deleted, and how many can be restored. Expand a row to see each file. A file that cannot be restored shows why, for example `never captured`, `excluded` or `over the size limit`. Right-click a row with files that can be restored and choose **Undo this action** to open the [restore preview](#restore).
+
+An action taken while protection was paused is listed too, once it ends. Its level is `not copied`, and its row counts the files that have a copy from before the pause, for example `198 of 214 have a pre-pause copy`.
 
 The level of an action is in words, with its code in the tooltip:
 
 - `best-effort` (L1): changes captured as they happened. A version can be missed if a file changed again before Rewindspace read it.
 - `checkpoint` (L2): a checkpoint whose files were all stored. No checkpoint row appears today; checkpoint rows, with this level when the checkpoint covered every file, come with Create Checkpoint.
-- `not copied` (L0): nothing was stored.
-- `verified copy` (L3) is the level of one stored version, shown in File History (coming).
+- `not copied` (L0): nothing was stored, as for an action taken while paused.
+- `verified copy` (L3) is the level of one stored version a restore can put back, shown in [File History](#file-history).
 
 [Guarantees](guarantees.md#protection-levels) explains each level.
 
 Use the filter button in the view title to filter by path (glob), kind and time range. Command lines are shown with known token shapes masked, such as `ghp_…` and `sk-…`.
+
+## File History
+
+The **File History** view, under the Timeline, lists the versions of the file in the active editor, newest first. **Rewindspace: Show File History** (also in the explorer and editor tab context menus) shows another file. Each row gives the time with seconds, what happened (`Created`, `Modified`, `Deleted`, or `Not captured: newer change at 15:42:07` for a change Rewindspace knows it missed), the size, the action and the level: `verified copy` for a version a restore can put back, `not copied` with the reason for one it cannot.
+
+- Click a row, or its **Diff** button, to compare that version with the current file. The context menu adds **Diff with Previous Version** and **Diff with Version...**.
+- A binary file opens no diff: a message gives its size and hash and offers **Restore to a copy...**.
+- A file that matches a secret pattern shows a lock; its content stays hidden until you click **Reveal diff**.
+- **Restore This Version** (context menu) puts that version back in place, through the [restore preview](#restore): `Restore 1 file to 15:41:58?`. If the file changed since its last capture, it is skipped, not overwritten. **Undo restore** brings back what was there.
+- **Restore to a copy...** writes that version to a new file and leaves the file as it is. It asks the path, inside the folder, and suggests the name with the capture time, for example `src/auth-2026-12-27-154158.py`. A path that already exists is refused with a message, and nothing is written. The preview reads `Restore a copy from 15:41:58 to src/auth-2026-12-27-154158.py?`.
+
+A version that cannot be restored (its copy failed verification, or it is older than the retention) has no diff and no restore.
 
 ## Risky actions
 
@@ -149,7 +163,8 @@ When one action deletes at least 20 files, or changes at least 50 MiB, Rewindspa
 
 - **Show** opens the action in the Timeline, expanded, so you see which files cannot be restored and why.
 - **Why** (when no file was captured) opens the Coverage section of the Protection Report.
-- **Restore 198 files** needs the restore preview, which is coming. For now the button says that restoring from a notification is not available yet.
+- **Restore 198 files** opens the [restore preview](#restore) of the action's undo. Nothing is written before you confirm.
+- **Resume and review** (for an action taken while paused) resumes protection, waits for the scan of what changed while paused, then opens the preview of that action's undo: `Bring back 150 files as they were before the pause (15:02)?`
 
 You get at most 3 of these notifications per folder in any 60 s. After that, the Timeline view shows a badge with the count of actions not reviewed. Opening the Timeline clears it.
 
@@ -157,7 +172,19 @@ The thresholds are the `rewindspace.riskyAction.*` settings.
 
 ## Restore
 
-The restore engine is built and tested, and the restore demo uses it. The way to start a restore from your own folders, the restore preview, is **coming**. When it lands, every restore will go through it: it lists the files to write, the files that changed after the action (skipped, never overwritten), and the files with no copy. The current state is saved first, so you can undo the restore. [Restore](guarantees.md#restore) in Guarantees states the rules.
+Every restore goes through the **restore preview**, a dialog that opens before anything is written, for example:
+
+`Restore 198 files to 15:41:58?` `38.2 MiB will be written. 2 files changed after this action and will be skipped. 16 files have no copy. The current state is saved first, so you can undo this restore.`
+
+It counts the files to write and to delete, the files that changed after the action (skipped, never overwritten), and the files with no copy. **Choose files...** lists every file so you can restore only some of them. Open it from a risky notification or from **Undo this action** on a Timeline row.
+
+While a restore runs, a notification shows its progress, and the Timeline shows its row at the top, for example `Restoring 120 of 198 files`. When it ends:
+
+- `Restored 198 files.` Its row offers **Undo restore**, which opens the preview of putting back the state saved before the restore. Files skipped as conflicts are listed under the row.
+- `Restore stopped at 120 of 198 files: the disk is full. Restored files stay restored; the rest are unchanged.` The row stays as a **failed restore**, with **Resume** to finish it and **Undo restore** to put back what it already wrote. Until you do one of them, nothing is removed from that folder's history.
+- If the background service stops answering during a restore, the row says the state is not known. Refresh the Timeline: a finished restore shows as a `Restore` action.
+
+The Timeline keeps the restore rows of the current window session. [Restore](guarantees.md#restore) in Guarantees states the rules.
 
 ### Try the restore demo
 
@@ -179,6 +206,7 @@ While paused:
 
 - The status bar shows `Paused`; its tooltip gives the time you paused.
 - Nothing is read or stored. Every change is `not copied`.
+- Each action is still listed on the Timeline once it ends, marked `not copied`, with how many of its files have a copy from before the pause.
 - A command that deletes many files is still reported, with how many of its files have a copy from before the pause. Changes made after the pause were not saved.
 - Checkpoints and restores are refused until you resume.
 - The pause stays after VS Code or the background service restarts.
@@ -221,8 +249,7 @@ The history store is outside your folders, so deleting a folder does not delete 
 
 These are planned for the Phase 1 beta and are not in the current version:
 
-- **File History** view: every version of the current file, with diffs against the current file or another version.
-- **Restore preview**, Undo restore, and restoring from a risky notification or the Timeline.
+- **Rewindspace: Restore File To...**, a list of the versions of the current file to restore one from.
 - **Rewindspace: Create Checkpoint**, a checkpoint with a label.
 - A command to protect a folder later, and a command to stop protecting a folder.
 - Recovery from the command line: `rws timeline`, `rws history`, `rws restore`.

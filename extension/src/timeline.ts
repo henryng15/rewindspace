@@ -219,8 +219,14 @@ const REASONS: Partial<Record<string, string>> = {
   bad_path: "invalid path",
   changed_since: "changed and cannot be saved",
   file_folder_swap: "a file and a folder swapped",
+  destination_exists: "the destination exists",
+  // Why apply skipped a file whose current state the pre-restore checkpoint could not save (T1.7.4).
+  quota_reached: "history quota reached",
+  store_disk_full: "history disk full",
+  unstable: "still changing",
 };
 
+/** A reason id of the restore planner or apply engine in words. */
 export function reasonText(reason: string): string {
   return REASONS[reason] ?? reason.replaceAll("_", " ");
 }

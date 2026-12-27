@@ -402,7 +402,9 @@ func (r *registry) restoreUndo(ctx context.Context, p proto.RestoreUndoParams) (
 	if err != nil {
 		return none, r.planError(p.WorkspaceID, err)
 	}
-	return proto.RestoreUndoResult{PlanID: r.plans.add(p.WorkspaceID, plan, 0)}, nil
+	// The preview restore.plan gives, so the Undo restore preview shows the
+	// plan's own counts (T1.7.4).
+	return planResult(r.plans.add(p.WorkspaceID, plan, 0), plan), nil
 }
 
 // restoreApply is restore.apply.

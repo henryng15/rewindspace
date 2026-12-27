@@ -133,6 +133,24 @@
         "title": "Restore to a Copy...",
         "category": "Rewindspace",
         "icon": "$(save-as)"
+      },
+      {
+        "command": "rewindspace.timeline.undoAction",
+        "title": "Undo This Action",
+        "category": "Rewindspace",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "rewindspace.restore.resume",
+        "title": "Resume",
+        "category": "Rewindspace",
+        "icon": "$(debug-continue)"
+      },
+      {
+        "command": "rewindspace.restore.undo",
+        "title": "Undo Restore",
+        "category": "Rewindspace",
+        "icon": "$(discard)"
       }
     ],
     "viewsContainers": {
@@ -297,6 +315,41 @@
           "command": "rewindspace.fileHistory.restoreToCopy",
           "when": "view == rewindspace.fileHistory && viewItem =~ /^version-(content|secret)$/",
           "group": "2_restore@2"
+        },
+        {
+          "command": "rewindspace.timeline.undoAction",
+          "when": "view == rewindspace.timeline && viewItem == action.undoable",
+          "group": "inline"
+        },
+        {
+          "command": "rewindspace.timeline.undoAction",
+          "when": "view == rewindspace.timeline && viewItem == action.undoable",
+          "group": "restore@1"
+        },
+        {
+          "command": "rewindspace.restore.resume",
+          "when": "view == rewindspace.timeline && viewItem == restore.failed",
+          "group": "inline@1"
+        },
+        {
+          "command": "rewindspace.timeline.refresh",
+          "when": "view == rewindspace.timeline && viewItem == restore.unknown",
+          "group": "inline@1"
+        },
+        {
+          "command": "rewindspace.restore.undo",
+          "when": "view == rewindspace.timeline && viewItem =~ /^restore\\.(failed|committed)$/",
+          "group": "inline@2"
+        },
+        {
+          "command": "rewindspace.restore.resume",
+          "when": "view == rewindspace.timeline && viewItem == restore.failed",
+          "group": "restore@1"
+        },
+        {
+          "command": "rewindspace.restore.undo",
+          "when": "view == rewindspace.timeline && viewItem =~ /^restore\\.(failed|committed)$/",
+          "group": "restore@2"
         }
       ],
       "commandPalette": [
@@ -354,6 +407,18 @@
         },
         {
           "command": "rewindspace.fileHistory.restoreToCopy",
+          "when": "false"
+        },
+        {
+          "command": "rewindspace.timeline.undoAction",
+          "when": "false"
+        },
+        {
+          "command": "rewindspace.restore.resume",
+          "when": "false"
+        },
+        {
+          "command": "rewindspace.restore.undo",
           "when": "false"
         }
       ],

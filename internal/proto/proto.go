@@ -757,10 +757,10 @@ type RestoreUndoParams struct {
 	RestoreID   int64  `json:"restore_id"`
 }
 
-// RestoreUndoResult is the plan to apply with restore.apply.
-type RestoreUndoResult struct {
-	PlanID string `json:"plan_id"`
-}
+// RestoreUndoResult is the plan to apply with restore.apply, with the
+// preview restore.plan returns, so the Undo restore preview shows the
+// plan's own counts (T1.7.4).
+type RestoreUndoResult = RestorePlanResult
 
 // States of RestoreProgressParams.State.
 const (
