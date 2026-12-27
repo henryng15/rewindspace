@@ -296,7 +296,7 @@ func (s *Scheduler) forgive(p string) {
 // out decides what it was for.
 func (s *Scheduler) loseMoved(p string, d *debt) {
 	if f := s.flights[p]; f != nil && f.d == d && f.dirtied {
-		f.missedAt = f.last
+		f.missed = append(f.missed, f.last)
 	}
 	s.loseDebt(d, d.struck)
 	d.moving = false

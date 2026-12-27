@@ -721,3 +721,717 @@ func TestReadRacedByRenameOver(t *testing.T) {
 		}
 	}
 }
+
+// raceRead reads the file a of a scheduler under test as the reader
+// would, for the T1.2.20 tests: each read keeps the content it read by
+// version id.
+type raceRead struct {
+	h        *sched
+	contents map[int64]string
+}
+
+func newRaceRead(h *sched) *raceRead { return &raceRead{h: h, contents: map[int64]string{}} }
+
+// read reads a now and returns a durable result with version v.
+func (r *raceRead) read(v int64) Result {
+	r.h.t.Helper()
+	var got collect
+	waitCoarsePast(r.h.t, diskStat(r.h.t, r.h.root, "a").CtimeNs)
+	res := mustReadFile(r.h.t, r.h.root, "a", got.put)
+	if res.Status != ReadDone {
+		r.h.t.Fatalf("read status %d, want ReadDone", res.Status)
+	}
+	r.contents[v] = got.got.String()
+	return durableResult(res.Stat, v)
+}
+
+// start writes a, hands its change to the scheduler and leaves its read
+// out. It returns the time of the change.
+func (r *raceRead) start() time.Time {
+	r.h.t.Helper()
+	put(r.h.t, r.h.root, "a", "old")
+	r.h.ev(OpModify, "a")
+	at := r.h.clock.now()
+	r.h.after(settleDelay)
+	r.h.want(read("a"))
+	return at
+}
+
+// latest reads a again once its next read is offered, and checks that
+// the latest version of a is the content on disk.
+func (r *raceRead) latest(want string) {
+	r.h.t.Helper()
+	r.h.after(time.Second)
+	r.h.want(read("a"))
+	r.h.s.Complete(read("a"), r.read(100))
+	r.h.want()
+	e, ok := r.h.tab.Lookup("a")
+	if !ok || r.contents[e.Version] != want {
+		r.h.t.Errorf("latest version of a = %d (%q), want %q", e.Version, r.contents[e.Version], want)
+	}
+	if ino := diskStat(r.h.t, r.h.root, "a").Inode; e.Stat.Inode != ino {
+		r.h.t.Errorf("latest stat of a has inode %d, want %d (the file on disk)", e.Stat.Inode, ino)
+	}
+}
+
+// renameOnto renames the new file from, made with content, over a.
+func (r *raceRead) renameOnto(from, content string) {
+	r.h.t.Helper()
+	put(r.h.t, filepath.Dir(from), filepath.Base(from), content)
+	if err := os.Rename(from, filepath.Join(r.h.root, "a")); err != nil {
+		r.h.t.Fatal(err)
+	}
+}
+
+// begin begins a barrier once the coarse clock is past the ctime of the
+// file at a, so losePaid does not take a read of that file as lost: only
+// what tells that the read raced the events of a can.
+func (r *raceRead) begin() int64 {
+	r.h.t.Helper()
+	waitCoarsePast(r.h.t, diskStat(r.h.t, r.h.root, "a").CtimeNs)
+	mark, _ := r.h.s.Begin(coarseNow())
+	return mark
+}
+
+// raceBarriers are when a T1.2.20 test begins a barrier: never, while the
+// read is out, or once it is reported. Both are before the events that
+// tell the race are handled.
+var raceBarriers = []struct {
+	name     string
+	out, end bool
+}{
+	{"", false, false},
+	{"/barrier while the read is out", true, false},
+	{"/barrier once the read is reported", false, true},
+}
+
+// T1.2.20 gap (1), P1-FR-15: a read that reads the file renamed over its
+// path and is reported before the scheduler handles the rename (events
+// backed up). The change the read was started for was never read: it
+// gets one missed marker when the rename is handled, and a barrier that
+// runs then hears of the loss (review of T1.2.20, finding 2). A read that
+// read the old file, before the rename, gets none. Each lost content gets
+// exactly one marker.
+func TestReadCompletedBeforeRenameEvent(t *testing.T) {
+	for _, src := range []struct {
+		name   string
+		prep   func(h *sched) // after new.tmp is written
+		feed   func(h *sched) // the events of the rename
+		then   []Work         // what the events offer besides the marker
+		reread bool           // the new file is read after the events
+	}{
+		{"unknown temp", nil, func(h *sched) { h.renameOver("a") }, nil, true},
+		{
+			"known temp",
+			func(h *sched) { h.durable("new.tmp", 5) },
+			func(h *sched) {
+				h.move(OpMovedFrom, "new.tmp", false, 7)
+				h.move(OpMovedTo, "a", false, 7)
+			},
+			[]Work{renamed("new.tmp", "a", 5)},
+			false,
+		},
+		{"moved in from outside", nil, func(h *sched) { h.move(OpMovedTo, "a", false, 9) }, nil, true},
+	} {
+		for _, c := range []struct {
+			name   string
+			before bool // the read reads a before the rename
+		}{
+			{"read the new file", false},
+			{"read before the rename", true},
+		} {
+			for _, b := range raceBarriers {
+				t.Run(src.name+"/"+c.name+b.name, func(t *testing.T) {
+					h := newSched(t)
+					r := newRaceRead(h)
+					at := r.start()
+					var res Result
+					if c.before {
+						res = r.read(1)
+					}
+					h.clock.add(10 * time.Millisecond)
+					r.renameOnto(filepath.Join(h.root, "new.tmp"), "new")
+					if src.prep != nil {
+						src.prep(h)
+					}
+					if !c.before {
+						res = r.read(1)
+					}
+					var mark int64
+					if b.out {
+						mark = r.begin()
+					}
+					h.s.Complete(read("a"), res)
+					h.want()
+					if b.end {
+						mark = r.begin()
+					}
+					src.feed(h)
+					want := src.then
+					if !c.before {
+						want = append([]Work{missed("a", at)}, want...)
+					}
+					h.want(want...)
+					if mark != 0 {
+						h.wantLost(mark, !c.before)
+					}
+					if src.reread {
+						r.latest("new")
+					}
+				})
+			}
+		}
+	}
+}
+
+// T1.2.20 gap (2), P1-FR-15: two files moved in from outside the workspace
+// over a within the pairing window, both moved-to events handled after the
+// second rename. Each content that was never stored gets exactly one
+// missed marker. The read cannot tell the first moved-in file from the
+// file it went out for, so the marker for the change it was started for
+// carries the time of the first move-in.
+func TestReadDoubleRenameFromOutside(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		before  bool // the read reads a and is reported before the renames
+		deleted bool // a is deleted after the second rename
+	}{
+		// Lost: the change the read went out for; x is stored, y read next.
+		{"read the first new file", false, false},
+		// Lost: x; the old content is stored, y read next.
+		{"read before the renames", true, false},
+		// Lost: the change the read went out for, and y; x is stored.
+		{"read the first new file, then deleted", false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newSched(t)
+			r := newRaceRead(h)
+			r.start()
+			out := t.TempDir()
+			var res Result
+			if c.before {
+				res = r.read(1)
+				h.s.Complete(read("a"), res)
+				h.want()
+			}
+			h.clock.add(10 * time.Millisecond)
+			r.renameOnto(filepath.Join(out, "x"), "x")
+			if !c.before {
+				res = r.read(1) // it reads x
+			}
+			r.renameOnto(filepath.Join(out, "y"), "y")
+			if c.deleted {
+				if err := os.Remove(filepath.Join(h.root, "a")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.move(OpMovedTo, "a", false, 1)
+			at1 := h.clock.now()
+			h.clock.add(time.Millisecond)
+			h.move(OpMovedTo, "a", false, 2)
+			at2 := h.clock.now()
+			if c.deleted {
+				h.clock.add(time.Millisecond)
+				h.ev(OpDelete, "a")
+			}
+			var want []Work
+			switch {
+			case c.before:
+				want = []Work{missed("a", at1)}
+				h.want(want...)
+			case c.deleted:
+				h.want()
+				h.s.Complete(read("a"), res)
+				want = []Work{missed("a", at1), missed("a", at2), tomb("a", 1)}
+				h.want(want...)
+			default:
+				h.want()
+				h.s.Complete(read("a"), res)
+				want = []Work{missed("a", at1)}
+				h.want(want...)
+			}
+			if c.deleted {
+				h.after(time.Second)
+				h.want()
+				return
+			}
+			r.latest("y")
+		})
+	}
+}
+
+// T1.2.20 gap (3), P1-FR-15: a read held before it opens its file, while
+// the file is deleted and made again, stores the new file. The change it
+// was started for was never read: it gets exactly one missed marker, and
+// the latest version is the new content. The new file may get the old
+// inode number (ext4), so the scheduler also compares the ctime. A read
+// that read the old file before the delete gets no marker.
+func TestReadRacedByDeleteRecreate(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		before bool // the read reads a before the delete
+	}{
+		{"held before open", false},
+		{"read before the delete", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newSched(t)
+			r := newRaceRead(h)
+			at := r.start()
+			var res Result
+			if c.before {
+				res = r.read(1)
+			}
+			h.clock.add(10 * time.Millisecond)
+			if err := os.Remove(filepath.Join(h.root, "a")); err != nil {
+				t.Fatal(err)
+			}
+			put(t, h.root, "a", "new")
+			h.ev(OpDelete, "a")
+			h.ev(OpCreate, "a")
+			h.ev(OpModify, "a")
+			h.ev(OpCloseWrite, "a")
+			h.want()
+			if !c.before {
+				res = r.read(1) // the read is released
+			}
+			h.s.Complete(read("a"), res)
+			if c.before {
+				h.want()
+			} else {
+				h.want(missed("a", at))
+			}
+			r.latest("new")
+		})
+	}
+}
+
+// T1.2.20 gap (4), P1-FR-15: a change during a read, then the file moved
+// out of the workspace and a new file made at its path before the read
+// ends. The changed file left unread: it gets exactly one missed marker,
+// and the latest version is the new content. With no change during the
+// read, the change the read went out for left unread too when the read
+// opens the new file: one marker. A read that ended before the move, with
+// no change during it, gets no marker: the old file has its version and
+// gets a tombstone.
+func TestReadMovedOutDuringRead(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		before bool
+		change bool
+	}{
+		{"change during the read", false, true},
+		{"no change during the read", false, false},
+		{"read ended before the move", true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newSched(t)
+			r := newRaceRead(h)
+			at := r.start()
+			if c.before {
+				h.s.Complete(read("a"), r.read(1))
+				h.want()
+			}
+			if c.change {
+				h.clock.add(10 * time.Millisecond)
+				put(t, h.root, "a", "changed")
+				h.ev(OpModify, "a")
+				at = h.clock.now()
+			}
+			h.clock.add(10 * time.Millisecond)
+			if err := os.Rename(filepath.Join(h.root, "a"), filepath.Join(t.TempDir(), "out")); err != nil {
+				t.Fatal(err)
+			}
+			h.move(OpMovedFrom, "a", false, 3)
+			put(t, h.root, "a", "new")
+			h.ev(OpCreate, "a")
+			h.ev(OpModify, "a")
+			h.ev(OpCloseWrite, "a")
+			if c.before {
+				h.want(tomb("a", 1))
+			} else {
+				h.want()
+				h.s.Complete(read("a"), r.read(1)) // it reads the new file
+				h.want(missed("a", at))
+			}
+			r.latest("new")
+		})
+	}
+}
+
+// T1.2.20, P1-FR-15: a read out while two files in turn take its path,
+// each changed and then renamed over before it is read. Each content lost
+// gets its own missed marker, not one for all: the change made during the
+// read of the old file, and the change of the first file renamed over it.
+func TestReadLosesEachReplacedFile(t *testing.T) {
+	h := newSched(t)
+	r := newRaceRead(h)
+	r.start()
+	old := r.read(1) // the read reads the old file
+	h.clock.add(10 * time.Millisecond)
+	put(t, h.root, "a", "changed")
+	h.ev(OpModify, "a")
+	at1 := h.clock.now()
+	h.clock.add(10 * time.Millisecond)
+	r.renameOnto(filepath.Join(h.root, "n1"), "n1")
+	h.move(OpMovedFrom, "n1", false, 7)
+	h.move(OpMovedTo, "a", false, 7)
+	h.clock.add(10 * time.Millisecond)
+	put(t, h.root, "a", "n1 changed")
+	h.ev(OpModify, "a")
+	at2 := h.clock.now()
+	h.clock.add(10 * time.Millisecond)
+	r.renameOnto(filepath.Join(h.root, "n2"), "n2")
+	h.move(OpMovedFrom, "n2", false, 8)
+	h.move(OpMovedTo, "a", false, 8)
+	h.want()
+	h.s.Complete(read("a"), old)
+	h.want(missed("a", at1), missed("a", at2))
+	r.latest("n2")
+}
+
+// T1.2.20 review finding 1, P1-FR-15: gap (1) with a delete or a move out
+// of the workspace in place of the rename. A read that reads the file
+// made again at its path is reported before the scheduler handles the
+// events. The change the read was started for was never read: it gets
+// one missed marker before the tombstone, and a barrier that runs then
+// hears of the loss. A read that read the old file gets none.
+func TestReadCompletedBeforeGoneEvent(t *testing.T) {
+	for _, src := range []struct {
+		name string
+		gone func(h *sched) // takes a away on disk
+		feed func(h *sched) // the event of that
+	}{
+		{
+			"deleted and made again",
+			func(h *sched) {
+				if err := os.Remove(filepath.Join(h.root, "a")); err != nil {
+					h.t.Fatal(err)
+				}
+			},
+			func(h *sched) { h.ev(OpDelete, "a") },
+		},
+		{
+			"moved out and made again",
+			func(h *sched) {
+				if err := os.Rename(filepath.Join(h.root, "a"), filepath.Join(h.t.TempDir(), "out")); err != nil {
+					h.t.Fatal(err)
+				}
+			},
+			func(h *sched) { h.move(OpMovedFrom, "a", false, 3) },
+		},
+	} {
+		for _, c := range []struct {
+			name   string
+			before bool // the read reads a before it is taken away
+		}{
+			{"read the new file", false},
+			{"read before", true},
+		} {
+			for _, b := range raceBarriers {
+				t.Run(src.name+"/"+c.name+b.name, func(t *testing.T) {
+					h := newSched(t)
+					r := newRaceRead(h)
+					at := r.start()
+					var res Result
+					if c.before {
+						res = r.read(1)
+					}
+					h.clock.add(10 * time.Millisecond)
+					src.gone(h)
+					put(t, h.root, "a", "new")
+					if !c.before {
+						res = r.read(1)
+					}
+					var mark int64
+					if b.out {
+						mark = r.begin()
+					}
+					h.s.Complete(read("a"), res)
+					h.want()
+					if b.end {
+						mark = r.begin()
+					}
+					src.feed(h)
+					h.ev(OpCreate, "a")
+					h.ev(OpModify, "a")
+					h.ev(OpCloseWrite, "a")
+					want := []Work{tomb("a", 1)}
+					if !c.before {
+						want = append([]Work{missed("a", at)}, want...)
+					}
+					h.want(want...)
+					if mark != 0 {
+						h.wantLost(mark, !c.before)
+					}
+					r.latest("new")
+				})
+			}
+		}
+	}
+}
+
+// T1.2.20 review findings 3 and 6, P1-FR-15: the stat that tells whether
+// the version a read stored is of the file at its path now, when the event
+// that took away the file the read went out for is handled after the read
+// was reported. The stat is injected, so the cases do not depend on the
+// filesystem giving a freed inode number again. The birth time, when the
+// filesystem gives one, tells a file changed in place since the read from
+// a newer file with the same inode number; with none, a later ctime counts
+// as a newer file.
+func TestReadRacedFileGuard(t *testing.T) {
+	const ms = int64(time.Millisecond)
+	for _, ev := range []struct {
+		name string
+		feed func(h *sched)
+		then []Work
+	}{
+		{"renamed over", func(h *sched) { h.renameOver("a") }, nil},
+		{"deleted", func(h *sched) { h.ev(OpDelete, "a") }, []Work{tomb("a", 1)}},
+		{"moved out", func(h *sched) { h.move(OpMovedFrom, "a", false, 3); h.after(time.Second) }, []Work{tomb("a", 1)}},
+	} {
+		for _, c := range []struct {
+			name  string
+			stat  func(read Stat) Stat
+			birth func(read Stat) int64 // 0: none
+			want  bool
+		}{
+			{"the file read", func(st Stat) Stat { return st }, nil, true},
+			{"the file read, with a birth time", func(st Stat) Stat { return st }, func(st Stat) int64 { return st.CtimeNs - ms }, true},
+			{"born when the file read last changed", func(st Stat) Stat { st.CtimeNs += ms; return st }, func(st Stat) int64 { return st.CtimeNs }, true},
+			{"the file read, changed in place since", func(st Stat) Stat { st.CtimeNs += ms; return st }, func(st Stat) int64 { return st.CtimeNs - ms }, true},
+			{"a newer file with its inode number", func(st Stat) Stat { st.CtimeNs += ms; return st }, nil, false},
+			{"a newer file with its inode number, with a birth time", func(st Stat) Stat { st.CtimeNs += 2 * ms; return st }, func(st Stat) int64 { return st.CtimeNs + ms }, false},
+			{"another inode", func(st Stat) Stat { st.Inode++; return st }, nil, false},
+		} {
+			t.Run(ev.name+"/"+c.name, func(t *testing.T) {
+				h := newSched(t)
+				r := newRaceRead(h)
+				at := r.start()
+				h.s.Complete(read("a"), r.read(1))
+				h.want()
+				stored, _ := h.tab.Lookup("a")
+				st := c.stat(stored.Stat)
+				var birth int64
+				if c.birth != nil {
+					birth = c.birth(stored.Stat)
+				}
+				h.s.lstat = func(rel string) (Stat, error) {
+					if rel == "a" {
+						return st, nil
+					}
+					return h.s.lstatBeneath(rel)
+				}
+				h.s.born = func(rel string) (Stat, int64, error) {
+					if rel == "a" {
+						return st, birth, nil
+					}
+					return h.s.lstatBorn(rel)
+				}
+				ev.feed(h)
+				want := ev.then
+				if c.want {
+					want = append([]Work{missed("a", at)}, want...)
+				}
+				h.want(want...)
+			})
+		}
+	}
+}
+
+// T1.2.20 review finding 6, P1-FR-15: the ctime guard of a read still out
+// when its file is deleted and made again. The read reports the stat of
+// the file it read: the file found at the path after the delete (the
+// injected lstat), changed or not since, means the change the read went
+// out for was never read; an older ctime with the same inode number means
+// it read the old file, whose number the new file got.
+func TestReadOutDeleteRecreateGuard(t *testing.T) {
+	newFile := Stat{Mode: 0o100600, Size: 3, MtimeNs: 5e18, CtimeNs: 5e18, Inode: 4242}
+	for _, c := range []struct {
+		name  string
+		ctime int64 // of the read's stat, after that of the new file
+		want  bool
+	}{
+		{"read the new file", 0, true},
+		{"read the new file, changed since", 1, true},
+		{"read the old file, whose inode number the new file got", -1, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newSched(t)
+			r := newRaceRead(h)
+			at := r.start()
+			h.s.lstat = func(rel string) (Stat, error) {
+				if rel == "a" {
+					return newFile, nil
+				}
+				return h.s.lstatBeneath(rel)
+			}
+			h.ev(OpDelete, "a")
+			h.ev(OpCreate, "a")
+			h.ev(OpModify, "a")
+			h.ev(OpCloseWrite, "a")
+			h.want()
+			st := newFile
+			st.CtimeNs += c.ctime
+			h.s.Complete(read("a"), durableResult(st, 1))
+			if c.want {
+				h.want(missed("a", at))
+			} else {
+				h.want()
+			}
+		})
+	}
+}
+
+// T1.2.20 review finding 2, spec 2.2 step 5: a barrier that waits for the
+// change a raced read went out for hears of the loss through the debt the
+// read paid, also when the time of the change is not before the start of
+// the barrier on the coarse clock. The scheduler clock is set ahead of
+// the wall clock, so only the paid debt can tell the barrier.
+func TestReadRacedLosesWaitingBarrier(t *testing.T) {
+	h := newSched(t)
+	h.clock.add(time.Since(h.clock.now()) + time.Hour)
+	r := newRaceRead(h)
+	at := r.start()
+	h.clock.add(10 * time.Millisecond)
+	r.renameOnto(filepath.Join(h.root, "new.tmp"), "new")
+	res := r.read(1)
+	mark := r.begin()
+	h.s.Complete(read("a"), res)
+	h.want()
+	h.renameOver("a")
+	h.want(missed("a", at))
+	h.wantLost(mark, true)
+	r.latest("new")
+}
+
+// birthTimes reports whether the filesystem of dir gives a birth time
+// (statx STATX_BTIME).
+func birthTimes(t *testing.T, dir string) bool {
+	t.Helper()
+	put(t, dir, "probe", "x")
+	defer os.Remove(filepath.Join(dir, "probe"))
+	var stx unix.Statx_t
+	err := unix.Statx(unix.AT_FDCWD, filepath.Join(dir, "probe"), unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BTIME, &stx)
+	return err == nil && stx.Mask&unix.STATX_BTIME != 0
+}
+
+// T1.2.20 review finding 3, P1-FR-15: a file moved in over a, read, and
+// then written in place before the scheduler handles the moved-to. Its
+// ctime is after the one the read stored, as for a newer file that got
+// the same inode number; its birth time is before it. The change the
+// read went out for gets its missed marker, and the file written in
+// place is read next.
+func TestReadRenamedInChangedInPlace(t *testing.T) {
+	h := newSched(t)
+	if !birthTimes(t, filepath.Dir(h.root)) {
+		t.Skip("the filesystem gives no birth time")
+	}
+	r := newRaceRead(h)
+	at := r.start()
+	h.clock.add(10 * time.Millisecond)
+	r.renameOnto(filepath.Join(t.TempDir(), "x"), "new")
+	res := r.read(1) // it reads the file moved in
+	put(t, h.root, "a", "changed")
+	if diskStat(t, h.root, "a").CtimeNs <= res.Stat.CtimeNs {
+		t.Fatal("writing in place did not move the ctime")
+	}
+	h.s.Complete(read("a"), res)
+	h.want()
+	h.move(OpMovedTo, "a", false, 9)
+	h.ev(OpModify, "a")
+	h.want(missed("a", at))
+	r.latest("changed")
+}
+
+// T1.2.20, spec 2.2 step 5: a barrier begun after a raced read was
+// reported does not wait for the change the read went out for, as it was
+// paid; it hears of the loss when it began after the event of the change.
+// Begin takes the coarse clock, which may lag the event's wall time by up
+// to one tick: a since in the tick of the event counts as after it, so an
+// extra gap is the worst case and a lost change never gives barrier_ok.
+func TestReadRacedBarrierSameTick(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		since func(event int64) int64
+		lost  bool
+	}{
+		{"since at the event", func(e int64) int64 { return e }, true},
+		{"since in the tick before the event", func(e int64) int64 { return e - int64(coarseTick) + 1 }, true},
+		{"since a whole tick before the event", func(e int64) int64 { return e - int64(coarseTick) }, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newSched(t)
+			r := newRaceRead(h)
+			at := r.start()
+			h.clock.add(10 * time.Millisecond)
+			r.renameOnto(filepath.Join(h.root, "new.tmp"), "new")
+			h.s.Complete(read("a"), r.read(1))
+			h.want()
+			mark, _ := h.s.Begin(c.since(at.UnixNano()))
+			h.renameOver("a")
+			h.want(missed("a", at))
+			h.wantLost(mark, c.lost)
+		})
+	}
+}
+
+// T1.2.20, P1-FR-15: gap (1) for a file in a folder moved out of the
+// workspace (second review of T1.2.20, finding 2). The read of d/a reads
+// the file made at d/a after d was moved out and made again, and is
+// reported before the moved-from of d is handled. The change the read went
+// out for was never read: it gets a missed marker before the tombstone,
+// and a barrier that runs hears of the loss. A read that read the old file
+// gets none.
+func TestReadCompletedBeforeFolderMovedOut(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		before bool // the read reads d/a before d is moved out
+	}{
+		{"read the new file", false},
+		{"read before", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newSched(t)
+			readNow := func() Result {
+				t.Helper()
+				waitCoarsePast(t, diskStat(t, h.root, "d/a").CtimeNs)
+				var got collect
+				res := mustReadFile(t, h.root, "d/a", got.put)
+				if res.Status != ReadDone {
+					t.Fatalf("read status %d, want ReadDone", res.Status)
+				}
+				return durableResult(res.Stat, 1)
+			}
+			put(t, h.root, "d/a", "old")
+			h.ev(OpModify, "d/a")
+			at := h.clock.now()
+			h.after(settleDelay)
+			h.want(read("d/a"))
+			var res Result
+			if c.before {
+				res = readNow()
+			}
+			h.clock.add(10 * time.Millisecond)
+			if err := os.Rename(filepath.Join(h.root, "d"), filepath.Join(t.TempDir(), "d")); err != nil {
+				t.Fatal(err)
+			}
+			put(t, h.root, "d/a", "new")
+			if !c.before {
+				res = readNow()
+			}
+			h.s.Complete(read("d/a"), res)
+			h.want()
+			waitCoarsePast(t, diskStat(t, h.root, "d/a").CtimeNs)
+			mark, _ := h.s.Begin(coarseNow())
+			h.move(OpMovedFrom, "d", true, 3)
+			h.after(time.Second)
+			want := []Work{tomb("d/a", 1)}
+			if !c.before {
+				want = append([]Work{missed("d/a", at)}, want...)
+			}
+			h.want(want...)
+			h.wantLost(mark, !c.before)
+		})
+	}
+}
