@@ -5,6 +5,7 @@ import type { ExtensionContext } from "vscode";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { activate, deactivate } from "./extension";
+import { SETTING_DEFAULTS, SETTING_KEYS } from "./settings";
 
 interface FakeItem {
   text: string;
@@ -19,7 +20,13 @@ vi.mock("vscode", () => ({
   commands: {
     registerCommand: vi.fn(() => ({ dispose: vi.fn() })),
   },
-  workspace: { workspaceFolders: undefined, onDidSaveTextDocument: vi.fn(() => ({ dispose: vi.fn() })) },
+  workspace: {
+    workspaceFolders: undefined,
+    onDidSaveTextDocument: vi.fn(() => ({ dispose: vi.fn() })),
+    onDidChangeConfiguration: vi.fn(() => ({ dispose: vi.fn() })),
+    onDidChangeWorkspaceFolders: vi.fn(() => ({ dispose: vi.fn() })),
+    getConfiguration: vi.fn(() => ({ get: () => undefined })),
+  },
   extensions: { getExtension: vi.fn(() => undefined) },
   window: {
     onDidStartTerminalShellExecution: vi.fn(() => ({ dispose: vi.fn() })),
@@ -51,6 +58,7 @@ beforeEach(() => {
     subscriptions: [],
     extensionPath: path.join(root, "ext"),
     extension: { packageJSON: { version: "0.0.0" } },
+    globalState: { get: () => undefined, update: () => Promise.resolve() },
   } as unknown as ExtensionContext;
 });
 
@@ -123,9 +131,46 @@ describe("activate", () => {
       expect(vscode.window.showErrorMessage).toHaveBeenCalled();
     });
   });
+
+  it("follows setting and folder changes (T1.7.1)", async () => {
+    const vscode = await import("vscode");
+    const bin = path.join(root, "ext", "bin", `${process.platform}-${process.arch}`, "rewindspaced");
+    mkdirSync(path.dirname(bin), { recursive: true });
+    writeFileSync(bin, "#!/bin/sh\nexit 1\n");
+    chmodSync(bin, 0o755);
+
+    activate(context);
+    expect(vscode.workspace.onDidChangeConfiguration).toHaveBeenCalledTimes(1);
+    expect(vscode.workspace.onDidChangeWorkspaceFolders).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => {
+      expect(vscode.window.showErrorMessage).toHaveBeenCalled();
+    });
+  });
 });
 
+interface ConfigProperty {
+  type?: unknown;
+  default?: unknown;
+  scope?: unknown;
+  description?: unknown;
+  markdownDescription?: unknown;
+}
+
 describe("package.json", () => {
+  it("contributes every Phase 1 setting with its default, per folder (T1.7.1)", () => {
+    const pkg = JSON.parse(readFileSync(path.join(import.meta.dirname, "..", "package.json"), "utf8")) as {
+      contributes?: { configuration?: { title?: unknown; properties?: Record<string, ConfigProperty> } };
+    };
+    const props = pkg.contributes?.configuration?.properties ?? {};
+    expect(Object.keys(props).sort()).toEqual(SETTING_KEYS.map((k) => `rewindspace.${k}`).sort());
+    for (const key of SETTING_KEYS) {
+      const prop = props[`rewindspace.${key}`];
+      expect(prop?.default, key).toEqual(SETTING_DEFAULTS[key]);
+      expect(prop?.scope, key).toBe("resource");
+      expect(typeof (prop?.markdownDescription ?? prop?.description), key).toBe("string");
+    }
+  });
+
   it("contributes Rewindspace: Purge History", () => {
     const pkg = JSON.parse(readFileSync(path.join(import.meta.dirname, "..", "package.json"), "utf8")) as {
       contributes?: { commands?: unknown[] };

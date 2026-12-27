@@ -25,7 +25,84 @@
         "title": "Purge History",
         "category": "Rewindspace"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "Rewindspace",
+      "properties": {
+        "rewindspace.enabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "markdownDescription": "Protect this folder. Stored by the background service; capture does not apply it yet."
+        },
+        "rewindspace.maxFileSizeMiB": {
+          "type": "integer",
+          "default": 32,
+          "minimum": 1,
+          "maximum": 2147483647,
+          "scope": "resource",
+          "markdownDescription": "Largest file, in MiB, that Rewindspace saves. Larger files are listed as not protected."
+        },
+        "rewindspace.quotaGiB": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "default": null,
+          "exclusiveMinimum": 0,
+          "scope": "resource",
+          "markdownDescription": "Disk space, in GiB, the history of this folder may use. `null` means 5 GiB, or 10% of the free space."
+        },
+        "rewindspace.retentionDays": {
+          "type": "integer",
+          "default": 7,
+          "minimum": 1,
+          "maximum": 2147483647,
+          "scope": "resource",
+          "markdownDescription": "Days of history to keep."
+        },
+        "rewindspace.exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "resource",
+          "markdownDescription": "Paths not to protect, in `.gitignore` syntax, added to the default excludes."
+        },
+        "rewindspace.protectSecrets": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null,
+          "scope": "resource",
+          "markdownDescription": "Protect secret files such as `.env` and `*.pem`. They are stored encrypted on this machine only. `null` means Rewindspace asks when you protect the folder."
+        },
+        "rewindspace.protectGitDir": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "markdownDescription": "Protect the files of the folder's `.git/` directory."
+        },
+        "rewindspace.riskyAction.minDeletedFiles": {
+          "type": "integer",
+          "default": 20,
+          "minimum": 1,
+          "maximum": 2147483647,
+          "scope": "resource",
+          "markdownDescription": "Warn about an action that deletes at least this many files."
+        },
+        "rewindspace.riskyAction.minChangedMiB": {
+          "type": "integer",
+          "default": 50,
+          "minimum": 1,
+          "maximum": 2147483647,
+          "scope": "resource",
+          "markdownDescription": "Warn about an action that changes at least this many MiB."
+        }
+      }
+    }
   },
   "scripts": {
     "build": "tsc -p . && esbuild src/extension.ts --bundle --platform=node --format=cjs --target=node22 --external:vscode --outfile=dist/extension.js",
