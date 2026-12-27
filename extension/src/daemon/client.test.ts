@@ -7,7 +7,9 @@ import type { SpawnedDaemon } from "./spawn";
 
 // A fake daemon end of one connection. It answers hello and status, or
 // fails hello with a protocol mismatch.
-function fakeConnection(opts: { mismatch?: boolean; onHello?: (params: unknown) => void } = {}): Duplex {
+function fakeConnection(
+  opts: { mismatch?: boolean; onHello?: (params: unknown) => void; helloDelayMs?: number } = {},
+): Duplex {
   const socket: Duplex = new Duplex({
     read() {
       // Replies are pushed from write().
@@ -29,7 +31,12 @@ function fakeConnection(opts: { mismatch?: boolean; onHello?: (params: unknown) 
         } else {
           reply = { jsonrpc: "2.0", id: req.id, result: { daemon_version: "dev", protocol: 1, uptime_ms: 1, pid: 42 } };
         }
-        socket.push(JSON.stringify(reply) + "\n");
+        const out = JSON.stringify(reply) + "\n";
+        if (req.method === Method.Hello && opts.helloDelayMs !== undefined) {
+          setTimeout(() => socket.push(out), opts.helloDelayMs);
+        } else {
+          socket.push(out);
+        }
       }
       callback();
     },
@@ -193,6 +200,91 @@ describe("DaemonClient reconnect backoff (P0-FR-06)", () => {
     h.client.dispose();
     await vi.advanceTimersByTimeAsync(60_000);
     expect(h.connectTimes).toHaveLength(n);
+  });
+});
+
+describe("DaemonClient restart (T1.7.6, the Restart button)", () => {
+  it("spawns again at once after the daemon stopped, then connects", async () => {
+    let up = true;
+    let sock: Duplex | undefined;
+    const h = start(harness(() => {
+      if (!up) return undefined;
+      sock = fakeConnection();
+      return sock;
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.client.state).toBe("connected");
+    up = false;
+    sock?.destroy();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.client.state).toBe("not running");
+    expect(h.spawnTimes).toHaveLength(0);
+
+    const pressed = Date.now();
+    h.client.restart();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.spawnTimes).toEqual([pressed]);
+    expect(h.client.state).toBe("starting");
+    up = true;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(h.client.state).toBe("connected");
+    expect(h.states).toEqual(["connected", "not running", "starting", "connected"]);
+  });
+
+  it("forgets a press made while the loop was already reconnecting, so a later drop only reconnects (review nit 1)", async () => {
+    let calls = 0;
+    let sock: Duplex | undefined;
+    const h = start(harness(() => {
+      calls++;
+      // 1st connect works; 2nd answers hello only after 1 s; later ones find no daemon.
+      if (calls === 1) sock = fakeConnection();
+      else if (calls === 2) sock = fakeConnection({ helloDelayMs: 1000 });
+      else return undefined;
+      return sock;
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.client.state).toBe("connected");
+    sock?.destroy();
+    await vi.advanceTimersByTimeAsync(250);
+    // The second connect is saying hello: still not running.
+    expect(calls).toBe(2);
+    expect(h.client.state).toBe("not running");
+    h.client.restart();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(h.client.state).toBe("connected");
+
+    sock?.destroy();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.client.state).toBe("not running");
+    expect(h.spawnTimes).toHaveLength(0);
+  });
+
+  it("starts the ended loop again after a protocol mismatch, which tells why if it still fails (review nit 1)", async () => {
+    let mismatch = true;
+    const h = start(harness(() => fakeConnection({ mismatch })));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.states).toEqual(["not running"]);
+    expect(h.errors).toHaveLength(1);
+
+    h.client.restart();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.errors).toHaveLength(2);
+    expect(h.errors[1]).toMatch(/^Rewindspace cannot use its background service: protocol mismatch/);
+    expect(h.client.state).toBe("not running");
+
+    mismatch = false;
+    h.client.restart();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.client.state).toBe("connected");
+  });
+
+  it("does nothing while connected", async () => {
+    const h = start(harness(() => fakeConnection()));
+    await vi.advanceTimersByTimeAsync(0);
+    h.client.restart();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(h.spawnTimes).toHaveLength(0);
+    expect(h.states).toEqual(["connected"]);
   });
 });
 

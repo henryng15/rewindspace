@@ -5,6 +5,7 @@ import { randomBytes } from "node:crypto";
 
 import * as vscode from "vscode";
 
+import type { ReportSection } from "../notify/status";
 import { reportHtml } from "./report";
 import { storageRows, type StorageRow } from "./storage";
 import { presentBar, SHOW_REPORT, summarize, type RootSummary } from "./text";
@@ -60,6 +61,8 @@ export class StatusUi implements vscode.Disposable {
   private nonce = "";
   /** The page last set: setting webview.html reloads it, scroll and focus included. */
   private page = "";
+  /** The section the open panel scrolls to when its page loads (T1.7.6). */
+  private section: ReportSection | undefined;
 
   constructor(private readonly deps: UiDeps) {
     this.item.name = "Rewindspace";
@@ -103,19 +106,31 @@ export class StatusUi implements vscode.Disposable {
     }
   }
 
-  /** Opens the Protection Report, or brings it to the front. */
-  showReport(): void {
+  /**
+   * Opens the Protection Report, or brings it to the front. With a section
+   * (Why, How to fix: T1.7.6) the page scrolls to it, which needs its one
+   * script; a page without a section has none.
+   */
+  showReport(section?: ReportSection): void {
     if (this.panel !== undefined) {
+      if (section !== undefined) {
+        this.section = section;
+        this.panel.webview.options = { enableScripts: true };
+        // Set the page again even when it is the same, so it scrolls again.
+        this.page = "";
+        this.render();
+      }
       this.panel.reveal();
       return;
     }
     const panel = vscode.window.createWebviewPanel("rewindspace.report", "Protection Report", vscode.ViewColumn.Active, {
-      enableScripts: false,
+      enableScripts: section !== undefined,
     });
     panel.onDidDispose(() => {
       if (this.panel === panel) this.panel = undefined;
     });
     this.panel = panel;
+    this.section = section;
     this.nonce = randomBytes(16).toString("base64");
     this.page = "";
     this.render();
@@ -133,6 +148,7 @@ export class StatusUi implements vscode.Disposable {
       nonce: this.nonce,
       retentionDays: (p) => this.deps.retentionDays(p),
       maxFileMiB: (p) => this.deps.maxFileMiB(p),
+      ...(this.section === undefined ? {} : { section: this.section }),
     });
   }
 }

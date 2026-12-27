@@ -1,6 +1,9 @@
 // The Protection Report page (DESIGN.md, report webview; P1-FR-92): plain
-// HTML with a strict CSP and no script. Free of `vscode`.
+// HTML with a strict CSP and no script, except one script with the page's
+// nonce that scrolls to a section when the page is opened at one (T1.7.6).
+// Free of `vscode`.
 
+import type { ReportSection } from "../notify/status";
 import { formatBytes } from "../purge";
 import { stateWord, worst, type RootSummary } from "./text";
 
@@ -9,6 +12,8 @@ export interface ReportOptions {
   nonce: string;
   retentionDays(path: string): number;
   maxFileMiB(path: string): number;
+  /** The section to scroll to when the page opens (T1.7.6: Why, How to fix). */
+  section?: ReportSection;
 }
 
 const ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
@@ -118,17 +123,25 @@ export function reportHtml(roots: readonly RootSummary[], opts: ReportOptions): 
   );
 
   const n = esc(opts.nonce);
+  // Opened at a section: one script with the nonce scrolls to it, since a
+  // webview cannot be opened at a fragment.
+  const script = opts.section === undefined ? "" : ` script-src 'nonce-${n}';`;
+  const scroll =
+    opts.section === undefined
+      ? []
+      : [`<script nonce="${n}">document.getElementById("${opts.section}").scrollIntoView();</script>`];
   return [
     `<!DOCTYPE html>`,
     `<html lang="en">`,
     `<head>`,
     `<meta charset="utf-8">`,
-    `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${n}';">`,
+    `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${n}';${script}">`,
     `<title>Protection Report</title>`,
     `<style nonce="${n}">${STYLE}</style>`,
     `</head>`,
     `<body>`,
     ...parts,
+    ...scroll,
     `</body>`,
     `</html>`,
   ].join("\n");

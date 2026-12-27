@@ -1,4 +1,5 @@
 import { realpathSync } from "node:fs";
+import * as path from "node:path";
 
 import * as vscode from "vscode";
 
@@ -6,6 +7,7 @@ import { DaemonClient } from "./daemon/client";
 import { daemonPaths, locateDaemon } from "./daemon/paths";
 import { connectSocket, spawnDaemon } from "./daemon/spawn";
 import { RiskyNotifier, resolveFolders, riskyAct } from "./notify/risky";
+import { StatusNotifier, statusAct } from "./notify/status";
 import { type ActionRiskyParams, Method, Notification, type StatusChangedParams } from "./protocol";
 import { purgeHistory } from "./purge";
 import { type Decision, type Folder, Registrar } from "./register";
@@ -17,6 +19,8 @@ import { type TimelineView, type TimelineWorkspace, registerTimeline } from "./t
 
 /** globalState key of the answers to "Protect this folder?", by folder path (P1-FR-01). */
 const DECISIONS_KEY = "rewindspace.folders";
+/** globalState key of the notifications shown once and remembered (T1.7.6). */
+const NOTIFIED_KEY = "rewindspace.notified";
 
 /** What activate returns: the Timeline view, for the e2e tests (T1.7.2). */
 export interface ExtensionApi {
@@ -35,17 +39,60 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
   // The retention the daemon accepted per folder, so a value it refused is
   // never shown (T1.7.5 review nit 3); the default until one is accepted.
   const retention = new Map<string, number>();
+  // Degraded and Unprotected notifications (T1.7.6), and those shown once
+  // for good, remembered in globalState.
+  const notified = (): string[] => {
+    const v = context.globalState.get<unknown>(NOTIFIED_KEY);
+    return Array.isArray(v) ? v.filter((k): k is string => typeof k === "string") : [];
+  };
+  const statusNotes = new StatusNotifier({
+    show: (severity, message, labels) =>
+      Promise.resolve(
+        severity === "error"
+          ? vscode.window.showErrorMessage(message, ...labels)
+          : vscode.window.showWarningMessage(message, ...labels),
+      ),
+    memory: {
+      has: (key) => notified().includes(key),
+      add: (key) => {
+        context.globalState.update(NOTIFIED_KEY, [...notified(), key]).then(undefined, (err: unknown) => {
+          void vscode.window.showErrorMessage(`Rewindspace could not remember a notification: ${String(err)}`);
+        });
+      },
+    },
+    act: (button, note) => {
+      statusAct(button, note, {
+        report: (section) => {
+          ui.showReport(section);
+        },
+        openStorage: () => void vscode.commands.executeCommand(`${STORAGE_VIEW}.focus`),
+        restart: () => {
+          client.restart();
+        },
+        showLogs: () => {
+          Promise.resolve()
+            .then(() => vscode.window.showTextDocument(vscode.Uri.file(path.join(daemonPaths(process.env).logDir, "daemon.log"))))
+            .catch((err: unknown) => {
+              void vscode.window.showErrorMessage(`Rewindspace could not open its log: ${String(err)}`);
+            });
+        },
+      });
+    },
+  });
+
+  const windowFolders = () =>
+    (vscode.workspace.workspaceFolders ?? [])
+      .filter((f) => f.uri.scheme === "file")
+      .map((f) => ({ name: f.name, path: f.uri.fsPath }));
   const tracker = new StatusTracker({
     request: (method, params) => client.request(method, params),
     changed: () => {
       ui.render();
+      statusNotes.update(windowFolders().map((f) => ({ name: f.name, path: f.path, status: tracker.status(f.path) })));
     },
   });
   const ui = new StatusUi({
-    folders: () =>
-      (vscode.workspace.workspaceFolders ?? [])
-        .filter((f) => f.uri.scheme === "file")
-        .map((f) => ({ name: f.name, path: f.uri.fsPath })),
+    folders: windowFolders,
     tracker,
     retentionDays: (p) => retention.get(p) ?? Number(SETTING_DEFAULTS.retentionDays),
     maxFileMiB: (p) => numberSetting(p, "maxFileSizeMiB", 32),
@@ -103,6 +150,9 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
         },
         info: (message) => void vscode.window.showInformationMessage(message),
         show: (n) => void timeline.reveal(n.workspace_id, n.action_id),
+        report: (section) => {
+          ui.showReport(section);
+        },
       });
     },
   });
@@ -199,6 +249,7 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
     spawn: () => spawnDaemon(binary, env),
     onState: (state) => {
       tracker.setConnection(state);
+      statusNotes.connection(state);
       if (state === "connected") syncFolders();
     },
     onError: (message) => {
