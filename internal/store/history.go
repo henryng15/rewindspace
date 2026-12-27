@@ -103,7 +103,13 @@ func (m *Meta) histories(ctx context.Context, f func(PathHistory) error, query s
 }
 
 // VersionHistories returns the history of every path that holds one of
-// the versions rows ids, in one query (by path id, not by path).
+// the versions rows ids, in one query (by path id, not by path), from the
+// rows that the undo rule reads (restore.Planner.RestorableMany, section
+// 5.7.2) on: for each path, from its newest row before the first of ids
+// by seq, or from its first row when it has none before. The older rows
+// are left out, so the read does not grow with the depth of the history
+// (T1.3.9 review). Rows[0] is then the path's first row only when it is
+// the first of ids or comes after it.
 func (m *Meta) VersionHistories(ctx context.Context, ids []int64) ([]PathHistory, error) {
 	var out []PathHistory
 	if len(ids) == 0 {
@@ -112,7 +118,11 @@ func (m *Meta) VersionHistories(ctx context.Context, ids []int64) ([]PathHistory
 	err := m.histories(ctx, func(h PathHistory) error {
 		out = append(out, h)
 		return nil
-	}, historyQuery+` WHERE p.id IN (SELECT path_id FROM versions WHERE id IN (SELECT value FROM json_each(?)))
+	}, `WITH given AS MATERIALIZED (SELECT path_id, seq FROM versions WHERE id IN (SELECT value FROM json_each(?))),
+		start AS MATERIALIZED (SELECT min(seq) AS seq FROM given)
+		`+historyQuery+` WHERE p.id IN (SELECT path_id FROM given)
+		AND v.seq >= coalesce((SELECT max(b.seq) FROM versions b WHERE b.path_id = p.id AND b.seq < (SELECT seq FROM start)),
+			-9223372036854775808)
 		ORDER BY v.path_id, v.seq`, jsonIDs(ids))
 	return out, err
 }

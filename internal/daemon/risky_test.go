@@ -310,16 +310,16 @@ func TestAssessRisk(t *testing.T) {
 			want: proto.ActionRiskyParams{Change: proto.RiskyDeleted, Files: 20, Bytes: 200, Restorable: 8, Paused: true}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			got, risky := assessRisk(root, c.files, lim, c.paused)
+			got, _, risky := assessRisk(root, c.files, lim, c.paused)
 			if risky != c.risky || risky && got != c.want {
 				t.Errorf("assessRisk = %+v, %v; want %+v, %v", got, risky, c.want, c.risky)
 			}
 		})
 	}
-	if _, risky := assessRisk(root, deleted("x", 5, 5), riskLimits{minDeleted: 5, minChangedMiB: 50}, false); !risky {
+	if _, _, risky := assessRisk(root, deleted("x", 5, 5), riskLimits{minDeleted: 5, minChangedMiB: 50}, false); !risky {
 		t.Error("5 deleted with minDeletedFiles 5 is not risky")
 	}
-	if _, risky := assessRisk(root, []store.FileChange{created}, riskLimits{minDeleted: 20, minChangedMiB: 51}, false); risky {
+	if _, _, risky := assessRisk(root, []store.FileChange{created}, riskLimits{minDeleted: 20, minChangedMiB: 51}, false); risky {
 		t.Error("50 MiB with minChangedMiB 51 is risky")
 	}
 	// Git's own churn under a root .git/ that is still there is not
@@ -329,12 +329,12 @@ func TestAssessRisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	churn := append(deleted(".git/objects/pack", 15, 0), deleted(".git/rebase-merge", 15, 15)...)
-	if got, risky := assessRisk(root, churn, lim, false); risky {
+	if got, _, risky := assessRisk(root, churn, lim, false); risky {
 		t.Errorf("Git's churn is risky: %+v", got)
 	}
 	noGit := t.TempDir()
 	want := proto.ActionRiskyParams{Change: proto.RiskyDeleted, Files: 30, Bytes: 300, Restorable: 15}
-	if got, risky := assessRisk(noGit, churn, lim, false); !risky || got != want {
+	if got, _, risky := assessRisk(noGit, churn, lim, false); !risky || got != want {
 		t.Errorf("the root .git/ gone: assessRisk = %+v, %v; want %+v", got, risky, want)
 	}
 }
