@@ -45,3 +45,29 @@ func TestVersionHistoriesFromStart(t *testing.T) {
 		t.Errorf("histories %v, first seen %v", got, first)
 	}
 }
+
+// T1.3.8 review, should-fix 2: PathHistories reads each path from its
+// newest version up to the seq on, as VersionHistories does.
+func TestPathHistoriesFromSeq(t *testing.T) {
+	d := newTimelineDB(t)
+	for seq := int64(1); seq <= 5; seq++ {
+		d.version("deep", seq, vContent, seq, 0) // seqs 1 to 5, before the pause
+	}
+	d.version("deep", 10, vTombstone, 0, 0) // the reconcile after the resume
+	d.version("new", 12, vContent, 1, 0)    // none up to the seq: all its rows
+	d.version("other", 3, vContent, 1, 0)   // not asked for
+	hs, err := d.m.PathHistories(context.Background(), []string{"deep", "missing", "new"}, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string][]int64{}
+	for _, h := range hs {
+		for _, r := range h.Rows {
+			got[h.Path] = append(got[h.Path], r.Seq)
+		}
+	}
+	want := map[string][]int64{"deep": {5, 10}, "new": {12}}
+	if len(got) != len(want) || !slices.Equal(got["deep"], want["deep"]) || !slices.Equal(got["new"], want["new"]) {
+		t.Errorf("histories %v, want %v", got, want)
+	}
+}

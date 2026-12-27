@@ -4,9 +4,10 @@ package daemon
 // docs/phases/phase-1-workspace-protection.md section 5.6, "Risky
 // action"). The timeline writer checks each action it groups: a closed one
 // once it is written, an open one from 3 s after its first change. A risky
-// action is sent once as action.risky. While paused, nothing is stored, so
-// a writer of the watcher's deletes (newPausedWriter) groups them by the
-// same rules and only checks them.
+// action is sent once as action.risky. While paused, no content is read or
+// stored, so a writer of the watcher's deletes, creates and moves
+// (newPausedWriter) groups them by the same rules, checks them and stores
+// each action as a paused actions row with its paths (T1.3.8).
 
 import (
 	"context"
@@ -181,9 +182,7 @@ func (w *timelineWriter) checkRisk(ctx context.Context, now time.Time, groups []
 				w.send(ctx, p)
 			}
 		case closed:
-			if !w.paused {
-				w.update(ctx, a, c, paths, found)
-			}
+			w.update(ctx, a, c, paths, found)
 		default:
 			if c == nil {
 				wait := riskyOpenAfter.Milliseconds()
@@ -235,7 +234,10 @@ func (w *timelineWriter) checkOf(a store.Action) *riskCheck {
 
 // update sends the update of the action a, closed and written, whose
 // check c sent it while open: with its actions row and the counts of now
-// if it is still risky, else those sent.
+// if it is still risky, else those sent. A paused action's update keeps
+// started_seq 0, and the kind and start first sent, which name it in the
+// extension although grouping again may change them (a command row read
+// late turns a burst into a command).
 func (w *timelineWriter) update(ctx context.Context, a store.Action, c *riskCheck, paths map[int64]pausedChange, found map[int64]bool) {
 	p, ok := w.assess(ctx, a, true, paths, found)
 	if !ok {
@@ -245,7 +247,12 @@ func (w *timelineWriter) update(ctx context.Context, a store.Action, c *riskChec
 	if p.ActionID <= 0 {
 		return
 	}
-	p.StartedSeq, p.Update = c.startedSeq, true
+	p.Update = true
+	if w.paused {
+		p.Kind, p.StartedAtMS = c.sent.Kind, c.sent.StartedAtMS
+	} else {
+		p.StartedSeq = c.startedSeq
+	}
 	w.send(ctx, p)
 }
 
@@ -263,6 +270,12 @@ func (w *timelineWriter) send(ctx context.Context, p proto.ActionRiskyParams) {
 
 // actionID is the actions row of a, written, or 0 if it cannot be read.
 func (w *timelineWriter) actionID(ctx context.Context, a store.Action) int64 {
+	if w.paused {
+		if len(a.VersionIDs) == 0 {
+			return 0
+		}
+		return w.pausedIDs[a.VersionIDs[0]]
+	}
 	for _, v := range a.VersionIDs {
 		id, err := w.meta.VersionAction(ctx, v)
 		if err != nil {
@@ -294,8 +307,9 @@ func (w *timelineWriter) assess(ctx context.Context, a store.Action, closed bool
 		if len(rels) == 0 {
 			return proto.ActionRiskyParams{}, false
 		}
-		// Each file existed before the action. Its copy is its newest
-		// version: nothing is stored while paused.
+		// Each file existed before the action, with its newest version as
+		// its state before: nothing is stored while paused. Its restorable
+		// count is the plan's (pausedRestorable, below).
 		files, err = w.meta.FilesBefore(ctx, rels, math.MaxInt64)
 		for i := range files {
 			files[i].Before, files[i].After = true, false
@@ -325,20 +339,23 @@ func (w *timelineWriter) assess(ctx context.Context, a store.Action, closed bool
 	if !ok {
 		return p, false
 	}
-	if !w.paused {
-		// A count that fails does not hide a risky action: it is sent with
-		// restorable 0, which claims nothing.
-		if p.Restorable, err = w.restorable(ctx, a.VersionIDs, counted); err != nil {
-			w.log.Warn("cannot count the restorable files of a risky action", "err", err)
-			p.Restorable = 0
-		}
+	// A count that fails does not hide a risky action: it is sent with
+	// restorable 0, which claims nothing.
+	if w.paused {
+		p.Restorable, err = w.pausedRestorable(ctx, counted)
+	} else {
+		p.Restorable, err = w.restorable(ctx, a.VersionIDs, counted)
+	}
+	if err != nil {
+		w.log.Warn("cannot count the restorable files of a risky action", "err", err)
+		p.Restorable = 0
 	}
 	p.WorkspaceID, p.Root, p.Kind, p.Label, p.StartedAtMS = w.wsID, w.riskRoot, a.Kind.String(), store.MaskCommand(a.Label), a.StartedAtMS
 	if !w.paused {
 		p.StartedSeq = a.StartedSeq
-		if closed {
-			p.ActionID = w.actionID(ctx, a)
-		}
+	}
+	if closed {
+		p.ActionID = w.actionID(ctx, a)
 	}
 	return p, true
 }
@@ -372,6 +389,28 @@ func (w *timelineWriter) restorable(ctx context.Context, versionIDs []int64, rel
 	return n, nil
 }
 
+// pausedRestorable counts the paths of rels, deleted by an action taken
+// while paused, that its undo can restore, by the rule of its plan
+// (restore.Planner.PausedRestorable), which action.get and the protection
+// summary of timeline.list count too (T1.3.8): so the notification, the
+// Timeline row and the restore preview give one number. While paused the
+// resume has not been reconciled, so the rule has no missed_version check
+// yet; action.get applies it after the resume.
+func (w *timelineWriter) pausedRestorable(ctx context.Context, rels []string) (int64, error) {
+	entries, _, _, err := (&restore.Planner{Meta: w.meta}).PausedRestorable(ctx,
+		restore.PausedAction{Paths: rels, PausedSeq: w.pausedSeq - 1})
+	if err != nil {
+		return 0, err
+	}
+	var n int64
+	for _, e := range entries {
+		if e.Reason == "" {
+			n++
+		}
+	}
+	return n, nil
+}
+
 // pausedDeletes returns the paths that the paused changes ids (in id
 // order) deleted and that existed before them: those whose last change is
 // a delete and whose first is not a create. A file created and deleted
@@ -381,7 +420,7 @@ func pausedDeletes(ids []int64, paths map[int64]pausedChange) []string {
 	first, last := map[string]pausedChange{}, map[string]pausedChange{}
 	for _, id := range ids {
 		c, ok := paths[id]
-		if !ok {
+		if !ok || c.op == pausedRenamed {
 			continue
 		}
 		if _, ok := first[c.path]; !ok {
@@ -399,33 +438,89 @@ func pausedDeletes(ids []int64, paths map[int64]pausedChange) []string {
 	return rels
 }
 
-// pausedChange is a change that the watcher reported while paused.
+// pausedChange is a change that the watcher reported while paused: op is
+// what it means to the risk check, how what the watcher saw, as stored.
 type pausedChange struct {
 	path string
 	op   pausedOp
+	how  store.PausedChange
 }
 
 type pausedOp int
 
 const (
-	pausedDelete pausedOp = iota // deleted or moved away
-	pausedCreate                 // created, or moved in from outside
-	pausedMoved                  // moved in from a path of the workspace: it existed
+	pausedDelete  pausedOp = iota // deleted or moved away
+	pausedCreate                  // created, or moved in from outside
+	pausedMoved                   // moved in from a path of the workspace: it existed
+	pausedRenamed                 // moved to a path of the workspace: not a delete
 )
+
+// pausedFiles returns the paths that the paused changes ids (in id order)
+// touched, by path, with how each changed last and whether its first
+// change, a delete or a move away, shows that it existed before them.
+func pausedFiles(ids []int64, paths map[int64]pausedChange) []store.PausedPath {
+	ids = slices.Sorted(slices.Values(ids))
+	files := map[string]*store.PausedPath{}
+	for _, id := range ids {
+		c, ok := paths[id]
+		if !ok {
+			continue
+		}
+		f := files[c.path]
+		if f == nil {
+			f = &store.PausedPath{Path: c.path, Existed: !c.how.Exists()}
+			files[c.path] = f
+		}
+		f.Change = c.how
+	}
+	out := make([]store.PausedPath, 0, len(files))
+	for _, rel := range slices.Sorted(maps.Keys(files)) {
+		out = append(out, *files[rel])
+	}
+	return out
+}
+
+// writePaused stores the closed actions of a paused writer, whose changes
+// are paths, as paused actions rows, and keeps the row of each change for
+// the risk check of this round.
+func (w *timelineWriter) writePaused(ctx context.Context, closed []store.Action, paths map[int64]pausedChange) error {
+	rows := make([]store.PausedAction, len(closed))
+	for i, a := range closed {
+		rows[i] = store.PausedAction{Kind: a.Kind, Label: a.Label, Seq: w.pausedSeq, StartedAtMS: a.StartedAtMS,
+			EndedAtMS: a.EndedAtMS, Paths: pausedFiles(a.VersionIDs, paths)}
+	}
+	ids, err := w.meta.AddPausedActions(ctx, w.labels, rows)
+	if err != nil {
+		return err
+	}
+	w.pausedIDs = map[int64]int64{}
+	for i, a := range closed {
+		for _, v := range a.VersionIDs {
+			w.pausedIDs[v] = ids[i]
+		}
+	}
+	return nil
+}
 
 // newPausedWriter returns the writer of a paused workspace at root: it
 // groups the changes the watcher reports (pausedEvent) by the rules of
 // the timeline, with the terminal commands of the events rows from at most
-// timelineCommandMaxOpen before now, and checks each action for risk. It
-// writes nothing.
+// timelineCommandMaxOpen before now, checks each action for risk, and
+// stores each closed action as a paused actions row with its paths and no
+// version, at the seq after the last one of the store: nothing is stored
+// while paused, so the versions below it are those from before the pause.
 func newPausedWriter(ctx context.Context, root string, meta *store.Meta, labels *store.LabelCipher, payload *store.PayloadCipher, log *slog.Logger, now time.Time) (*timelineWriter, error) {
 	afterID, err := meta.EventIDBefore(ctx, 0, now.UnixMilli()-timelineCommandMaxOpen.Milliseconds())
 	if err != nil {
 		return nil, err
 	}
+	last, err := meta.LastSeq(ctx)
+	if err != nil {
+		return nil, err
+	}
 	return &timelineWriter{meta: meta, labels: labels, payload: payload, log: log, afterID: afterID,
 		commands: map[string]*store.Command{}, saves: map[string][]int64{},
-		git: capture.NewGitDetector(root), paused: true,
+		git: capture.NewGitDetector(root), paused: true, pausedSeq: last + 1,
 		pausedPaths: map[int64]pausedChange{}, cookies: map[uint32]int64{}}, nil
 }
 
@@ -434,10 +529,11 @@ func newPausedWriter(ctx context.Context, root string, meta *store.Meta, labels 
 // is a change to group, with an id of its own, so that the action knows
 // which files existed before it. A move whose two halves are in the
 // workspace (the same cookie) is a rename: the change of its old path is
-// taken back, and its new path held a file from before. A folder's own
-// event is not counted, as no event names its files, nor a path out of
-// scope (inScope). The files of the root .git/ are kept: assessRisk counts
-// them only if that folder is gone.
+// stored as moved away but is not a delete to the risk check, and its new
+// path held a file from before. A folder's own event is not counted, as no
+// event names its files, nor a path out of scope (inScope). The files of
+// the root .git/ are kept: assessRisk counts them only if that folder is
+// gone.
 func (w *timelineWriter) pausedEvent(ev capture.Event, at time.Time) {
 	w.event(ev, at)
 	if ev.Dir || ev.Path == "" {
@@ -452,24 +548,29 @@ func (w *timelineWriter) pausedEvent(ev capture.Event, at time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	var op pausedOp
+	var how store.PausedChange
 	switch ev.Op {
 	case capture.OpMovedTo:
-		op = pausedCreate
+		op, how = pausedCreate, store.PausedMovedIn
 		if id, ok := w.cookies[ev.Cookie]; ok && ev.Cookie != 0 {
 			delete(w.cookies, ev.Cookie)
-			delete(w.pausedPaths, id)
-			w.pending = slices.DeleteFunc(w.pending, func(c store.Change) bool { return c.VersionID == id })
+			if c, ok := w.pausedPaths[id]; ok {
+				c.op = pausedRenamed
+				w.pausedPaths[id] = c
+			}
 			op = pausedMoved
 		}
 	case capture.OpCreate:
-		op = pausedCreate
-	case capture.OpDelete, capture.OpMovedFrom:
-		op = pausedDelete
+		op, how = pausedCreate, store.PausedCreated
+	case capture.OpDelete:
+		op, how = pausedDelete, store.PausedDeleted
+	case capture.OpMovedFrom:
+		op, how = pausedDelete, store.PausedMovedAway
 	default:
 		return
 	}
 	w.lastID++
-	w.pausedPaths[w.lastID] = pausedChange{path: ev.Path, op: op}
+	w.pausedPaths[w.lastID] = pausedChange{path: ev.Path, op: op, how: how}
 	w.pending = append(w.pending, store.Change{VersionID: w.lastID, Seq: w.lastID, Path: ev.Path, AtMS: at.UnixMilli()})
 	if ev.Op == capture.OpMovedFrom && ev.Cookie != 0 {
 		w.cookies[ev.Cookie] = w.lastID

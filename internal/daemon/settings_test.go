@@ -346,6 +346,9 @@ func TestSettingsSetMigratesV2Database(t *testing.T) {
 		"ALTER TABLE versions DROP COLUMN restore_id",
 		"ALTER TABLE actions DROP COLUMN risky",
 		"ALTER TABLE versions DROP COLUMN no_event",
+		"DROP TABLE paused_paths",
+		"ALTER TABLE actions DROP COLUMN resumed_seq",
+		"ALTER TABLE actions DROP COLUMN paused",
 		"DELETE FROM schema_migrations WHERE version >= 3",
 	} {
 		if _, err := db.Exec(q); err != nil {

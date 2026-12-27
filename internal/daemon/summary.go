@@ -48,6 +48,9 @@ type summaryStamp struct {
 type summaryEntry struct {
 	n        int64
 	cutoffMS int64 // the retention cutoff when it was made
+	// resumed is the resumed_seq of an action taken while paused when it
+	// was made: setting it adds the missed_version check.
+	resumed int64
 	// minMS and maxMS bound the capture times of the action's versions.
 	minMS, maxMS int64
 }
@@ -90,7 +93,7 @@ func (c *summaryCache) get(ws string, st summaryStamp, a store.TimelineAction) (
 		return 0, w.gen, false
 	}
 	e, ok := w.entries[a.ID]
-	if !ok {
+	if !ok || e.resumed != a.ResumedSeq {
 		return 0, w.gen, false
 	}
 	// The rule compares the capture time of the first version of each path
@@ -103,9 +106,9 @@ func (c *summaryCache) get(ws string, st summaryStamp, a store.TimelineAction) (
 }
 
 // put keeps n, computed under st with the retention cutoff cutoffMS, as the
-// summary of the closed action id of ws, whose versions were captured from
+// summary of the closed action a of ws, whose versions were captured from
 // minMS to maxMS, unless ws was dropped since gen.
-func (c *summaryCache) put(ws string, gen uint64, st summaryStamp, id, n, cutoffMS, minMS, maxMS int64) {
+func (c *summaryCache) put(ws string, gen uint64, st summaryStamp, a store.TimelineAction, n, cutoffMS, minMS, maxMS int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.ws == nil {
@@ -122,7 +125,7 @@ func (c *summaryCache) put(ws string, gen uint64, st summaryStamp, id, n, cutoff
 	if w.entries == nil || w.stamp != st || len(w.entries) >= summaryCacheMax {
 		w.stamp, w.entries = st, map[int64]summaryEntry{}
 	}
-	w.entries[id] = summaryEntry{n: n, cutoffMS: cutoffMS, minMS: minMS, maxMS: maxMS}
+	w.entries[a.ID] = summaryEntry{n: n, cutoffMS: cutoffMS, resumed: a.ResumedSeq, minMS: minMS, maxMS: maxMS}
 }
 
 // drop forgets the summaries of ws: its history changed.
@@ -146,8 +149,10 @@ func (c *summaryCache) drop(ws string) {
 // action.get. A closed action gets its kept summary, or nil (not known
 // yet) and is listed in missing, for fillSummaries. An open action is
 // computed at once: the timeline writer stores an action once it closes,
-// so the only open ones are checkpoints, with no versions. gen is the
-// generation of ws to give fillSummaries.
+// so the only open ones are checkpoints, with no versions. An action taken
+// while paused is closed (its ended_seq is its started_seq) and counted by
+// the rule of its undo (Planner.PausedRestorable). gen is the generation
+// of ws to give fillSummaries.
 func (c *summaryCache) page(ctx context.Context, meta *store.Meta, ws string, st summaryStamp, page []store.TimelineAction) (counts []*int64, missing []store.TimelineAction, gen uint64, err error) {
 	counts = make([]*int64, len(page))
 	var open []int // indexes in page
@@ -181,18 +186,47 @@ func (c *summaryCache) page(ctx context.Context, meta *store.Meta, ws string, st
 	return counts, missing, gen, nil
 }
 
-// computed is the protection summary of an action and the capture times
-// of its versions.
+// computed is the protection summary of an action and the bounds of the
+// capture times its rule compares with the retention cutoff.
 type computed struct {
 	n, minMS, maxMS int64
 }
 
 // computeSummaries computes the protection summary of each action of
-// actions in one pass over the store (Planner.RestorableMany).
+// actions in one pass over the store (Planner.RestorableMany), and of
+// each action taken while paused by the rule of its undo
+// (Planner.PausedRestorable).
 func computeSummaries(ctx context.Context, meta *store.Meta, st summaryStamp, actions []store.TimelineAction) ([]computed, error) {
-	ids := make([]int64, len(actions))
+	pl := &restore.Planner{Meta: meta, CompleteSince: st.since}
+	out := make([]computed, len(actions))
+	var ids []int64
+	var idx []int // indexes in actions of ids
 	for k, a := range actions {
-		ids[k] = a.ID
+		if !a.PausedRow {
+			ids, idx = append(ids, a.ID), append(idx, k)
+			continue
+		}
+		files, err := meta.PausedFiles(ctx, a.ID, a.StartedSeq)
+		if err != nil {
+			return nil, err
+		}
+		paths := make([]string, len(files))
+		for i, f := range files {
+			paths[i] = f.Path
+		}
+		entries, minMS, maxMS, err := pl.PausedRestorable(ctx, pausedOf(a, paths))
+		if err != nil {
+			return nil, err
+		}
+		out[k].minMS, out[k].maxMS = minMS, maxMS
+		for _, e := range entries {
+			if e.Reason == "" {
+				out[k].n++
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return out, nil
 	}
 	versions, err := meta.ActionsVersionIDs(ctx, ids)
 	if err != nil {
@@ -202,14 +236,14 @@ func computeSummaries(ctx context.Context, meta *store.Meta, st summaryStamp, ac
 	for k, id := range ids {
 		groups[k] = versions[id].IDs
 	}
-	entries, err := (&restore.Planner{Meta: meta, CompleteSince: st.since}).RestorableMany(ctx, groups)
+	entries, err := pl.RestorableMany(ctx, groups)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]computed, len(actions))
-	for k, id := range ids {
+	for j, id := range ids {
+		k := idx[j]
 		out[k].minMS, out[k].maxMS = versions[id].MinMS, versions[id].MaxMS
-		for _, e := range entries[k] {
+		for _, e := range entries[j] {
 			if e.Reason == "" {
 				out[k].n++
 			}
@@ -270,7 +304,7 @@ func (r *registry) fillSummaries(ws string, st summaryStamp, gen uint64, actions
 			return
 		}
 		for k, a := range actions {
-			r.summaries.put(ws, gen, st, a.ID, ns[k].n, cut, ns[k].minMS, ns[k].maxMS)
+			r.summaries.put(ws, gen, st, a, ns[k].n, cut, ns[k].minMS, ns[k].maxMS)
 		}
 	}()
 }

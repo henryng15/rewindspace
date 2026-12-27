@@ -23,6 +23,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -259,8 +260,8 @@ func (r *registry) restorePlan(ctx context.Context, p proto.RestorePlanParams) (
 	case proto.RestoreKindCheckpoint:
 		plan, err = pl.Checkpoint(ctx, p.CheckpointID, restore.CheckpointOptions{Subtree: p.Subtree, Exact: p.Exact})
 	case proto.RestoreKindActionUndo, proto.RestoreKindSelection:
-		var ids []int64
-		if ids, rerr = actionVersions(ctx, c.meta, c.labels, p.ActionID); rerr != nil {
+		var a store.TimelineAction
+		if a, rerr = actionOf(ctx, c.meta, c.labels, p.ActionID); rerr != nil {
 			return none, rerr
 		}
 		var paths []string
@@ -269,6 +270,14 @@ func (r *registry) restorePlan(ctx context.Context, p proto.RestorePlanParams) (
 				return none, invalidParams(errors.New("a selection needs paths"))
 			}
 			paths = p.Paths
+		}
+		if a.PausedRow {
+			plan, err = undoPaused(ctx, c.meta, pl, a, paths)
+			break
+		}
+		var ids []int64
+		if ids, rerr = actionVersions(ctx, c.meta, a); rerr != nil {
+			return none, rerr
 		}
 		plan, err = pl.UndoAction(ctx, ids, paths)
 	default:
@@ -284,23 +293,67 @@ func (r *registry) restorePlan(ctx context.Context, p proto.RestorePlanParams) (
 	return planResult(r.plans.add(p.WorkspaceID, plan, restoreID), plan), nil
 }
 
-// actionVersions returns the versions of the action id.
-func actionVersions(ctx context.Context, meta *store.Meta, labels *store.LabelCipher, id int64) ([]int64, *rpcError) {
+// actionOf returns the action id.
+func actionOf(ctx context.Context, meta *store.Meta, labels *store.LabelCipher, id int64) (store.TimelineAction, *rpcError) {
 	a, ok, err := meta.Action(ctx, labels, id)
 	if err != nil {
-		return nil, internalError(err)
+		return a, internalError(err)
 	}
 	if !ok {
-		return nil, invalidParams(fmt.Errorf("no action %d", id))
+		return a, invalidParams(fmt.Errorf("no action %d", id))
 	}
-	_, ids, err := meta.ActionFiles(ctx, id, a.StartedSeq)
+	return a, nil
+}
+
+// actionVersions returns the versions of the action a.
+func actionVersions(ctx context.Context, meta *store.Meta, a store.TimelineAction) ([]int64, *rpcError) {
+	_, ids, err := meta.ActionFiles(ctx, a.ID, a.StartedSeq)
 	if err != nil {
 		return nil, internalError(err)
 	}
 	if len(ids) == 0 {
-		return nil, invalidParams(fmt.Errorf("action %d has no files", id))
+		return nil, invalidParams(fmt.Errorf("action %d has no files", a.ID))
 	}
 	return ids, nil
+}
+
+// undoPaused plans the undo of a, an action taken while paused (section
+// 5.7.2, T1.3.8): each of its paths, or of paths when they are given,
+// back to its copy from before the pause, expecting what the first
+// reconcile scan after the pause recorded. Before that scan has ended
+// there is nothing to expect, and the plan is refused.
+func undoPaused(ctx context.Context, meta *store.Meta, pl *restore.Planner, a store.TimelineAction, paths []string) (restore.Plan, error) {
+	if a.ResumedSeq == 0 {
+		return restore.Plan{}, fmt.Errorf("%w: action %d was taken while paused, and the reconcile scan after the resume has not ended", restore.ErrInvalid, a.ID)
+	}
+	files, err := meta.PausedFiles(ctx, a.ID, a.StartedSeq)
+	if err != nil {
+		return restore.Plan{}, err
+	}
+	all := make([]string, len(files))
+	for i, f := range files {
+		all[i] = f.Path
+	}
+	if paths != nil {
+		for _, rel := range paths {
+			if _, ok := slices.BinarySearch(all, rel); !ok {
+				return restore.Plan{}, fmt.Errorf("%w: %q is not a path of the action", restore.ErrInvalid, rel)
+			}
+		}
+		all = paths
+	}
+	plan, err := pl.UndoPausedAction(ctx, pausedOf(a, all))
+	if paths != nil {
+		plan.Kind = restore.KindSelection
+	}
+	return plan, err
+}
+
+// pausedOf is the paused action a, with paths, as the restore planner
+// reads it: the seq before StartedSeq is the last one stored before the
+// pause.
+func pausedOf(a store.TimelineAction, paths []string) restore.PausedAction {
+	return restore.PausedAction{Paths: paths, PausedSeq: a.StartedSeq - 1, ResumedSeq: a.ResumedSeq}
 }
 
 func planResult(id string, plan restore.Plan) proto.RestorePlanResult {
@@ -617,6 +670,9 @@ func (r *registry) actionGet(ctx context.Context, p proto.ActionGetParams) (prot
 	if a.LabelErr != nil {
 		r.log.Warn("an action label cannot be decrypted", "workspace_id", p.WorkspaceID, "action_id", a.ID, "err", a.LabelErr)
 	}
+	if a.PausedRow {
+		return r.pausedActionGet(ctx, meta, since, a)
+	}
 	files, ids, err := meta.ActionFiles(ctx, a.ID, a.StartedSeq)
 	if err != nil {
 		r.log.Error("action.get failed", "workspace_id", p.WorkspaceID, "err", err)
@@ -641,6 +697,53 @@ func (r *registry) actionGet(ctx context.Context, p proto.ActionGetParams) (prot
 		}
 		reason := why[f.Path]
 		res.Files = append(res.Files, proto.ActionFile{Path: f.Path, Change: change, Before: f.Before, After: f.After,
+			Restorable: reason == "", Reason: string(reason)})
+	}
+	return res, nil
+}
+
+// pausedActionGet is action.get of a, an action taken while paused: each
+// path with how the Timeline counts it, its copy from before the pause as
+// before, and whether the undo restores it by the rule of restore.plan
+// (Planner.PausedRestorable), which the protection summary counts.
+// Nothing on disk is read.
+func (r *registry) pausedActionGet(ctx context.Context, meta *store.Meta, since int64, a store.TimelineAction) (proto.ActionGetResult, *rpcError) {
+	files, err := meta.PausedFiles(ctx, a.ID, a.StartedSeq)
+	if err != nil {
+		r.log.Error("action.get failed", "action_id", a.ID, "err", err)
+		return proto.ActionGetResult{}, internalError(err)
+	}
+	paths := make([]string, len(files))
+	for i, f := range files {
+		paths[i] = f.Path
+	}
+	entries, _, _, err := (&restore.Planner{Meta: meta, CompleteSince: since}).PausedRestorable(ctx, pausedOf(a, paths))
+	if err != nil {
+		r.log.Error("action.get failed", "action_id", a.ID, "err", err)
+		return proto.ActionGetResult{}, internalError(err)
+	}
+	why := make(map[string]restore.Reason, len(entries))
+	var n int64
+	for _, e := range entries {
+		why[e.Path] = e.Reason
+		if e.Reason == "" {
+			n++
+		}
+	}
+	res := proto.ActionGetResult{Action: timelineAction(a), Files: make([]proto.ActionFile, 0, len(files))}
+	res.Action.Restorable = &n
+	for _, f := range files {
+		change := "temporary"
+		switch exists := f.Change.Exists(); {
+		case f.Existed && exists:
+			change = "modified"
+		case exists:
+			change = "created"
+		case f.Existed:
+			change = "deleted"
+		}
+		reason := why[f.Path]
+		res.Files = append(res.Files, proto.ActionFile{Path: f.Path, Change: change, Before: f.Before,
 			Restorable: reason == "", Reason: string(reason)})
 	}
 	return res, nil

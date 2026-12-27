@@ -218,6 +218,11 @@ type wsStatus struct {
 	excluded, corrupt  int64
 	storeBytes, recent int64
 	unsupportedFS      bool
+	// resumeAt is a seq above every version of the first reconcile scan of
+	// the capture, taken when it ended, 0 before; resumed says it was given
+	// to the paused actions that had none (store.Meta.SetResumedSeq).
+	resumeAt int64
+	resumed  bool
 }
 
 // gapScope is the scope of a gap on the folder dir.
@@ -385,6 +390,9 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		if !catching && st.open[gapKey{reason: reason}] == nil {
 			st.backlog = append(st.backlog, store.Gap{FromMS: from, ToMS: ms, Reason: reason})
 		}
+		if !catching && st.resumeAt == 0 {
+			st.resumeAt = c.seq.Add(1)
+		}
 		if !catching && !c.ingesting.Load() && c.refuseAt.Load() == quotaOff {
 			// Every file found by the reconcile is stored (section 5.7.5,
 			// Delete). The seq is taken, so it is above every version before
@@ -395,6 +403,17 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 				c.complete.Store(c.seq.Add(1))
 			}
 			c.mu.Unlock()
+		}
+	}
+
+	if st.resumeAt > 0 && !st.resumed && !c.marksOwed(st.resumeAt) {
+		// The first reconcile scan after a pause has ended and its
+		// tombstones are stored: the undo of an action taken while paused
+		// expects what it recorded (section 5.7.2).
+		if err := c.meta.SetResumedSeq(context.Background(), st.resumeAt); err != nil {
+			c.log.Warn("cannot record the end of the reconcile scan for the paused actions", "err", err)
+		} else {
+			st.resumed = true
 		}
 	}
 

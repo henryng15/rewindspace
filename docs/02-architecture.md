@@ -486,6 +486,22 @@ CREATE INDEX versions_restore ON versions(restore_id) WHERE restore_id IS NOT NU
 
 `restore_id` names the restore whose pre-restore copy or own write a version is (Phase 1 section 5.7.10). The pre-restore checkpoint stores its copies with 0, since the restore has no id yet, and the restore's `Begin` sets its id on them in the transaction that inserts its `restores` row; the capture stores a version that holds what the restore wrote with its id. `Meta.Ungrouped` gives the id, so a version left in no action by a crash joins its restore's action at the next start, and leaves out the copies of a restore that was never recorded. `AddActions` finds the action of a restore through this index, so writes captured after the restore's action was written join it.
 
+Migration 10 (the actions taken while paused, T1.3.8):
+
+```sql
+ALTER TABLE actions ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;  -- 1: taken while paused: no versions, its paths in paused_paths
+ALTER TABLE actions ADD COLUMN resumed_seq INTEGER;                -- of a paused action: the seq when the first reconcile scan after the pause ended
+CREATE TABLE paused_paths(
+  action_id INTEGER NOT NULL REFERENCES actions(id),
+  rel_path TEXT NOT NULL,                -- workspace-relative, as paths.rel_path
+  change INTEGER NOT NULL,               -- its last change in the action: 0 deleted, 1 moved away, 2 created, 3 moved in
+  existed INTEGER NOT NULL,              -- 1: its first change was a delete or a move away, so it existed before the action
+  PRIMARY KEY(action_id, rel_path)
+) WITHOUT ROWID;
+```
+
+Nothing is read or stored while paused, so the paused writer (Phase 1 section 5.6, "While paused") stores each action it closes as an `actions` row with `paused` 1, no version, `started_seq` and `ended_seq` the seq after the last one stored before the pause, and a `paused_paths` row for each path the watcher reported (owner decision of 2026-12-27). A path's copy from before the pause is its newest version below that seq, as the "before" of any action. `paths` gets no row for a path seen only while paused. When the first reconcile scan of a capture ends, the capture takes a seq above every version it wrote and, once the tombstones it wrote are stored, sets it as `resumed_seq` on every paused row that has none, so `resumed_seq` marks the end of the first reconcile scan after the pause: the undo plan of the action needs it (Phase 1 section 5.7.2). Before migration 10 no action is paused.
+
 ## 5. IPC protocol
 
 - **Transport:** JSON-RPC 2.0, newline-delimited, over a Unix domain socket at `$STATE_DIR/daemon.sock` with mode `0600`. Windows later: named pipe with an ACL for the current user.

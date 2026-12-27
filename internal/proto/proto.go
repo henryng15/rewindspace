@@ -337,8 +337,8 @@ type ActionRiskyParams struct {
 	// actions of its own folders.
 	Root string `json:"root"`
 	// ActionID is the actions row. It is absent for an action still open
-	// (notified after 3 s) and for one taken while paused, which have no
-	// row.
+	// (notified after 3 s), also one taken while paused, which has no row
+	// yet.
 	ActionID int64  `json:"action_id,omitempty"`
 	Kind     string `json:"kind"`  // an action kind, as in timeline.list
 	Label    string `json:"label"` // masked, as in timeline.list
@@ -346,7 +346,8 @@ type ActionRiskyParams struct {
 	StartedAtMS int64 `json:"started_at_ms"`
 	// StartedSeq is the started_seq of the action when it was first sent;
 	// an update repeats it, so it names the notification. It is 0 for an
-	// action taken while paused.
+	// action taken while paused, whose update repeats the Kind and
+	// StartedAtMS first sent instead.
 	StartedSeq int64 `json:"started_seq"`
 	// Update says that this is the second and last notification of an
 	// action first sent while open: it closed and was written, and
@@ -359,8 +360,9 @@ type ActionRiskyParams struct {
 	Files  int64  `json:"files"`
 	Bytes  int64  `json:"bytes"`
 	// Restorable counts those of Files that can be brought back as they
-	// were before the action. While paused it counts the files that have
-	// a copy from before the pause.
+	// were before the action, by the rule of action.get. While paused it
+	// counts the files with a copy from before the pause that the undo of
+	// the action puts back.
 	Restorable int64 `json:"restorable"`
 	Paused     bool  `json:"paused"` // the action was taken while paused
 }
@@ -555,9 +557,9 @@ type TimelineAction struct {
 	Risky bool `json:"risky"`
 	// Restorable counts the files of the action whose history holds what
 	// an undo of the action puts back (P1-FR-41); for an action taken
-	// while paused, the files with a copy from before the pause. Absent
-	// from timeline.list while not known yet (the daemon computes it in
-	// the background); action.get always gives it.
+	// while paused, the files with a copy from before the pause that its
+	// undo puts back. Absent from timeline.list while not known yet (the
+	// daemon computes it in the background); action.get always gives it.
 	Restorable *int64 `json:"restorable,omitempty"`
 }
 

@@ -437,7 +437,7 @@ func copyFixture(t *testing.T) string {
 // fixtureCounts are the row counts of testdata/meta_v1.sql.
 var fixtureCounts = map[string]int{
 	"workspace": 1, "paths": 3, "objects": 3, "chunks": 1, "versions": 3, "events": 1,
-	"actions": 1, "checkpoints": 1, "gaps": 1, "restores": 2, "packs": 1, "schema_migrations": 1,
+	"actions": 1, "checkpoints": 1, "gaps": 1, "restores": 2, "packs": 1, "schema_migrations": 1, "paused_paths": 0,
 }
 
 func TestOpenMetaV1Fixture(t *testing.T) {
@@ -819,9 +819,9 @@ func TestReadWorkspace(t *testing.T) {
 	}
 }
 
-func TestSchemaVersionIsNine(t *testing.T) {
-	if SchemaVersion != 9 {
-		t.Fatalf("SchemaVersion = %d, want 9", SchemaVersion)
+func TestSchemaVersionIsTen(t *testing.T) {
+	if SchemaVersion != 10 {
+		t.Fatalf("SchemaVersion = %d, want 10", SchemaVersion)
 	}
 }
 

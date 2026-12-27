@@ -5,6 +5,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -124,6 +125,30 @@ func (m *Meta) VersionHistories(ctx context.Context, ids []int64) ([]PathHistory
 		AND v.seq >= coalesce((SELECT max(b.seq) FROM versions b WHERE b.path_id = p.id AND b.seq < (SELECT seq FROM start)),
 			-9223372036854775808)
 		ORDER BY v.path_id, v.seq`, jsonIDs(ids))
+	return out, err
+}
+
+// PathHistories returns the history of each path of rels that has
+// versions, by path, in one query, from its newest version with a seq up to
+// seq on (all its rows when it has none): what the undo of an action taken
+// while paused reads (restore.Planner.PausedRestorable), bounded as
+// VersionHistories so it does not grow with the depth of the history.
+func (m *Meta) PathHistories(ctx context.Context, rels []string, seq int64) ([]PathHistory, error) {
+	var out []PathHistory
+	if len(rels) == 0 {
+		return out, nil
+	}
+	list, err := json.Marshal(rels)
+	if err != nil {
+		return nil, fmt.Errorf("read history: %w", err)
+	}
+	err = m.histories(ctx, func(h PathHistory) error {
+		out = append(out, h)
+		return nil
+	}, historyQuery+` WHERE p.rel_path IN (SELECT value FROM json_each(?1))
+		AND v.seq >= coalesce((SELECT max(b.seq) FROM versions b WHERE b.path_id = p.id AND b.seq <= ?2),
+			-9223372036854775808)
+		ORDER BY p.rel_path, v.seq`, string(list), seq)
 	return out, err
 }
 

@@ -178,8 +178,8 @@ export class RiskyNotifier {
   notify(p: ActionRiskyParams): void {
     if (!inWindow(p.root, this.deps.folders())) return;
     // started_seq names an action from its first note on, an update
-    // included; one taken while paused has none, and the daemon sends it
-    // once, so its start and kind name it well enough.
+    // included; one taken while paused has none, and its update repeats
+    // its start, so its start and kind name it well enough.
     const key =
       p.started_seq > 0
         ? `${p.workspace_id}:${String(p.started_seq)}`

@@ -187,10 +187,10 @@ func TestRiskyScenarioS01(t *testing.T) {
 }
 
 // P1-FR-93: while paused, a command that deletes 20 files, 8 of them
-// captured before the pause, is notified as taken while paused: no action
-// row, no new version, and 8 files with a copy from before the pause.
-// Files renamed inside the workspace in the same command are not counted
-// as deleted.
+// captured before the pause, is notified as taken while paused: no new
+// version, and 8 files with a copy from before the pause. Its actions row
+// holds no version (T1.3.8). Files renamed inside the workspace in the
+// same command are not counted as deleted.
 func TestRiskyWhilePaused(t *testing.T) {
 	r, id, root := idle(t)
 	notes := collectRisky(r)
@@ -212,7 +212,6 @@ func TestRiskyWhilePaused(t *testing.T) {
 	// command's deletes of them are of files that existed before it.
 	time.Sleep(500 * time.Millisecond)
 	versions := countVersions(t, r, id)
-	actions := queryInt(t, r, id, `SELECT count(*) FROM actions`)
 	runCommand(t, r, root, "p.1", "rm -f d/*", func() {
 		for i := range 25 {
 			name := fmt.Sprintf("r%02d", i)
@@ -231,7 +230,7 @@ func TestRiskyWhilePaused(t *testing.T) {
 		}
 	})
 	p := notes.wait(t, 10*time.Second).p
-	if p.WorkspaceID != id || p.ActionID != 0 || !p.Paused || p.Kind != "terminal_command" || p.Label != "rm -f d/*" ||
+	if p.WorkspaceID != id || !p.Paused || p.Kind != "terminal_command" || p.Label != "rm -f d/*" ||
 		p.Change != proto.RiskyDeleted || p.Files != 20 || p.Restorable != 8 {
 		t.Fatalf("action.risky = %+v, want 20 deleted while paused, 8 with a copy", p)
 	}
@@ -242,22 +241,23 @@ func TestRiskyWhilePaused(t *testing.T) {
 	if p.Bytes != want {
 		t.Errorf("bytes = %d, want %d, the size of the copies from before the pause", p.Bytes, want)
 	}
+	stored := pausedNoted(t, notes)
 	time.Sleep(time.Second)
-	if got := notes.all(); len(got) != 1 {
+	if got := notes.first(); len(got) != 1 {
 		t.Errorf("notifications %+v, want one", got)
 	}
 	if n := countVersions(t, r, id); n != versions {
 		t.Errorf("%d versions while paused, want %d: nothing is stored", n, versions)
 	}
-	if n := queryInt(t, r, id, `SELECT count(*) FROM actions`); n != actions {
-		t.Errorf("%d actions while paused, want %d", n, actions)
+	if n := queryInt(t, r, id, `SELECT count(*) FROM versions WHERE action_id = ?`, stored.ActionID); n != 0 {
+		t.Errorf("%d versions in the paused action, want none", n)
 	}
 	// The reconcile scan of the resume finds the files gone, which was
 	// notified already.
 	resume(t, r, id)
 	wantOK(t, barrier(t, r, id, 20*time.Second))
 	time.Sleep(capture.RecheckDelay + 3*time.Second)
-	if got := notes.all(); len(got) != 1 {
+	if got := notes.first(); len(got) != 1 {
 		t.Errorf("notifications %+v after the resume, want one", got)
 	}
 }
@@ -803,8 +803,8 @@ func pausedWriterAt(t *testing.T, h *writerAt) (*timelineWriter, *riskyNotes) {
 }
 
 // While paused, the deletes the watcher reports are grouped as actions and
-// checked, a file moved inside the workspace is not deleted, and nothing
-// is written.
+// checked, a file moved inside the workspace is not deleted, and each
+// action is written as a paused row with its paths (T1.3.8).
 func TestRiskyPausedWriter(t *testing.T) {
 	h := newWriterAt(t)
 	w, notes := pausedWriterAt(t, h)
@@ -826,10 +826,10 @@ func TestRiskyPausedWriter(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("notifications %+v, want 1", got)
 	}
-	if p := got[0].p; !p.Paused || p.ActionID != 0 || p.Files != 20 || p.Restorable != 0 || p.Kind != "external_burst" {
+	if p := got[0].p; !p.Paused || p.ActionID <= 0 || p.Files != 20 || p.Restorable != 0 || p.Kind != "external_burst" {
 		t.Errorf("action.risky = %+v", p)
 	}
-	h.want("nothing written while paused")
+	h.want("written as a paused action", "external_burst[80]")
 }
 
 // While paused, only the deletes of files in scope that existed before the

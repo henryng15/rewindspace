@@ -292,13 +292,13 @@ export interface ActionRiskyParams {
   workspace_id: string;
   /** The workspace root: a window shows only the risky actions of its own folders. */
   root: string;
-  /** Absent for an action still open (sent after 3 s) and for one taken while paused. */
+  /** Absent for an action still open (sent after 3 s), also one taken while paused. */
   action_id?: number;
   kind: string;
   /** Masked, as in timeline.list. */
   label: string;
   started_at_ms: number;
-  /** started_seq of the action when first sent; an update repeats it. 0 while paused. */
+  /** started_seq of the action when first sent; an update repeats it. 0 while paused, where the update repeats the kind and started_at_ms first sent. */
   started_seq: number;
   /** The last notification of an action first sent while open: it closed, action_id names its row. Not shown again. */
   update: boolean;
@@ -307,7 +307,7 @@ export interface ActionRiskyParams {
   files: number;
   /** Size of those files. */
   bytes: number;
-  /** Of files, how many can be restored; while paused, how many have a copy from before the pause. */
+  /** Of files, how many can be restored; while paused, how many have a copy from before the pause that the undo puts back. */
   restorable: number;
   paused: boolean;
 }
@@ -469,7 +469,7 @@ export interface TimelineAction {
   /** The action started while protection was paused. */
   paused: boolean;
   /**
-   * Files whose history holds what an undo puts back (P1-FR-41); while paused, those with a copy from before the pause.
+   * Files whose history holds what an undo puts back (P1-FR-41); while paused, those with a copy from before the pause that its undo puts back.
    * Absent from timeline.list while the daemon has not computed it yet; action.get always gives it.
    */
   restorable?: number;

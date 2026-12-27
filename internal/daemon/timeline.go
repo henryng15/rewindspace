@@ -91,14 +91,16 @@ func (r *registry) timeline(ctx context.Context, p proto.TimelineListParams) (pr
 	return res, nil
 }
 
-// timelineAction is the protocol form of a, its label masked.
+// timelineAction is the protocol form of a, its label masked, without its
+// protection summary.
 func timelineAction(a store.TimelineAction) proto.TimelineAction {
-	return proto.TimelineAction{
+	ta := proto.TimelineAction{
 		ActionID: a.ID, Kind: a.Kind.String(), Label: store.MaskCommand(a.Label),
 		StartedSeq: a.StartedSeq, EndedSeq: a.EndedSeq, StartedAtMS: a.StartedAtMS, EndedAtMS: a.EndedAtMS,
 		Files: a.Files, Path: a.Path, Created: a.Created, Modified: a.Modified, Deleted: a.Deleted,
 		BytesChanged: a.BytesChanged, Paused: a.Paused, Risky: a.Risky,
 	}
+	return ta
 }
 
 // labelCipher returns the cipher of the action labels of the registered
