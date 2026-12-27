@@ -939,3 +939,51 @@ func TestWatcherGitDirUnwatchedNotListed(t *testing.T) {
 		t.Errorf("watched = %q, want .git/refs/heads among them", w.watchedDirs())
 	}
 }
+
+// TestInotifyMergesMovedTo documents a kernel behaviour behind a limit of
+// T1.2.20 (phase 1 section 5.4, "Deletes"): two files renamed from outside
+// a watched folder onto one name, the second before the first event is
+// read, leave one IN_MOVED_TO. inotify merges an event into the last
+// queued one when mask, watch and name match, and does not compare the
+// cookie, so the second rename has no event. The test skips on a kernel
+// that keeps both events.
+func TestInotifyMergesMovedTo(t *testing.T) {
+	ws, out := t.TempDir(), t.TempDir()
+	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	if _, err := unix.InotifyAddWatch(fd, ws, unix.IN_MOVED_TO|unix.IN_MOVED_FROM|unix.IN_CREATE|unix.IN_DELETE); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"x", "y"} {
+		if err := os.WriteFile(filepath.Join(out, n), []byte(n), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(filepath.Join(out, n), filepath.Join(ws, "a")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	buf := make([]byte, 4096)
+	n, err := unix.Read(fd, buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cookies []uint32
+	for off := 0; off+unix.SizeofInotifyEvent <= n; {
+		mask := binary.NativeEndian.Uint32(buf[off+4:])
+		if mask&unix.IN_MOVED_TO != 0 {
+			cookies = append(cookies, binary.NativeEndian.Uint32(buf[off+8:]))
+		}
+		off += unix.SizeofInotifyEvent + int(binary.NativeEndian.Uint32(buf[off+12:]))
+	}
+	switch len(cookies) {
+	case 1:
+		t.Logf("one IN_MOVED_TO (cookie %d) for two renames: the second rename has no event", cookies[0])
+	case 2:
+		t.Skipf("this kernel keeps both IN_MOVED_TO events (cookies %v): the limit does not apply", cookies)
+	default:
+		t.Fatalf("%d IN_MOVED_TO events for two renames, want 1 (merged) or 2", len(cookies))
+	}
+}

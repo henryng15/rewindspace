@@ -368,16 +368,24 @@ type flight struct {
 	young   int64
 	// lost is the time of the change the read was for, set when the file
 	// was deleted or renamed over during the read: if the read then finds
-	// no file in scope (OutcomeNotFile), or reads the file that replaced
-	// its own (over), that change was never read and gets a missed
-	// marker. missedAt is the time
-	// of a change that came during the read and was deleted or replaced.
-	lost, missedAt time.Time
-	// over is the inode that lstat found at the path when a rename over
-	// it was first handled during the read, 0 if none: a durable read of
-	// that inode read the file that replaced its own, so the change it
-	// was for was never read (T1.2.18).
-	over uint64
+	// no file in scope (OutcomeNotFile), or reads a file that took the
+	// place of its own (over), that change was never read and gets a
+	// missed marker. missed are the times of the changes that came during
+	// the read, each of a file that was then deleted, renamed over or
+	// moved away: each is a content lost and gets a marker of its own
+	// (T1.2.20).
+	lost   time.Time
+	missed []time.Time
+	// over and overCtime are the inode and ctime that lstat found at the
+	// path once its file was gone, when a rename over it was first handled
+	// during the read (T1.2.18) or, after a delete, when a file was made
+	// there (T1.2.20); over is 0 if none. A durable read of that inode
+	// with a ctime not before overCtime read a file that took the place of
+	// its own, so the change it was for was never read. The ctime tells a
+	// new file that ext4 gave the old inode number; with an equal ctime
+	// the read counts as one of the new file.
+	over      uint64
+	overCtime int64
 	// d is the record of the file being read (barrier.go), nil once the
 	// read pays nothing: the scope took the file out, or its debts moved
 	// to its new name. took is what the read went out for, and goneGen the
@@ -392,6 +400,9 @@ type held struct {
 	path  string
 	entry Entry
 	item  *item
+	// raced is the Entry.Event of a version that a read stored of the
+	// file made at path since (racedRead), 0 if none.
+	raced int64
 }
 
 // half is one half of a rename waiting for the other.
@@ -519,6 +530,9 @@ type Scheduler struct {
 	// zero, which the table reads as none.
 	epoch time.Time
 	lstat func(rel string) (Stat, error)
+	// born is lstat with the birth time of rel in ns (statx
+	// STATX_BTIME), 0 when the filesystem does not give one.
+	born func(rel string) (Stat, int64, error)
 
 	lowPaths, highPaths int
 	maxBytes            int64
@@ -659,6 +673,7 @@ func newScheduler(root string, scope *Scope, table *Table, worker Worker, now fu
 		denied:     map[string]bool{},
 	}
 	s.lstat = s.lstatBeneath
+	s.born = s.lstatBorn
 	return s
 }
 
@@ -1216,21 +1231,26 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 	if gen == 0 {
 		gen = s.gen
 	}
-	missed := f.missedAt
+	// One marker per content lost (T1.2.20): those of the files that left
+	// during the read, and the one that this read's outcome tells. Two
+	// equal times are the same change.
+	missed := slices.Clone(f.missed)
 	switch {
 	case f.moved:
 	case r.Outcome == OutcomeVanished || f.gone && (r.Outcome == OutcomeChanged || r.Outcome == OutcomeStoreFailed):
-		missed = f.last
+		missed = append(missed, f.last)
 	case r.Outcome == OutcomeNotFile && !f.lost.IsZero():
-		missed = f.lost
+		missed = append(missed, f.lost)
 	case r.Outcome == OutcomeDurable && f.gone && f.dirtied:
-		missed = f.last // a change after the read, gone with the file
-	case r.Outcome == OutcomeDurable && !f.lost.IsZero() && f.over != 0 && r.Stat.Inode == f.over:
-		missed = f.lost // it read the file that replaced its own
+		missed = append(missed, f.last) // a change after the read, gone with the file
+	case r.Outcome == OutcomeDurable && !f.lost.IsZero() && f.over != 0 && r.Stat.Inode == f.over && r.Stat.CtimeNs >= f.overCtime:
+		missed = append(missed, f.lost) // it read a file that took the place of its own
 	}
+	slices.SortFunc(missed, time.Time.Compare)
+	missed = slices.CompactFunc(missed, time.Time.Equal)
 	mark := func() {
-		if !missed.IsZero() {
-			s.noteAt(gen, Work{Kind: WorkMissed, Path: p, LastEvent: missed})
+		for _, at := range missed {
+			s.noteAt(gen, Work{Kind: WorkMissed, Path: p, LastEvent: at})
 		}
 	}
 	tombstone := func(version int64) {
@@ -1287,7 +1307,11 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 			tombstone(r.Version)
 			return
 		}
-		_ = s.table.Upsert(p, func(e *Entry) { *e = Entry{Stat: r.Stat, Version: r.Version, State: PathClean} })
+		var event int64
+		if !f.event.IsZero() {
+			event = f.event.UnixNano()
+		}
+		_ = s.table.Upsert(p, func(e *Entry) { *e = Entry{Stat: r.Stat, Version: r.Version, State: PathClean, Event: event} })
 		switch {
 		case f.dirtied:
 			s.redirty(p, f, f.next)
@@ -1613,6 +1637,9 @@ func (s *Scheduler) dirty(p string, at time.Time, delay time.Duration) {
 		// at is in the past for a moved-in file whose window ended: a
 		// later event keeps its time.
 		f.dirtied, f.gone, f.last, f.byScan = true, false, later(f.last, at), false
+		if !f.lost.IsZero() {
+			s.newFile(p, f) // a file made after the delete
+		}
 		s.owe(p)
 		if f.next.IsZero() {
 			f.next = at
@@ -1791,10 +1818,11 @@ func (s *Scheduler) deleted(p string, reconcile bool, found time.Time) {
 	delete(s.unstored, p)
 	delete(s.denied, p)
 	s.refusedLost(p)
+	raced := s.racedRead(p)
 	unread := s.closeFile(p)
 	if f := s.flights[p]; f != nil {
 		if unread != 0 {
-			f.missedAt = f.last
+			f.missed = append(f.missed, f.last)
 		}
 		f.gone, f.byScan, f.goneFound = true, reconcile, found
 		f.goneGen = older(f.goneGen, s.cur())
@@ -1803,6 +1831,7 @@ func (s *Scheduler) deleted(p string, reconcile bool, found time.Time) {
 		return
 	}
 	if h, ok := s.detach(p); ok {
+		h.raced = raced
 		s.gone(h, reconcile, found)
 	}
 }
@@ -1822,6 +1851,9 @@ func (s *Scheduler) detach(p string) (held, bool) {
 
 // gone records the end of a path taken out of the table.
 func (s *Scheduler) gone(h held, reconcile bool, found time.Time) {
+	if h.raced != 0 {
+		s.lostRaced(h.path, h.raced)
+	}
 	if h.item != nil {
 		s.note(Work{Kind: WorkMissed, Path: h.path, LastEvent: h.item.last})
 	}
@@ -1942,6 +1974,7 @@ func (s *Scheduler) detachMoved(h *half) {
 			delete(s.denied, p)
 		}
 	}
+	raced := s.racedMoved(h)
 	h.recs = map[string]*debt{}
 	for p, d := range s.debts {
 		if !under(p) {
@@ -1987,10 +2020,12 @@ func (s *Scheduler) detachMoved(h *half) {
 		if f := s.flights[h.path]; f != nil {
 			f.gone = true
 			f.goneGen = older(f.goneGen, s.gen)
+			f.keepLost()
 			h.flown = []string{h.path}
 			keep(h.path, earliest(f.since, f.next), f.denied)
 			f.since, f.next = time.Time{}, time.Time{}
 		} else if x, ok := s.detach(h.path); ok {
+			x.raced = raced[h.path]
 			h.held = []held{x}
 			if x.item != nil {
 				keep(h.path, x.item.since, x.item.denied)
@@ -2002,6 +2037,7 @@ func (s *Scheduler) detachMoved(h *half) {
 		if inSubtree(p, h.path) {
 			f.gone = true
 			f.goneGen = older(f.goneGen, s.gen)
+			f.keepLost()
 			h.flown = append(h.flown, p)
 			keep(p, earliest(f.since, f.next), f.denied)
 			f.since, f.next = time.Time{}, time.Time{}
@@ -2009,7 +2045,7 @@ func (s *Scheduler) detachMoved(h *half) {
 	}
 	s.table.DeleteSubtree(h.path, func(p string, e Entry) {
 		if s.flights[p] == nil {
-			h.held = append(h.held, held{path: p, entry: e})
+			h.held = append(h.held, held{path: p, entry: e, raced: raced[p]})
 		}
 	})
 	for i := range h.held {
@@ -2228,16 +2264,13 @@ func (s *Scheduler) landFile(from *half, h held, q string, now time.Time, checkS
 // marker it gets if it finds no file in scope, or reads the file that
 // replaced its own (finish): the inode at p now tells that file.
 func (s *Scheduler) replaced(p string) {
+	raced := s.racedRead(p)
 	unread := s.closeFile(p)
 	if f := s.flights[p]; f != nil {
 		if unread != 0 {
-			f.missedAt = f.last
+			f.missed = append(f.missed, f.last)
 		}
-		if f.over == 0 {
-			if st, err := s.lstat(p); err == nil {
-				f.over = st.Inode
-			}
-		}
+		s.newFile(p, f)
 		f.since, f.next, f.denied = time.Time{}, time.Time{}, false
 		f.keepLost()
 		return
@@ -2248,6 +2281,102 @@ func (s *Scheduler) replaced(p string) {
 	if it := s.pending[p]; it != nil {
 		s.note(Work{Kind: WorkMissed, Path: p, LastEvent: it.last})
 		s.drop(it)
+		return
+	}
+	if raced != 0 {
+		s.lostRaced(p, raced)
+	}
+}
+
+// racedRead tells a read reported before the scheduler handled the event
+// that replaced, deleted or moved away the file it went out for, which
+// read the file made at p since (T1.2.20): p has no read queued or out,
+// and the version stored for p is of the file at p now. The change the
+// read went out for was never read. It returns the time of that change
+// (Entry.Event), 0 if the read did not race.
+//
+// The inode tells the file the read read; the filesystem may have given
+// its number again to a file made after the read (ext4 does). A file read
+// before the event was last changed no later than the ctime it was read
+// with, and the file at p now was made after that, since the read saw no
+// change: a birth time after that ctime is a newer file, one not after it
+// the file read, also when it was written in place since. With no birth
+// time, a ctime after that ctime counts as a newer file.
+//
+// What the read paid goes back to the debt of p: it is no proof that the
+// file the read went out for was read, so the delete, the replacement or
+// the move out loses it for every barrier that waits for it (closeFile,
+// loseMoved), and a move inside the workspace has the new name read for
+// it.
+func (s *Scheduler) racedRead(p string) int64 {
+	if s.flights[p] != nil || s.pending[p] != nil {
+		return 0
+	}
+	e, ok := s.table.Lookup(p)
+	if !ok || e.State != PathClean || e.Version <= 0 || e.Event == 0 {
+		return 0
+	}
+	st, birth, err := s.born(p)
+	if err != nil || st.Inode != e.Stat.Inode {
+		return 0
+	}
+	if birth != 0 && birth > e.Stat.CtimeNs || birth == 0 && st.CtimeNs > e.Stat.CtimeNs {
+		return 0
+	}
+	_ = s.table.Upsert(p, func(e *Entry) { e.Event = 0 })
+	if d := s.debts[p]; d != nil {
+		for _, l := range d.late {
+			d.unread = older(d.unread, l.gen)
+		}
+		d.late = nil
+	}
+	return e.Event
+}
+
+// racedMoved runs racedRead for the paths that the moved-from h takes
+// away: its file, or the files of its folder that are clean with an event
+// time, the only ones racedRead can tell. It returns the times of the
+// changes lost by path.
+func (s *Scheduler) racedMoved(h *half) map[string]int64 {
+	var raced map[string]int64
+	check := func(p string) {
+		if ev := s.racedRead(p); ev != 0 {
+			if raced == nil {
+				raced = map[string]int64{}
+			}
+			raced[p] = ev
+		}
+	}
+	if !h.dir {
+		check(h.path)
+		return raced
+	}
+	var paths []string
+	for p, e := range s.table.Subtree(h.path) {
+		if e.State == PathClean && e.Version > 0 && e.Event != 0 {
+			paths = append(paths, p)
+		}
+	}
+	for _, p := range paths {
+		check(p)
+	}
+	return raced
+}
+
+// lostRaced records the loss of the change of p at event (wall ns) that
+// a read that raced the events of p never read (racedRead): its missed
+// marker, and a loss for every barrier that runs and began after it. A
+// barrier that began after the read was reported did not wait for the
+// change, as it was paid. Its since is on the coarse clock, which lags
+// the wall clock by up to a tick: a since in the tick of the event counts
+// as after it, so the worst case is an extra loss, never a barrier that
+// says ok while a change from before it was lost.
+func (s *Scheduler) lostRaced(p string, event int64) {
+	s.note(Work{Kind: WorkMissed, Path: p, LastEvent: time.Unix(0, event).UTC()})
+	for _, r := range s.runs {
+		if r.since > event-int64(coarseTick) {
+			r.lost = true
+		}
 	}
 }
 
@@ -2268,6 +2397,17 @@ func (s *Scheduler) refusedLost(p string) {
 	delete(s.quotaRefused, p)
 	if ok && !at.IsZero() && s.pending[p] == nil && s.flights[p] == nil {
 		s.note(Work{Kind: WorkMissed, Path: p, LastEvent: at})
+	}
+}
+
+// newFile records in f the first file found at p once the file that the
+// read f is for was renamed over or deleted (over).
+func (s *Scheduler) newFile(p string, f *flight) {
+	if f.over != 0 {
+		return
+	}
+	if st, err := s.lstat(p); err == nil {
+		f.over, f.overCtime = st.Inode, st.CtimeNs
 	}
 }
 
@@ -2741,9 +2881,24 @@ func (s *Scheduler) pump(now time.Time) {
 // fix if a measurement asks for it. Neither is done yet, since a cached
 // root descriptor would keep pointing at a root that was moved away.
 func (s *Scheduler) lstatBeneath(rel string) (Stat, error) {
+	var st Stat
+	err := s.beneath(rel, func(dirFD int, name string) error {
+		var x unix.Stat_t
+		if err := unix.Fstatat(dirFD, name, &x, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return err
+		}
+		st = statOf(&x)
+		return nil
+	})
+	return st, err
+}
+
+// beneath calls stat with the folder of rel, opened beneath the root
+// without following a link, and the name of rel in it (lstatBeneath).
+func (s *Scheduler) beneath(rel string, stat func(dirFD int, name string) error) error {
 	rootFD, err := unix.Open(s.root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return Stat{}, fmt.Errorf("open root %s: %v", s.root, err)
+		return fmt.Errorf("open root %s: %v", s.root, err)
 	}
 	defer unix.Close(rootFD)
 	dirFD := rootFD
@@ -2753,15 +2908,39 @@ func (s *Scheduler) lstatBeneath(rel string) (Stat, error) {
 			Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_BENEATH,
 		})
 		if err != nil {
-			return Stat{}, err
+			return err
 		}
 		defer unix.Close(dirFD)
 	}
-	var st unix.Stat_t
-	if err := unix.Fstatat(dirFD, path.Base(rel), &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return Stat{}, err
-	}
-	return statOf(&st), nil
+	return stat(dirFD, path.Base(rel))
+}
+
+// lstatBorn is lstatBeneath with the birth time of rel in ns, 0 when the
+// filesystem does not give one. It costs what lstatBeneath does, and is
+// called only for a clean path with a stored version and an event time
+// when its file is deleted, replaced or moved away, or a folder above it
+// is moved away (racedRead, racedMoved).
+func (s *Scheduler) lstatBorn(rel string) (Stat, int64, error) {
+	var st Stat
+	var birth int64
+	err := s.beneath(rel, func(dirFD int, name string) error {
+		var x unix.Statx_t
+		if err := unix.Statx(dirFD, name, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &x); err != nil {
+			return err
+		}
+		st = Stat{
+			Mode:    uint32(x.Mode),
+			Size:    int64(x.Size),
+			MtimeNs: x.Mtime.Sec*1e9 + int64(x.Mtime.Nsec),
+			CtimeNs: x.Ctime.Sec*1e9 + int64(x.Ctime.Nsec),
+			Inode:   x.Ino,
+		}
+		if x.Mask&unix.STATX_BTIME != 0 {
+			birth = x.Btime.Sec*1e9 + int64(x.Btime.Nsec)
+		}
+		return nil
+	})
+	return st, birth, err
 }
 
 // Stats is a snapshot of the scheduler for the status engine (T1.2.12).

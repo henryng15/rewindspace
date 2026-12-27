@@ -71,6 +71,11 @@ type Entry struct {
 	// Deadline is the settle deadline in nanoseconds on the caller's
 	// clock, 0 when none. The table only stores it.
 	Deadline int64
+	// Event is the wall time, in Unix nanoseconds, of the last event of
+	// the change that the read of the last durable version went out for,
+	// 0 when none or unknown. A rename over the path handled after that
+	// read uses it for the change's missed marker (T1.2.20).
+	Event int64
 }
 
 // ErrInvalidPath is returned for a path the table cannot hold.
@@ -89,8 +94,8 @@ const nameMax = 255
 // children is freed at once. A hash index maps (parent, name) to the
 // child node; a lookup costs one probe per component.
 //
-// Memory is 80 bytes per node plus its name bytes and 4 to 8 bytes of
-// index; Bytes reports it (about 127 bytes per path, 12.2 MiB, for the
+// Memory is 88 bytes per node plus its name bytes and 4 to 8 bytes of
+// index; Bytes reports it (about 137 bytes per path, 13.1 MiB, for the
 // 100k-path workspace of TestTableMemory100k). Nodes live in fixed
 // blocks, so the array grows without copying, and it keeps its high water
 // mark: freed nodes are reused, not returned. Names of freed nodes are
@@ -125,9 +130,9 @@ type Table struct {
 
 // node is one path component. Fields are ordered to avoid padding.
 type node struct {
-	size, mtime, ctime, version, deadline int64
-	inode                                 uint64
-	mode                                  uint32
+	size, mtime, ctime, version, deadline, event int64
+	inode                                        uint64
+	mode                                         uint32
 	// parent, child (first), next and prev (siblings) are node indexes;
 	// 0 is none, since the root is nobody's child or sibling.
 	parent, child, next, prev uint32
@@ -137,7 +142,7 @@ type node struct {
 	used                      bool
 }
 
-// blockLen is the number of nodes per block: 80 KiB, a whole number of
+// blockLen is the number of nodes per block: 88 KiB, a whole number of
 // pages, so a block wastes no heap.
 const blockLen = 1024
 
@@ -173,12 +178,13 @@ func (n *node) entry() Entry {
 		Version:  n.version,
 		State:    n.state,
 		Deadline: n.deadline,
+		Event:    n.event,
 	}
 }
 
 func (n *node) setEntry(e Entry) {
 	n.mode, n.size, n.mtime, n.ctime, n.inode = e.Stat.Mode, e.Stat.Size, e.Stat.MtimeNs, e.Stat.CtimeNs, e.Stat.Inode
-	n.version, n.state, n.deadline = e.Version, e.State, e.Deadline
+	n.version, n.state, n.deadline, n.event = e.Version, e.State, e.Deadline, e.Event
 }
 
 // name returns the name of the node id without copying it out of the

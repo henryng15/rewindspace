@@ -3934,11 +3934,22 @@ func TestSchedBarrierFolderSwap(t *testing.T) {
 						done()
 					}
 					h.after(movePairWindow)
-					if name == "kept inside" && !readFirst {
-						// The old file is read where it is now.
+					if name == "kept inside" {
+						// The old file is read where it is now. A read
+						// reported first read the file that came in, with
+						// its inode and ctime: racedRead tells it, and what
+						// it paid moves with the old file, whose read waits
+						// for the scan of its folder (T1.2.20).
 						h.wantLost(h.mark, false)
 						h.after(settleDelay)
-						h.offered(read(path.Join("old", strings.TrimPrefix(h.p, h.top))))
+						old := path.Join("old", strings.TrimPrefix(h.p, h.top))
+						if readFirst {
+							if h.s.pending[old] == nil || h.s.debts[old] == nil || h.s.debts[old].unread == 0 {
+								t.Errorf("%s: no read owed for the old file", old)
+							}
+							return
+						}
+						h.offered(read(old))
 						return
 					}
 					h.wantLost(h.mark, true)
