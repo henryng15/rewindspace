@@ -78,6 +78,61 @@
         "command": "rewindspace.timeline.retry",
         "title": "Retry Loading the Timeline",
         "category": "Rewindspace"
+      },
+      {
+        "command": "rewindspace.showFileHistory",
+        "title": "Show File History",
+        "category": "Rewindspace"
+      },
+      {
+        "command": "rewindspace.fileHistory.refresh",
+        "title": "Refresh File History",
+        "category": "Rewindspace",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "rewindspace.fileHistory.loadMore",
+        "title": "Load Older Versions",
+        "category": "Rewindspace"
+      },
+      {
+        "command": "rewindspace.fileHistory.retry",
+        "title": "Retry Loading the File History",
+        "category": "Rewindspace"
+      },
+      {
+        "command": "rewindspace.fileHistory.diffWithCurrent",
+        "title": "Diff with Current",
+        "category": "Rewindspace",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "rewindspace.fileHistory.diffWithPrevious",
+        "title": "Diff with Previous Version",
+        "category": "Rewindspace"
+      },
+      {
+        "command": "rewindspace.fileHistory.diffWithVersion",
+        "title": "Diff with Version...",
+        "category": "Rewindspace"
+      },
+      {
+        "command": "rewindspace.fileHistory.reveal",
+        "title": "Reveal Diff",
+        "category": "Rewindspace",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "rewindspace.fileHistory.restore",
+        "title": "Restore This Version",
+        "category": "Rewindspace",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "rewindspace.fileHistory.restoreToCopy",
+        "title": "Restore to a Copy...",
+        "category": "Rewindspace",
+        "icon": "$(save-as)"
       }
     ],
     "viewsContainers": {
@@ -94,6 +149,10 @@
         {
           "id": "rewindspace.timeline",
           "name": "Timeline"
+        },
+        {
+          "id": "rewindspace.fileHistory",
+          "name": "File History"
         },
         {
           "id": "rewindspace.storage",
@@ -186,6 +245,11 @@
           "command": "rewindspace.timeline.refresh",
           "when": "view == rewindspace.timeline",
           "group": "navigation@3"
+        },
+        {
+          "command": "rewindspace.fileHistory.refresh",
+          "when": "view == rewindspace.fileHistory",
+          "group": "navigation@1"
         }
       ],
       "view/item/context": [
@@ -193,6 +257,46 @@
           "command": "rewindspace.resumeProtection",
           "when": "view == rewindspace.timeline && viewItem == paused",
           "group": "inline"
+        },
+        {
+          "command": "rewindspace.fileHistory.diffWithCurrent",
+          "when": "view == rewindspace.fileHistory && viewItem == version-content",
+          "group": "inline@1"
+        },
+        {
+          "command": "rewindspace.fileHistory.reveal",
+          "when": "view == rewindspace.fileHistory && viewItem == version-secret",
+          "group": "inline@1"
+        },
+        {
+          "command": "rewindspace.fileHistory.diffWithCurrent",
+          "when": "view == rewindspace.fileHistory && viewItem == version-content",
+          "group": "1_diff@1"
+        },
+        {
+          "command": "rewindspace.fileHistory.diffWithPrevious",
+          "when": "view == rewindspace.fileHistory && viewItem == version-content",
+          "group": "1_diff@2"
+        },
+        {
+          "command": "rewindspace.fileHistory.diffWithVersion",
+          "when": "view == rewindspace.fileHistory && viewItem == version-content",
+          "group": "1_diff@3"
+        },
+        {
+          "command": "rewindspace.fileHistory.reveal",
+          "when": "view == rewindspace.fileHistory && viewItem == version-secret",
+          "group": "1_diff@1"
+        },
+        {
+          "command": "rewindspace.fileHistory.restore",
+          "when": "view == rewindspace.fileHistory && viewItem =~ /^version-(content|secret|tombstone)$/",
+          "group": "2_restore@1"
+        },
+        {
+          "command": "rewindspace.fileHistory.restoreToCopy",
+          "when": "view == rewindspace.fileHistory && viewItem =~ /^version-(content|secret)$/",
+          "group": "2_restore@2"
         }
       ],
       "commandPalette": [
@@ -215,6 +319,56 @@
         {
           "command": "rewindspace.timeline.retry",
           "when": "false"
+        },
+        {
+          "command": "rewindspace.fileHistory.refresh",
+          "when": "false"
+        },
+        {
+          "command": "rewindspace.fileHistory.loadMore",
+          "when": "false"
+        },
+        {
+          "command": "rewindspace.fileHistory.retry",
+          "when": "false"
+        },
+        {
+          "command": "rewindspace.fileHistory.diffWithCurrent",
+          "when": "false"
+        },
+        {
+          "command": "rewindspace.fileHistory.diffWithPrevious",
+          "when": "false"
+        },
+        {
+          "command": "rewindspace.fileHistory.diffWithVersion",
+          "when": "false"
+        },
+        {
+          "command": "rewindspace.fileHistory.reveal",
+          "when": "false"
+        },
+        {
+          "command": "rewindspace.fileHistory.restore",
+          "when": "false"
+        },
+        {
+          "command": "rewindspace.fileHistory.restoreToCopy",
+          "when": "false"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "rewindspace.showFileHistory",
+          "when": "resourceScheme == file && !explorerResourceIsFolder",
+          "group": "rewindspace@1"
+        }
+      ],
+      "editor/title/context": [
+        {
+          "command": "rewindspace.showFileHistory",
+          "when": "resourceScheme == file",
+          "group": "rewindspace@1"
         }
       ]
     },

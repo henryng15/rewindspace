@@ -74,7 +74,8 @@ describe("Timeline view", () => {
       const nodes = (await api.timeline.getChildren()) ?? [];
       for (const n of nodes) {
         const item = await api.timeline.getTreeItem(n);
-        if (typeof item.description === "string" && item.description.endsWith("· best-effort")) return item;
+        // fileHistory.test.ts runs first in the same folder: find the row of a.txt and b.txt.
+        if (typeof item.description === "string" && /^\+2 · 8 bytes · .*· best-effort$/.test(item.description)) return item;
       }
       return undefined;
     });

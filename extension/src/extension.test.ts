@@ -53,6 +53,7 @@ vi.mock("vscode", () => ({
     onDidChangeConfiguration: vi.fn(() => ({ dispose: vi.fn() })),
     onDidChangeWorkspaceFolders: vi.fn(() => ({ dispose: vi.fn() })),
     getConfiguration: vi.fn(() => ({ get: () => undefined })),
+    registerTextDocumentContentProvider: vi.fn(() => ({ dispose: vi.fn() })),
   },
   extensions: { getExtension: vi.fn(() => undefined) },
   window: {
@@ -68,6 +69,8 @@ vi.mock("vscode", () => ({
     showErrorMessage: vi.fn(),
     createTreeView: vi.fn(() => ({ onDidChangeVisibility: vi.fn(() => ({ dispose: vi.fn() })), dispose: vi.fn() })),
     registerFileDecorationProvider: vi.fn(() => ({ dispose: vi.fn() })),
+    onDidChangeActiveTextEditor: vi.fn(() => ({ dispose: vi.fn() })),
+    activeTextEditor: undefined,
   },
 }));
 
@@ -230,6 +233,41 @@ describe("activate, Timeline (T1.7.2)", () => {
   });
 });
 
+describe("activate, File History (T1.7.3)", () => {
+  it("creates the File History view, the rewindspace: content provider and its commands", async () => {
+    const vscode = await import("vscode");
+    const bin = path.join(root, "ext", "bin", `${process.platform}-${process.arch}`, "rewindspaced");
+    mkdirSync(path.dirname(bin), { recursive: true });
+    writeFileSync(bin, "#!/bin/sh\nexit 1\n");
+    chmodSync(bin, 0o755);
+
+    const api = activate(context);
+    expect(api?.fileHistory).toBeDefined();
+    expect(vscode.window.createTreeView).toHaveBeenCalledWith("rewindspace.fileHistory", expect.anything());
+    expect(vscode.workspace.registerTextDocumentContentProvider).toHaveBeenCalledWith("rewindspace", expect.anything());
+    expect(vscode.window.onDidChangeActiveTextEditor).toHaveBeenCalledTimes(1);
+    expect(vscode.commands.registerCommand).toHaveBeenCalledWith("rewindspace.showFileHistory", expect.any(Function));
+    for (const id of FILE_HISTORY_ITEM_COMMANDS) {
+      expect(vscode.commands.registerCommand).toHaveBeenCalledWith(`rewindspace.fileHistory.${id}`, expect.any(Function));
+    }
+    await vi.waitFor(() => {
+      expect(vscode.window.showErrorMessage).toHaveBeenCalled();
+    });
+  });
+});
+
+const FILE_HISTORY_ITEM_COMMANDS = [
+  "refresh",
+  "loadMore",
+  "retry",
+  "diffWithCurrent",
+  "diffWithPrevious",
+  "diffWithVersion",
+  "reveal",
+  "restore",
+  "restoreToCopy",
+];
+
 interface Contributes {
   commands?: { command: string; title: string; category?: string; icon?: string }[];
   viewsContainers?: { activitybar?: { id: string; title: string; icon: string }[] };
@@ -295,6 +333,83 @@ describe("package.json, Timeline (T1.7.2)", () => {
       contents: "No changes yet. Actions appear here as files change.",
       when: "rewindspace.timelineEmpty",
     });
+  });
+});
+
+describe("package.json, File History (T1.7.3)", () => {
+  const pkg = JSON.parse(readFileSync(path.join(import.meta.dirname, "..", "package.json"), "utf8")) as {
+    contributes: Contributes;
+  };
+  const c = pkg.contributes;
+  const menu = (where: string) => c.menus?.[where] ?? [];
+
+  it("puts the File History view after the Timeline in the Rewindspace container", () => {
+    expect(c.views?.rewindspace?.[1]).toEqual({ id: "rewindspace.fileHistory", name: "File History" });
+  });
+
+  it("contributes Rewindspace: Show File History in the Command Palette and the explorer and editor tab menus", () => {
+    expect(c.commands).toContainEqual({
+      command: "rewindspace.showFileHistory",
+      title: "Show File History",
+      category: "Rewindspace",
+    });
+    expect(menu("commandPalette").some((m) => m.command === "rewindspace.showFileHistory")).toBe(false);
+    expect(menu("explorer/context")).toContainEqual({
+      command: "rewindspace.showFileHistory",
+      when: "resourceScheme == file && !explorerResourceIsFolder",
+      group: "rewindspace@1",
+    });
+    expect(menu("editor/title/context")).toContainEqual({
+      command: "rewindspace.showFileHistory",
+      when: "resourceScheme == file",
+      group: "rewindspace@1",
+    });
+  });
+
+  it("keeps the version commands in the view, out of the Command Palette", () => {
+    for (const id of FILE_HISTORY_ITEM_COMMANDS) {
+      expect(c.commands?.some((x) => x.command === `rewindspace.fileHistory.${id}`)).toBe(true);
+      expect(menu("commandPalette")).toContainEqual({ command: `rewindspace.fileHistory.${id}`, when: "false" });
+    }
+    expect(menu("view/title")).toContainEqual({
+      command: "rewindspace.fileHistory.refresh",
+      when: "view == rewindspace.fileHistory",
+      group: "navigation@1",
+    });
+  });
+
+  it("has the inline Diff on a content row, Reveal diff on a secret row, and restore in the context menu", () => {
+    const items = menu("view/item/context");
+    expect(items).toContainEqual({
+      command: "rewindspace.fileHistory.diffWithCurrent",
+      when: "view == rewindspace.fileHistory && viewItem == version-content",
+      group: "inline@1",
+    });
+    expect(items).toContainEqual({
+      command: "rewindspace.fileHistory.reveal",
+      when: "view == rewindspace.fileHistory && viewItem == version-secret",
+      group: "inline@1",
+    });
+    for (const id of ["diffWithCurrent", "diffWithPrevious", "diffWithVersion"]) {
+      expect(items.some((m) => m.command === `rewindspace.fileHistory.${id}` && m.group?.startsWith("1_diff"))).toBe(true);
+    }
+    for (const id of ["restore", "restoreToCopy"]) {
+      expect(items.some((m) => m.command === `rewindspace.fileHistory.${id}` && m.group?.startsWith("2_restore"))).toBe(true);
+    }
+    // A row that cannot be restored, a missed marker and a hidden secret row match no diff; the first two no restore.
+    const matches = (when: string | undefined, value: string) => {
+      const eq = /viewItem == ([\w-]+)/.exec(when ?? "");
+      const re = /viewItem =~ \/(.+)\/$/.exec(when ?? "");
+      return (eq !== null && eq[1] === value) || (re?.[1] !== undefined && new RegExp(re[1]).test(value));
+    };
+    for (const value of ["version-unrestorable", "version-missed"]) {
+      expect(items.filter((m) => matches(m.when, value))).toEqual([]);
+    }
+    expect(items.filter((m) => matches(m.when, "version-secret")).map((m) => m.command)).not.toContain(
+      "rewindspace.fileHistory.diffWithCurrent",
+    );
+    const icon = (id: string) => c.commands?.find((x) => x.command === `rewindspace.fileHistory.${id}`)?.icon;
+    expect([icon("diffWithCurrent"), icon("reveal"), icon("restoreToCopy")]).toEqual(["$(diff)", "$(eye)", "$(save-as)"]);
   });
 });
 
