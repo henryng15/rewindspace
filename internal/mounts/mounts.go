@@ -1,6 +1,8 @@
-// Package mounts parses /proc/self/mounts and classifies the filesystem
-// that holds a path (T1.2.2). Registration (T1.2.13) and rws doctor both
-// call it, so the two never disagree about a path.
+// Package mounts parses /proc/self/mounts and /proc/self/mountinfo and
+// classifies the filesystem that holds a path (T1.2.2). Registration
+// (T1.2.13), the daemon's check of the mount points inside a workspace
+// (T1.2.16) and rws doctor all call it, so they never disagree about a
+// path.
 //
 // The parser is a pure function over a reader, so tests run it on the
 // fixture files in testdata/.
@@ -11,11 +13,23 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"strconv"
 	"strings"
 )
 
-// Mount is one line of /proc/self/mounts, with octal escapes decoded.
+// Mount is one line of /proc/self/mounts or /proc/self/mountinfo, with
+// octal escapes decoded.
 type Mount struct {
+	// ID is the mount id of a line of /proc/self/mountinfo, which a mount
+	// keeps until it is unmounted; 0 for /proc/self/mounts.
+	ID int
+	// MajorMinor is the device number of the mount's filesystem, as
+	// "major:minor", from /proc/self/mountinfo; "" for /proc/self/mounts.
+	MajorMinor string
+	// Root is the folder of the mount's filesystem that is mounted, from
+	// /proc/self/mountinfo ("/" unless a bind mount of a subfolder); ""
+	// for /proc/self/mounts.
+	Root    string
 	Device  string
 	Dir     string // mount point
 	Type    string
@@ -42,6 +56,44 @@ func Parse(r io.Reader) ([]Mount, error) {
 			Dir:     unescapeOctal(f[1]),
 			Type:    unescapeOctal(f[2]),
 			Options: unescapeOctal(f[3]),
+		})
+	}
+	return mounts, sc.Err()
+}
+
+// ParseInfo parses the content of /proc/self/mountinfo (proc(5)): "id
+// parent major:minor root mount-point mount-options optional-fields... -
+// type source super-options". Options holds the mount options and then
+// the superblock options, comma-separated, as /proc/self/mounts shows
+// them.
+func ParseInfo(r io.Reader) ([]Mount, error) {
+	var mounts []Mount
+	sc := bufio.NewScanner(r)
+	for n := 1; sc.Scan(); n++ {
+		line := sc.Text()
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		// The fields after the separator are split on single spaces, so
+		// an empty source (mount -t tmpfs "" dir) stays a field.
+		head, tail, ok := strings.Cut(line, " - ")
+		f := strings.Fields(head)
+		t := strings.Split(tail, " ")
+		if !ok || len(f) < 6 || len(t) < 3 {
+			return nil, fmt.Errorf("line %d: not a mountinfo line", n)
+		}
+		id, err := strconv.Atoi(f[0])
+		if err != nil {
+			return nil, fmt.Errorf("line %d: mount id %q", n, f[0])
+		}
+		mounts = append(mounts, Mount{
+			ID:         id,
+			MajorMinor: f[2],
+			Root:       unescapeOctal(f[3]),
+			Device:     unescapeOctal(t[1]),
+			Dir:        unescapeOctal(f[4]),
+			Type:       unescapeOctal(t[0]),
+			Options:    unescapeOctal(f[5]) + "," + unescapeOctal(t[2]),
 		})
 	}
 	return mounts, sc.Err()

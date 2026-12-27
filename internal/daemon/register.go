@@ -126,6 +126,11 @@ type registry struct {
 	// clock is the trusted point of the clocks (quota.go), set at daemon
 	// start and shared by every capture.
 	clock trustedClock
+	// mountStop stops the poll of the mount table (mounts.go), which the
+	// first capture starts; nil while it does not run. Guarded by mu.
+	// mountPoke asks the poll to read the table at once (barriers).
+	mountStop chan struct{}
+	mountPoke chan struct{}
 }
 
 func newRegistry(dataDir string, kc store.Keychain, log *slog.Logger) *registry {
@@ -134,6 +139,7 @@ func newRegistry(dataDir string, kc store.Keychain, log *slog.Logger) *registry 
 		kc:         kc,
 		log:        log,
 		readMounts: readMountTable,
+		mountPoke:  make(chan struct{}, 1),
 		procFS:     os.DirFS("/"),
 		uid:        os.Geteuid(),
 		pid:        os.Getpid(),
@@ -141,12 +147,12 @@ func newRegistry(dataDir string, kc store.Keychain, log *slog.Logger) *registry 
 }
 
 func readMountTable() ([]mounts.Mount, error) {
-	f, err := os.Open("/proc/self/mounts")
+	f, err := os.Open("/proc/self/mountinfo")
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	return mounts.Parse(f)
+	return mounts.ParseInfo(f)
 }
 
 // start runs at daemon start, before the socket listens. On a store that

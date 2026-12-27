@@ -112,7 +112,7 @@ type statusInput struct {
 	keyFile, gitObjects, storePermissions, diskFull bool
 	storeDeleted, storeDamaged, unreadableDB        bool
 	rootGone, notCapturing, writeFailed             bool
-	unsupported                                     []proto.StatusItem // T1.2.16
+	unsupported                                     []proto.StatusItem // unsupported subtrees (spec 6.3)
 	unsupportedFS                                   bool
 	unregistered                                    bool // T1.2.17
 }
@@ -424,6 +424,7 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		writeFailed:  c.writeFailed.Load() || stats.StoreFailed > 0,
 		quotaReached: c.quotaFiles(), quotaAll: c.refuseAt.Load() == 0, retentionDays: c.shortened.Load(),
 		unwatched: c.watcher.UnwatchedDirs(), unsupportedFS: st.unsupportedFS,
+		unsupported: unsupportedSubtrees(scope, protectGitDir),
 		captureSlow: stats.Slow,
 	}
 	for _, p := range open {

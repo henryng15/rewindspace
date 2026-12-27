@@ -972,7 +972,8 @@ func (w *Watcher) prune(n *dirNode, seen map[*dirNode]bool) {
 // watcher watches: the directories that scope keeps in scope
 // (Scope.Decide), in lexical pre-order, as slash-separated paths relative
 // to the root of fsys. start is such a path, "." for the root. WalkDirs
-// does not descend into excluded directories and never follows symlinks.
+// does not descend into excluded directories or unsupported subtrees
+// (spec 6.3) and never follows symlinks.
 // A directory that cannot be listed (removed meanwhile, permission denied)
 // is skipped after fn saw it. An excluded start visits nothing; a start
 // that does not exist is an error.

@@ -13,13 +13,11 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/henryng15/rewindspace/internal/capture"
-	"github.com/henryng15/rewindspace/internal/mounts"
 	"github.com/henryng15/rewindspace/internal/proto"
 	"github.com/henryng15/rewindspace/internal/store"
 )
@@ -182,6 +180,12 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 	case <-c.syncEvents():
 		drained = true
 	case <-ctx.Done():
+	}
+	// A mount change the poll has not applied yet is applied now, before
+	// the mark, so the scans it calls for are waited for below (spec 2.2
+	// step 1 and 6.3).
+	if !c.syncMounts(ctx) {
+		gaps[proto.BarrierGap{Reason: proto.BarrierTimeout}] = true
 	}
 	// Before the mark: the scan of a folder that gets its watch after this
 	// was tracked, and is waited for.
@@ -373,8 +377,10 @@ func (c *wsCapture) marksOwed(seq int64) bool {
 }
 
 // unsupportedMounts reads the mount table again and adds a gap for each
-// folder in scope that is the root of a mount of a refused type (spec 2.2
-// and 6.3). Of nested ones only the topmost is named.
+// unsupported subtree in scope, the topmost of nested ones, or one for
+// the root when it is one (spec 2.2 and 6.3). It judges by this read, not
+// by the last poll of the table, so a mount made just before the barrier
+// is seen.
 func (c *wsCapture) unsupportedMounts(gaps map[proto.BarrierGap]bool) {
 	list, err := c.reg.readMounts()
 	if err != nil {
@@ -382,31 +388,15 @@ func (c *wsCapture) unsupportedMounts(gaps map[proto.BarrierGap]bool) {
 		gaps[proto.BarrierGap{Path: ".", Reason: proto.BarrierScanFailed}] = true
 		return
 	}
-	if m, ok := mounts.For(list, c.root); !ok || m.Class() != mounts.Supported {
-		gaps[proto.BarrierGap{Path: ".", Reason: proto.BarrierUnsupportedFilesystem, FSType: m.Type}] = true
+	fence, _ := mountsIn(c.root, list)
+	if typ, ok := fence.Unsupported["."]; ok {
+		gaps[proto.BarrierGap{Path: ".", Reason: proto.BarrierUnsupportedFilesystem, FSType: typ}] = true
 		return
 	}
 	c.mu.Lock()
 	scope, protectGitDir := c.scope, c.protectGitDir
 	c.mu.Unlock()
-	refused := map[string]string{} // folder to filesystem type
-	for _, m := range list {
-		dir := filepath.Clean(m.Dir)
-		rel, ok := strings.CutPrefix(dir, strings.TrimSuffix(c.root, "/")+"/")
-		if !ok || scope.Decide(rel, true).Class != capture.InScope || !protectGitDir && inGitDir(rel) {
-			continue
-		}
-		if top, ok := mounts.For(list, dir); ok && top.Class() != mounts.Supported {
-			refused[rel] = top.Type
-		}
-	}
-next:
-	for rel, typ := range refused {
-		for p := path.Dir(rel); p != "."; p = path.Dir(p) {
-			if _, ok := refused[p]; ok {
-				continue next
-			}
-		}
-		gaps[proto.BarrierGap{Path: rel, Reason: proto.BarrierUnsupportedFilesystem, FSType: typ}] = true
+	for _, it := range unsupportedSubtrees(scope.WithMounts(fence), protectGitDir) {
+		gaps[proto.BarrierGap{Path: it.Path, Reason: proto.BarrierUnsupportedFilesystem, FSType: it.Detail}] = true
 	}
 }

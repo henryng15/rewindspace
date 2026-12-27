@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/fstest"
@@ -112,10 +113,13 @@ func TestRegisterProbeAndDoctorAgreeOnFixtures(t *testing.T) {
 		}
 		root := realTemp(t)
 		r := testRegistry(t, nil)
+		// Swapped while a capture and the poll of the mount table run.
+		var current atomic.Pointer[[]mounts.Mount]
+		r.readMounts = func() ([]mounts.Mount, error) { return *current.Load(), nil }
 		var firstID string
 		for _, m := range list {
 			table := append(slices.Clone(list), mounts.Mount{Device: m.Device, Dir: root, Type: m.Type, Options: m.Options})
-			r.readMounts = func() ([]mounts.Mount, error) { return table, nil }
+			current.Store(&table)
 			c := m.Class()
 			classes[c] = true
 			name := fmt.Sprintf("%s %s (%s)", filepath.Base(file), m.Dir, m.Type)

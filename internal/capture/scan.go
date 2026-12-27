@@ -110,8 +110,8 @@ type ScanResult struct {
 	Changes []Change
 	// State is the new known state of the scanned subtree: every
 	// in-scope file and symlink found at or below the scanned directory,
-	// plus the known paths below an Unreadable directory, which keep
-	// their known tuple.
+	// plus the known paths below an Unreadable directory or a mount the
+	// scan did not enter, which keep their known tuple.
 	State map[string]Stat
 	// Unreadable lists, sorted, the directories that could not be opened
 	// or whose entries could not be stat'ed (EACCES, EPERM). Known paths
@@ -138,8 +138,15 @@ type ScanResult struct {
 // (then nothing at or below dir is on disk). A dir that is a file or a
 // link is scanned as that one entry. Directories that scope excludes are
 // not entered, nor is the root .git/ folder while protectGitDir is
-// false; other file types (FIFOs, sockets, devices) are not files
-// in scope. An entry or directory that vanishes or is replaced while the
+// false. An unsupported subtree (Mounts.Unsupported) is out of scope, so
+// it is not entered either and its known paths are not deleted (spec
+// 6.3). Nor is a folder other than the root that is the root of a mount
+// the scope does not have in Mounts.Supported: a mount made since the
+// mount table was read; its known paths keep their known tuple, and the
+// caller scans it once the scope has the mount. A known path that a mount
+// hides is not deleted either: one below a mount point of Mounts.Since
+// whose latest version is not newer than the mount (spec 6.3). Other file
+// types (FIFOs, sockets, devices) are not files in scope. An entry or directory that vanishes or is replaced while the
 // scan runs (between openat, getdents and fstatat) counts as absent. The
 // root must be a directory that can be opened and listed: a missing root
 // is an error, never the deletion of every known file.
@@ -183,6 +190,9 @@ type scanner struct {
 	scope      *Scope
 	state      map[string]Stat
 	unreadable []string
+	// hidden lists the folders not entered because each is the root of a
+	// mount that the scope does not know (T1.2.16).
+	hidden []string
 }
 
 // gone reports whether err says that an entry vanished or was replaced
@@ -239,12 +249,26 @@ func (w *scanner) start(rootDir *os.File, dir string) error {
 }
 
 // open opens the directory name in parent without following a link. It
-// returns nil and no error when the directory is gone or not readable;
-// the latter is recorded.
+// returns nil and no error when the directory is gone or not readable,
+// or is the root of a mount that the scope does not know as a supported
+// mount point; the latter two are recorded.
 func (w *scanner) open(parent *os.File, name, rel string) (*os.File, error) {
 	scanHook("open", rel)
 	fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	switch {
+	case err == nil && !w.scope.mountPoint(rel):
+		root, err := mountRoot(fd)
+		if err != nil || root {
+			unix.Close(fd)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("statx %s: %w", rel, err)
+		}
+		if root {
+			w.hidden = append(w.hidden, rel)
+			return nil, nil
+		}
+		return os.NewFile(uintptr(fd), rel), nil
 	case err == nil:
 		return os.NewFile(uintptr(fd), rel), nil
 	case gone(err):
@@ -283,6 +307,29 @@ func (w *scanner) walk(d *os.File, rel string) error {
 	}
 	return nil
 }
+
+// mountRoot reports whether the open directory fd is the root of a mount:
+// a mount made since the scope's mount table was read (spec 6.3), which
+// the scan must not enter, since it may hide files that were not deleted
+// or be of a refused type. A btrfs subvolume is on another device but is
+// not a mount root, so it is entered. Where statx is refused (ENOSYS,
+// EPERM from a seccomp filter) or does not report mount roots (Linux
+// before 5.8), no folder counts as one: only the mount table shows the
+// new mount, at its next poll.
+func mountRoot(fd int) (bool, error) {
+	var stx unix.Statx_t
+	err := statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW, unix.STATX_TYPE, &stx)
+	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return stx.Attributes_mask&unix.STATX_ATTR_MOUNT_ROOT != 0 && stx.Attributes&unix.STATX_ATTR_MOUNT_ROOT != 0, nil
+}
+
+// statx is unix.Statx; tests replace it to refuse the call.
+var statx = unix.Statx
 
 // scanHook is called with the step ("open", "list" or "stat") and the
 // path just before each system call of the walk. Tests replace it to
@@ -362,21 +409,43 @@ func (w *scanner) result(dir string, known Known) ScanResult {
 			res.Changes = append(res.Changes, Change{Kind: ChangeModified, Path: p, Stat: st})
 		}
 	}
+	// The paths not found are judged after the walk of known, which may
+	// hold the lock of a *Table that versionOf takes again.
+	type missing struct {
+		path string
+		st   Stat
+	}
+	var gone []missing
 	for p, st := range known.SubtreeStats(dir) {
-		if _, ok := w.state[p]; ok {
-			continue
+		if _, ok := w.state[p]; !ok {
+			gone = append(gone, missing{p, st})
 		}
+	}
+	for _, m := range gone {
+		p := m.path
 		if w.scope.Decide(p, false).Class != InScope {
 			continue
 		}
-		if slices.ContainsFunc(w.unreadable, func(u string) bool { return inSubtree(p, u) }) {
-			w.state[p] = st
+		if slices.ContainsFunc(w.unreadable, func(u string) bool { return inSubtree(p, u) }) ||
+			slices.ContainsFunc(w.hidden, func(h string) bool { return inSubtree(p, h) }) ||
+			w.scope.hidden(p, versionOf(known, p)) {
+			w.state[p] = m.st
 			continue
 		}
 		res.Changes = append(res.Changes, Change{Kind: ChangeDeleted, Path: p})
 	}
 	slices.SortFunc(res.Changes, func(a, b Change) int { return strings.Compare(a.Path, b.Path) })
 	return res
+}
+
+// versionOf is the id of the latest version of the known path p, when
+// known holds versions (a *Table), else 0.
+func versionOf(known Known, p string) int64 {
+	if t, ok := known.(interface{ Lookup(string) (Entry, bool) }); ok {
+		e, _ := t.Lookup(p)
+		return e.Version
+	}
+	return 0
 }
 
 // ScanDir says which reconcile scan an event of the watcher calls for

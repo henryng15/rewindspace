@@ -122,7 +122,7 @@ One row per cause. The daemon sends the cause ids in `workspace.status.reasons` 
 
 ### Unsupported filesystems
 
-One row per class that registration refuses (spec 6.3, P1-FR-02): every type that is not ext4, btrfs or xfs (spec 6.1). The mount classifier (`internal/mounts`, T1.2.2) picks the class from the type of the mount that holds the folder, as `/proc/self/mounts` gives it. `{type}` is that type, word for word. `{copy}` fills the Unsupported filesystem notification (`Rewindspace cannot protect {root}: {copy}`), the Timeline welcome, the `reason` of the `unsupported_filesystem` error (T1.2.13) and `rws doctor` (`Not supported: {copy}`). `{reason}` is the status reason when the folder of a registered workspace is on such a filesystem, with the mount point of the example.
+One row per class that registration refuses (spec 6.3, P1-FR-02): every type that is not ext4, btrfs or xfs (spec 6.1). The mount classifier (`internal/mounts`, T1.2.2) picks the class from the type of the mount that holds the folder, as `/proc/self/mountinfo` gives it. `{type}` is that type, word for word. `{copy}` fills the Unsupported filesystem notification (`Rewindspace cannot protect {root}: {copy}`), the Timeline welcome, the `reason` of the `unsupported_filesystem` error (T1.2.13) and `rws doctor` (`Not supported: {copy}`). `{reason}` is the status reason when the folder of a registered workspace is on such a filesystem, with the mount point of the example.
 
 | Class (mount types), id | `{copy}` | `{reason}` |
 |---|---|---|

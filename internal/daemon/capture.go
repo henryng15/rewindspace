@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/henryng15/rewindspace/internal/capture"
+	"github.com/henryng15/rewindspace/internal/mounts"
 	"github.com/henryng15/rewindspace/internal/store"
 )
 
@@ -182,8 +183,17 @@ type wsCapture struct {
 	// handed over and not stored yet.
 	owed map[int64]string
 	// scope is the scope in force: the scheduler has it and the scans
-	// use it.
+	// use it. It has the mount points of fence.
 	scope *capture.Scope
+	// fence holds the mount points inside the workspace, which every
+	// scope put in force gets, and tops the mount on top at each of them,
+	// from the last mount table read (mounts.go, spec 6.3). extra are the
+	// folders whose mount changed, which the rescanner scans next.
+	// records are the mount points seen, as kept in mountsFile.
+	fence   capture.Mounts
+	tops    map[string]mounts.Mount
+	extra   []string
+	records map[string]mountRecord
 	// want is a scope the watcher does not have yet, or nil; full asks
 	// for a scan of the whole workspace once the watcher has it.
 	want *capture.Scope
@@ -253,6 +263,11 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		statusStop:    make(chan struct{}), statusDone: make(chan struct{}),
 	}
 	c.refuseAt.Store(quotaOff)
+	// The mount points inside the workspace, before anything is scanned
+	// or restored (spec 6.3).
+	c.readFence()
+	c.scope = st.scope.WithMounts(c.fence)
+	c.watched = c.scope
 	fail := func(err error) (*wsCapture, error) {
 		c.closeStore()
 		return nil, err
@@ -497,6 +512,11 @@ func (c *wsCapture) closeStore() {
 // brings in compared with the watcher's would miss. The caller holds the
 // registry's lock, so requests run one at a time.
 func (c *wsCapture) request(scope *capture.Scope, full bool) {
+	if scope != nil {
+		c.mu.Lock()
+		scope = scope.WithMounts(c.fence)
+		c.mu.Unlock()
+	}
 	if c.idle { // no scans while paused: the resume scans everything
 		if scope != nil {
 			c.mu.Lock()
@@ -558,8 +578,8 @@ func (c *wsCapture) rescanner() {
 		case <-c.rescan:
 		}
 		c.mu.Lock()
-		next, full, asked := c.want, c.full, c.askGen
-		c.want, c.full = nil, false
+		next, full, asked, extra := c.want, c.full, c.askGen, c.extra
+		c.want, c.full, c.extra = nil, false, nil
 		c.rescanPending, c.rescanBusy = false, true
 		c.mu.Unlock()
 		var dirs []string
@@ -583,10 +603,18 @@ func (c *wsCapture) rescanner() {
 		// The objects there before their folders were watched, or before
 		// the scope took them in.
 		c.links.walk()
+		scope := c.currentScope()
+		// The folders whose mount changed (mountsChanged).
+		for _, d := range extra {
+			if scope.Decide(d, true).Class == capture.InScope {
+				dirs = append(dirs, d)
+			}
+		}
+		slices.Sort(dirs)
+		dirs = topmost(slices.Compact(dirs))
 		if full {
 			dirs = []string{"."}
 		}
-		scope := c.currentScope()
 		scans := make([]capture.Work, 0, len(dirs)+len(unwatched))
 		for _, d := range dirs {
 			scans = append(scans, c.sched.TrackScanAt(d, asked))
@@ -1211,6 +1239,7 @@ func (r *registry) captureRegistered(ctx context.Context, id string) {
 		r.captures = map[string]*wsCapture{}
 	}
 	r.captures[id] = c
+	r.watchMounts()
 }
 
 // scopeChanged applies the scope of next to the running capture of
@@ -1248,6 +1277,7 @@ func (r *registry) stopCapture(id string) {
 func (r *registry) stop() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.stopMounts()
 	r.stopCaptures()
 }
 

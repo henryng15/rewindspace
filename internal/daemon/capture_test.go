@@ -505,8 +505,10 @@ func TestScopeChangedAppliesAtOnce(t *testing.T) {
 	if e, ok := table.Lookup("gen/x.txt"); ok {
 		t.Errorf("scheduler entry of gen/x.txt after the change that excludes gen/ returned: %+v, want none", e)
 	}
-	if c.currentScope() != next.scope {
-		t.Error("the scans do not use the new scope after scopeChanged returned")
+	// The scope in force is next's with the mount points of the capture
+	// (T1.2.16), so it is judged by what it decides.
+	if d := c.currentScope().Decide("gen", true); d.Class != capture.ExcludedUser {
+		t.Errorf("the scans do not use the new scope after scopeChanged returned: Decide(gen) = %+v", d)
 	}
 }
 

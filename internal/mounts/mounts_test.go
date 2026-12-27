@@ -256,3 +256,64 @@ func TestReasonsInExperience(t *testing.T) {
 		}
 	}
 }
+
+// TestParseInfo parses /proc/self/mountinfo (T1.2.16): the mount id, the
+// mount point with octal escapes decoded, the type after the optional
+// fields, and the per-mount and superblock options together, so the
+// classifier sees aname=drvfs or trans=tcp as in /proc/self/mounts.
+func TestParseInfo(t *testing.T) {
+	f, err := os.Open(filepath.Join("testdata", "mountinfo-wsl2.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	m, err := ParseInfo(f)
+	if err != nil {
+		t.Fatalf("ParseInfo: %v", err)
+	}
+	want := []Mount{
+		{ID: 85, MajorMinor: "8:48", Root: "/", Device: "/dev/sdd", Dir: "/", Type: "ext4", Options: "rw,relatime,rw,discard,errors=remount-ro,data=ordered"},
+		{ID: 81, MajorMinor: "0:34", Root: "/", Device: "none", Dir: "/mnt/wsl", Type: "tmpfs", Options: "rw,relatime,rw"},
+		{ID: 82, MajorMinor: "0:36", Root: "/", Device: "drivers", Dir: "/usr/lib/wsl/drivers", Type: "9p",
+			Options: "ro,nosuid,nodev,noatime,ro,aname=drivers;fmask=222;dmask=222,cache=0x5,access=client,msize=65536,trans=fd,rfd=8,wfd=8"},
+		{ID: 96, MajorMinor: "0:53", Root: "/", Device: `C:\`, Dir: "/mnt/c", Type: "9p",
+			Options: `rw,noatime,rw,aname=drvfs;path=C:\;uid=1000;gid=1000;symlinkroot=/mnt/,cache=0x5,access=client,msize=65536,trans=fd,rfd=6,wfd=6`},
+		{ID: 120, MajorMinor: "0:60", Root: "/", Device: "none", Dir: "/home/u/My Project/data", Type: "tmpfs", Options: "rw,relatime,rw,size=65536k"},
+		{ID: 121, MajorMinor: "8:48", Root: "/home/u/cache", Device: "/dev/sdd", Dir: "/home/u/My Project/data/cache", Type: "ext4", Options: "rw,relatime,rw,discard"},
+		{ID: 122, MajorMinor: "8:48", Root: "/srv/shared", Device: "/dev/sdd", Dir: "/home/u/My Project/shared", Type: "ext4", Options: "rw,relatime,rw,discard"},
+		// An empty source, as `mount -t tmpfs "" dir` gives (T1.2.16 review).
+		{ID: 130, MajorMinor: "0:70", Root: "/", Device: "", Dir: "/home/u/empty-source", Type: "tmpfs", Options: "rw,relatime,rw,uid=1000,gid=1000"},
+	}
+	if len(m) != len(want) {
+		t.Fatalf("got %d mounts, want %d: %+v", len(m), len(want), m)
+	}
+	for i := range want {
+		if m[i] != want[i] {
+			t.Errorf("line %d = %+v, want %+v", i+1, m[i], want[i])
+		}
+	}
+	for _, tc := range []struct {
+		path  string
+		class Class
+	}{
+		{"/mnt/c/work", Drvfs},
+		{"/usr/lib/wsl/drivers/x", Untested},
+		{"/home/u/My Project/data/x", Untested},
+		{"/home/u/My Project/data/cache/x", Supported},
+		{"/home/u/My Project/src", Supported},
+	} {
+		if got, ok := For(m, tc.path); !ok || got.Class() != tc.class {
+			t.Errorf("For(%q) = %+v (class %v), want class %v", tc.path, got, got.Class(), tc.class)
+		}
+	}
+	for _, bad := range []string{
+		"1 2 3:4 / /x rw - ext4\n",            // no source and options
+		"1 2 3:4 / /x rw - ext4 a\n",          // no options
+		"1 2 3:4 / /x rw shared:1 ext4 a b\n", // no separator
+		"x 2 3:4 / /x rw - ext4 a rw\n",       // id not a number
+	} {
+		if got, err := ParseInfo(strings.NewReader(bad)); err == nil {
+			t.Errorf("ParseInfo(%q) = %+v, want an error", bad, got)
+		}
+	}
+}

@@ -604,6 +604,30 @@ func (m *Meta) Version(ctx context.Context, id int64) (v VersionRow, ok bool, er
 	return v, true, nil
 }
 
+// LastVersionID returns the id of the newest versions row, 0 when there
+// is none. The daemon keeps it for each mount point inside the workspace
+// when it first sees the mount (T1.2.16).
+func (m *Meta) LastVersionID(ctx context.Context) (int64, error) {
+	var n int64
+	if err := m.db.QueryRowContext(ctx, `SELECT coalesce(max(id), 0) FROM versions`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("read the last version id: %w", err)
+	}
+	return n, nil
+}
+
+// HasPathUnder reports whether a paths row is below the workspace folder
+// dir (not dir itself). The daemon asks it for a mount point inside the
+// workspace when it lost what it knew of the mount (T1.2.16).
+func (m *Meta) HasPathUnder(ctx context.Context, dir string) (bool, error) {
+	var ok bool
+	// '0' follows '/': the range holds every path that starts with dir/.
+	if err := m.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM paths WHERE rel_path > ? AND rel_path < ?)`,
+		dir+"/", dir+"0").Scan(&ok); err != nil {
+		return false, fmt.Errorf("look for paths under %s: %w", dir, err)
+	}
+	return ok, nil
+}
+
 // LastSeq returns the highest seq stored in the versions, checkpoints,
 // events and paths rows, 0 when there are none: capture's workspace
 // sequence goes on after it at start, so no later version shares the seq

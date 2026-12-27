@@ -41,7 +41,8 @@ const snapshotTries = 5
 // path is never older than its copy. A path that cannot be captured gets
 // a reason and nothing is stored for it: a secret file not opted in or an
 // excluded one, a file over the size limit, a file the quota policy
-// refuses (quota_reached), a full store disk, a folder or another file
+// refuses (quota_reached), a full store disk, a path in an unsupported
+// subtree (unsupported_filesystem), a folder or another file
 // type, a file that cannot be read or keeps changing. Any other error of
 // the store takes no checkpoint.
 func (c *wsCapture) Snapshot(ctx context.Context, paths []string) ([]restore.Snapshot, error) {
@@ -128,6 +129,8 @@ func (c *wsCapture) snapshotOne(ctx context.Context, scope *capture.Scope, maxSi
 	switch d := scope.Decide(rel, false); {
 	case d.Class == capture.ExcludedSecret:
 		return skip(restore.SecretFile)
+	case d.Class == capture.Unsupported: // never read (spec 6.3)
+		return skip(restore.UnsupportedFilesystem)
 	case d.Class != capture.InScope:
 		return skip(restore.Excluded)
 	}
@@ -230,10 +233,12 @@ func (c *wsCapture) statBeneath(rel string) (unix.Stat_t, error) {
 }
 
 // applier is the apply engine of the workspace, with its pre-restore
-// checkpoint and its journal.
+// checkpoint, its journal and the unsupported subtrees of the mount table
+// in force, which every apply, resume, rollback and undo skips (spec 6.3).
 func (c *wsCapture) applier() *restore.Applier {
 	return &restore.Applier{Root: c.root, Objects: c.objs, Snapshots: c,
-		Journal: restoreJournal{MetaJournal: &restore.MetaJournal{Meta: c.meta}, c: c}}
+		Journal:     restoreJournal{MetaJournal: &restore.MetaJournal{Meta: c.meta}, c: c},
+		Unsupported: c.unsupportedDirs()}
 }
 
 // restoreJournal is the journal of the restores of the workspace. Once a
