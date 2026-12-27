@@ -141,6 +141,7 @@ func TestSettingsSetRejects(t *testing.T) {
 		{id, "maxFileSizeMiB", `"32"`},
 		{id, "maxFileSizeMiB", "null"},
 		{id, "maxFileSizeMiB", "3000000000"},
+		{id, "maxFileSizeMiB", "1025"}, // over 1 GiB (spec 1.1)
 		{id, "quotaGiB", "0"},
 		{id, "quotaGiB", "-2"},
 		{id, "quotaGiB", `"5"`},

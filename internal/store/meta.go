@@ -554,11 +554,17 @@ func (m *Meta) Settings(ctx context.Context) (Settings, error) {
 	if quota.Valid {
 		s.QuotaGiB = &quota.Float64
 	}
+	// settings.set accepted up to 2147483647 before T1.2.23: a value
+	// stored then is applied as the highest limit (spec 1.1).
+	s.MaxFileSizeMiB = min(s.MaxFileSizeMiB, MaxFileSizeMiB)
 	if err := json.Unmarshal([]byte(exclude), &s.Exclude); err != nil || s.Exclude == nil {
 		return Settings{}, fmt.Errorf("read workspace settings: exclude %q is not a JSON array of strings", exclude)
 	}
 	return s, nil
 }
+
+// MaxFileSizeMiB is the highest per-file limit, 1 GiB (spec 1.1).
+const MaxFileSizeMiB = 1024
 
 // SetSettings writes s into the workspace row, which must exist. The
 // row's other columns are kept.
@@ -788,11 +794,11 @@ func (m *Meta) CloseGap(ctx context.Context, id, toMS int64) error {
 	return nil
 }
 
-// CloseOpenGaps ends every open gap but that of a pause or an unregister
-// at toMS and returns how many it ended: at capture start, the gaps a stop
+// CloseOpenGaps ends every open gap but that of a pause, an unregister or
+// a disabled workspace at toMS and returns how many it ended: at capture start, the gaps a stop
 // or a crash left open end there.
 func (m *Meta) CloseOpenGaps(ctx context.Context, toMS int64) (int64, error) {
-	res, err := m.db.ExecContext(ctx, `UPDATE gaps SET to_ms = ? WHERE to_ms IS NULL AND reason NOT IN (?, ?)`, toMS, GapPaused, GapUnregistered)
+	res, err := m.db.ExecContext(ctx, `UPDATE gaps SET to_ms = ? WHERE to_ms IS NULL AND reason NOT IN (?, ?, ?)`, toMS, GapPaused, GapUnregistered, GapDisabled)
 	if err != nil {
 		return 0, fmt.Errorf("close gaps: %w", err)
 	}
@@ -859,6 +865,35 @@ func (m *Meta) Unregister(ctx context.Context, atMS int64) error {
 // GapPaused is the reason of the gap of a paused workspace. Unlike the
 // other gaps it stays open across daemon restarts, until EndPauseGap.
 const GapPaused = "paused"
+
+// GapDisabled is the reason of the gap of a workspace whose setting
+// enabled is false (T1.2.23). Like GapPaused it stays open across daemon
+// restarts, until EndDisabledGap.
+const GapDisabled = "disabled"
+
+// OpenDisabledGap opens the disabled gap at atMS, unless one is open, and
+// returns the start of the open one.
+func (m *Meta) OpenDisabledGap(ctx context.Context, atMS int64) (int64, error) {
+	if _, err := m.db.ExecContext(ctx, `INSERT INTO gaps(from_ms, reason) SELECT ?, ?
+		WHERE NOT EXISTS (SELECT 1 FROM gaps WHERE reason = ? AND to_ms IS NULL)`, atMS, GapDisabled, GapDisabled); err != nil {
+		return 0, fmt.Errorf("record the disabled gap: %w", err)
+	}
+	var from int64
+	if err := m.db.QueryRowContext(ctx, `SELECT min(from_ms) FROM gaps WHERE reason = ? AND to_ms IS NULL`, GapDisabled).Scan(&from); err != nil {
+		return 0, fmt.Errorf("read the disabled gap: %w", err)
+	}
+	return from, nil
+}
+
+// EndDisabledGap ends the open disabled gap, if there is one, at toMS. It
+// leaves the gap of a workspace that is still disabled.
+func (m *Meta) EndDisabledGap(ctx context.Context, toMS int64) error {
+	if _, err := m.db.ExecContext(ctx, `UPDATE gaps SET to_ms = ? WHERE reason = ? AND to_ms IS NULL
+		AND EXISTS (SELECT 1 FROM workspace WHERE id = 1 AND enabled <> 0)`, toMS, GapDisabled); err != nil {
+		return fmt.Errorf("close the disabled gap: %w", err)
+	}
+	return nil
+}
 
 // PausedAt returns when the workspace was paused in Unix milliseconds, 0
 // when it is not paused (P1-FR-93).

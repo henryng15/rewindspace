@@ -48,7 +48,7 @@ const snapshotTries = 5
 // type, a file that cannot be read or keeps changing. Any other error of
 // the store takes no checkpoint.
 func (c *wsCapture) Snapshot(ctx context.Context, paths []string) ([]restore.Snapshot, error) {
-	if c.pausedAt.Load() > 0 {
+	if c.refusedAt() > 0 {
 		return nil, errSnapshotPaused
 	}
 	if len(paths) == 0 {

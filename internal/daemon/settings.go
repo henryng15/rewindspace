@@ -62,14 +62,14 @@ func parseSetting(key string, value json.RawMessage) (change, error) {
 		}
 		return change{apply: func(st *wsState) { set(&st.settings, b) }}, nil
 	}
-	count := func(set func(*store.Settings, int64)) (change, error) {
+	count := func(most int64, set func(*store.Settings, int64)) (change, error) {
 		n, ok := v.(json.Number)
 		if !ok {
 			return bad("a whole number")
 		}
 		i, err := strconv.ParseInt(n.String(), 10, 32)
-		if err != nil || i < 1 {
-			return bad("a whole number from 1 to 2147483647")
+		if err != nil || i < 1 || i > most {
+			return bad(fmt.Sprintf("a whole number from 1 to %d", most))
 		}
 		return change{apply: func(st *wsState) { set(&st.settings, i) }}, nil
 	}
@@ -79,13 +79,13 @@ func parseSetting(key string, value json.RawMessage) (change, error) {
 	case "protectGitDir":
 		return boolean(func(s *store.Settings, b bool) { s.ProtectGitDir = b })
 	case "maxFileSizeMiB":
-		return count(func(s *store.Settings, i int64) { s.MaxFileSizeMiB = i })
+		return count(store.MaxFileSizeMiB, func(s *store.Settings, i int64) { s.MaxFileSizeMiB = i })
 	case "retentionDays":
-		return count(func(s *store.Settings, i int64) { s.RetentionDays = i })
+		return count(math.MaxInt32, func(s *store.Settings, i int64) { s.RetentionDays = i })
 	case "riskyAction.minDeletedFiles":
-		return count(func(s *store.Settings, i int64) { s.RiskyMinDeletedFiles = i })
+		return count(math.MaxInt32, func(s *store.Settings, i int64) { s.RiskyMinDeletedFiles = i })
 	case "riskyAction.minChangedMiB":
-		return count(func(s *store.Settings, i int64) { s.RiskyMinChangedMiB = i })
+		return count(math.MaxInt32, func(s *store.Settings, i int64) { s.RiskyMinChangedMiB = i })
 	case "quotaGiB":
 		if v == nil { // the default: 5 GiB or 10% of the free space
 			return change{apply: func(st *wsState) { st.settings.QuotaGiB = nil }}, nil
@@ -171,6 +171,14 @@ func (r *registry) setSetting(ctx context.Context, p proto.SettingsSetParams) (p
 	if err != nil {
 		return none, r.settingFailed(err)
 	}
+	if cur.settings.Enabled && !next.settings.Enabled {
+		// Refused as a pause is (pause.go): stopping the capture would cut
+		// a restore short.
+		if rerr := r.restoreRefuses(ctx, m, p.WorkspaceID); rerr != nil {
+			m.Close()
+			return none, rerr
+		}
+	}
 	if c.protect {
 		err = m.SetWorkspace(ctx, next.root, next.protectSecrets)
 	} else {
@@ -187,6 +195,16 @@ func (r *registry) setSetting(ctx context.Context, p proto.SettingsSetParams) (p
 	}
 	r.states[p.WorkspaceID] = &next
 	r.scopeChanged(p.WorkspaceID, cur, &next)
+	if cur.settings.Enabled != next.settings.Enabled {
+		// Disabled: the capture is replaced by one that only watches and
+		// records nothing; enabled again: by a full one, whose start
+		// reconciles (T1.2.23). Disabling first waits, at most the drain
+		// bound, until the changes seen so far are read, as a pause does.
+		if c := r.captures[p.WorkspaceID]; c != nil && !c.idle && !next.settings.Enabled {
+			c.settle() // an idle capture reads nothing, and does not answer the sync
+		}
+		r.restartCapture(ctx, p.WorkspaceID)
+	}
 	r.log.Info("setting changed", "workspace_id", p.WorkspaceID, "key", p.Key, "value", string(p.Value))
 	return none, nil
 }

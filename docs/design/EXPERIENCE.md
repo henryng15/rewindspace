@@ -129,6 +129,7 @@ One row per cause. The daemon sends the cause ids in `workspace.status.reasons` 
 | Folders on an unsupported filesystem inside the workspace (spec 6.3, T1.2.16), `unsupported_subtree` | Degraded | `2 folders are on a filesystem Rewindspace does not support and are not protected: data (tmpfs), win (drvfs)` (at most 3 names, then `and {n} more`) | `Rewindspace cannot protect 2 folders in this workspace because they are on a filesystem it does not support. Move them, or exclude them to accept that they are not protected.` | `Why` |
 | Unsupported filesystem (spec 6.3), `unsupported_fs` | Unprotected | Per class, see [unsupported filesystems](#unsupported-filesystems), for example `WSL does not report file changes on /mnt/c`, or for a type not tested `Rewindspace has not been tested on tmpfs at /scratch` | Unsupported filesystem row above | `Learn more` |
 | Unregistered with its history kept (P1-FR-08, T1.2.17), `unregistered` | Unprotected | `This folder is no longer protected. Its earlier history is kept` | none | |
+| Protection turned off by the setting `rewindspace.enabled` false (T1.2.23, owner decision of 2026-12-27), `disabled` | Unprotected | `Protection is turned off for this folder (rewindspace.enabled). New changes are not captured` | none (the user set it) | |
 | Folder not registered, extension only | Unprotected | `This folder is not protected` | Register folder row above | `Protect` |
 
 ### Unsupported filesystems

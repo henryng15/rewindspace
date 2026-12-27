@@ -587,7 +587,9 @@ User settings (VS Code `rewindspace.*`, mirrored to the daemon per workspace):
 **`settings.set {workspace_id, key, value}`** (T1.2.15) sets one setting of one registered workspace; Phase 1 has no global settings. `key` is the setting name without the `rewindspace.` prefix (`exclude`, `riskyAction.minDeletedFiles`), and only the Phase 1 keys above are accepted. A missing, malformed or unregistered `workspace_id`, any other key, a missing value and an invalid value are rejected with `-32602` and change nothing. Valid values:
 
 - `enabled`, `protectGitDir`: `true` or `false`.
-- `maxFileSizeMiB`, `retentionDays`, `riskyAction.minDeletedFiles`, `riskyAction.minChangedMiB`: a whole number from 1 to 2147483647.
+- `maxFileSizeMiB`: a whole number from 1 to 1024 (1 GiB, spec 1.1; T1.2.23). A larger value stored before that bound is read as 1024.
+- `enabled` `false` is refused with `restore_applying` or `restore_in_progress` while a restore of the workspace applies, as `workspace.pause` is (T1.2.23).
+- `retentionDays`, `riskyAction.minDeletedFiles`, `riskyAction.minChangedMiB`: a whole number from 1 to 2147483647.
 - `quotaGiB`: a positive number, or `null` for the default.
 - `exclude`: an array of strings, each a valid gitignore pattern for the scope engine.
 - `protectSecrets`: `true` or `false`; `null` (not answered yet) is accepted and keeps the stored value.

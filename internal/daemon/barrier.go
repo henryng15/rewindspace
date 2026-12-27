@@ -75,7 +75,7 @@ func (r *registry) barrierCheckpoint(ctx context.Context, wsID string, timeout t
 	var pausedAt int64
 	if c != nil {
 		c.barriers.Add(1) // stop waits for it before it closes the store
-		pausedAt = c.pausedAt.Load()
+		pausedAt = c.refusedAt()
 	} else {
 		pausedAt = r.storedPause(ctx, wsID)
 	}

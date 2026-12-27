@@ -73,7 +73,6 @@ func (e *env) inode(rel string) uint64 {
 // S-08: a 40 MiB file at the default 32 MiB limit is listed as over-size
 // and has no version (L0).
 func TestS08OverSize(t *testing.T) {
-	t.Skip("needs T1.2.23 (capture applies maxFileSizeMiB), proposed, waiting for owner approval")
 	e := newEnv(t, opts{})
 	e.write("assets/video.bin", random(8, 40<<20))
 	e.write("assets/readme.txt", []byte("small\n"))

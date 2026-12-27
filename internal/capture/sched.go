@@ -154,6 +154,14 @@ const (
 	// deleted, moved (the new path takes it over) or out of scope. A
 	// WorkRename with this outcome counts its target.
 	OutcomeStoreFailed
+	// OutcomeOverSize is a read that found a regular file over the
+	// per-file limit (P1-FR-05, spec 1.1): it is out of scope and nothing
+	// was stored. The path is clean again with its last durable stat, or
+	// forgotten if it has none, as when the scope takes it out; it is
+	// read again at its next change. It records no missed marker, unless
+	// another file took the place of the one the read was for during the
+	// read (the read may have found that one).
+	OutcomeOverSize
 )
 
 // Result is what Complete reports.
@@ -1086,8 +1094,11 @@ func (s *Scheduler) ingestStats(st *Stats) {
 // read after the settle delay, and after 3 such reads the path is
 // unstable until it is quiet for 2 s. OutcomeVanished records a missed
 // marker, and a tombstone if the path had a durable version.
-// OutcomeNotFile forgets the path, and gives it a tombstone if it had a
-// durable version: the file it held was replaced. The non-file gets no
+// OutcomeOverSize ends the capture of the path as a scope change that
+// takes it out does (release): its versions stay, with no tombstone, and
+// a new change reads it again; one deleted during the read gets its
+// tombstone. OutcomeNotFile forgets the path, and gives it a tombstone if
+// it had a durable version: the file it held was replaced. The non-file gets no
 // missed marker, but a change of the file it replaced does when the file
 // was deleted or renamed over during the read, as that change was never
 // read.
@@ -1348,6 +1359,8 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 		missed = append(missed, f.last)
 	case r.Outcome == OutcomeNotFile && !f.lost.IsZero():
 		missed = append(missed, f.lost)
+	case r.Outcome == OutcomeOverSize && !f.lost.IsZero() && f.over != 0:
+		missed = append(missed, f.lost) // it may have found the file that took the place of its own
 	case r.Outcome == OutcomeDurable && f.gone && f.dirtied:
 		missed = append(missed, f.last) // a change after the read, gone with the file
 	case r.Outcome == OutcomeDurable && !f.lost.IsZero() && f.over != 0 && r.Stat.Inode == f.over && r.Stat.CtimeNs >= f.overCtime:
@@ -1438,6 +1451,17 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 			d.exposed = exposed || s.exposedNow(p)
 			d.ino = r.Stat.Inode
 			s.rechecks = append(s.rechecks, &recheckReq{path: p, version: r.Version, due: s.clock(now) + RecheckDelay})
+		}
+	case OutcomeOverSize:
+		mark()
+		switch {
+		case f.gone:
+			s.table.Delete(p)
+			tombstone(f.version)
+		case f.dirtied:
+			s.redirty(p, f, f.next) // it may fit the limit now
+		default:
+			s.release(p)
 		}
 	case OutcomeNotFile, OutcomeVanished:
 		mark()

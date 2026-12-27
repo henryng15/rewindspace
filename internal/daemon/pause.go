@@ -33,20 +33,12 @@ func (r *registry) pause(ctx context.Context, p proto.WorkspacePauseParams) (pro
 		return none, r.pauseFailed(err)
 	}
 	if at == 0 {
-		restore, applying, err := meta.ApplyingRestore(ctx)
-		if err != nil {
-			return none, r.pauseFailed(err)
-		}
-		if applying {
-			return none, &rpcError{Code: proto.CodeRestoreApplying, Message: "restore_applying",
-				Data: proto.RestoreApplyingData{WorkspaceID: p.WorkspaceID, RestoreID: restore}}
-		}
-		if rerr := r.restoreRunning(p.WorkspaceID); rerr != nil {
+		if rerr := r.restoreRefuses(ctx, meta, p.WorkspaceID); rerr != nil {
 			return none, rerr
 		}
 		c := r.captures[p.WorkspaceID]
-		if c != nil {
-			c.settle()
+		if c != nil && !c.idle {
+			c.settle() // an idle (disabled) capture reads nothing, and does not answer the sync
 		}
 		at = time.Now().UnixMilli()
 		// Stored first: when it fails, the capture goes on.
@@ -87,6 +79,22 @@ func (r *registry) resume(ctx context.Context, p proto.WorkspaceResumeParams) (p
 		r.resuming = false
 	}
 	return proto.WorkspaceResumeResult{State: r.stateNow(p.WorkspaceID)}, nil
+}
+
+// restoreRefuses refuses to stop the capture of workspace id while a
+// restore of it applies: restore_applying for one the journal holds
+// applying, restore_in_progress for one restore.apply claimed. A pause and
+// settings.set enabled false ask it. r.mu must be held.
+func (r *registry) restoreRefuses(ctx context.Context, meta *store.Meta, id string) *rpcError {
+	restore, applying, err := meta.ApplyingRestore(ctx)
+	if err != nil {
+		return r.pauseFailed(err)
+	}
+	if applying {
+		return &rpcError{Code: proto.CodeRestoreApplying, Message: "restore_applying",
+			Data: proto.RestoreApplyingData{WorkspaceID: id, RestoreID: restore}}
+	}
+	return r.restoreRunning(id)
 }
 
 // restartCapture stops the capture of workspace id, if it runs, and starts
@@ -149,6 +157,18 @@ func (r *registry) storedPause(ctx context.Context, id string) int64 {
 		return 0
 	}
 	return at
+}
+
+// refusedAt is when protection stopped for a call that needs it: the
+// pause, else the start of the disabled gap (T1.2.23), 0 when neither.
+func (c *wsCapture) refusedAt() int64 {
+	if at := c.pausedAt.Load(); at > 0 {
+		return at
+	}
+	if c.disabled {
+		return c.disabledAt
+	}
+	return 0
 }
 
 // pausedError is the error of a call that needs protection on a paused

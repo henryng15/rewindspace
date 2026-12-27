@@ -11,7 +11,7 @@ A file is **in scope** when all of these hold:
 - It is inside a folder you protect.
 - That folder is on a supported filesystem: ext4, btrfs or xfs (see [Platforms](#platforms)).
 - No exclude rule matches it: the default excludes, your `rewindspace.exclude` rules, and secret files you did not opt in.
-- Its size is at or below the per-file limit (32 MiB by default). The current version does not apply this limit yet: see [Large files](limitations.md#large-files).
+- Its size is at or below the per-file limit (32 MiB by default): see [Large files](limitations.md#large-files).
 - It is a regular file or a symlink. A symlink is stored as its target text and never followed.
 
 Folders are not versioned on their own. Of a file's metadata, a restore brings back only the mode bits and the modification time. Ownership, extended attributes and ACLs are not restored.
