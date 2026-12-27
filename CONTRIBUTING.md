@@ -16,8 +16,9 @@ For anyone who builds, tests or changes this repository: people and coding agent
 | **govulncheck** | `v1.11.0` | Vulnerability check. Run with `go run`, nothing to install |
 | **sqlite3 CLI** | any 3.x | Only to rebuild the `meta_v1` test fixture |
 | **VS Code** | 1.140 or newer (`engines.vscode`) | Only to run or install the extension |
+| **Xvfb** (`xvfb-run`) and the libraries VS Code needs (GTK 3, NSS, ALSA) | any | Only for `npm run test:e2e` without a display; the test downloads its own VS Code stable (about 350 MB) into `extension/.vscode-test/` |
 
-`staticcheck`, `govulncheck` and the npm packages are downloaded on first use, so the first run needs network access.
+`staticcheck`, `govulncheck`, the npm packages and the VS Code for the e2e tests are downloaded on first use, so the first run needs network access.
 
 ## Get the code
 
@@ -59,6 +60,7 @@ npm ci
 npm run build
 npm run lint
 npm test
+xvfb-run -a npm run test:e2e   # a real VS Code; plain `npm run test:e2e` with a display
 npm audit --omit=dev
 cd ..
 ```

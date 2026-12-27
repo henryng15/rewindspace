@@ -34,8 +34,8 @@ Out of scope: capture, storage, restore, any UI beyond the status bar.
 | `rws doctor` daemon version match ([engineering standards](../03-engineering-standards.md) section 6); `rws status` already prints the daemon version | T1.1.8 (owner decision on issue #17) |
 | `rws doctor` store integrity summary (engineering standards section 6) | T1.1.8 (owner decision on issue #17); the data comes from `store.Fsck` (T1.1.8) and the scrubber (T1.5.5) |
 | `debug.SetMemoryLimit` in the daemon ([engineering standards](../03-engineering-standards.md) section 1), set below the RSS ceiling | Done in T1.5.4, with the RSS ceiling (P1-FR-73) |
-| Extension integration tests in a real VS Code (`@vscode/test-electron`) | M1.7 |
-| Spike S5 (terminal shell integration) | start of M1.7 |
+| Extension integration tests in a real VS Code (`@vscode/test-electron`) | Done in T1.7.0 |
+| Spike S5 (terminal shell integration) | Done in T1.7.0 ([report](../spikes/S5.md)) |
 | Spike S6 (LazyFS in CI) | T1.8.2 |
 | `rws` on the user's `PATH` | Phase 2 |
 

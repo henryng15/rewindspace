@@ -122,6 +122,25 @@ jobs:
         working-directory: extension
         run: npm test
 
+      # Extension tests in a real VS Code (T1.7.0): @vscode/test-electron
+      # downloads VS Code stable into extension/.vscode-test, and VS Code
+      # needs a display, so it runs under Xvfb. The download (about 350 MB)
+      # is cached per stable version, read from the same API the test uses.
+      - name: VS Code stable version
+        id: vscode
+        run: echo "version=$(curl -fsS https://update.code.visualstudio.com/api/releases/stable | jq -r '.[0]')" >> "$GITHUB_OUTPUT"
+
+      - name: cache VS Code for the e2e tests
+        uses: actions/cache@v6
+        with:
+          path: extension/.vscode-test
+          key: vscode-${{ runner.os }}-${{ steps.vscode.outputs.version }}
+
+      - name: extension e2e tests
+        working-directory: extension
+        timeout-minutes: 10
+        run: xvfb-run -a npm run test:e2e
+
       - name: npm audit
         working-directory: extension
         run: npm audit --omit=dev
