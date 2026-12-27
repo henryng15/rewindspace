@@ -27,6 +27,8 @@ const (
 	SocketName = "daemon.sock"
 	LockName   = "daemon.lock"
 	LogName    = "daemon.log"
+	// objectTempDirName holds the temp files of object.read (T1.4.7).
+	objectTempDirName = "tmp"
 )
 
 // Paths are the directories the daemon uses (docs/02-architecture.md
@@ -105,6 +107,7 @@ func Run(ctx context.Context, p Paths, version string) error {
 	log := slog.New(slog.NewJSONHandler(logFile, nil))
 
 	reg := newRegistry(p.DataDir, store.OSKeychain{}, log)
+	reg.tmpDir = filepath.Join(p.StateDir, objectTempDirName)
 	// The runtime collects harder as the heap nears this soft limit, below
 	// the RSS ceiling (engineering standards section 1, P1-FR-73). The
 	// start line logs the limit the runtime reports back.

@@ -32,7 +32,7 @@ Source: [diagrams/architecture.d2](diagrams/architecture.d2) (render with `d2 --
 | Purpose | Linux default |
 |---|---|
 | Store (`$DATA_DIR`) | `$XDG_DATA_HOME/rewindspace` (`~/.local/share/rewindspace`) |
-| State, lock, socket (`$STATE_DIR`) | `$XDG_RUNTIME_DIR/rewindspace` (fallback `~/.local/state/rewindspace/run`) |
+| State, lock, socket (`$STATE_DIR`); `tmp/` holds the temp files of `object.read` (T1.4.7), emptied at daemon start | `$XDG_RUNTIME_DIR/rewindspace` (fallback `~/.local/state/rewindspace/run`) |
 | Config (`$CONFIG_DIR`) | `$XDG_CONFIG_HOME/rewindspace` |
 | Logs | `$XDG_STATE_HOME/rewindspace/logs` |
 
@@ -507,7 +507,7 @@ Nothing is read or stored while paused, so the paused writer (Phase 1 section 5.
 - **Transport:** JSON-RPC 2.0, newline-delimited, over a Unix domain socket at `$STATE_DIR/daemon.sock` with mode `0600`. Windows later: named pipe with an ACL for the current user.
 - **Framing limits:** one request per line, at most 1 MiB. A longer line gets `-32600` and the daemon closes the connection; malformed JSON gets `-32700` and the connection stays open. Requests on one connection are answered in order; batches are not supported (`-32600`).
 - **Handshake:** `daemon.hello {client, client_version, protocol: 1}` → `{daemon_version, protocol, capabilities[]}`. Mismatched major protocol MUST fail clearly.
-- **Large payloads:** file contents for diffs are fetched through `object.read` in base64 chunks of ≤ 1 MiB, or written to a `0600` temp file and the path returned (faster for large files).
+- **Large payloads:** file contents for diffs are fetched through `object.read` inline in base64, at most 512 KiB of content a call so the response line stays under 1 MiB, or written to a `0600` temp file and the path returned (faster for large files).
 - **Notifications** (daemon → client): `status.changed`, `action.risky`, `restore.progress`, `ingest.progress`.
 - **Protocol types:** written by hand in Go (`internal/proto`) and TypeScript (`extension/src/protocol.ts`). Golden JSON files in `testdata/protocol/` are checked on both sides as described in [Phase 0 section 4.2](phases/phase-0-foundation.md#42-protocol-types): strict decoding and field coverage in Go, typed samples compared with the golden files in TypeScript. Code generation is added only if the method count makes hand-written types a burden (revisit at the end of Phase 1).
 

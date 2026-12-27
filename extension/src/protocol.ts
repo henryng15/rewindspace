@@ -26,6 +26,8 @@ export const Method = {
   RestoreApply: "restore.apply",
   RestoreUndo: "restore.undo",
   ActionGet: "action.get",
+  FileHistory: "file.history",
+  ObjectRead: "object.read",
 } as const;
 
 /** Notifications the daemon sends, with no id, after a successful daemon.hello. */
@@ -650,4 +652,74 @@ export interface ActionFile {
   restorable: boolean;
   /** Why it is not restorable. */
   reason?: string;
+}
+
+/** Largest file.history limit. */
+export const FILE_HISTORY_MAX_LIMIT = 500;
+
+/** Largest range object.read returns inline; a larger one comes in a temp file. */
+export const OBJECT_READ_INLINE_MAX = 512 * 1024;
+
+export interface FileHistoryParams {
+  workspace_id: string;
+  /** Relative to the workspace root, with "/" separators; absolute paths and ".." are refused. */
+  path: string;
+  /** The next_before_seq of the previous page; absent for the first page. */
+  before_seq?: number;
+  /** 1 to FILE_HISTORY_MAX_LIMIT. */
+  limit: number;
+}
+
+/** One page of the versions of a path, newest first. */
+export interface FileHistoryResult {
+  /** The path matches a secret pattern: show its content only after an explicit Reveal (P1-FR-53). */
+  secret: boolean;
+  versions: FileVersion[];
+  /** before_seq of the next page; absent on the last page. */
+  next_before_seq?: number;
+}
+
+/** "symlink": the content is the link target; "missed": a change that was never read. */
+export type VersionKind = "content" | "symlink" | "tombstone" | "missed";
+
+export interface FileVersion {
+  version_id: number;
+  seq: number;
+  kind: VersionKind;
+  /** Size, st_mode and mtime the capture read; 0 for a tombstone and a missed marker. */
+  size: number;
+  mode: number;
+  mtime_ms: number;
+  captured_at_ms: number;
+  /** The Timeline action of the version; absent when it is in none. */
+  action_id?: number;
+  /** Id of the stored content (64 hex digits), the hash summary of a binary file; absent without content. */
+  object_id?: string;
+  /** A restore of this version can put back what it recorded. */
+  restorable: boolean;
+  /** Why not: "missed_version", "corrupt" or "history_expired". */
+  reason?: string;
+}
+
+export interface ObjectReadParams {
+  workspace_id: string;
+  version_id: number;
+  /** 0 or more. */
+  offset: number;
+  /** 1 or more. */
+  length: number;
+}
+
+/**
+ * The range asked, cut at the end of the content: inline in data_b64 when it
+ * is at most OBJECT_READ_INLINE_MAX bytes, else in temp_path (mode 0600),
+ * which the client deletes once read.
+ */
+export interface ObjectReadResult {
+  data_b64?: string;
+  temp_path?: string;
+  /** The range reaches the end of the content. */
+  eof: boolean;
+  /** Length of the whole content. */
+  size: number;
 }

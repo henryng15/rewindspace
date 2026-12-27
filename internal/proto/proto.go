@@ -815,3 +815,102 @@ type ActionFile struct {
 	Restorable bool   `json:"restorable"`
 	Reason     string `json:"reason,omitempty"`
 }
+
+// File History reads (T1.4.7). Kept in a block of its own.
+
+// The read methods of the File History view (docs/phases/
+// phase-1-workspace-protection.md section 6). Both only read.
+const (
+	// MethodFileHistory lists the versions of one path, newest first, one
+	// page at a time.
+	MethodFileHistory = "file.history"
+	// MethodObjectRead reads a range of the content of one version.
+	MethodObjectRead = "object.read"
+)
+
+// FileHistoryMaxLimit is the largest FileHistoryParams.Limit.
+const FileHistoryMaxLimit = 500
+
+// ObjectReadInlineMax is the largest range object.read returns inline in
+// DataB64; a larger one comes in a temp file (provisional decision of
+// 2026-12-27). In base64 with its JSON wrapper the response line stays
+// under the 1 MiB line limit of docs/02-architecture.md section 5.
+const ObjectReadInlineMax = 512 << 10
+
+// FileHistoryParams asks for one page of the versions of a path.
+type FileHistoryParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	// Path is relative to the workspace root, with '/' separators; an
+	// absolute path or one with a ".." element is refused.
+	Path string `json:"path"`
+	// BeforeSeq, when set, lists only the versions captured before this
+	// seq: pass the NextBeforeSeq of the previous page. Absent for the
+	// first page.
+	BeforeSeq *int64 `json:"before_seq,omitempty"`
+	Limit     int    `json:"limit"` // 1 to FileHistoryMaxLimit
+}
+
+// FileHistoryResult is one page of versions of a path, newest first.
+type FileHistoryResult struct {
+	// Secret says the path matches a secret pattern (spec 1.4): the view
+	// shows its content only after an explicit Reveal (P1-FR-53).
+	Secret   bool          `json:"secret"`
+	Versions []FileVersion `json:"versions"` // empty, not null, when none
+	// NextBeforeSeq is the BeforeSeq of the next page, absent on the last
+	// page.
+	NextBeforeSeq *int64 `json:"next_before_seq,omitempty"`
+}
+
+// Kinds of FileVersion.Kind.
+const (
+	VersionKindContent   = "content"
+	VersionKindSymlink   = "symlink"   // the content is the link target
+	VersionKindTombstone = "tombstone" // the path was deleted or renamed away
+	VersionKindMissed    = "missed"    // a change that was never read (P1-FR-15)
+)
+
+// FileVersion is one version of a path (P1-FR-44).
+type FileVersion struct {
+	VersionID int64  `json:"version_id"`
+	Seq       int64  `json:"seq"`
+	Kind      string `json:"kind"` // one of the version kinds above
+	// Size, Mode (st_mode as stat gives it) and MtimeMS are what the
+	// capture read; 0 for a tombstone and a missed marker.
+	Size         int64 `json:"size"`
+	Mode         int64 `json:"mode"`
+	MtimeMS      int64 `json:"mtime_ms"`
+	CapturedAtMS int64 `json:"captured_at_ms"`
+	// ActionID is the Timeline action the version belongs to, absent when
+	// it is in none (yet).
+	ActionID int64 `json:"action_id,omitempty"`
+	// ObjectID is the id of the stored content (keyed BLAKE3, 64 hex
+	// digits), the hash summary of a binary file (P1-FR-52); absent for a
+	// tombstone and a missed marker.
+	ObjectID string `json:"object_id,omitempty"`
+	// Restorable says a restore of this version (restore.plan of the kind
+	// file) can put back what it recorded, by the rule of action.get;
+	// Reason says why not (missed_version, corrupt, history_expired).
+	Restorable bool   `json:"restorable"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+// ObjectReadParams asks for a range of the content of one version.
+type ObjectReadParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	VersionID   int64  `json:"version_id"`
+	Offset      int64  `json:"offset"` // 0 or more
+	Length      int64  `json:"length"` // 1 or more
+}
+
+// ObjectReadResult is the range asked, cut at the end of the content:
+// inline in DataB64 when it is at most ObjectReadInlineMax bytes, else in
+// the file TempPath (mode 0600, in the daemon's runtime directory), which
+// the client deletes once read; the daemon deletes it after a while.
+type ObjectReadResult struct {
+	DataB64  *string `json:"data_b64,omitempty"`
+	TempPath string  `json:"temp_path,omitempty"`
+	// EOF says the range reaches the end of the content.
+	EOF bool `json:"eof"`
+	// Size is the length of the whole content.
+	Size int64 `json:"size"`
+}
