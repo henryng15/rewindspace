@@ -187,7 +187,18 @@ func (c *wsCapture) relieve(ctx context.Context) {
 					}
 					break
 				}
-				c.gcDone(d, rep)
+				// The links of Git objects gone from .git/ expire with
+				// the same retention (T1.5.7), but not while a restore
+				// is unfinished, as no version is removed then, nor
+				// while the root is gone, as every link would look gone.
+				released := 0
+				if !rep.Busy && c.canRelease() {
+					released, err = c.links.release(ctx, now, time.Duration(d)*24*time.Hour, c.restoring(ctx))
+					if err != nil && ctx.Err() == nil {
+						c.log.Warn("quota: cannot release Git object links", "err", err)
+					}
+				}
+				c.gcDone(d, rep.Versions+rep.Objects+released > 0)
 				// A pack that could not be compacted is kept; the others are.
 				if _, err := c.reg.res.compact(ctx, c.objs); err != nil && ctx.Err() == nil {
 					c.log.Warn("quota: compaction failed", "err", err)
@@ -224,6 +235,23 @@ func (c *wsCapture) relieve(ctx context.Context) {
 	}
 }
 
+// canRelease reports whether the links of Git objects may be released
+// now: not while the workspace root is gone or cannot be reached, as
+// every link would look gone (T1.5.7).
+func (c *wsCapture) canRelease() bool {
+	return !c.rootGone.Load() && c.rootReachable()
+}
+
+// restoring returns the check that release makes before each removal:
+// whether a restore is unfinished, since a restore can start while it
+// walks (T1.4.6). A store that cannot say counts as restoring.
+func (c *wsCapture) restoring(ctx context.Context) func() bool {
+	return func() bool {
+		busy, err := c.meta.Restoring(ctx)
+		return busy || err != nil
+	}
+}
+
 // gcDue reports whether GC at the step of days runs: its last run removed
 // something, or its back-off ended.
 func (c *wsCapture) gcDue(days int64) bool {
@@ -231,10 +259,11 @@ func (c *wsCapture) gcDue(days int64) bool {
 	return b == nil || !time.Now().Before(b.next)
 }
 
-// gcDone records the GC at the step of days that removed rep: one that
-// removed nothing starts or doubles the back-off of the step.
-func (c *wsCapture) gcDone(days int64, rep store.GCReport) {
-	if rep.Versions > 0 || rep.Objects > 0 {
+// gcDone records the GC at the step of days, which removed something or
+// not: one that removed nothing (no version, object or Git object link)
+// starts or doubles the back-off of the step.
+func (c *wsCapture) gcDone(days int64, removed bool) {
+	if removed {
 		delete(c.gcIdle, days)
 		return
 	}

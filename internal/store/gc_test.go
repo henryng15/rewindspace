@@ -257,8 +257,11 @@ func TestGCUnfinishedRestoreKeepsEverything(t *testing.T) {
 			g.content(t, "a", detBytes(1, 100), ago(90))
 			g.content(t, "a", detBytes(2, 100), ago(60))
 			g.exec(t, `INSERT INTO restores(state, plan, created_at_ms) VALUES (?, x'00', ?)`, state, ago(80))
-			if r := g.gc(t, 7*day); r.Versions != want || r.Objects != want {
-				t.Fatalf("GC with a restore in state %d = %+v, want %d expired", state, r, want)
+			if r := g.gc(t, 7*day); r.Versions != want || r.Objects != want || r.Busy != (want == 0) {
+				t.Fatalf("GC with a restore in state %d = %+v, want %d expired and Busy %v", state, r, want, want == 0)
+			}
+			if busy, err := g.meta.Restoring(t.Context()); err != nil || busy != (want == 0) {
+				t.Errorf("Restoring with a restore in state %d = %v, %v; want %v", state, busy, err, want == 0)
 			}
 		})
 	}
