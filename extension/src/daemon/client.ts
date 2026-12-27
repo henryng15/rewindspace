@@ -21,6 +21,8 @@ export interface ClientDeps {
   onState(state: DaemonState): void;
   /** A message for the user. */
   onError(message: string): void;
+  /** A notification of the daemon (status.changed, action.risky). */
+  onNotification?(method: string, params: unknown): void;
 }
 
 /**
@@ -118,7 +120,7 @@ export class DaemonClient {
 
   /** Says hello, then holds the connection until it closes. */
   private async session(sock: Duplex): Promise<"stop" | "closed"> {
-    const rpc = new RpcClient(sock);
+    const rpc = new RpcClient(sock, (method, params) => this.deps.onNotification?.(method, params));
     const params: HelloParams = { client: "vscode", client_version: this.clientVersion, protocol: PROTOCOL_VERSION };
     try {
       await rpc.request<HelloResult>(Method.Hello, params, HELLO_TIMEOUT_MS);

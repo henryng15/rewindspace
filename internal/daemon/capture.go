@@ -27,6 +27,7 @@ import (
 
 	"github.com/henryng15/rewindspace/internal/capture"
 	"github.com/henryng15/rewindspace/internal/mounts"
+	"github.com/henryng15/rewindspace/internal/proto"
 	"github.com/henryng15/rewindspace/internal/store"
 )
 
@@ -168,12 +169,16 @@ type wsCapture struct {
 	quotaGiB      *float64
 	protectGitDir bool
 	retentionDays int64
+	// risky holds the thresholds of the risky action detector (risky.go).
+	risky riskLimits
 	// catchReason and catchFrom are the reason and start of the reconcile
 	// in progress, for the status and its gap; rescanPending, rescanBusy
 	// and the overflow counts say which of its scans are not done.
-	// catchGen counts the reconciles started.
+	// catchGen counts the reconciles started. resumeScan says the capture
+	// started at a resume (countScanDeletes).
 	catchReason               string
 	catchFrom, catchGen       int64
+	resumeScan                bool
 	rescanPending, rescanBusy bool
 	// quotaScanning says the scan of quotaRescan runs.
 	quotaScanning bool
@@ -271,6 +276,7 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		reg: r, dir: dir, keyInFile: keySrc == store.KeyInFile, defaultQuota: quotaFor(dir),
 		quotaGiB: st.settings.QuotaGiB, protectGitDir: st.settings.ProtectGitDir,
 		retentionDays: st.settings.RetentionDays,
+		risky:         riskLimits{minDeleted: st.settings.RiskyMinDeletedFiles, minChangedMiB: st.settings.RiskyMinChangedMiB},
 		status:        wsStatus{open: map[gapKey]*openGap{}},
 		statusStop:    make(chan struct{}), statusDone: make(chan struct{}),
 	}
@@ -295,6 +301,7 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	}
 	c.pausedAt.Store(pausedAt)
 	c.idle = pausedAt > 0
+	c.resumeScan = r.resuming && !c.idle
 	keys := store.DeriveKeys(master)
 	var wid [16]byte
 	if _, err := hex.Decode(wid[:], []byte(id)); err != nil {
@@ -323,6 +330,7 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		if c.timeline, err = newTimelineWriter(ctx, c.root, meta, c.labels, c.payload, c.log, time.Now()); err != nil {
 			return fail(err)
 		}
+		c.timeline.risky(c.root, c.id, c.sendRisky, c.riskLimits)
 	}
 	switch _, err := os.Stat(filepath.Join(dir, ingestedName)); {
 	case errors.Is(err, fs.ErrNotExist):
@@ -344,10 +352,16 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		c.links.hold = func(rel string) { hold(c.ctx, rel) }
 	}
 	if c.idle {
+		w, err := newPausedWriter(ctx, c.root, meta, c.labels, c.payload, c.log, time.Now())
+		if err != nil {
+			return fail(err)
+		}
+		w.risky(c.root, c.id, c.sendRisky, c.riskLimits)
+		w.inScope(func(rel string) bool { return c.currentScope().Decide(rel, false).Class == capture.InScope })
 		c.refresh()
 		go c.statusLoop(statusTick)
 		c.wg.Add(1)
-		go c.watchPaused()
+		go c.watchPaused(w)
 		c.log.Info("capture paused: watching only", "root", c.root)
 		return c, nil
 	}
@@ -393,13 +407,24 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 }
 
 // watchPaused takes the events of a paused workspace. Nothing is read or
-// stored for them; risky actions are detected from them (T1.3.4).
-func (c *wsCapture) watchPaused() {
+// stored for them; w groups the deletes among them and checks them for
+// risk (T1.3.4), every timelineTick and at the stop.
+func (c *wsCapture) watchPaused(w *timelineWriter) {
 	defer c.wg.Done()
+	t := time.NewTicker(timelineTick)
+	defer t.Stop()
+	write := func(final bool) {
+		if err := w.write(context.Background(), time.Now(), time.Time{}, false, final); err != nil {
+			c.log.Error("checking the actions taken while paused failed", "err", err)
+		}
+	}
+	defer write(true)
 	for {
 		select {
 		case <-c.ctx.Done():
 			return
+		case <-t.C:
+			write(false)
 		case ev, ok := <-c.watcher.Events():
 			if !ok {
 				c.watcherStopped()
@@ -409,7 +434,22 @@ func (c *wsCapture) watchPaused() {
 				c.log.Warn("the workspace root is gone", "root", c.root)
 				c.rootGone.Store(true)
 			}
+			w.pausedEvent(ev, time.Now())
 		}
+	}
+}
+
+// riskLimits returns the thresholds of the risky action detector.
+func (c *wsCapture) riskLimits() riskLimits {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.risky
+}
+
+// sendRisky sends the action.risky notification p to the clients.
+func (c *wsCapture) sendRisky(p proto.ActionRiskyParams) {
+	if notify := c.reg.notifyRisky.Load(); notify != nil {
+		(*notify)(p)
 	}
 }
 
@@ -1157,6 +1197,9 @@ func (c *wsCapture) storeLocked(j job, f func()) {
 
 // commitRead stores the version of a read and returns its outcome.
 func (c *wsCapture) commitRead(j job, w store.Write, st capture.Stat, young bool) capture.Result {
+	if w.Version != nil {
+		w.Version.NoEvent = noEvent(j.w)
+	}
 	var p *store.Pending
 	var err error
 	c.storeLocked(j, func() { p, err = c.submit(j.w.Path, w) })
@@ -1233,8 +1276,10 @@ func (c *wsCapture) rename(j job) capture.Result {
 // time of its commit, orders it among the versions of its path.
 func (c *wsCapture) mark(j job, kind int64, at time.Time) {
 	c.setDenied(j.w.Path, false)
+	found := noEvent(j.w)
+	scanned := found && kind == store.VersionTombstone && c.countScanDeletes()
 	c.marks <- struct{}{}
-	p, err := c.submit(j.w.Path, store.Write{Version: &store.Version{Seq: j.seq, Kind: kind, CapturedAtMS: at.UnixMilli()}})
+	p, err := c.submit(j.w.Path, store.Write{Version: &store.Version{Seq: j.seq, Kind: kind, CapturedAtMS: at.UnixMilli(), NoEvent: found}})
 	if err != nil {
 		c.marked(j, kind, at, err)
 		return
@@ -1245,10 +1290,23 @@ func (c *wsCapture) mark(j job, kind int64, at time.Time) {
 		done, err := p.Wait(context.Background())
 		c.knownPath(j.w.Path, done.PathID)
 		if err == nil {
-			c.timeline.add(store.Change{VersionID: done.VersionID, Seq: j.seq, Path: j.w.Path, AtMS: at.UnixMilli(), NoEvent: noEvent(j.w)})
+			if scanned {
+				c.timeline.scanDelete(done.VersionID)
+			}
+			c.timeline.add(store.Change{VersionID: done.VersionID, Seq: j.seq, Path: j.w.Path, AtMS: at.UnixMilli(), NoEvent: found})
 		}
 		c.marked(j, kind, at, err)
 	}()
+}
+
+// countScanDeletes reports whether the tombstones a reconcile scan writes
+// now count toward the risk of their action (T1.3.4). Those of the first
+// reconcile of a capture started by a resume do not: the files went while
+// paused, and the paused writer checked their deletes already.
+func (c *wsCapture) countScanDeletes() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.resumeScan || c.catchGen != 1 || c.catchReason == ""
 }
 
 // marked handles the end of a mark. One that cannot be stored is logged
@@ -1344,6 +1402,7 @@ func (r *registry) scopeChanged(id string, cur, next *wsState) {
 		c.mu.Lock()
 		c.quotaGiB, c.protectGitDir = next.settings.QuotaGiB, next.settings.ProtectGitDir
 		c.retentionDays = next.settings.RetentionDays
+		c.risky = riskLimits{minDeleted: next.settings.RiskyMinDeletedFiles, minChangedMiB: next.settings.RiskyMinChangedMiB}
 		c.mu.Unlock()
 		c.stale.Store(true)
 	}

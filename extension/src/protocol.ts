@@ -27,6 +27,7 @@ export const Method = {
 /** Notifications the daemon sends, with no id, after a successful daemon.hello. */
 export const Notification = {
   StatusChanged: "status.changed",
+  ActionRisky: "action.risky",
 } as const;
 
 /**
@@ -276,6 +277,34 @@ export interface StatusChangedParams extends WorkspaceStatusResult {
   workspace_id: string;
 }
 
+/**
+ * action.risky: sent once per risky action (P1-FR-46, P1-FR-93; phase 1
+ * section 5.6, "Risky action").
+ */
+export interface ActionRiskyParams {
+  workspace_id: string;
+  /** The workspace root: a window shows only the risky actions of its own folders. */
+  root: string;
+  /** Absent for an action still open (sent after 3 s) and for one taken while paused. */
+  action_id?: number;
+  kind: string;
+  /** Masked, as in timeline.list. */
+  label: string;
+  started_at_ms: number;
+  /** started_seq of the action when first sent; an update repeats it. 0 while paused. */
+  started_seq: number;
+  /** The last notification of an action first sent while open: it closed, action_id names its row. Not shown again. */
+  update: boolean;
+  /** "deleted": risky by what it deleted, and files counts the deleted files; "changed": every file it changed. */
+  change: "deleted" | "changed";
+  files: number;
+  /** Size of those files. */
+  bytes: number;
+  /** Of files, how many can be restored; while paused, how many have a copy from before the pause. */
+  restorable: number;
+  paused: boolean;
+}
+
 export interface CheckpointBarrierParams {
   workspace_id: string;
   /** Bounds the barrier; 0 is the default, 5000. */
@@ -428,6 +457,8 @@ export interface TimelineAction {
   deleted: number;
   /** Size after the action of created and modified files plus size before it of deleted ones. */
   bytes_changed: number;
+  /** The risky action detector found the action risky when it was written (T1.3.4). */
+  risky: boolean;
   /** The action started while protection was paused. */
   paused: boolean;
 }

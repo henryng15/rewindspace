@@ -819,9 +819,9 @@ func TestReadWorkspace(t *testing.T) {
 	}
 }
 
-func TestSchemaVersionIsSeven(t *testing.T) {
-	if SchemaVersion != 7 {
-		t.Fatalf("SchemaVersion = %d, want 7", SchemaVersion)
+func TestSchemaVersionIsEight(t *testing.T) {
+	if SchemaVersion != 8 {
+		t.Fatalf("SchemaVersion = %d, want 8", SchemaVersion)
 	}
 }
 
@@ -895,8 +895,8 @@ func TestMigrateV5RowToV6(t *testing.T) {
 
 	m = mustOpen(t, dir)
 	defer mustClose(t, m)
-	if rows := migrationRows(t, m.db); len(rows) != 7 || rows[5].version != 6 {
-		t.Fatalf("schema_migrations = %+v, want versions 1 to 7", rows)
+	if rows := migrationRows(t, m.db); len(rows) != SchemaVersion || rows[5].version != 6 {
+		t.Fatalf("schema_migrations = %+v, want versions 1 to %d", rows, SchemaVersion)
 	}
 	if info, ok, err := m.Workspace(ctx); err != nil || !ok || info != want {
 		t.Errorf("workspace row after migration 6 = %+v, %v, %v; want %+v", info, ok, err, want)

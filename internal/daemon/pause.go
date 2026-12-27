@@ -79,7 +79,9 @@ func (r *registry) resume(ctx context.Context, p proto.WorkspaceResumeParams) (p
 			return none, r.pauseFailed(err)
 		}
 		r.log.Info("protection resumed", "workspace_id", p.WorkspaceID)
+		r.resuming = true
 		r.restartCapture(ctx, p.WorkspaceID)
+		r.resuming = false
 	}
 	return proto.WorkspaceResumeResult{State: r.stateNow(p.WorkspaceID)}, nil
 }

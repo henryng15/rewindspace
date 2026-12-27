@@ -53,6 +53,7 @@ var goldens = []struct {
 	{MethodEventsIngest + ".params.json", func() any { return new(EventsIngestParams) }},
 	{MethodEventsIngest + ".result.json", func() any { return new(EventsIngestResult) }},
 	{NotifyStatusChanged + ".params.json", func() any { return new(StatusChangedParams) }},
+	{NotifyActionRisky + ".params.json", func() any { return new(ActionRiskyParams) }},
 	{"error.protocol_mismatch.data.json", func() any { return new(ProtocolMismatchData) }},
 	{"error.unsupported_filesystem.data.json", func() any { return new(UnsupportedFilesystemData) }},
 	{"error.store_damaged.data.json", func() any { return new(StoreDamagedData) }},

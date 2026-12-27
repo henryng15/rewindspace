@@ -1,9 +1,13 @@
+import { realpathSync } from "node:fs";
+
 import * as vscode from "vscode";
 
 import { DaemonClient } from "./daemon/client";
 import { daemonPaths, locateDaemon } from "./daemon/paths";
 import { connectSocket, spawnDaemon } from "./daemon/spawn";
 import { StatusBar } from "./daemon/statusBar";
+import { RiskyNotifier, resolveFolders, riskyAct } from "./notify/risky";
+import { type ActionRiskyParams, Method, Notification } from "./protocol";
 import { purgeHistory } from "./purge";
 import { startEventSources } from "./sources";
 
@@ -31,6 +35,30 @@ export function activate(context: vscode.ExtensionContext): void {
     return;
   }
 
+  // Risky actions (P1-FR-46, P1-FR-93). The Timeline view that shows the
+  // badge and the action, and the restore preview, come with T1.7.2 and
+  // T1.7.4; until then only the resume buttons act (riskyAct).
+  const risky = new RiskyNotifier({
+    now: () => Date.now(),
+    show: (message, labels) => Promise.resolve(vscode.window.showWarningMessage(message, ...labels)),
+    badge: () => undefined,
+    folders: () =>
+      resolveFolders(
+        (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath),
+        (p) => realpathSync.native(p),
+      ),
+    act: (button, note) => {
+      riskyAct(button, note, {
+        resume: (workspaceId) => {
+          client.request(Method.WorkspaceResume, { workspace_id: workspaceId }).catch((err: unknown) => {
+            void vscode.window.showErrorMessage(`Rewindspace could not resume protection: ${String(err)}`);
+          });
+        },
+        info: (message) => void vscode.window.showInformationMessage(message),
+      });
+    },
+  });
+
   const pkg = context.extension.packageJSON as { version?: unknown };
   const client = new DaemonClient(typeof pkg.version === "string" ? pkg.version : "0.0.0", {
     connect: () => connectSocket(socket),
@@ -40,6 +68,9 @@ export function activate(context: vscode.ExtensionContext): void {
     },
     onError: (message) => {
       void vscode.window.showErrorMessage(message);
+    },
+    onNotification: (method, params) => {
+      if (method === Notification.ActionRisky) risky.notify(params as ActionRiskyParams);
     },
   });
   context.subscriptions.push(client);

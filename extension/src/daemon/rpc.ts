@@ -62,7 +62,11 @@ export class RpcClient {
   private partialBytes = 0;
   private isClosed = false;
 
-  constructor(private readonly socket: Duplex) {
+  /** onNotification receives each notification: a line with a method and no id. */
+  constructor(
+    private readonly socket: Duplex,
+    private readonly onNotification?: (method: string, params: unknown) => void,
+  ) {
     this.closed = new Promise((resolve) => {
       socket.once("close", () => {
         this.isClosed = true;
@@ -141,7 +145,11 @@ export class RpcClient {
       this.fail("response is not a JSON object");
       return;
     }
-    const res = msg as Response;
+    const res = msg as Response & { method?: unknown; params?: unknown };
+    if (typeof res.method === "string" && res.id === undefined) {
+      this.onNotification?.(res.method, res.params);
+      return;
+    }
     let id: number | undefined;
     if (typeof res.id === "number") {
       id = res.id;
@@ -151,7 +159,7 @@ export class RpcClient {
       // the oldest one still waiting.
       id = this.pending.keys().next().value;
     }
-    // Notifications (Phase 1) and replies to timed-out requests end here.
+    // Replies to timed-out requests end here.
     const p = id === undefined ? undefined : this.pending.get(id);
     if (id === undefined || p === undefined) return;
     this.pending.delete(id);
