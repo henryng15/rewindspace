@@ -178,34 +178,9 @@ export class Registrar {
   /** The EXPERIENCE copy of a refused registration. */
   private refused(folder: Folder, err: unknown): void {
     if (this.lostConnection(err)) return;
-    if (err instanceof RpcError) {
-      const data = (err.data ?? {}) as Partial<UnsupportedFilesystemData & StoreDamagedData & StorePermissionsData>;
-      switch (err.code) {
-        case ErrorCode.UnsupportedFilesystem:
-          this.once("warn", `Rewindspace cannot protect ${data.root ?? folder.path}: ${data.reason ?? err.message}`);
-          return;
-        case ErrorCode.StoreDamaged:
-          if (data.reason === "workspace_unreadable") {
-            this.once(
-              "warn",
-              "Rewindspace cannot protect this folder yet: a workspace database in its history store cannot be read. Folders already protected are not affected.",
-            );
-          } else {
-            this.once(
-              "error",
-              "Rewindspace is not capturing changes: its history store is damaged (store.toml is missing or not valid). Nothing in it was changed.",
-            );
-          }
-          return;
-        case ErrorCode.StorePermissions:
-          this.once(
-            "error",
-            `Rewindspace refused its history store: ${data.path ?? "a folder or file"} is open to other users or cannot be checked. Nothing in it was changed.`,
-          );
-          return;
-      }
-    }
-    this.once("error", `Rewindspace could not protect ${folder.name}: ${message(err)}`);
+    const r = registrationRefusal(err, folder.path);
+    if (r !== undefined) this.once(r.kind, r.text);
+    else this.once("error", `Rewindspace could not protect ${folder.name}: ${message(err)}`);
   }
 
   /** Shows a message at most once per session. */
@@ -218,6 +193,36 @@ export class Registrar {
 
 function ignore(): void {
   // A failed run was reported by the call that started it.
+}
+
+/**
+ * The EXPERIENCE copy of a workspace.register refusal (spec 6.3: a refused
+ * filesystem says why), and whether it is a warning or an error; undefined
+ * for any other error. The restore demo shows it too (T1.7.7 review S2).
+ */
+export function registrationRefusal(err: unknown, root: string): { kind: "warn" | "error"; text: string } | undefined {
+  if (!(err instanceof RpcError)) return undefined;
+  const data = (err.data ?? {}) as Partial<UnsupportedFilesystemData & StoreDamagedData & StorePermissionsData>;
+  switch (err.code) {
+    case ErrorCode.UnsupportedFilesystem:
+      return { kind: "warn", text: `Rewindspace cannot protect ${data.root ?? root}: ${data.reason ?? err.message}` };
+    case ErrorCode.StoreDamaged:
+      return data.reason === "workspace_unreadable"
+        ? {
+            kind: "warn",
+            text: "Rewindspace cannot protect this folder yet: a workspace database in its history store cannot be read. Folders already protected are not affected.",
+          }
+        : {
+            kind: "error",
+            text: "Rewindspace is not capturing changes: its history store is damaged (store.toml is missing or not valid). Nothing in it was changed.",
+          };
+    case ErrorCode.StorePermissions:
+      return {
+        kind: "error",
+        text: `Rewindspace refused its history store: ${data.path ?? "a folder or file"} is open to other users or cannot be checked. Nothing in it was changed.`,
+      };
+  }
+  return undefined;
 }
 
 function message(err: unknown): string {

@@ -30,7 +30,7 @@ Behavior contract for the extension UI. Visual rules (colors, icons, status bar 
 | **Storage** view | Same container | Usage, retention, top paths, Free space now | 1 |
 | **Protection Report** (webview) | Status bar click, command | Coverage, exclusions, gaps, storage | 1 |
 | **Diff editor** | File row click, Diff action | Version vs current, vs previous, vs any version | 1 |
-| **Walkthrough** | First install, Help | Protect folder, restore demo, limits | 1 |
+| **Walkthrough** | First install, Help | Protect folder, status bar, Timeline, restore demo, pause, limits | 1 |
 | **Session detail** (same webview shell) | Session row | Metrics, failures, gaps | 2 |
 | **Drafts** view | Same container | Drafts, Run Agent, Preview, Accept, Discard | 4 |
 

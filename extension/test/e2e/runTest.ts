@@ -1,7 +1,7 @@
 // Runs the extension tests in a real VS Code (T1.7.0, @vscode/test-electron).
 //
 // It stages the extension as the VSIX lays it out (package.json,
-// dist/extension.js, bin/linux-x64/rewindspaced built from this repo), opens
+// dist/extension.js, media/, bin/linux-x64/rewindspaced built from this repo), opens
 // a temporary folder in a downloaded VS Code, and loads out/test/e2e/<entry>.js
 // in the extension host: index (the mocha suite) by default, or the entry
 // named by the first argument (s5Probe for spike S5). XDG_RUNTIME_DIR,
@@ -109,6 +109,8 @@ async function main(): Promise<number> {
     mkdirSync(path.join(stage, "dist"), { recursive: true });
     copyFileSync(path.join(extensionRoot, "package.json"), path.join(stage, "package.json"));
     copyFileSync(path.join(extensionRoot, "dist", "extension.js"), path.join(stage, "dist", "extension.js"));
+    // The icon and the walkthrough media (T1.7.7), which .vscodeignore ships.
+    cpSync(path.join(extensionRoot, "media"), path.join(stage, "media"), { recursive: true });
     const tests = path.join(stage, "out", "test", "e2e");
     cpSync(__dirname, tests, { recursive: true });
     // mocha, which the test bundles leave external.
