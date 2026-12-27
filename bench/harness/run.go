@@ -32,17 +32,39 @@ const (
 
 // runOptions are the flags of the run command.
 type runOptions struct {
-	repo     string // repository root: the daemon is built from it
+	repo     string // repository root, for the git commit of the result
+	bin      string // the daemon, from buildDaemon
 	machine  string
 	barriers int
 	timeout  time.Duration // for the ingest
+	// idle is the idle window after the ingest, 0 for none.
+	idle time.Duration
+	// restore undoes an rm -rf of every file after the barriers.
+	restore bool
+	// churn runs this workload after the barriers, nil for none.
+	churn *churnSpec
 }
 
-// runIngest builds the daemon of opts.repo, copies the corpus in dir to a
-// temp workspace and measures its initial ingest, then barriers on the
-// idle workspace, while the watchdog samples the daemon's RSS. The daemon
-// runs with a temp HOME and XDG folders and a session bus that does not
-// answer, so it never touches the user's store or keychain. When ctx
+// buildDaemon builds cmd/rewindspaced of repo without -race into dir and
+// returns its path.
+func buildDaemon(ctx context.Context, repo, dir string) (string, error) {
+	bin := filepath.Join(dir, "rewindspaced")
+	build := exec.CommandContext(ctx, "go", "build", "-o", bin, "./cmd/rewindspaced")
+	build.Dir = repo
+	// GOFLAGS such as -race must not reach the benchmark's daemon.
+	build.Env = append(os.Environ(), "GOFLAGS=")
+	if out, err := build.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("go build: %w\n%s", err, out)
+	}
+	return bin, nil
+}
+
+// runIngest copies the corpus in dir to a temp workspace and runs the
+// daemon opts.bin on it: it measures its initial ingest, then the idle
+// window, the barriers on the idle workspace, the restore and the churn
+// workload that opts ask for, while the watchdog samples the daemon's
+// RSS. The daemon runs with a temp HOME and XDG folders and a session bus
+// that does not answer, so it never touches the user's store or keychain. When ctx
 // ends (SIGINT or SIGTERM) the daemon is killed and the temp folder
 // removed.
 func runIngest(ctx context.Context, c Corpus, dir string, opts runOptions) (Result, error) {
@@ -53,14 +75,6 @@ func runIngest(ctx context.Context, c Corpus, dir string, opts runOptions) (Resu
 	}
 	defer os.RemoveAll(root)
 
-	bin := filepath.Join(root, "rewindspaced")
-	build := exec.CommandContext(ctx, "go", "build", "-o", bin, "./cmd/rewindspaced")
-	build.Dir = opts.repo
-	// GOFLAGS such as -race must not reach the benchmark's daemon.
-	build.Env = append(os.Environ(), "GOFLAGS=")
-	if out, err := build.CombinedOutput(); err != nil {
-		return Result{}, fmt.Errorf("go build: %w\n%s", err, out)
-	}
 	ws := filepath.Join(root, "ws")
 	if err := os.Mkdir(ws, 0o755); err != nil {
 		return Result{}, err
@@ -89,11 +103,17 @@ func runIngest(ctx context.Context, c Corpus, dir string, opts runOptions) (Resu
 		Machine:   machine(opts.machine),
 		Corpus:    CorpusInfo{ID: c.ID, Source: source(c), Files: files, Bytes: size},
 	}
+	switch {
+	case opts.churn != nil:
+		r.Benchmark = "churn"
+	case opts.restore:
+		r.Benchmark = "restore"
+	}
 	if r.Git, err = gitInfo(opts.repo); err != nil {
 		return Result{}, err
 	}
 
-	daemon := exec.Command(bin)
+	daemon := exec.Command(opts.bin)
 	daemon.Env = append(os.Environ(),
 		"HOME="+filepath.Join(root, "home"),
 		"XDG_RUNTIME_DIR="+filepath.Join(root, "run"),
@@ -131,7 +151,8 @@ func runIngest(ctx context.Context, c Corpus, dir string, opts runOptions) (Resu
 		Kill: func() { daemon.Process.Kill() }}
 	stopWatch := wd.start()
 
-	err = measure(ctx, &r, filepath.Join(root, "run", "rewindspace", "daemon.sock"), ws, exited, copied.Add(youngWait), opts)
+	d := daemonProc{pid: daemon.Process.Pid, wd: wd, exited: exited}
+	err = measure(ctx, &r, filepath.Join(root, "run", "rewindspace", "daemon.sock"), ws, d, copied.Add(youngWait), opts)
 	r.Machine.LoadAfter = loadAvg()
 	w := stopWatch()
 	if w.Tripped {
@@ -143,8 +164,10 @@ func runIngest(ctx context.Context, c Corpus, dir string, opts runOptions) (Resu
 	if err != nil {
 		return Result{}, fmt.Errorf("%w\ndaemon stderr:\n%s", err, stderr.String())
 	}
-	if _, r.Metrics.StoreBytes, err = countTree(filepath.Join(root, "data")); err != nil {
-		return Result{}, err
+	if !opts.restore && opts.churn == nil {
+		if _, r.Metrics.StoreBytes, err = countTree(filepath.Join(root, "data")); err != nil {
+			return Result{}, err
+		}
 	}
 	r.Metrics.setRates(r.Scope.Bytes)
 	r.Metrics.PeakRSSMiB = float64(w.PeakRSS) / mib
@@ -153,10 +176,19 @@ func runIngest(ctx context.Context, c Corpus, dir string, opts runOptions) (Resu
 	return r, nil
 }
 
+// daemonProc is the running daemon a measure talks to.
+type daemonProc struct {
+	pid    int
+	wd     *watchdog
+	exited <-chan struct{}
+}
+
 // measure counts the scope of ws with workspace.probe, registers it with
 // the daemon at sock once the time is after registerAt, waits for
-// Protected, runs the barriers and shuts the daemon down.
-func measure(ctx context.Context, r *Result, sock, ws string, exited <-chan struct{}, registerAt time.Time, opts runOptions) error {
+// Protected, runs the idle window, the barriers, the restore and the
+// churn workload that opts ask for, and shuts the daemon down.
+func measure(ctx context.Context, r *Result, sock, ws string, d daemonProc, registerAt time.Time, opts runOptions) error {
+	exited := d.exited
 	var cl *rpcClient
 	for deadline := time.Now().Add(10 * time.Second); ; {
 		conn, err := net.Dial("unix", sock)
@@ -221,6 +253,13 @@ func measure(ctx context.Context, r *Result, sock, ws string, exited <-chan stru
 		}
 	}
 	r.Metrics.IngestTimeS = time.Since(start).Seconds()
+	protected := time.Now()
+
+	if opts.idle > 0 {
+		if err := measureIdle(ctx, r, d, opts.idle); err != nil {
+			return err
+		}
+	}
 
 	var ms []float64
 	for range opts.barriers {
@@ -235,6 +274,17 @@ func measure(ctx context.Context, r *Result, sock, ws string, exited <-chan stru
 		}
 	}
 	r.Metrics.BarrierLatencyMS = percentiles(ms)
+
+	if opts.restore {
+		if err := measureRestore(ctx, r, cl, reg.WorkspaceID, ws, protected); err != nil {
+			return err
+		}
+	}
+	if opts.churn != nil {
+		if err := measureChurn(ctx, r, cl, reg.WorkspaceID, ws, d, *opts.churn); err != nil {
+			return err
+		}
+	}
 
 	if err := cl.call(proto.MethodShutdown, nil, nil); err != nil {
 		return err
@@ -294,6 +344,64 @@ type rpcClient struct {
 	conn net.Conn
 	r    *bufio.Reader
 	id   int
+	// keep names the notifications that call keeps in notes for
+	// waitNote; it skips the others.
+	keep  map[string]bool
+	notes []rpcNote
+}
+
+// rpcNote is a notification the client kept.
+type rpcNote struct {
+	Method string
+	Params json.RawMessage
+}
+
+// waitNote returns once a notification method whose params match comes,
+// a kept one first, or fails after timeout. The kept notes it looked at
+// are dropped.
+func (c *rpcClient) waitNote(method string, timeout time.Duration, match func(json.RawMessage) bool) error {
+	for i, n := range c.notes {
+		if n.Method == method && match(n.Params) {
+			c.notes = c.notes[i+1:]
+			return nil
+		}
+	}
+	c.notes = nil
+	c.conn.SetDeadline(time.Now().Add(timeout))
+	for {
+		m, err := c.read()
+		if err != nil {
+			return fmt.Errorf("waiting for %s: %w", method, err)
+		}
+		if m.Method == method && match(m.Params) {
+			return nil
+		}
+	}
+}
+
+// rpcMessage is a reply, or a notification when Method is set.
+type rpcMessage struct {
+	ID     int             `json:"id"`
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
+	Result json.RawMessage `json:"result"`
+	Error  *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// read reads one message.
+func (c *rpcClient) read() (rpcMessage, error) {
+	line, err := c.r.ReadBytes('\n')
+	if err != nil {
+		return rpcMessage{}, err
+	}
+	var m rpcMessage
+	if err := json.Unmarshal(line, &m); err != nil {
+		return rpcMessage{}, fmt.Errorf("message %q: %w", line, err)
+	}
+	return m, nil
 }
 
 // call sends method with params and decodes the result into out, unless
@@ -312,29 +420,19 @@ func (c *rpcClient) call(method string, params, out any) error {
 	if _, err := c.conn.Write(append(b, '\n')); err != nil {
 		return fmt.Errorf("%s: %w", method, err)
 	}
-	type message struct {
-		ID     int             `json:"id"`
-		Method string          `json:"method"` // set in a notification
-		Result json.RawMessage `json:"result"`
-		Error  *struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	var reply message
+	var reply rpcMessage
 	// Notifications the daemon sends after the hello come between the
-	// replies; skip them.
+	// replies; keep those of c.keep and skip the others.
 	for {
-		line, err := c.r.ReadBytes('\n')
+		reply, err = c.read()
 		if err != nil {
 			return fmt.Errorf("%s: %w", method, err)
 		}
-		reply = message{}
-		if err := json.Unmarshal(line, &reply); err != nil {
-			return fmt.Errorf("%s: reply %q: %w", method, line, err)
-		}
 		if reply.Method == "" {
 			break
+		}
+		if c.keep[reply.Method] {
+			c.notes = append(c.notes, rpcNote{reply.Method, reply.Params})
 		}
 	}
 	if reply.ID != c.id {

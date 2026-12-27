@@ -15,27 +15,33 @@ import (
 // stamp records what a fetched corpus folder holds, next to it as
 // <id>.json; the folder is reused only while it matches.
 type stamp struct {
-	Commit        string `json:"commit"`
-	Path          string `json:"path"`
-	GenerateFiles int    `json:"generate_files"`
-	Files         int64  `json:"files"`
-	Bytes         int64  `json:"bytes"`
+	Generator string `json:"generator,omitempty"`
+	// GeneratorVersion is generatorVersion for a generator corpus.
+	GeneratorVersion int    `json:"generator_version,omitempty"`
+	Commit           string `json:"commit"`
+	Path             string `json:"path"`
+	GenerateFiles    int    `json:"generate_files"`
+	Files            int64  `json:"files"`
+	Bytes            int64  `json:"bytes"`
 }
 
 // fetch makes corpus c ready under cache/corpora/<id> and returns that
 // folder. A corpus fetched before, whose stamp matches c and whose counts
 // still match, is reused without the network. The git objects are kept
-// in cache/git/<id>, a bare repository holding the pinned commit only.
+// in cache/git/<id>, a bare repository holding the pinned commit only. A
+// generator corpus is generated there instead (generateCorpus), its
+// counts checked as those of a git corpus.
 func fetch(c Corpus, cache string) (string, error) {
 	if err := c.check(); err != nil {
 		return "", err
 	}
-	if c.Generator != "" {
-		return "", fmt.Errorf("%s is made by its benchmark's %s generator, not fetched", c.ID, c.Generator)
-	}
 	dir := filepath.Join(cache, "corpora", c.ID)
 	stampPath := dir + ".json"
-	want, err := json.Marshal(stamp{c.GitCommit, c.GitPath, c.GenerateFiles, c.Files, c.Bytes})
+	st := stamp{Generator: c.Generator, Commit: c.GitCommit, Path: c.GitPath, GenerateFiles: c.GenerateFiles, Files: c.Files, Bytes: c.Bytes}
+	if c.Generator != "" {
+		st.GeneratorVersion = generatorVersion
+	}
+	want, err := json.Marshal(st)
 	if err != nil {
 		return "", err
 	}
@@ -46,8 +52,10 @@ func fetch(c Corpus, cache string) (string, error) {
 	}
 
 	repo := filepath.Join(cache, "git", c.ID)
-	if err := gitFetch(repo, c.GitURL, c.GitCommit); err != nil {
-		return "", fmt.Errorf("fetch %s: %w", c.ID, err)
+	if c.Generator == "" {
+		if err := gitFetch(repo, c.GitURL, c.GitCommit); err != nil {
+			return "", fmt.Errorf("fetch %s: %w", c.ID, err)
+		}
 	}
 	tmp := dir + ".tmp"
 	for _, p := range []string{tmp, stampPath} {
@@ -62,15 +70,21 @@ func fetch(c Corpus, cache string) (string, error) {
 		os.RemoveAll(tmp)
 		return "", fmt.Errorf("fetch %s: %w", c.ID, err)
 	}
-	treeish := c.GitCommit
-	if c.GitPath != "" {
-		treeish += ":" + c.GitPath
-	}
-	if err := extract(repo, treeish, tmp); err != nil {
-		return fail(err)
-	}
-	if err := generate(tmp, c.GenerateFiles); err != nil {
-		return fail(err)
+	if c.Generator != "" {
+		if err := generateCorpus(c, tmp); err != nil {
+			return fail(err)
+		}
+	} else {
+		treeish := c.GitCommit
+		if c.GitPath != "" {
+			treeish += ":" + c.GitPath
+		}
+		if err := extract(repo, treeish, tmp); err != nil {
+			return fail(err)
+		}
+		if err := generate(tmp, c.GenerateFiles); err != nil {
+			return fail(err)
+		}
 	}
 	files, size, err := countTree(tmp)
 	if err != nil {

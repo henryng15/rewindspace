@@ -19,8 +19,10 @@ const resultSchema = 1
 // Result is one benchmark run, written as JSON (engineering standards
 // section 3.4).
 type Result struct {
-	Schema    int        `json:"schema"`
-	Benchmark string     `json:"benchmark"` // "ingest"
+	Schema int `json:"schema"`
+	// Benchmark is "churn" for C-CHURN, "restore" for a run with
+	// -restore, else "ingest".
+	Benchmark string     `json:"benchmark"`
 	Date      time.Time  `json:"date"`
 	Git       GitInfo    `json:"git"`
 	Machine   Machine    `json:"machine"`
@@ -80,12 +82,49 @@ type Metrics struct {
 	IngestFiles int64 `json:"ingest_files"`
 	// StoreBytes is the size of the files of the daemon's data folder
 	// once it has stopped after the barriers; StoreRatio is StoreBytes over
-	// the in-scope bytes (P1-NFR-10).
-	StoreBytes int64   `json:"store_bytes"`
-	StoreRatio float64 `json:"store_ratio"`
+	// the in-scope bytes (P1-NFR-10). Both are left out of a run that
+	// restored or churned, whose store holds more than the ingest.
+	StoreBytes int64   `json:"store_bytes,omitempty"`
+	StoreRatio float64 `json:"store_ratio,omitempty"`
+	// IdleS is the idle window after the ingest (the -idle flag), before
+	// the barriers. IdleCPUPct is the daemon's CPU time in it, in percent
+	// of one CPU (P1-NFR-06); IdleRSSMiB the highest VmRSS sampled in it
+	// (P1-NFR-07) and IdleRSSEndMiB the last.
+	IdleS         float64  `json:"idle_s,omitempty"`
+	IdleCPUPct    *float64 `json:"idle_cpu_pct,omitempty"`
+	IdleRSSMiB    float64  `json:"idle_rss_mib,omitempty"`
+	IdleRSSEndMiB float64  `json:"idle_rss_end_mib,omitempty"`
 	// BarrierLatencyMS is the time of each checkpoint.barrier call on the
 	// idle workspace after the ingest (P1-NFR-05).
 	BarrierLatencyMS Percentiles `json:"barrier_latency_ms"`
+	// The churn workload of C-CHURN, after the barriers. ChurnWrites
+	// counts its writes and ChurnRate is the rate they were made at,
+	// writes/s. CaptureLatencyMS runs from a write done to the capture
+	// time of the first content version of its path at least as new as
+	// the write, over every write (P1-NFR-03): for a write written over
+	// before it was read, the version of a later write. UnstoredWrites
+	// counts the writes with no version of their own. MissedVersions
+	// counts the missed markers of the churn files and their temp files
+	// (P1-NFR-04). DaemonLagMSP99 is the lag_ms_p99 of workspace.status
+	// after the closing barrier, the daemon's own p99 from the last event
+	// of a read to its durable commit over the last minute. BusyRSSMiB
+	// is the highest VmRSS sampled from the start of the workload to the
+	// end of that barrier (P1-NFR-08), BusyCPUPct the CPU time then.
+	ChurnWrites      int          `json:"churn_writes,omitempty"`
+	ChurnRate        float64      `json:"churn_rate,omitempty"`
+	CaptureLatencyMS *Percentiles `json:"capture_latency_ms,omitempty"`
+	UnstoredWrites   *int         `json:"unstored_writes,omitempty"`
+	MissedVersions   *int         `json:"missed_versions,omitempty"`
+	DaemonLagMSP99   *int64       `json:"daemon_lag_ms_p99,omitempty"`
+	BusyRSSMiB       float64      `json:"busy_rss_mib,omitempty"`
+	BusyCPUPct       float64      `json:"busy_cpu_pct,omitempty"`
+	// RestoreTimeS runs from the restore.plan of the undo of an rm -rf of
+	// every file of the workspace to the end of its restore (the -restore
+	// flag, P1-NFR-09); RestoreFiles and RestoreBytes are the plan's
+	// counts.
+	RestoreTimeS float64 `json:"restore_time_s,omitempty"`
+	RestoreFiles int64   `json:"restore_files,omitempty"`
+	RestoreBytes int64   `json:"restore_bytes,omitempty"`
 	// PeakRSSMiB is the highest VmRSS the watchdog sampled and VmHWMMiB
 	// the highest VmHWM, the kernel's peak since the start, which it
 	// updates lazily.
@@ -129,25 +168,47 @@ var (
 // writeResult writes r as dir/<date>-<machine>-<commit>.json, with -2,
 // -3 and so on before .json when that name is taken, and returns the path.
 func writeResult(dir string, r Result) (string, error) {
-	switch {
-	case r.Schema != resultSchema:
+	if r.Schema != resultSchema {
 		return "", fmt.Errorf("result schema %d, want %d", r.Schema, resultSchema)
-	case !machinePattern.MatchString(r.Machine.Name):
-		return "", fmt.Errorf("machine name %q: use letters, digits, '.', '_' and '-'", r.Machine.Name)
-	case !shaPattern.MatchString(r.Git.Commit):
-		return "", fmt.Errorf("git commit %q is not a hex sha", r.Git.Commit)
 	}
-	b, err := json.MarshalIndent(r, "", "  ")
+	if err := checkNames(r.Machine.Name, r.Git.Commit); err != nil {
+		return "", err
+	}
+	return writeJSON(dir, resultBase(r.Date, r.Machine.Name, r.Git), r)
+}
+
+// checkNames refuses a machine name or commit that would not make a
+// plain file name.
+func checkNames(machine, commit string) error {
+	switch {
+	case !machinePattern.MatchString(machine):
+		return fmt.Errorf("machine name %q: use letters, digits, '.', '_' and '-'", machine)
+	case !shaPattern.MatchString(commit):
+		return fmt.Errorf("git commit %q is not a hex sha", commit)
+	}
+	return nil
+}
+
+// resultBase is <date>-<machine>-<commit>, the commit cut to 12 digits
+// and followed by -dirty for a dirty tree.
+func resultBase(date time.Time, machine string, g GitInfo) string {
+	base := fmt.Sprintf("%s-%s-%s", date.UTC().Format(time.DateOnly), machine, g.Commit[:12])
+	if g.Dirty {
+		base += "-dirty"
+	}
+	return base
+}
+
+// writeJSON writes v as dir/<base>.json, with -2, -3 and so on before
+// .json when that name is taken, and returns the path.
+func writeJSON(dir, base string, v any) (string, error) {
+	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return "", err
 	}
 	b = append(b, '\n')
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
-	}
-	base := fmt.Sprintf("%s-%s-%s", r.Date.UTC().Format(time.DateOnly), r.Machine.Name, r.Git.Commit[:12])
-	if r.Git.Dirty {
-		base += "-dirty"
 	}
 	for i := 1; i < 100; i++ {
 		name := base + ".json"
@@ -173,5 +234,5 @@ func writeResult(dir string, r Result) (string, error) {
 		}
 		return path, nil
 	}
-	return "", fmt.Errorf("99 results named %s already in %s", base, dir)
+	return "", fmt.Errorf("99 files named %s already in %s", base, dir)
 }

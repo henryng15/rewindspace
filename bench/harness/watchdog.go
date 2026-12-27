@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,6 +23,8 @@ type watchdog struct {
 
 	mu  sync.Mutex
 	res watchResult
+	// winPeak and winLast are the highest and last VmRSS of the window.
+	winPeak, winLast int64
 }
 
 // watchResult is what the watchdog saw.
@@ -64,6 +67,7 @@ func (w *watchdog) sample() error {
 	w.res.Samples++
 	w.res.PeakRSS = max(w.res.PeakRSS, rss)
 	w.res.HWM = max(w.res.HWM, hwm)
+	w.winPeak, w.winLast = max(w.winPeak, rss), rss
 	trip := avail < w.Floor && !w.res.Tripped
 	if trip {
 		w.res.Tripped, w.res.LowMem = true, avail
@@ -121,4 +125,51 @@ func kbField(text, key string) (int64, error) {
 		return n << 10, nil
 	}
 	return 0, fmt.Errorf("no %s in kB", key)
+}
+
+// window returns the highest and the last VmRSS sampled since the last
+// call, in bytes, and starts a new window. Both are 0 when no sample was
+// taken in the window.
+func (w *watchdog) window() (peak, last int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	peak, last = w.winPeak, w.winLast
+	w.winPeak, w.winLast = 0, 0
+	return peak, last
+}
+
+// userHZ is the unit of the CPU times of /proc/<pid>/stat: USER_HZ,
+// 100 on every Linux architecture the daemon is built for.
+const userHZ = 100
+
+// cpuTicks returns the CPU time of process pid, user and system, all
+// threads, in 1/userHZ s, from proc/<pid>/stat.
+func cpuTicks(proc string, pid int) (int64, error) {
+	b, err := os.ReadFile(filepath.Join(proc, strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return 0, err
+	}
+	// The comm, field 2, is in parentheses and may hold any byte; the
+	// fields after the last ')' start with field 3, so utime and stime,
+	// fields 14 and 15, are the 12th and 13th of them.
+	i := strings.LastIndexByte(string(b), ')')
+	f := strings.Fields(string(b[i+1:]))
+	if i < 0 || len(f) < 13 {
+		return 0, fmt.Errorf("%s/%d/stat: %q is not a stat line", proc, pid, b)
+	}
+	utime, err1 := strconv.ParseInt(f[11], 10, 64)
+	stime, err2 := strconv.ParseInt(f[12], 10, 64)
+	if err := errors.Join(err1, err2); err != nil {
+		return 0, fmt.Errorf("%s/%d/stat: %w", proc, pid, err)
+	}
+	return utime + stime, nil
+}
+
+// cpuPct is the CPU time ticks over the wall time d, in percent of one
+// CPU, as top and pidstat show it.
+func cpuPct(ticks int64, d time.Duration) float64 {
+	if d <= 0 {
+		return 0
+	}
+	return float64(ticks) / userHZ / d.Seconds() * 100
 }

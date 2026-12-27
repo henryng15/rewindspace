@@ -8,7 +8,7 @@
 #
 # Keys: id, description, git_url, git_commit (40 hex digits), git_path (one
 # folder of the tree), generate_files (text files added under generated/),
-# generator (a corpus made by its benchmark, not fetched), files, bytes.
+# generator (a corpus the fetch generates instead, T1.8.3), files, bytes.
 
 [[corpus]]
 id = "C-SMALL"
@@ -38,10 +38,14 @@ bytes = 1678107092
 
 [[corpus]]
 id = "C-BINARY"
-description = "Chunking and quota: 200 files of 1-100 MiB, mixed compressible and random, about 5 GiB; the generator comes with T1.8.3"
-generator = "binary"
+description = "Chunking and quota: 200 files of 1-100 MiB (log-uniform), the even ones compressible and the odd ones random, 4.3 GiB"
+generator = "binary" # cBinary in bench/harness/generators.go
+files = 200
+bytes = 4636606464
 
 [[corpus]]
 id = "C-CHURN"
-description = "Capture latency: N writes/s across M files with a size distribution (P1-NFR-03: 100 changes/s, 4 KiB-1 MiB files); the generator comes with T1.8.3"
-generator = "churn"
+description = "Capture latency: 100 files of 4 KiB-1 MiB, which the run rewrites at 100 changes/s for 50 s, each file no faster than every 500 ms (P1-NFR-03, P1-NFR-04, P1-NFR-08)"
+generator = "churn" # cChurn in bench/harness/generators.go; files and bytes count the seed
+files = 100
+bytes = 46667977

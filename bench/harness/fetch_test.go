@@ -134,12 +134,6 @@ func TestFetchLocalRepo(t *testing.T) {
 	}
 }
 
-func TestFetchRefusesGenerator(t *testing.T) {
-	if _, err := fetch(Corpus{ID: "C-CHURN", Generator: "churn"}, t.TempDir()); err == nil {
-		t.Error("fetch of a generator corpus: no error")
-	}
-}
-
 func writeFile(t *testing.T, path, text string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
