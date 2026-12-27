@@ -3,7 +3,7 @@
 // exit-3 window. They build cmd/rewindspaced with `go build`, so they need
 // Go on PATH; without it they are skipped with a message.
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,19 +12,53 @@ import type { ExtensionContext } from "vscode";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { activate } from "../extension";
+import { type Decision, Registrar } from "../register";
+import { SETTING_KEYS, SettingsSync } from "../settings";
 
-import { Method, PROTOCOL_VERSION, type HelloResult, type StatusResult } from "../protocol";
+import {
+  Method,
+  PROTOCOL_VERSION,
+  type HelloResult,
+  type SettingKey,
+  type StatusResult,
+  type WorkspaceProbeResult,
+} from "../protocol";
 import { DaemonClient, type DaemonState } from "./client";
 import { daemonPaths } from "./paths";
-import { RpcClient } from "./rpc";
+import { RpcClient, RpcError } from "./rpc";
 import { connectSocket, spawnDaemon, type SpawnedDaemon } from "./spawn";
 
 const statusTexts: string[] = [];
+// What the activation test drives: the folders of the window, their
+// settings, the listeners activate registers, and the messages it shows.
+const fake = vi.hoisted(() => ({
+  folders: [] as { name: string; uri: { fsPath: string; scheme: string } }[],
+  config: new Map<string, Map<string, unknown>>(),
+  configListeners: [] as ((e: { affectsConfiguration(section: string): boolean }) => void)[],
+  folderListeners: [] as ((e: { added: unknown[]; removed: { uri: { fsPath: string } }[] }) => void)[],
+  warnings: [] as string[],
+}));
 // The real `vscode` module exists only inside the extension host.
 vi.mock("vscode", () => ({
   StatusBarAlignment: { Left: 1, Right: 2 },
   commands: { registerCommand: () => ({ dispose: () => undefined }) },
-  workspace: { workspaceFolders: undefined, onDidSaveTextDocument: () => ({ dispose: () => undefined }) },
+  workspace: {
+    get workspaceFolders() {
+      return fake.folders.length > 0 ? fake.folders : undefined;
+    },
+    onDidSaveTextDocument: () => ({ dispose: () => undefined }),
+    onDidChangeConfiguration: (l: (typeof fake.configListeners)[number]) => {
+      fake.configListeners.push(l);
+      return { dispose: () => undefined };
+    },
+    onDidChangeWorkspaceFolders: (l: (typeof fake.folderListeners)[number]) => {
+      fake.folderListeners.push(l);
+      return { dispose: () => undefined };
+    },
+    getConfiguration: (_section: string, scope?: { uri: { fsPath: string } }) => ({
+      get: (key: string) => fake.config.get(scope?.uri.fsPath ?? "")?.get(key),
+    }),
+  },
   extensions: { getExtension: () => undefined },
   window: {
     onDidStartTerminalShellExecution: () => ({ dispose: () => undefined }),
@@ -36,6 +70,10 @@ vi.mock("vscode", () => ({
       show: () => undefined,
       dispose: () => undefined,
     }),
+    showWarningMessage: (m: string) => {
+      fake.warnings.push(m);
+      return Promise.resolve(undefined);
+    },
     showErrorMessage: (m: string) => {
       throw new Error(`unexpected error message: ${m}`);
     },
@@ -328,7 +366,12 @@ describe.skipIf(!hasGo)("activate against the real binary", () => {
 
     const saved = process.env;
     process.env = env;
-    const context = { subscriptions: [], extensionPath: root, extension: { packageJSON: { version: "0.0.0" } } };
+    const context = {
+      subscriptions: [],
+      extensionPath: root,
+      extension: { packageJSON: { version: "0.0.0" } },
+      globalState: { get: () => undefined, update: () => Promise.resolve() },
+    };
     try {
       activate(context as unknown as ExtensionContext);
     } finally {
@@ -350,4 +393,189 @@ describe.skipIf(!hasGo)("activate against the real binary", () => {
     await shutdown(socket);
     await waitUntil("the daemon to exit", () => !alive(status.pid), 10_000);
   }, 30_000);
+});
+
+describe.skipIf(!hasGo)("registration and settings against the real daemon (T1.7.1)", () => {
+  it("registers a folder, sends every setting and then each change once, all accepted", async (ctx) => {
+    const env = tempEnv();
+    // Never touch the developer's keychain: without a bus the key goes to a 0600 file.
+    env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${path.join(env.HOME ?? "", "no-bus")}`;
+    const { socket } = daemonPaths(env);
+    const errors: string[] = [];
+    const c = new DaemonClient("0.0.0-test", {
+      connect: () => connectSocket(socket),
+      spawn: () => track(spawnDaemon(daemonBin, env)),
+      onState: () => undefined,
+      onError: (e) => errors.push(e),
+    });
+    clients.push(c);
+    c.start();
+    await waitUntil("connected", () => c.state === "connected", 10_000);
+
+    const folder = mkdtempSync(path.join(env.HOME ?? "", "app-"));
+    writeFileSync(path.join(folder, "main.go"), "package main\n");
+    const probe = await c.request<WorkspaceProbeResult>(Method.WorkspaceProbe, { root: folder });
+    if (!probe.supported) {
+      console.warn(`Skipping: ${folder} is on ${probe.fs_type}, which registration refuses.`);
+      ctx.skip();
+    }
+
+    const values = new Map<SettingKey, unknown>();
+    const warnings: string[] = [];
+    const sent: unknown[] = [];
+    const settings = new SettingsSync({
+      read: (_folder, key) => values.get(key),
+      request: (method, params) => {
+        sent.push(params);
+        return c.request(method, params);
+      },
+      warn: (m) => warnings.push(m),
+    });
+    let decisions: Record<string, Decision> = {};
+    const registrar = () =>
+      new Registrar({
+        folders: () => [{ name: "app", path: folder }],
+        connected: () => c.state === "connected",
+        request: (method, params, timeoutMs) => c.request(method, params, timeoutMs),
+        decisions: () => decisions,
+        saveDecisions: (d) => {
+          decisions = d;
+          return Promise.resolve();
+        },
+        protectSecrets: () => null,
+        ask: (message) => Promise.resolve(message.startsWith("Protect secret files?") ? "No" : "Protect"),
+        warn: (m) => warnings.push(m),
+        error: (m) => warnings.push(m),
+        registered: (f, id) => settings.sendAll(f.path, id),
+      });
+
+    const first = registrar();
+    await first.sync();
+    const id = first.workspaceId(folder);
+    expect(id).toMatch(/^[0-9a-f]{32}$/);
+    expect(sent).toHaveLength(SETTING_KEYS.length);
+    expect(warnings).toEqual([]);
+
+    sent.length = 0;
+    values.set("exclude", ["build/"]);
+    values.set("riskyAction.minDeletedFiles", 5);
+    values.set("quotaGiB", 2.5);
+    await settings.changed();
+    await settings.changed();
+    expect(sent).toHaveLength(3);
+    expect(warnings).toEqual([]);
+
+    // The daemon's own validation reaches the user once.
+    values.set("maxFileSizeMiB", 0);
+    await settings.changed();
+    await settings.changed();
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/^Rewindspace could not apply the setting rewindspace\.maxFileSizeMiB: /);
+
+    // The next session registers the remembered folder again, with the same id and no question.
+    const next = registrar();
+    await next.sync();
+    expect(next.workspaceId(folder)).toBe(id);
+    expect(errors).toEqual([]);
+
+    await c.request(Method.Shutdown, {});
+  }, 40_000);
+});
+
+/** Whether the daemon on socketPath has root registered (history.purge.prepare only reads). */
+async function isRegistered(socketPath: string, root: string): Promise<boolean> {
+  const sock = await connectSocket(socketPath);
+  if (sock === undefined) return false;
+  const rpc = new RpcClient(sock);
+  try {
+    await rpc.request(Method.Hello, { client: "vscode", client_version: "0.0.0-test", protocol: PROTOCOL_VERSION });
+    await rpc.request(Method.HistoryPurgePrepare, { root });
+    return true;
+  } catch (err) {
+    if (err instanceof RpcError) return false;
+    throw err;
+  } finally {
+    rpc.close();
+  }
+}
+
+describe.skipIf(!hasGo)("activate wires registration and settings to the real daemon (T1.7.1 review S4)", () => {
+  it("registers on connect and reconnect, sends a changed setting, and stops for a removed folder", async () => {
+    const env = tempEnv();
+    env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${path.join(env.HOME ?? "", "no-bus")}`;
+    const { socket } = daemonPaths(env);
+    const ext = path.join(env.HOME ?? "", "ext");
+    const bin = path.join(ext, "bin", `${process.platform}-${process.arch}`, "rewindspaced");
+    mkdirSync(path.dirname(bin), { recursive: true });
+    copyFileSync(daemonBin, bin);
+    const one = mkdtempSync(path.join(env.HOME ?? "", "one-"));
+    const two = mkdtempSync(path.join(env.HOME ?? "", "two-"));
+    const folder = (p: string) => ({ name: path.basename(p), uri: { fsPath: p, scheme: "file" } });
+    // Both answered Protect earlier, so no prompt waits.
+    let decisions: unknown = {
+      [one]: { decision: "protect", protectSecrets: false },
+      [two]: { decision: "protect", protectSecrets: false },
+    };
+    fake.folders = [folder(one)];
+    fake.config = new Map([[one, new Map<string, unknown>([["riskyAction.minChangedMiB", 0]])]]);
+    fake.configListeners.length = 0;
+    fake.folderListeners.length = 0;
+    fake.warnings.length = 0;
+    const refused = (key: string) => fake.warnings.some((w) => w.includes(`rewindspace.${key}:`));
+    const change = () => {
+      for (const l of fake.configListeners) l({ affectsConfiguration: (s) => s === "rewindspace" });
+    };
+
+    const saved = process.env;
+    process.env = env;
+    const context = {
+      subscriptions: [] as { dispose(): void }[],
+      extensionPath: ext,
+      extension: { packageJSON: { version: "0.0.0" } },
+      globalState: {
+        get: () => decisions,
+        update: (_key: string, value: unknown) => {
+          decisions = value;
+          return Promise.resolve();
+        },
+      },
+    };
+    try {
+      activate(context as unknown as ExtensionContext);
+    } finally {
+      process.env = saved;
+    }
+    try {
+      // On connect: registered, then every setting sent (the last key is refused).
+      await waitUntil("the folder registered on connect", () => isRegistered(socket, one), 10_000);
+      await waitUntil("every setting sent", () => refused("riskyAction.minChangedMiB"), 10_000);
+      const { status } = await helloAndStatus(socket);
+      pids.add(status.pid);
+
+      // A setting change leads to settings.set (the daemon refuses 0).
+      fake.config.get(one)?.set("maxFileSizeMiB", 0);
+      change();
+      await waitUntil("the changed setting sent", () => refused("maxFileSizeMiB"), 10_000);
+
+      // A removed folder gets no more sends.
+      for (const l of fake.folderListeners) l({ added: [], removed: [folder(one)] });
+      fake.folders = [];
+      // A user-level value, which VS Code gives for a folder no longer in the window.
+      fake.config.set("", new Map<string, unknown>([["retentionDays", 0]]));
+      fake.config.get(one)?.set("retentionDays", 0);
+      change();
+      await new Promise((r) => setTimeout(r, 500));
+      expect(refused("retentionDays")).toBe(false);
+
+      // A reconnect registers the window's folders again.
+      fake.folders = [folder(two)];
+      process.kill(status.pid, "SIGKILL");
+      await waitUntil("the daemon gone", () => !alive(status.pid), 5000);
+      track(spawnDaemon(daemonBin, env));
+      await waitUntil("the folder registered on reconnect", () => isRegistered(socket, two), 15_000);
+    } finally {
+      for (const d of context.subscriptions) d.dispose();
+    }
+    await shutdown(socket);
+  }, 40_000);
 });
