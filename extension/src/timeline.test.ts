@@ -13,6 +13,7 @@ import {
   fullTime,
   protectionSummary,
   reasonLines,
+  reasonText,
   toTimelineFilter,
 } from "./timeline";
 
@@ -237,6 +238,10 @@ describe("file rows (DESIGN timeline row children)", () => {
       ]),
     ).toEqual(["Not restorable: 2 excluded, 1 never captured."]);
     expect(reasonLines([file({})])).toEqual([]);
+  });
+
+  it("says that a Git objects folder may not come back in full (T1.4.8)", () => {
+    expect(reasonText("git_objects_unprotected")).toBe("Git objects not protected, may not all come back");
   });
 });
 

@@ -11,8 +11,10 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -66,6 +68,10 @@ const (
 	DestinationExists     Reason = "destination_exists"
 	ChangedSince          Reason = "changed_since"    // changed, and what is there cannot be captured
 	FileFolderSwap        Reason = "file_folder_swap" // a delete that goes with a path left as it is
+	// GitObjectsUnprotected: some Git objects cannot be hard-linked into
+	// the store (status cause git_objects_unprotected, spec 1.5), so the
+	// objects folder of a Git directory may not be restored in full.
+	GitObjectsUnprotected Reason = "git_objects_unprotected"
 )
 
 // ErrInvalid is a plan asked of something that does not exist or does not
@@ -80,6 +86,13 @@ type Version struct {
 	Symlink             bool
 	Object              [32]byte
 	Size, Mode, MtimeNS int64
+	// GitLink: the content is the hard link at the item's path in the
+	// gitlinks folder (Planner.GitLinks, spec 1.5), not a stored object;
+	// Object is its id, taken when the plan was made (T1.4.8).
+	GitLink bool
+	// Link is the name of that link in the gitlinks folder when it is not
+	// the item's path: a link kept in .gone/ (T1.4.8 review).
+	Link string
 }
 
 // State is the current state a plan item expects (spec section 4.2).
@@ -140,6 +153,12 @@ type Planner struct {
 	// on the grounds that it did not exist. An undo needs an action that
 	// started after it, a checkpoint one taken at or after it.
 	CompleteSince int64
+	// GitLinks is the gitlinks folder of the workspace store, which holds a
+	// hard link to each Git object file (spec 1.5, T1.2.14); "" for none.
+	GitLinks string
+	// GitObjectsUnprotected: Git objects cannot all be hard-linked now
+	// (status cause git_objects_unprotected).
+	GitObjectsUnprotected bool
 }
 
 // PausedAction is an action taken while paused, which has no versions.
@@ -381,6 +400,230 @@ func (b *builder) finish(unselected ...string) Plan {
 	return b.plan
 }
 
+// finishGit adds the Git objects of the plan (gitObjects), under subtree,
+// then finishes it as finish does, and lists the objects folder of each
+// Git directory the plan writes in as not restorable while Git objects
+// are unprotected.
+func (b *builder) finishGit(subtree string, unselected ...string) (Plan, error) {
+	unprotected, err := b.gitObjects(subtree)
+	if err != nil {
+		return Plan{}, err
+	}
+	p := b.finish(unselected...)
+	for _, dir := range unprotected {
+		p.NotRestorable = append(p.NotRestorable, Entry{dir + "/objects", GitObjectsUnprotected})
+	}
+	slices.SortFunc(p.NotRestorable, func(x, y Entry) int { return strings.Compare(x.Path, y.Path) })
+	return p, nil
+}
+
+// gitObjects adds to the plan the Git object files of each Git directory
+// that it writes a file in (section 5.7.5, Git objects, T1.4.8): every
+// file linked under <dir>/objects/ in gitlinks/, and under subtree, that
+// is missing from the workspace, written from its link. An object file
+// that exists is never an item: an object's name is its content. The Git
+// directory of a written path is the deepest one that holds it, of the
+// root .git and those with links. It returns those Git directories when
+// Git objects are unprotected.
+func (b *builder) gitObjects(subtree string) ([]string, error) {
+	var written []string
+	for _, it := range b.plan.Items {
+		if it.Target != nil && strings.HasPrefix(it.Path, ".git/") {
+			written = append(written, it.Path)
+		}
+	}
+	if len(written) == 0 {
+		return nil, nil
+	}
+	links, err := b.gitLinks()
+	if err != nil {
+		return nil, err
+	}
+	covered := map[string]bool{}
+	for _, rel := range written {
+		best := ".git"
+		for dir := range links {
+			if len(dir) > len(best) && under(rel, dir) {
+				best = dir
+			}
+		}
+		covered[best] = true
+	}
+	taken := map[string]bool{}
+	for _, it := range b.plan.Items {
+		taken[it.Path] = true
+	}
+	for _, e := range b.plan.NotRestorable {
+		taken[e.Path] = true
+	}
+	var unprotected []string
+	for _, dir := range slices.Sorted(maps.Keys(covered)) {
+		if b.p.GitObjectsUnprotected {
+			unprotected = append(unprotected, dir)
+		}
+		for _, l := range links[dir] {
+			rel := l.rel
+			if taken[rel] || !under(rel, subtree) {
+				continue
+			}
+			if c := b.scope.Decide(rel, false).Class; c != capture.GitObjects && c != capture.InScope {
+				continue
+			}
+			fi, refused, _ := b.check(rel)
+			switch {
+			case fi != nil:
+				continue // there: never touched
+			case refused != "":
+				b.refuse(rel, refused)
+				continue
+			}
+			v, err := b.linkVersion(rel, l.name)
+			if err != nil {
+				if b.ctx.Err() != nil {
+					return nil, b.ctx.Err()
+				}
+				b.refuse(rel, CannotCheck)
+				continue
+			}
+			b.plan.Items = append(b.plan.Items, Item{Path: rel, Target: v, Expected: State{Absent: true}})
+		}
+	}
+	slices.SortFunc(b.plan.Items, func(x, y Item) int { return strings.Compare(x.Path, y.Path) })
+	return unprotected, nil
+}
+
+// gitLink is a Git object file linked in gitlinks/: its workspace path,
+// and its name in gitlinks/ when that is not the path (a link in .gone/).
+type gitLink struct {
+	rel, name string
+}
+
+// gitLinks returns the files linked in gitlinks/ by Git directory, each
+// list by path, workspace-relative. A link that a release moved to
+// gitlinks/.gone/, as <rel>~<inode>, is kept for retention (section 5.8),
+// so it is given for its path when no link is in place there: the newest
+// of several, by mtime. Temporary names are left out: Git's (tmp_*, a
+// quarantine folder incoming-*), the linker's (.tmp-<hex>) and the
+// apply's (.rws-tmp-<id>), since each is renamed to a final name whose
+// link holds the same file.
+func (b *builder) gitLinks() (map[string][]gitLink, error) {
+	out := map[string][]gitLink{}
+	if b.p.GitLinks == "" {
+		return out, nil
+	}
+	main := map[string]bool{}
+	type kept struct {
+		name    string
+		mtimeNS int64
+	}
+	released := map[string]kept{}
+	err := filepath.WalkDir(b.p.GitLinks, func(p string, d fs.DirEntry, err error) error {
+		switch {
+		case err != nil && errors.Is(err, fs.ErrNotExist):
+			return nil
+		case err != nil:
+			return err
+		case !d.Type().IsRegular():
+			return nil
+		}
+		name, err := filepath.Rel(b.p.GitLinks, p)
+		if err != nil {
+			return err
+		}
+		name = filepath.ToSlash(name)
+		rel, inGone := strings.CutPrefix(name, ".gone/")
+		if inGone {
+			i := strings.LastIndexByte(rel, '~')
+			if i < 0 {
+				return nil
+			}
+			if _, err := strconv.ParseUint(rel[i+1:], 10, 64); err != nil {
+				return nil
+			}
+			rel = rel[:i]
+		}
+		if !strings.Contains(rel, "/objects/") || gitTemp(rel) {
+			return nil
+		}
+		if !inGone {
+			main[rel] = true
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return nil // gone meanwhile
+		}
+		if k, ok := released[rel]; !ok || fi.ModTime().UnixNano() > k.mtimeNS {
+			released[rel] = kept{name, fi.ModTime().UnixNano()}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("restore plan: Git links: %w", err)
+	}
+	add := func(l gitLink) {
+		dir := l.rel[:strings.LastIndex(l.rel, "/objects/")]
+		if dir == ".git" || strings.HasPrefix(dir, ".git/") {
+			out[dir] = append(out[dir], l)
+		}
+	}
+	for rel := range main {
+		add(gitLink{rel: rel})
+	}
+	for rel, k := range released {
+		if !main[rel] {
+			add(gitLink{rel: rel, name: k.name})
+		}
+	}
+	for _, links := range out {
+		slices.SortFunc(links, func(x, y gitLink) int { return strings.Compare(x.rel, y.rel) })
+	}
+	return out, nil
+}
+
+// gitTemp reports whether rel, a path in gitlinks/, is a temporary name.
+func gitTemp(rel string) bool {
+	for _, seg := range strings.Split(rel, "/") {
+		if strings.HasPrefix(seg, "incoming-") {
+			return true
+		}
+	}
+	base := path.Base(rel)
+	return strings.HasPrefix(base, "tmp_") || strings.Contains(base, ".tmp-") ||
+		strings.HasPrefix(base, ".") && strings.Contains(base, ".rws-tmp-")
+}
+
+// linkVersion is the target that writes the linked Git object file rel,
+// whose link is name in gitlinks/ ("" for rel): its id, size, mode and
+// mtime.
+func (b *builder) linkVersion(rel, name string) (*Version, error) {
+	if b.p.Objects == nil {
+		return nil, errors.New("restore plan: no object store to hash a Git object")
+	}
+	link := name
+	if link == "" {
+		link = rel
+	}
+	f, err := os.OpenFile(filepath.Join(b.p.GitLinks, filepath.FromSlash(link)), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("restore plan: Git link %s is not a file", rel)
+	}
+	id, err := b.p.Objects.ObjectID(cancelable{b.ctx, f})
+	if err != nil {
+		return nil, err
+	}
+	return &Version{GitLink: true, Link: name, Object: id, Size: st.Size, Mode: int64(st.Mode), MtimeNS: st.Mtim.Nano()}, nil
+}
+
 // wanted is the target that restores row r.
 func wanted(r store.HistoryRow) (*Version, Reason) {
 	switch {
@@ -513,7 +756,7 @@ func (p *Planner) UndoAction(ctx context.Context, versionIDs []int64, paths []st
 			unselected = append(unselected, rel)
 		}
 	}
-	return b.finish(unselected...), nil
+	return b.finishGit("", unselected...)
 }
 
 // Restorable says, for each path of the action that holds versionIDs, by
@@ -739,7 +982,7 @@ func (p *Planner) UndoPausedAction(ctx context.Context, a PausedAction) (Plan, e
 		}
 		b.add(change{path: rel, target: d.target, expected: d.expected, now: &now})
 	}
-	return b.finish(), nil
+	return b.finishGit("")
 }
 
 // PausedRestorable says, for each path of the paused action a, by path,
@@ -895,7 +1138,7 @@ func (p *Planner) Checkpoint(ctx context.Context, id int64, o CheckpointOptions)
 	if err != nil {
 		return Plan{}, err
 	}
-	return b.finish(), nil
+	return b.finishGit(o.Subtree)
 }
 
 // ToCopy plans writing the version versionID to the path dest, which must not
@@ -932,7 +1175,9 @@ func (p *Planner) ToCopy(ctx context.Context, versionID int64, dest string) (Pla
 // goes back to that copy, or is deleted when the path was absent, with the
 // restore's target as the expected state: the conflict check of the apply
 // skips anything changed since. An item the checkpoint did not capture is
-// not restorable, with the checkpoint's reason. The undo of a failed restore writes again from the store the
+// not restorable, with the checkpoint's reason, except a Git object path
+// where the checkpoint found a file (excluded), which the restore did not
+// add (T1.4.8). The undo of a failed restore writes again from the store the
 // items that hold their copy already, since a rollback whose sync failed
 // may have left them only in the page cache (section 5.7.7).
 func (p *Planner) UndoRestore(ctx context.Context, id int64) (Plan, error) {
@@ -957,6 +1202,9 @@ func (p *Planner) UndoRestore(ctx context.Context, id int64) (Plan, error) {
 	for i, it := range rec.Plan.Items {
 		s, want := rec.Pre[i], targetState(it)
 		switch {
+		case s.Reason == Excluded && it.Target != nil && it.Target.GitLink:
+			// The checkpoint found a file at the Git object's path (it
+			// stores none), so the restore added nothing there.
 		case s.Reason != "":
 			// No copy: the path is left as it is.
 			b.refuse(it.Path, s.Reason)

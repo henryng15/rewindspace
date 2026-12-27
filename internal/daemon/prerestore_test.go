@@ -221,6 +221,28 @@ func failingStoreHook(t *testing.T, hook func(rel string)) (r *registry, id, roo
 	return r, id, root, arm, v1
 }
 
+// T1.4.8: the pre-restore checkpoint captures a Git object path where
+// nothing is as absent, so the restore of the object from its link is
+// covered and its undo removes it; an object file that is there is never
+// stored, and is not captured.
+func TestPreRestoreCheckpointGitObjects(t *testing.T) {
+	r, id, root := idle(t, "d")
+	writeFile(t, filepath.Join(root, ".git/objects/ab/cdef"), "object")
+	c := captureOf(r, id)
+	paths := []string{".git/objects/ab/cdef", ".git/objects/pack/pack-1.pack"}
+	got, err := c.Snapshot(context.Background(), paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Reason != restore.Excluded || got[0].Copy != nil ||
+		got[1].Reason != "" || !got[1].State.Absent || got[1].Copy != nil {
+		t.Errorf("snapshot %+v, want the object there not captured and the missing one absent", got)
+	}
+	if vs := versionsOf(t, r, id, ".git/objects/ab/cdef"); len(vs) != 0 {
+		t.Errorf("an object file was stored: %+v", vs)
+	}
+}
+
 // T1.4.4 review, finding 4: a full store disk skips the path with reason
 // store_disk_full (spec section 4.3 step 1) and the other paths are
 // still captured.

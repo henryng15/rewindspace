@@ -92,11 +92,14 @@ func faultSetup(e *env) {
 	e.disk("e", "new")
 	e.disk("f", "mine")
 	e.disk("g", "old")
+	e.gitlink(".git/objects/ab/cd", "object") // T1.4.8 review, should-fix 3
 }
 
 // faultPlan is the plan of the workloads: a write, a delete, a new file in
 // a new folder, a file that holds its target already, a conflict, another
-// write and a new symlink.
+// write, a new symlink and a Git object from its link (T1.4.8), so a
+// resume and a rollback after a restart read Version.GitLink from the
+// journal.
 func faultPlan(e *env) Plan {
 	old := State{Object: e.id("old")}
 	link := e.target("a")
@@ -109,13 +112,17 @@ func faultPlan(e *env) Plan {
 		{Path: "f", Target: e.target("new"), Expected: old},
 		{Path: "g", Target: e.target("new2"), Expected: old},
 		{Path: "l", Target: link, Expected: State{Absent: true}},
+		{Path: ".git/objects/ab/cd", Target: e.linkTarget(".git/objects/ab/cd"), Expected: State{Absent: true}},
 	}}
 }
 
 var (
-	faultBefore = map[string]string{"a": "old", "b": "old", "d/c": "-", "e": "new", "f": "mine", "g": "old", "l": "-"}
-	faultAfter  = map[string]string{"a": "new", "b": "-", "d/c": "new", "e": "new", "f": "mine", "g": "new2", "l": "->a"}
-	oneAfter    = map[string]string{"a": "new", "b": "old", "d/c": "-", "e": "new", "f": "mine", "g": "old", "l": "-"}
+	faultBefore = map[string]string{"a": "old", "b": "old", "d/c": "-", "e": "new", "f": "mine", "g": "old", "l": "-",
+		".git/objects/ab/cd": "-"}
+	faultAfter = map[string]string{"a": "new", "b": "-", "d/c": "new", "e": "new", "f": "mine", "g": "new2", "l": "->a",
+		".git/objects/ab/cd": "object"}
+	oneAfter = map[string]string{"a": "new", "b": "old", "d/c": "-", "e": "new", "f": "mine", "g": "old", "l": "-",
+		".git/objects/ab/cd": "-"}
 )
 
 // look is what is at rel: its content, "->target" for a symlink, "-" for

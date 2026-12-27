@@ -353,7 +353,6 @@ func TestS10UndoConflict(t *testing.T) {
 // S-16: rm -rf .git is risky, and its undo restores .git: git log and git
 // status work.
 func TestS16RmGitUndo(t *testing.T) {
-	t.Skip("needs T1.4.8 (restore Git objects from the links), proposed, waiting for owner approval")
 	lookPath(t, "git")
 	e := newEnv(t, opts{})
 	files := names(4, "pkg/f%d.c")
@@ -368,10 +367,37 @@ func TestS16RmGitUndo(t *testing.T) {
 
 	e.run("rm", "-rf", ".git")
 	_, p := e.waitRisky(func(p proto.ActionRiskyParams) bool { return p.Change == proto.RiskyDeleted })
+	risky := e.riskyActionID(p)
 	gitFiles := e.queryInt(`SELECT count(*) FROM paths WHERE rel_path GLOB '.git/*'`)
-	_, end, _ := e.undo(e.riskyActionID(p))
-	if len(end.Skipped) != 0 {
-		t.Errorf("undo skipped %+v", end.Skipped)
+	// Review of T1.4.8, blocking 1: under load the deletes of one rm -rf
+	// .git can go to two actions, a git_op from the first change of HEAD,
+	// the index or a ref (section 5.6) and an external_burst before it,
+	// and either can be the risky one. Every action that deleted a file
+	// of .git/ is undone, once all of them are written.
+	after := e.after
+	e.settle()
+	var undone []int64
+	var split []string
+	var total, done int64
+	for _, a := range slices.Backward(e.timeline()) {
+		if a.ActionID <= after || !slices.ContainsFunc(e.actionFiles(a.ActionID)["deleted"], func(f string) bool {
+			return strings.HasPrefix(f, ".git/")
+		}) {
+			continue
+		}
+		split = append(split, fmt.Sprintf("action %d (%s) deleted %v", a.ActionID, a.Kind, e.actionFiles(a.ActionID)["deleted"]))
+		plan, end, _ := e.undo(a.ActionID)
+		undone = append(undone, a.ActionID)
+		total, done = total+end.Total, done+end.Done
+		if len(plan.NotRestorable) != 0 || len(end.Skipped) != 0 {
+			t.Errorf("undo of action %d (%s): not restorable %+v, skipped %+v", a.ActionID, a.Kind, plan.NotRestorable, end.Skipped)
+		}
+	}
+	if !slices.Contains(undone, risky) {
+		t.Fatalf("the risky action %d is not among the actions with .git/ deletes %v", risky, undone)
+	}
+	if len(undone) > 1 {
+		t.Logf("rm -rf .git went to %d actions (risky: %d): %s", len(undone), risky, strings.Join(split, "; "))
 	}
 	objects := 0
 	filepath.WalkDir(e.path(".git/objects"), func(_ string, d fs.DirEntry, err error) error {
@@ -381,7 +407,7 @@ func TestS16RmGitUndo(t *testing.T) {
 		return nil
 	})
 	if objects == 0 {
-		t.Fatalf("the undo of rm -rf .git restored %d of %d items, but no file under .git/objects (the store knows %d paths under .git/)", end.Done, end.Total, gitFiles)
+		t.Fatalf("the undo of rm -rf .git restored %d of %d items, but no file under .git/objects (the store knows %d paths under .git/)", done, total, gitFiles)
 	}
 	if got := e.run("git", "log", "--format=%H %s"); got != log {
 		t.Errorf("git log after the undo:\n%s\nwant:\n%s", got, log)
