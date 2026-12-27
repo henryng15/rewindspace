@@ -168,8 +168,11 @@ func (w *timelineWriter) readEvents(ctx context.Context) error {
 // at its end, both rows with its id, and a call sent again stores its rows
 // again: the first row of an id starts the command, and the first row with
 // an end ends it, with that row's line and folder (VS Code may correct the
-// line by the end); any other row of the id changes nothing. Git rows from
-// VS Code are not used: the Git op detector sees the workspace's own .git.
+// line by the end); any other row of the id changes nothing. A command can
+// arrive as its end row only: a dropped start, a command that began before
+// the extension, or one whose line was empty at its start (T1.3.10). Git
+// rows from VS Code are not used: the Git op detector sees the workspace's
+// own .git.
 func (w *timelineWriter) take(e store.Event) {
 	d := e.Data
 	switch e.Source {
