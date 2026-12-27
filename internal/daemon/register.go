@@ -131,6 +131,8 @@ type registry struct {
 	// mountPoke asks the poll to read the table at once (barriers).
 	mountStop chan struct{}
 	mountPoke chan struct{}
+	// res are the resource limits of the daemon (resources.go).
+	res *resources
 }
 
 func newRegistry(dataDir string, kc store.Keychain, log *slog.Logger) *registry {
@@ -143,6 +145,7 @@ func newRegistry(dataDir string, kc store.Keychain, log *slog.Logger) *registry 
 		procFS:     os.DirFS("/"),
 		uid:        os.Geteuid(),
 		pid:        os.Getpid(),
+		res:        newResources(log),
 	}
 }
 
@@ -161,6 +164,9 @@ func readMountTable() ([]mounts.Mount, error) {
 // check (P1-FR-81), it writes nothing.
 func (r *registry) start(ctx context.Context) {
 	r.clock.now(wallClock(), bootClock())
+	if r.res.started.CompareAndSwap(false, true) {
+		go r.watchMemory()
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.dataDir == "" {

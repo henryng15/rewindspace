@@ -386,6 +386,68 @@ func TestPutReaderDoesNotHoldLockWhileReading(t *testing.T) {
 	mustGet(t, s, mustPut(t, s, []byte("small")), []byte("small"))
 }
 
+// lockedReader fails the test when PutReader reads its content while
+// the lock runner runs.
+type lockedReader struct {
+	t     *testing.T
+	r     io.Reader
+	inRun *atomic.Bool
+}
+
+func (r *lockedReader) Read(p []byte) (int, error) {
+	if r.inRun.Load() {
+		r.t.Error("PutReader read its content inside the lock runner")
+	}
+	return r.r.Read(p)
+}
+
+// Review of T1.5.4, finding 2: under WithLockRunner, PutReader takes the
+// store lock only inside the runner, and its pack sync and commit run
+// there, while it reads its content outside it.
+func TestPutReaderLockRunner(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		content []byte
+	}{
+		{"blob", incompressible(700_000)},
+		{"manifest", goldenInput(6 << 20)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := openObjStore(t, t.TempDir(), testKeys(1))
+			var inRun atomic.Bool
+			var runs, syncs int
+			run := func(f func()) {
+				if !s.mu.TryLock() {
+					t.Error("the store lock is held outside the lock runner")
+				} else {
+					s.mu.Unlock()
+				}
+				inRun.Store(true)
+				defer inRun.Store(false)
+				runs++
+				f()
+			}
+			s.syncPack = func(w *PackWriter) error {
+				if !inRun.Load() {
+					t.Error("the pack synced outside the lock runner")
+				}
+				syncs++
+				return w.Sync()
+			}
+			ctx := WithLockRunner(t.Context(), run)
+			id, err := s.PutReader(ctx, &lockedReader{t: t, r: bytes.NewReader(c.content), inRun: &inRun})
+			if err != nil {
+				t.Fatalf("PutReader: %v", err)
+			}
+			// Look up, append and commit, and the end of the batch.
+			if runs < 4 || syncs == 0 {
+				t.Errorf("the lock runner ran %d times and the pack synced %d times, want at least 4 and 1", runs, syncs)
+			}
+			mustGetWriter(t, s, id, c.content)
+		})
+	}
+}
+
 // heapSampler records the highest live heap (runtime/metrics heap
 // objects) it sees, from its own goroutine every millisecond and at
 // every sample call.

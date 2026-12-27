@@ -189,7 +189,7 @@ func (c *wsCapture) relieve(ctx context.Context) {
 				}
 				c.gcDone(d, rep)
 				// A pack that could not be compacted is kept; the others are.
-				if _, err := c.objs.Compact(ctx); err != nil && ctx.Err() == nil {
+				if _, err := c.reg.res.compact(ctx, c.objs); err != nil && ctx.Err() == nil {
 					c.log.Warn("quota: compaction failed", "err", err)
 				}
 				if ctx.Err() != nil {

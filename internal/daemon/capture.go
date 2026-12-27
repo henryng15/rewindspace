@@ -79,6 +79,18 @@ type wsCapture struct {
 	// barriers are the barriers that run, and their scans, and the
 	// events.ingest calls that write (events.go).
 	barriers sync.WaitGroup
+	// pooled counts the ingest reads handed to the low-priority threads
+	// and not done (offerIngest); poolClosed, under poolMu, says no more
+	// are handed over, as the capture stops.
+	pooled     sync.WaitGroup
+	poolMu     sync.Mutex
+	poolClosed bool
+	// hurryMu guards hurryN, the barriers running, and hurryCh, which is
+	// closed while one runs: the ingest reads in progress are not paced
+	// then, since a barrier waits for them (spec 2.2).
+	hurryMu sync.Mutex
+	hurryN  int
+	hurryCh chan struct{}
 	// markFailed counts the tombstones and missed markers not stored.
 	markFailed atomic.Int64
 	// markReported is markFailed as the last barrier reported it.
@@ -255,8 +267,8 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		marks:  make(chan struct{}, marksInFlight),
 		scope:  st.scope, watched: st.scope, protectSecrets: st.protectSecrets,
 		paths: map[string]int64{}, owed: map[int64]string{}, denied: map[string]int64{},
-		syncs: map[uint32]chan struct{}{},
-		reg:   r, dir: dir, keyInFile: keySrc == store.KeyInFile, defaultQuota: quotaFor(dir),
+		syncs: map[uint32]chan struct{}{}, hurryCh: make(chan struct{}),
+		reg: r, dir: dir, keyInFile: keySrc == store.KeyInFile, defaultQuota: quotaFor(dir),
 		quotaGiB: st.settings.QuotaGiB, protectGitDir: st.settings.ProtectGitDir,
 		retentionDays: st.settings.RetentionDays,
 		status:        wsStatus{open: map[gapKey]*openGap{}},
@@ -319,6 +331,9 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		return fail(err)
 	}
 	c.sched = capture.NewScheduler(c.root, c.scope, c.table, c)
+	// Over the memory ceiling, the ingest waits (P1-FR-73). The caller
+	// holds r.mu, so checkMemory sees this capture once it is listed.
+	c.sched.HoldIngest(r.res.over.Load())
 	if c.watcher, err = capture.NewWatcher(c.root, c.scope); err != nil {
 		return fail(err)
 	}
@@ -423,6 +438,9 @@ func (c *wsCapture) settle() {
 // deadline, what is left gets a gap record, and the store is closed.
 // Changes not read yet are found by the reconcile scan of the next start.
 func (c *wsCapture) stop(deadline time.Time) {
+	// The drain waits for the reads in progress: ingest reads are not
+	// paced from here, so they end within it when they can.
+	c.hurry(true)
 	if c.quotaCancel != nil {
 		c.quotaCancel()
 	}
@@ -436,6 +454,12 @@ func (c *wsCapture) stop(deadline time.Time) {
 	if err := c.watcher.Close(); err != nil {
 		c.log.Warn("closing the watcher", "err", err)
 	}
+	// The ingest reads in progress end at their next read, since the
+	// context is cancelled; none starts from here.
+	c.poolMu.Lock()
+	c.poolClosed = true
+	c.poolMu.Unlock()
+	c.pooled.Wait()
 	c.wg.Wait()
 	// Every read has reported now.
 	c.stopGaps(lost, c.storeMissed(deadline))
@@ -736,10 +760,8 @@ func gained(root string, old, next *capture.Scope) []string {
 // Offer implements capture.Worker. It never blocks: when the queue is
 // full the scheduler keeps the item and offers it again.
 func (c *wsCapture) Offer(w capture.Work) bool {
-	// The queue is kept short of ingest reads, so a live change does not
-	// wait behind many of them.
-	if w.Ingest && len(c.work) >= captureWorkers {
-		return false
+	if w.Ingest {
+		return c.offerIngest(w)
 	}
 	j := job{w: w}
 	if w.Kind != capture.WorkScan {
@@ -762,6 +784,52 @@ func (c *wsCapture) Offer(w capture.Work) bool {
 		}
 		return false
 	}
+}
+
+// offerIngest hands an initial ingest read to a free low-priority thread,
+// where it runs at low priority and to the read rate limit (P1-FR-72). It
+// never waits: with no thread free it refuses, and the scheduler offers
+// the read again later. So ingest reads never take a capture worker, and
+// live changes and barriers do not wait behind them (review of T1.5.4,
+// finding 1).
+func (c *wsCapture) offerIngest(w capture.Work) bool {
+	c.poolMu.Lock()
+	defer c.poolMu.Unlock()
+	if c.poolClosed || !c.reg.res.low.take() {
+		return false
+	}
+	j := job{w: w, seq: c.seq.Add(1)}
+	c.pooled.Add(1)
+	c.reg.res.low.give(func() {
+		defer c.pooled.Done()
+		c.do(j)
+		c.nudge()
+	})
+	return true
+}
+
+// hurry starts (on true) or ends the hurry of a barrier: while one runs,
+// ingest reads are not paced.
+func (c *wsCapture) hurry(on bool) {
+	c.hurryMu.Lock()
+	defer c.hurryMu.Unlock()
+	switch {
+	case on:
+		if c.hurryN++; c.hurryN == 1 {
+			close(c.hurryCh)
+		}
+	default:
+		if c.hurryN--; c.hurryN == 0 {
+			c.hurryCh = make(chan struct{})
+		}
+	}
+}
+
+// hurried returns a channel that is closed while a barrier runs.
+func (c *wsCapture) hurried() <-chan struct{} {
+	c.hurryMu.Lock()
+	defer c.hurryMu.Unlock()
+	return c.hurryCh
 }
 
 // nudge tells run that the scheduler's next deadline may have moved.
@@ -886,6 +954,7 @@ func (c *wsCapture) do(j job) {
 			c.mu.Unlock()
 		}
 	case capture.WorkRead:
+		// An ingest read runs here on a low-priority thread (offerIngest).
 		c.sched.Complete(w, c.read(j))
 	case capture.WorkRename:
 		c.sched.Complete(w, c.rename(j))
@@ -935,13 +1004,20 @@ func (c *wsCapture) read(j job) capture.Result {
 	// The store keeps what put stored from GC until it is released, at the
 	// return: by then the version of this read committed, or there is none.
 	var held [][32]byte
-	defer func() {
+	defer c.storeLocked(j, func() {
 		for _, id := range held {
 			c.objs.Release(id)
 		}
-	}()
+	})
+	ctx := c.ctx
+	if w.Ingest {
+		ctx = store.WithLockRunner(ctx, c.reg.res.normal)
+	}
 	res, err := capture.ReadFile(c.root, w.Path, func(r io.Reader) ([32]byte, error) {
-		id, err := c.put(w.Path, r, &storeErr)
+		if w.Ingest {
+			r = c.reg.res.paced(c.ctx, r, c.hurried)
+		}
+		id, err := c.put(ctx, w.Path, r, &storeErr)
 		if err == nil {
 			held = append(held, id)
 		}
@@ -991,14 +1067,14 @@ func (c *wsCapture) read(j job) capture.Result {
 	if w.Recheck {
 		v, ok, err := c.meta.Version(c.ctx, w.Version)
 		if err == nil && ok && v.HasObject && v.Object == obj {
-			c.confirm(w.Version)
+			c.storeLocked(j, func() { c.confirm(w.Version) })
 			same.Version = w.Version
 			return same
 		}
 	} else if prev, ok := c.unconfirmed(w.Path); ok && prev.object == obj && prev.stat == res.Stat {
 		// Still young: the mark stays for the second read asked for.
 		if !young {
-			c.confirm(prev.version)
+			c.storeLocked(j, func() { c.confirm(prev.version) })
 		}
 		same.Version, same.Recheck = prev.version, young
 		return same
@@ -1024,8 +1100,9 @@ func (c *wsCapture) confirm(id int64) {
 	}
 }
 
-// put stores the content r. It sets storeErr when the store, not r, failed.
-func (c *wsCapture) put(rel string, r io.Reader, storeErr *error) ([32]byte, error) {
+// put stores the content r under ctx. It sets storeErr when the store,
+// not r, failed.
+func (c *wsCapture) put(ctx context.Context, rel string, r io.Reader, storeErr *error) ([32]byte, error) {
 	if c.reg.failPut != nil {
 		if err := c.reg.failPut(rel); err != nil {
 			*storeErr = err
@@ -1033,7 +1110,7 @@ func (c *wsCapture) put(rel string, r io.Reader, storeErr *error) ([32]byte, err
 		}
 	}
 	in := &sourceReader{r: r}
-	id, err := c.objs.PutReader(c.ctx, in)
+	id, err := c.objs.PutReader(ctx, in)
 	if in.err == nil {
 		*storeErr = err
 	}
@@ -1065,9 +1142,24 @@ func (c *wsCapture) setDenied(rel string, denied bool) {
 	}
 }
 
+// storeLocked runs f, which takes a store lock, at the normal priority
+// when j is an ingest read: those run on a low-priority pool thread
+// (offerIngest), and a writer waiting for the lock must not wait for a
+// starved thread (review of T1.5.4). The read and encoding of the content
+// stay at low priority (put, store.WithLockRunner).
+func (c *wsCapture) storeLocked(j job, f func()) {
+	if j.w.Ingest {
+		c.reg.res.normal(f)
+		return
+	}
+	f()
+}
+
 // commitRead stores the version of a read and returns its outcome.
 func (c *wsCapture) commitRead(j job, w store.Write, st capture.Stat, young bool) capture.Result {
-	p, err := c.submit(j.w.Path, w)
+	var p *store.Pending
+	var err error
+	c.storeLocked(j, func() { p, err = c.submit(j.w.Path, w) })
 	var done store.Committed
 	if err == nil {
 		done, err = p.Wait(context.Background())
@@ -1276,9 +1368,10 @@ func (r *registry) stopCapture(id string) {
 // stop at once, so one drain bound covers them all.
 func (r *registry) stop() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.stopMounts()
 	r.stopCaptures()
+	r.mu.Unlock()
+	r.res.stopMemory()
 }
 
 // stopCaptures stops every running capture at once, so one drain bound
