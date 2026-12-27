@@ -3933,6 +3933,57 @@ func TestSchedBarrierScanFind(t *testing.T) {
 	})
 }
 
+// A file a scan found that another file replaced before the scan was
+// reported is lost when the report is handled. A barrier that begins after
+// that does not hear of it, also when the read of the file there now ends
+// after its mark: the read is of the file the report saw, not the one the
+// walk saw (git init renames config over itself, TestRiskyRmGit).
+func TestSchedBarrierScanFindReplacedBefore(t *testing.T) {
+	for _, event := range []bool{false, true} {
+		t.Run(fmt.Sprintf("event=%v", event), func(t *testing.T) {
+			h := newSched(t)
+			w := h.s.TrackScan(".")
+			put(t, h.root, "a", "a")
+			walked := diskStat(t, h.root, "a")
+			put(t, h.root, "b", "bb")
+			if err := os.Rename(filepath.Join(h.root, "b"), filepath.Join(h.root, "a")); err != nil {
+				t.Fatal(err)
+			}
+			if event {
+				h.move(OpMovedFrom, "b", false, 7)
+				h.move(OpMovedTo, "a", false, 7)
+			}
+			now := diskStat(t, h.root, "a")
+			h.s.Scanned(w, found("a", walked), nil)
+			mark := h.begin()
+			h.after(settleDelay)
+			r := reconcile("a")
+			if event {
+				r = read("a") // the event's read
+			}
+			h.offered(r)
+			h.s.Complete(r, durableResult(now, 1))
+			h.wantLost(mark, false)
+		})
+	}
+	// The same with a read of the walked file out: it reads that file, and
+	// the read the report asks for reads the file there now.
+	t.Run("read out", func(t *testing.T) {
+		h := newSched(t)
+		h.reading("a")
+		w := h.s.TrackScan(".")
+		walked := diskStat(t, h.root, "a")
+		now := h.replaceSilently("a", "bb")
+		h.s.Scanned(w, found("a", walked), nil)
+		mark := h.begin()
+		h.s.Complete(read("a"), durableResult(walked, 1))
+		h.after(settleDelay)
+		h.offered(reconcile("a"))
+		h.s.Complete(reconcile("a"), durableResult(now, 2))
+		h.wantLost(mark, false)
+	})
+}
+
 // A pass of the unwatched loop that starts after the mark finds changes of
 // any age: its find deleted before it is read is lost.
 func TestSchedBarrierLoopScan(t *testing.T) {

@@ -881,7 +881,9 @@ func (s *Scheduler) Scanned(w Work, res ScanResult, err error) {
 					f.scanned = false
 				}
 				f.dirtied, f.gone, f.last, f.byScan = true, false, now, true
-				s.found(c.Path, c.Stat.Inode)
+				// The file the walk saw, if another one, was lost above:
+				// the read owes the file there now.
+				s.found(c.Path, cur.Inode)
 			}
 			continue
 		}
@@ -901,7 +903,9 @@ func (s *Scheduler) Scanned(w Work, res ScanResult, err error) {
 		if err != nil {
 			continue // its delete event follows, if it has one
 		}
-		s.candidate(c.Path, c.Stat, now, subtree)
+		// The file there now, not the one the walk saw, which if another
+		// one was lost above: a read of it loses nothing more.
+		s.candidate(c.Path, cur, now, subtree)
 	}
 	s.pump(now)
 }
@@ -1800,7 +1804,9 @@ func (s *Scheduler) queueRead(p string, at time.Time, delay time.Duration) {
 	s.backpressure()
 }
 
-// found owes the change that a scan found at p, a file with the inode ino.
+// found owes the change that a scan found at p, with ino the inode of
+// the file at p when the scan is reported (Scanned), which can differ
+// from the one the walk saw: the loss of that one is already counted.
 // A file found or read earlier there that is not this one is gone: what of
 // it was not read, or waits for its second read, is lost.
 func (s *Scheduler) found(p string, ino uint64) {
@@ -1820,7 +1826,8 @@ func (s *Scheduler) found(p string, ino uint64) {
 	}
 }
 
-// candidate queues the read of p, a change a scan found with st, at once.
+// candidate queues the read of p, a change a scan found, at once. st is
+// the file at p when the scan is reported, not the one the walk saw.
 func (s *Scheduler) candidate(p string, st Stat, now time.Time, subtree bool) {
 	if s.leftToScan(p) {
 		return
