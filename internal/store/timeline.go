@@ -28,6 +28,9 @@ const (
 const (
 	gitTailMS      = 1000
 	terminalTailMS = 500
+	// terminalLeadMS: a command claims changes from this long before its
+	// reported start, which VS Code reports late (spike S5: up to 133 ms).
+	terminalLeadMS = 250
 	editorMergeMS  = 5 * 60 * 1000
 	burstQuietMS   = 2000
 	burstMaxMS     = 60 * 1000
@@ -240,7 +243,11 @@ func mergeGitOps(ops []GitOp) []GitOp {
 // commandsFor returns the indexes of the commands c belongs to, among those
 // whose cwd holds its path (a cwd "" holds none): every one running at
 // c.AtMS when two or more are, else the one whose window holds it,
-// preferring the running one, then the one that ended last.
+// preferring the running one, then the one that ended last. A command's
+// window is its start less terminalLeadMS to its end plus terminalTailMS,
+// and it counts as running from the start of that lead, except while
+// another running command ended before its reported start: the shell ran
+// it after that one, so the change is that one's.
 func commandsFor(commands []Command, c Change) []int {
 	end := func(i int) int64 {
 		if commands[i].EndMS == 0 {
@@ -250,7 +257,7 @@ func commandsFor(commands []Command, c Change) []int {
 	}
 	var running, window []int
 	for i, cmd := range commands {
-		if c.AtMS < cmd.StartMS || (c.AtMS > end(i) && c.AtMS-end(i) > terminalTailMS) {
+		if c.AtMS < cmd.StartMS-terminalLeadMS || (c.AtMS > end(i) && c.AtMS-end(i) > terminalTailMS) {
 			continue
 		}
 		if cmd.Cwd != "." && (cmd.Cwd == "" || !strings.HasPrefix(c.Path, cmd.Cwd+"/")) {
@@ -261,6 +268,15 @@ func commandsFor(commands []Command, c Change) []int {
 			running = append(running, i)
 		}
 	}
+	// A command whose reported start comes after the end of a running one
+	// is dropped. The one that ends first stays, so one still runs.
+	firstEnd := int64(math.MaxInt64)
+	for _, i := range running {
+		firstEnd = min(firstEnd, end(i))
+	}
+	after := func(i int) bool { return commands[i].StartMS > firstEnd }
+	window = slices.DeleteFunc(window, after)
+	running = slices.DeleteFunc(running, after)
 	if len(running) > 1 || len(window) == 0 {
 		return running
 	}
