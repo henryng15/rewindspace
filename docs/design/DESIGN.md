@@ -214,7 +214,7 @@ One item, left side, priority after Source Control. Click runs **Rewindspace: Sh
 - **Lag** after `Protected` is the current p99 capture lag, one decimal, in seconds. The daemon decides when lag breaks Protected; the extension only displays it.
 - **Unregistered folder** shows `$(circle-slash) Unprotected` with tooltip `This folder is not protected. Click to protect it.` and click runs **Protect This Folder**.
 - **Before the daemon answers:** show nothing for up to 2 s after activation, then `Unprotected` with reason `Background service not reachable`. Never show Protected from cached state.
-- **Phase 0 texts** (P0-FR-07 `connected` / `starting` / `not running`) are an internal-alpha interim. M1.7 (T1.7.5) replaces them with this section.
+- **Phase 0 texts** (P0-FR-07 `connected` / `starting` / `not running`) were an internal-alpha interim; T1.7.5 replaced them with this section. The details T1.7.5 chose (refresh, multi-root tooltip, copy for an Unprotected folder with no cause id and for `unsupported_fs`) are in its row in the [Phase 1 plan](../phases/phase-1-workspace-protection.md) (provisional).
 - **Tooltip** (MarkdownString) below the first line: last durable time, store usage (`1.2 GiB of 5 GiB`), unprotected counts by reason (`16 excluded · 3 over 32 MiB · secret files not protected`), then a `Show Protection Report` link.
 - **Phase 4:** a second item `$(beaker) 2 drafts running`, shown only while a sandboxed run is active; click focuses the Drafts view.
 

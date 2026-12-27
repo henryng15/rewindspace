@@ -9,19 +9,46 @@ import { SETTING_DEFAULTS, SETTING_KEYS } from "./settings";
 
 interface FakeItem {
   text: string;
+  accessibilityInformation?: { label: string };
   show: ReturnType<typeof vi.fn>;
+  hide: ReturnType<typeof vi.fn>;
   dispose: ReturnType<typeof vi.fn>;
 }
 const items: FakeItem[] = [];
+const folders = vi.hoisted(() => ({ list: undefined as { name: string; uri: { fsPath: string; scheme: string } }[] | undefined }));
 
 // The real `vscode` module exists only inside the extension host.
 vi.mock("vscode", () => ({
   StatusBarAlignment: { Left: 1, Right: 2 },
+  TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+  ThemeColor: class {
+    constructor(public id: string) {}
+  },
+  MarkdownString: class {
+    appendText() {
+      return this;
+    }
+    appendMarkdown() {
+      return this;
+    }
+  },
+  EventEmitter: class {
+    event = () => ({ dispose: vi.fn() });
+    fire() {
+      return undefined;
+    }
+    dispose() {
+      return undefined;
+    }
+  },
   commands: {
     registerCommand: vi.fn(() => ({ dispose: vi.fn() })),
+    executeCommand: vi.fn(),
   },
   workspace: {
-    workspaceFolders: undefined,
+    get workspaceFolders() {
+      return folders.list;
+    },
     onDidSaveTextDocument: vi.fn(() => ({ dispose: vi.fn() })),
     onDidChangeConfiguration: vi.fn(() => ({ dispose: vi.fn() })),
     onDidChangeWorkspaceFolders: vi.fn(() => ({ dispose: vi.fn() })),
@@ -32,10 +59,11 @@ vi.mock("vscode", () => ({
     onDidStartTerminalShellExecution: vi.fn(() => ({ dispose: vi.fn() })),
     onDidEndTerminalShellExecution: vi.fn(() => ({ dispose: vi.fn() })),
     createStatusBarItem: vi.fn(() => {
-      const item: FakeItem = { text: "", show: vi.fn(), dispose: vi.fn() };
+      const item: FakeItem = { text: "", show: vi.fn(), hide: vi.fn(), dispose: vi.fn() };
       items.push(item);
       return item;
     }),
+    createTreeView: vi.fn(() => ({ dispose: vi.fn() })),
     showInformationMessage: vi.fn(),
     showWarningMessage: vi.fn(),
     showErrorMessage: vi.fn(),
@@ -49,6 +77,7 @@ let context: ExtensionContext;
 beforeEach(() => {
   vi.clearAllMocks();
   items.length = 0;
+  folders.list = [{ name: "app", uri: { fsPath: "/home/dev/app", scheme: "file" } }];
   root = mkdtempSync(path.join(tmpdir(), "rws-act-"));
   // Never reach the developer's real daemon.
   savedEnv = { ...process.env };
@@ -75,7 +104,12 @@ describe("activate", () => {
 
     expect(vscode.window.showErrorMessage).toHaveBeenCalledWith("This platform is not supported yet");
     expect(items).toHaveLength(1);
-    expect(items[0]?.text).toBe("Rewindspace: not running");
+    // No service: Unprotected at once (DESIGN, status bar item).
+    expect(items[0]?.text).toBe("$(circle-slash) Unprotected");
+    expect(items[0]?.accessibilityInformation).toEqual({
+      label: "Rewindspace: Unprotected. Background service not reachable.",
+    });
+    expect(items[0]?.show).toHaveBeenCalled();
   });
 
   it("returns in under 200 ms and starts the daemon in the background (P0-NFR-01)", async () => {
@@ -98,7 +132,7 @@ describe("activate", () => {
         "Rewindspace could not start its background service (exit code 1).",
       );
     });
-    expect(items[0]?.text).toBe("Rewindspace: not running");
+    expect(items[0]?.text).toBe("$(circle-slash) Unprotected");
     expect(vscode.window.showErrorMessage).not.toHaveBeenCalledWith("This platform is not supported yet");
   });
 
@@ -114,6 +148,25 @@ describe("activate", () => {
     await vi.waitFor(() => {
       expect(vscode.window.showErrorMessage).toHaveBeenCalled();
     });
+  });
+
+  it("registers Show Protection Report and Open Storage and the Storage view (T1.7.5)", async () => {
+    const vscode = await import("vscode");
+    activate(context);
+    expect(vscode.commands.registerCommand).toHaveBeenCalledWith("rewindspace.showReport", expect.any(Function));
+    expect(vscode.commands.registerCommand).toHaveBeenCalledWith("rewindspace.openStorage", expect.any(Function));
+    expect(vscode.window.createTreeView).toHaveBeenCalledWith("rewindspace.storage", expect.anything());
+
+    const calls = vi.mocked(vscode.commands.registerCommand).mock.calls as unknown as [string, () => unknown][];
+    const openStorage = calls.find(([id]) => id === "rewindspace.openStorage")?.[1];
+    openStorage?.();
+    expect(vscode.commands.executeCommand).toHaveBeenCalledWith("rewindspace.storage.focus");
+  });
+
+  it("hides the status bar item with no folder open", () => {
+    folders.list = undefined;
+    activate(context);
+    expect(items[0]?.show).not.toHaveBeenCalled();
   });
 
   it("starts the event sources (T1.3.1)", async () => {
@@ -180,6 +233,44 @@ describe("package.json", () => {
       title: "Purge History",
       category: "Rewindspace",
     });
+  });
+});
+
+describe("package.json (T1.7.5)", () => {
+  const pkg = JSON.parse(readFileSync(path.join(import.meta.dirname, "..", "package.json"), "utf8")) as {
+    contributes?: {
+      commands?: unknown[];
+      viewsContainers?: { activitybar?: { id: string; title: string; icon: string }[] };
+      views?: Record<string, unknown[]>;
+    };
+  };
+
+  it("contributes Show Protection Report and Open Storage", () => {
+    expect(pkg.contributes?.commands ?? []).toContainEqual({
+      command: "rewindspace.showReport",
+      title: "Show Protection Report",
+      category: "Rewindspace",
+    });
+    expect(pkg.contributes?.commands ?? []).toContainEqual({
+      command: "rewindspace.openStorage",
+      title: "Open Storage",
+      category: "Rewindspace",
+    });
+  });
+
+  it("contributes the Rewindspace view container with the Storage view, and ships its icon", () => {
+    const container = pkg.contributes?.viewsContainers?.activitybar?.find((c) => c.id === "rewindspace");
+    expect(container).toMatchObject({ title: "Rewindspace" });
+    expect(pkg.contributes?.views?.rewindspace ?? []).toContainEqual({ id: "rewindspace.storage", name: "Storage" });
+    const icon = path.join(import.meta.dirname, "..", container?.icon ?? "missing");
+    const svg = readFileSync(icon, "utf8");
+    expect(svg).toMatch(/^<svg /);
+    // DESIGN Brand & Style: a rewind glyph over a folder outline, filled with currentColor (review nit 2).
+    expect(svg).toContain('fill="currentColor"');
+    expect(svg).not.toContain("stroke");
+    expect(svg).toContain('viewBox="0 0 24 24"');
+    const ignore = readFileSync(path.join(import.meta.dirname, "..", ".vscodeignore"), "utf8").split("\n");
+    expect(ignore).toContain(`!${container?.icon ?? ""}`);
   });
 });
 

@@ -24,8 +24,35 @@
         "command": "rewindspace.purgeHistory",
         "title": "Purge History",
         "category": "Rewindspace"
+      },
+      {
+        "command": "rewindspace.showReport",
+        "title": "Show Protection Report",
+        "category": "Rewindspace"
+      },
+      {
+        "command": "rewindspace.openStorage",
+        "title": "Open Storage",
+        "category": "Rewindspace"
       }
     ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "rewindspace",
+          "title": "Rewindspace",
+          "icon": "media/rewindspace.svg"
+        }
+      ]
+    },
+    "views": {
+      "rewindspace": [
+        {
+          "id": "rewindspace.storage",
+          "name": "Storage"
+        }
+      ]
+    },
     "configuration": {
       "title": "Rewindspace",
       "properties": {
