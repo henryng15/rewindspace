@@ -342,6 +342,8 @@ func TestSettingsSetMigratesV2Database(t *testing.T) {
 		"DROP INDEX objects_pack",
 		"DROP INDEX versions_object",
 		"DROP INDEX chunks_chunk",
+		"DROP INDEX versions_restore",
+		"ALTER TABLE versions DROP COLUMN restore_id",
 		"ALTER TABLE actions DROP COLUMN risky",
 		"ALTER TABLE versions DROP COLUMN no_event",
 		"DELETE FROM schema_migrations WHERE version >= 3",

@@ -32,6 +32,7 @@ var migrations = [...]string{
 	migrationV6,
 	migrationV7,
 	migrationV8,
+	migrationV9,
 }
 
 // SchemaVersion is the newest metadata schema version this binary knows.
@@ -183,6 +184,14 @@ CREATE INDEX chunks_chunk ON chunks(chunk_id);       -- GC: does a manifest list
 const migrationV8 = `
 ALTER TABLE actions ADD COLUMN risky INTEGER NOT NULL DEFAULT 0;     -- 1: the risky action detector found it risky
 ALTER TABLE versions ADD COLUMN no_event INTEGER NOT NULL DEFAULT 0; -- 1: no event of its own reported it (ingest, reconcile scan, second read)
+`
+
+// migrationV9 is the restore id of a version (T1.4.5): which restore's
+// pre-restore copy or own write it is, so the restore stays one action,
+// docs/02-architecture.md section 4.2 "Migration 9".
+const migrationV9 = `
+ALTER TABLE versions ADD COLUMN restore_id INTEGER;  -- NULL: not a restore's; 0: a pre-restore copy of a restore not recorded
+CREATE INDEX versions_restore ON versions(restore_id) WHERE restore_id IS NOT NULL;  -- the action of a restore
 `
 
 // busyTimeoutMS is how long a connection waits for a lock before SQLITE_BUSY.
