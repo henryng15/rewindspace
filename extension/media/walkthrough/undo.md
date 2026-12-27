@@ -4,7 +4,7 @@ When a command deletes or changes many files, Rewindspace tells you what it can 
 
 `Terminal command deleted 214 files (38.2 MiB). 198 can be restored, 16 were never captured.`
 
-`Restore 198 files` opens a preview before anything is written. It lists the files that changed after the action, which are skipped, and the files with no copy. The current state is saved first, except files the preview lists as not covered, so you can undo the restore.
+The restore preview is coming: until it lands, `Restore 198 files` says that restoring from a notification is not available yet. The preview will open before anything is written. It will list the files that changed after the action, which will be skipped, and the files with no copy. The current state will be saved first, except files the preview lists as not covered, so you can undo the restore.
 
 ## Try the Restore Demo
 

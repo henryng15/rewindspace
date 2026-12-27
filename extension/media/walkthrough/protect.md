@@ -6,7 +6,7 @@ When you open a folder, Rewindspace asks `Protect this folder?` with its file co
 
 What is protected:
 
-- Regular files and symlinks inside the folder, up to 32 MiB each (`rewindspace.maxFileSizeMiB`).
+- Regular files and symlinks inside the folder. A size limit of 32 MiB per file (`rewindspace.maxFileSizeMiB`) is stored but not applied yet.
 - Folders on a local ext4, btrfs or xfs filesystem.
 
 What is not protected:

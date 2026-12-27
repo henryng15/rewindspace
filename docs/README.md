@@ -20,7 +20,7 @@ Phase plans (requirements, design, tasks, tests, exit criteria):
 | 3 | [Context Change Feed](phases/phase-3-context-change-feed.md) | AI Infra: context management |
 | 4 | [Safe Agent Execution](phases/phase-4-safe-execution.md) | AI Infra: agent runtime |
 
-User docs: [Privacy](user/privacy.md) (what is stored, where, encryption, deletion).
+User docs: [User guide](user/guide.md) (install, protect a folder, status, Timeline, commands), [Guarantees](user/guarantees.md) (what Rewindspace promises, in plain words), [Limitations](user/limitations.md) (what it cannot do or does not do yet, devcontainer setups not verified), [Privacy](user/privacy.md) (what is stored, where, encryption, deletion).
 
 Design system: [design/DESIGN.md](design/DESIGN.md) and [design/EXPERIENCE.md](design/EXPERIENCE.md) (VS Code native UI, theme tokens, exact copy). Planning tool: the BMAD Method, installed in `_bmad/` (its scripts need `uv`). Its working output goes to `_bmad-output/`, which git ignores: it is a draft until it is copied into a phase task or an ADR. The plan of record is always `docs/phases/`. Decisions: [adr/](adr/). Spike reports: [spikes/](spikes/). Process: [process/reviewer-prompt.md](process/reviewer-prompt.md) (the fixed prompt for independent pull request review). Evidence: [research/market-evidence.md](research/market-evidence.md). Diagrams: [diagrams/](diagrams/) (D2 sources + sketch SVG).
 
