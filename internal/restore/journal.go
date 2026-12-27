@@ -58,7 +58,8 @@ type entry struct {
 }
 
 // Begin records the restore as applying with its plan, policy and
-// pre-restore checkpoint.
+// pre-restore checkpoint, whose stored copies get the restore's id in the
+// same transaction (T1.4.5).
 func (j *MetaJournal) Begin(ctx context.Context, p Plan, policy ConflictPolicy, pre []Snapshot) (int64, error) {
 	var buf bytes.Buffer
 	if err := gob.NewEncoder(&buf).Encode(entry{p, policy, pre}); err != nil {
@@ -67,8 +68,14 @@ func (j *MetaJournal) Begin(ctx context.Context, p Plan, policy ConflictPolicy, 
 	if err := failpoint.Inject("restore.begin"); err != nil {
 		return 0, err
 	}
+	var copies []int64
+	for _, s := range pre {
+		if s.Copy != nil && s.Copy.ID != 0 {
+			copies = append(copies, s.Copy.ID)
+		}
+	}
 	if p.Undoes == 0 && !p.Rewrite {
-		return j.Meta.AddRestore(ctx, buf.Bytes(), time.Now().UnixMilli())
+		return j.Meta.AddRestore(ctx, buf.Bytes(), time.Now().UnixMilli(), copies...)
 	}
 	// Undo restore: the restore it undoes is closed in the same
 	// transaction, and a resume writes every batch again, as this apply
@@ -82,7 +89,7 @@ func (j *MetaJournal) Begin(ctx context.Context, p Plan, policy ConflictPolicy, 
 	if err != nil {
 		return 0, err
 	}
-	return j.Meta.AddUndoRestore(ctx, buf.Bytes(), time.Now().UnixMilli(), p.Undoes, undone.Plan.Undoes, redo)
+	return j.Meta.AddUndoRestore(ctx, buf.Bytes(), time.Now().UnixMilli(), p.Undoes, undone.Plan.Undoes, redo, copies...)
 }
 
 // BatchDone records the progress.

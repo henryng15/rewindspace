@@ -141,6 +141,9 @@ type Applier struct {
 	Unsupported []string
 	Snapshots   Snapshotter
 	Journal     Journal
+	// OnSkip, when set, is told each item that a run of restore id
+	// skipped: nothing was written at its path.
+	OnSkip func(id int64, path string)
 }
 
 // The limits of one batch (spike S4). batchItems is a variable so that a
@@ -295,6 +298,9 @@ func (r *run) handled() []Result {
 
 func (r *run) result(i int, o Outcome, why Reason) {
 	r.results[i] = Result{r.items[i].Path, o, why}
+	if o == Skipped && r.a.OnSkip != nil {
+		r.a.OnSkip(r.id, r.items[i].Path)
+	}
 }
 
 // blocked says why item i, shown as covered, must not be changed: it has

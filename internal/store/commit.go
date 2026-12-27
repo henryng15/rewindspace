@@ -57,6 +57,10 @@ type Version struct {
 	// NoEvent: no event of its own reported the change (versions.no_event,
 	// store.Change.NoEvent).
 	NoEvent bool
+	// RestoreID is the restore whose pre-restore copy or own write the
+	// version is (T1.4.5): 0 for a copy whose restore is not recorded
+	// yet, NULL for any other version.
+	RestoreID sql.NullInt64
 }
 
 // Write is one item of a group: Content to store as an object (Put) and,

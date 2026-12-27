@@ -70,6 +70,9 @@ type Action struct {
 	// runs.
 	ClosesAtMS int64
 	VersionIDs []int64
+	// RestoreID is the restore of an ActionRestore: AddActions adds its
+	// versions to the action that holds the restore's versions already.
+	RestoreID int64
 }
 
 // Group puts every change into exactly one action by the rules of
@@ -156,7 +159,9 @@ func Group(changes []Change, gitOps []GitOp, commands []Command) []Action {
 		switch {
 		case c.RestoreID != 0:
 			// The restore's versions are known exactly: set below.
-			join(fmt.Sprint("restore ", c.RestoreID), ActionRestore, "", 0, c)
+			key := fmt.Sprint("restore ", c.RestoreID)
+			join(key, ActionRestore, "", 0, c)
+			actions[keyed[key]].RestoreID = c.RestoreID
 		case git >= 0:
 			join(fmt.Sprint("git ", git), ActionGitOp, gitOps[git].Label, gitOps[git].LastMS+gitTailMS+1, c)
 		case len(cmds) > 0:

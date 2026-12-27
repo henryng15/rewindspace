@@ -819,9 +819,9 @@ func TestReadWorkspace(t *testing.T) {
 	}
 }
 
-func TestSchemaVersionIsEight(t *testing.T) {
-	if SchemaVersion != 8 {
-		t.Fatalf("SchemaVersion = %d, want 8", SchemaVersion)
+func TestSchemaVersionIsNine(t *testing.T) {
+	if SchemaVersion != 9 {
+		t.Fatalf("SchemaVersion = %d, want 9", SchemaVersion)
 	}
 }
 

@@ -42,14 +42,42 @@ type RestoreRow struct {
 var ErrNoRestore = errors.New("store: no such restore")
 
 // AddRestore inserts a restore that is being applied, with its plan, and
-// returns its id.
-func (m *Meta) AddRestore(ctx context.Context, plan []byte, atMS int64) (int64, error) {
-	res, err := m.db.ExecContext(ctx, `INSERT INTO restores(state, plan, created_at_ms) VALUES (?, ?, ?)`,
+// returns its id. In the same transaction the versions copies, its
+// pre-restore copies, get its id as their restore_id (claimCopies).
+func (m *Meta) AddRestore(ctx context.Context, plan []byte, atMS int64, copies ...int64) (int64, error) {
+	tx, err := m.db.BeginTx(ctx, nil) // BEGIN IMMEDIATE, see metaDSN
+	if err != nil {
+		return 0, fmt.Errorf("record restore: %w", err)
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `INSERT INTO restores(state, plan, created_at_ms) VALUES (?, ?, ?)`,
 		RestoreApplying, plan, atMS)
 	if err != nil {
 		return 0, fmt.Errorf("record restore: %w", err)
 	}
-	return res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, fmt.Errorf("record restore: %w", err)
+	}
+	if err := claimCopies(ctx, tx, id, copies); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("record restore: %w", err)
+	}
+	return id, nil
+}
+
+// claimCopies sets restore id as the restore_id of the versions copies:
+// the pre-restore checkpoint stored them with restore_id 0, as the
+// restore had no id yet (T1.4.5).
+func claimCopies(ctx context.Context, tx *sql.Tx, id int64, copies []int64) error {
+	for _, v := range copies {
+		if _, err := tx.ExecContext(ctx, `UPDATE versions SET restore_id = ? WHERE id = ?`, id, v); err != nil {
+			return fmt.Errorf("record restore %d: claim copy %d: %w", id, v, err)
+		}
+	}
+	return nil
 }
 
 // ErrRestoreNotApplying is a failure recorded for a restore that is no
@@ -69,7 +97,8 @@ var ErrRestoreNotUndoable = errors.New("store: the restore is neither committed 
 // reopen, when not 0, is the restore that undone itself undid: closing
 // undone puts back its partial result, so it is reopened as failed
 // (reopenRestore).
-func (m *Meta) AddUndoRestore(ctx context.Context, plan []byte, atMS, undone, reopen int64, redo int) (int64, error) {
+// copies are the pre-restore copies of the undo, as in AddRestore.
+func (m *Meta) AddUndoRestore(ctx context.Context, plan []byte, atMS, undone, reopen int64, redo int, copies ...int64) (int64, error) {
 	tx, err := m.db.BeginTx(ctx, nil) // BEGIN IMMEDIATE, see metaDSN
 	if err != nil {
 		return 0, fmt.Errorf("record restore: %w", err)
@@ -101,6 +130,9 @@ func (m *Meta) AddUndoRestore(ctx context.Context, plan []byte, atMS, undone, re
 	id, err := res.LastInsertId()
 	if err != nil {
 		return 0, fmt.Errorf("record restore: %w", err)
+	}
+	if err := claimCopies(ctx, tx, id, copies); err != nil {
+		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("record restore: %w", err)

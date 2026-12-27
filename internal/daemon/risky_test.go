@@ -894,3 +894,34 @@ func TestRiskyPausedRmGit(t *testing.T) {
 		t.Errorf("notifications %+v, want 1 of 15 files", got)
 	}
 }
+
+// T1.4.5: the restore's own writes, however many, are its `restore`
+// action, which the risky action detector leaves out, also the writes
+// that join the action after it was written.
+func TestRiskyIgnoresRestoreAction(t *testing.T) {
+	h, notes := riskyWriter(t)
+	db := openMeta(t, h)
+	restoreTombstone := func(rel string, ms int64) {
+		c := h.tombstone(rel, ms)
+		if _, err := db.Exec(`UPDATE versions SET restore_id = 5 WHERE id = ?`, c.VersionID); err != nil {
+			t.Fatal(err)
+		}
+		c.RestoreID = 5
+		h.w.add(c)
+	}
+	for i := range 25 {
+		restoreTombstone(fmt.Sprintf("d/f%02d", i), int64(i*10))
+	}
+	h.mustWrite(3500)
+	for i := range 25 {
+		restoreTombstone(fmt.Sprintf("d/g%02d", i), 4000+int64(i*10))
+	}
+	h.mustWrite(10_000)
+	if got := notes.all(); len(got) != 0 {
+		t.Errorf("notified %+v for the restore's own writes", got)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM actions WHERE kind = ?`, store.ActionRestore).Scan(&n); err != nil || n != 1 {
+		t.Errorf("%d restore actions, %v; want 1", n, err)
+	}
+}

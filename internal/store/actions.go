@@ -7,6 +7,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -194,7 +196,10 @@ func (m *Meta) timelinePage(ctx context.Context, labels *LabelCipher, where stri
 // each of its versions. A version that is gone (GC) or that has an action
 // already is skipped, and an action left with no version is not written,
 // so writing the same actions again, after a COMMIT that returned an
-// error but committed, changes nothing.
+// error but committed, changes nothing. A restore's action whose restore
+// has a version in an action already adds its versions to that action,
+// whose seqs and times it extends, so a restore is one action however
+// late its writes are captured (T1.4.5); a restore action has no label.
 func (m *Meta) AddActions(ctx context.Context, labels *LabelCipher, actions []Action) error {
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -218,17 +223,37 @@ func (m *Meta) AddActions(ctx context.Context, labels *LabelCipher, actions []Ac
 	if err != nil {
 		return fmt.Errorf("write actions: %w", err)
 	}
+	restoreAction, err := tx.PrepareContext(ctx, `SELECT action_id FROM versions WHERE restore_id = ? AND action_id IS NOT NULL LIMIT 1`)
+	if err != nil {
+		return fmt.Errorf("write actions: %w", err)
+	}
+	extend, err := tx.PrepareContext(ctx, `UPDATE actions SET started_seq = min(started_seq, ?2), ended_seq = max(coalesce(ended_seq, ?3), ?3),
+		started_at_ms = min(started_at_ms, ?4), ended_at_ms = max(coalesce(ended_at_ms, ?5), ?5) WHERE id = ?1`)
+	if err != nil {
+		return fmt.Errorf("write actions: %w", err)
+	}
 	for _, a := range actions {
-		res, err := insert.ExecContext(ctx, int64(a.Kind), a.StartedSeq, a.EndedSeq, a.StartedAtMS, a.EndedAtMS)
-		if err != nil {
-			return fmt.Errorf("write actions: %w", err)
+		var id int64
+		joined := false
+		if a.Kind == ActionRestore && a.RestoreID != 0 {
+			switch err := restoreAction.QueryRowContext(ctx, a.RestoreID).Scan(&id); {
+			case err == nil:
+				joined = true
+			case !errors.Is(err, sql.ErrNoRows):
+				return fmt.Errorf("write actions: %w", err)
+			}
 		}
-		id, err := res.LastInsertId()
-		if err != nil {
-			return fmt.Errorf("write actions: %w", err)
+		if !joined {
+			res, err := insert.ExecContext(ctx, int64(a.Kind), a.StartedSeq, a.EndedSeq, a.StartedAtMS, a.EndedAtMS)
+			if err != nil {
+				return fmt.Errorf("write actions: %w", err)
+			}
+			if id, err = res.LastInsertId(); err != nil {
+				return fmt.Errorf("write actions: %w", err)
+			}
 		}
 		// The label is bound to the row's id, known only now.
-		if a.Label != "" {
+		if a.Label != "" && !joined {
 			row := ActionRow{ID: id, Kind: int64(a.Kind), StartedSeq: a.StartedSeq, StartedAtMS: a.StartedAtMS}
 			if _, err := label.ExecContext(ctx, labels.Seal(row, a.Label), id); err != nil {
 				return fmt.Errorf("write actions: %w", err)
@@ -246,7 +271,12 @@ func (m *Meta) AddActions(ctx context.Context, labels *LabelCipher, actions []Ac
 			}
 			set += n
 		}
-		if set == 0 {
+		switch {
+		case joined && set > 0:
+			if _, err := extend.ExecContext(ctx, id, a.StartedSeq, a.EndedSeq, a.StartedAtMS, a.EndedAtMS); err != nil {
+				return fmt.Errorf("write actions: %w", err)
+			}
+		case !joined && set == 0:
 			if _, err := remove.ExecContext(ctx, id); err != nil {
 				return fmt.Errorf("write actions: %w", err)
 			}
@@ -267,11 +297,14 @@ func (m *Meta) MarkRisky(ctx context.Context, id int64) error {
 }
 
 // Ungrouped returns the versions that belong to no action, by seq, as
-// changes at their captured_at_ms with their NoEvent: those of a daemon
-// that stopped before it grouped them (T1.3.7).
+// changes at their captured_at_ms with their NoEvent and restore id: those
+// of a daemon that stopped before it grouped them (T1.3.7). A pre-restore
+// copy of a restore that was never recorded (restore_id 0) is left out:
+// that restore changed nothing, so it has no action (T1.4.5).
 func (m *Meta) Ungrouped(ctx context.Context) ([]Change, error) {
-	rows, err := m.db.QueryContext(ctx, `SELECT v.id, v.seq, p.rel_path, v.captured_at_ms, v.no_event
-		FROM versions v JOIN paths p ON p.id = v.path_id WHERE v.action_id IS NULL ORDER BY v.seq, v.id`)
+	rows, err := m.db.QueryContext(ctx, `SELECT v.id, v.seq, p.rel_path, v.captured_at_ms, v.no_event, coalesce(v.restore_id, 0)
+		FROM versions v JOIN paths p ON p.id = v.path_id WHERE v.action_id IS NULL AND v.restore_id IS NOT 0
+		ORDER BY v.seq, v.id`)
 	if err != nil {
 		return nil, fmt.Errorf("read ungrouped versions: %w", err)
 	}
@@ -279,7 +312,7 @@ func (m *Meta) Ungrouped(ctx context.Context) ([]Change, error) {
 	var out []Change
 	for rows.Next() {
 		var c Change
-		if err := rows.Scan(&c.VersionID, &c.Seq, &c.Path, &c.AtMS, &c.NoEvent); err != nil {
+		if err := rows.Scan(&c.VersionID, &c.Seq, &c.Path, &c.AtMS, &c.NoEvent, &c.RestoreID); err != nil {
 			return nil, fmt.Errorf("read ungrouped versions: %w", err)
 		}
 		out = append(out, c)

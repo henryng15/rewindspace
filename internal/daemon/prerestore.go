@@ -8,6 +8,7 @@ package daemon
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -84,6 +85,8 @@ func (c *wsCapture) Snapshot(ctx context.Context, paths []string) ([]restore.Sna
 			continue
 		}
 		w.Version.Seq = first + int64(i)
+		// The restore has no id yet: its Begin claims the copy (T1.4.5).
+		w.Version.RestoreID = sql.NullInt64{Valid: true}
 		p, err := c.submit(rel, w)
 		if err == nil {
 			pending = append(pending, stored{i, p})
@@ -238,14 +241,17 @@ func (c *wsCapture) statBeneath(rel string) (unix.Stat_t, error) {
 func (c *wsCapture) applier() *restore.Applier {
 	return &restore.Applier{Root: c.root, Objects: c.objs, Snapshots: c,
 		Journal:     restoreJournal{MetaJournal: &restore.MetaJournal{Meta: c.meta}, c: c},
-		Unsupported: c.unsupportedDirs()}
+		Unsupported: c.unsupportedDirs(), OnSkip: c.restoreSkipped}
 }
 
 // restoreJournal is the journal of the restores of the workspace. Once a
 // restore is recorded, its Begin hands the pre-restore copies to the
 // timeline writer with the restore's id (store.Change.RestoreID), so they
 // join the restore's action and no other source claims them (section
-// 5.7.8). The restore's id is known only here, after the checkpoint.
+// 5.7.8). The restore's id is known only here, after the checkpoint. Its
+// Begin and Restart tell the capture which writes are the restore's, its
+// BatchDone and Failed when they are written, and its Failed and Committed
+// that the restore ended (T1.4.5, section 5.7.10).
 type restoreJournal struct {
 	*restore.MetaJournal
 	c *wsCapture
@@ -253,8 +259,12 @@ type restoreJournal struct {
 
 func (j restoreJournal) Begin(ctx context.Context, p restore.Plan, policy restore.ConflictPolicy, pre []restore.Snapshot) (int64, error) {
 	id, err := j.MetaJournal.Begin(ctx, p, policy, pre)
-	if err != nil || j.c.timeline == nil {
+	if err != nil {
 		return id, err
+	}
+	j.c.restoreApplies(id, p.Items, 0)
+	if j.c.timeline == nil {
+		return id, nil
 	}
 	now := time.Now().UnixMilli()
 	for i, s := range pre {
@@ -271,4 +281,34 @@ func (j restoreJournal) Begin(ctx context.Context, p restore.Plan, policy restor
 			RestoreID: id, NoEvent: true})
 	}
 	return id, nil
+}
+
+func (j restoreJournal) Restart(ctx context.Context, id int64) error {
+	rec, err := j.MetaJournal.Load(ctx, id)
+	if err != nil {
+		return err
+	}
+	if err := j.MetaJournal.Restart(ctx, id); err != nil {
+		return err
+	}
+	j.c.restoreApplies(id, rec.Plan.Items, rec.Progress)
+	return nil
+}
+
+func (j restoreJournal) BatchDone(ctx context.Context, id int64, n int) error {
+	j.c.restoreWrote(id, n)
+	return j.MetaJournal.BatchDone(ctx, id, n)
+}
+
+func (j restoreJournal) Failed(ctx context.Context, id int64, e *restore.BatchError) error {
+	// The batch that failed may have renamed some of its items; the later
+	// ones were never written.
+	j.c.restoreFailed(id, e.End)
+	return j.MetaJournal.Failed(ctx, id, e)
+}
+
+func (j restoreJournal) Committed(ctx context.Context, id int64) error {
+	err := j.MetaJournal.Committed(ctx, id)
+	j.c.restoreEnded(id)
+	return err
 }
