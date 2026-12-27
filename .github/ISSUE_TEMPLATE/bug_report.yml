@@ -1,0 +1,70 @@
+name: Bug report
+description: Something does not work as the user guide says. For a missing or wrong file version, use "Data loss" instead.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Check the [limitations](https://github.com/henryng15/rewindspace/blob/HEAD/docs/user/limitations.md) first: some behaviour is known and documented.
+
+        **Never paste secrets, keys, tokens or the content of your files.** Describe files by size and kind; remove any path or name you do not want to share.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest steps that show the bug, if you know them.
+      placeholder: |
+        1. Protect a folder with ...
+        2. Run ...
+        3. The Timeline shows ...
+  - type: input
+    id: version
+    attributes:
+      label: Rewindspace version
+      description: From the Extensions view, or `rws --version`.
+    validations:
+      required: true
+  - type: input
+    id: vscode
+    attributes:
+      label: VS Code version
+      description: Help > About. Say if you use a Remote - WSL window.
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS and kernel
+      description: For example "Ubuntu 24.04, kernel 6.8" or "WSL2, Ubuntu 24.04, kernel 6.6".
+    validations:
+      required: true
+  - type: input
+    id: filesystem
+    attributes:
+      label: Filesystem of the folder
+      description: ext4, btrfs, xfs or other; on WSL2, whether the folder is under `/mnt/`.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `rws doctor <folder>` and `rws status`
+      description: Or the status bar text and the Protection Report, if the command line is not at hand.
+      render: text
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy
+      options:
+        - label: This report contains no secrets, keys, tokens or file contents.
+          required: true

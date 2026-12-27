@@ -4,7 +4,8 @@
 // dist/extension.js, media/, bin/linux-x64/rewindspaced built from this repo), opens
 // a temporary folder in a downloaded VS Code, and loads out/test/e2e/<entry>.js
 // in the extension host: index (the mocha suite) by default, or the entry
-// named by the first argument (s5Probe for spike S5). XDG_RUNTIME_DIR,
+// named by the first argument (s5Probe for spike S5, listingCapture for the
+// Marketplace screenshots of T1.8.5). XDG_RUNTIME_DIR,
 // XDG_STATE_HOME and XDG_DATA_HOME point into the temporary folder, and the
 // session bus nowhere, so the daemon the extension starts never touches the
 // user's own store or keychain. VS Code needs a display: run it under
@@ -45,6 +46,26 @@ import { Method } from "../../src/protocol";
 // This file runs as out/test/e2e/runTest.js.
 const extensionRoot = path.resolve(__dirname, "..", "..", "..");
 const repoRoot = path.resolve(extensionRoot, "..");
+
+/** User settings of the listing screenshot capture (listingCapture.ts). */
+const LISTING_SETTINGS = {
+  "window.newWindowDimensions": "fullscreen",
+  "window.dialogStyle": "custom",
+  "window.commandCenter": false,
+  "chat.disableAIFeatures": true,
+  "workbench.startupEditor": "none",
+  "workbench.tips.enabled": false,
+  "workbench.welcomePage.walkthroughs.openOnInstall": false,
+  "workbench.layoutControl.enabled": false,
+  "editor.minimap.enabled": false,
+  "editor.lightbulb.enabled": "off",
+  // The demo project has no node_modules: no type errors on the picture.
+  "typescript.validate.enable": false,
+  "telemetry.telemetryLevel": "off",
+  "update.mode": "none",
+  "extensions.ignoreRecommendations": true,
+  "git.enabled": false,
+};
 
 /** How long the daemon gets to exit after daemon.shutdown before it is killed. */
 const SHUTDOWN_WAIT_MS = 10_000;
@@ -126,6 +147,13 @@ async function main(): Promise<number> {
     mkdirSync(workspace);
     const workspaceFile = path.join(tmp, "e2e.code-workspace");
     writeFileSync(workspaceFile, JSON.stringify({ folders: [{ path: "workspace" }] }));
+    if (entry === "listingCapture") {
+      // A window that fills the screen, with dialogs drawn inside it and
+      // nothing on screen that is not about Rewindspace (T1.8.5).
+      const user = path.join(tmp, "user-data", "User");
+      mkdirSync(user, { recursive: true });
+      writeFileSync(path.join(user, "settings.json"), JSON.stringify(LISTING_SETTINGS));
+    }
 
     await runTests({
       extensionDevelopmentPath: stage,

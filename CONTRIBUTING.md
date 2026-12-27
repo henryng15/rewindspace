@@ -106,7 +106,7 @@ export XDG_RUNTIME_DIR=$dev/run XDG_STATE_HOME=$dev/state XDG_DATA_HOME=$dev/dat
 
 ## Package the VSIX
 
-The manual [release.yml](.github/workflows/release.yml) workflow builds an unsigned `linux-x64` VSIX and uploads it as a workflow artifact; it publishes nothing. The same build locally, from the repository root:
+The [release.yml](.github/workflows/release.yml) workflow builds the `linux-x64` binaries and VSIX. Run by hand, it uploads them unsigned as a workflow artifact and publishes nothing. On a tag push `v*` (not a manual run, even on a tag) it also signs them with Sigstore, attaches them to a GitHub pre-release and publishes the VSIX as a pre-release to the Marketplace and Open VSX (see [Release](#release)). The same build locally, from the repository root:
 
 ```sh
 cd extension && npm ci && npm run build && cd ..
@@ -116,6 +116,39 @@ cd extension && npm run package    # writes rewindspace-linux-x64.vsix
 ```
 
 To try it, run `code --install-extension rewindspace-linux-x64.vsix` from a terminal of a Remote - WSL window, then reload the window: the status bar shows `Rewindspace: connected`.
+
+`npx vsce ls` in `extension/` lists the files the package will hold. The listing page is `extension/README.md`; its screenshots under `extension/media/listing/` are linked from the repository, not packaged. To take them again (a scripted run of the VS Code e2e harness):
+
+```sh
+cd extension && RWS_LISTING_OUT=$PWD/media/listing xvfb-run -a -s "-screen 0 1280x800x24" npm run capture:listing
+```
+
+## Release
+
+The owner publishes; nothing else does.
+
+Once, before the first release:
+
+1. Make the repository public. The listing page links its screenshots and the user docs on GitHub (`raw/HEAD` and `blob/HEAD`), so they break while the repository is private.
+2. Choose a license, put it in `extension/LICENSE`, add `!LICENSE` to `extension/.vscodeignore` and remove `--skip-license` from the `package` script.
+3. Create the Marketplace publisher `henryng15` and the Open VSX namespace of the same name (`npx ovsx create-namespace henryng15 -p <token>`, after signing the Eclipse publisher agreement).
+4. Create the GitHub environment `release`: restrict its deployment branches and tags to the tag pattern `v*` (Selected branches and tags), add the owner as required reviewer, and add the secrets `VSCE_PAT` (an Azure DevOps token with the Marketplace Manage scope) and `OVSX_PAT` there only. Without the tag rule, a workflow on any branch could name the environment and read the tokens.
+5. Add a tag ruleset for `v*` so that only the owner can create, move or delete those tags.
+6. Create the issue labels `bug`, `data-loss`, `urgent` and `enhancement`, which the issue forms apply.
+
+For each release, follow [engineering standards section 4.2](docs/03-engineering-standards.md#42-release-process):
+
+1. Move the entries of `## [Unreleased]` in `extension/CHANGELOG.md` (Keep a Changelog) under the new version with the date, and add the benchmark summary.
+2. Set the version in `extension/package.json` (an odd minor for a pre-release, for example `0.1.0`) and commit both on `main`.
+3. Push the tag `v<version>` and approve the `release` environment when the run asks. The workflow refuses a tag that does not match the version.
+
+Check a signed file of the release with:
+
+```sh
+cosign verify-blob --bundle rws-linux-x64.sigstore.json \
+  --certificate-identity "https://github.com/henryng15/rewindspace/.github/workflows/release.yml@refs/tags/v0.1.0" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com rws-linux-x64
+```
 
 ## Rebuild the meta_v1 fixture
 
