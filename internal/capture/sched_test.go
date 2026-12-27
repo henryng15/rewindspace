@@ -912,7 +912,7 @@ func TestSchedCloseNotes(t *testing.T) {
 		h.want()
 		h.s.Close()
 		h.s.Complete(renamed("a", "b", 1), durableResult(Stat{}, 2))
-		h.want(tomb("b", 2))
+		h.want(tomb("a", 1), tomb("b", 2))
 	})
 	t.Run("half at close", func(t *testing.T) {
 		h := newSched(t)
@@ -1021,7 +1021,8 @@ func TestSchedScanFailedInScanMode(t *testing.T) {
 
 // TestSchedRename: IN_MOVED_FROM and IN_MOVED_TO with the same cookie
 // within 100 ms are one rename: the new path gets a version with the
-// same object, nothing is read (P1-FR-16), in either order.
+// same object, nothing is read (P1-FR-16), in either order; the old path
+// gets its tombstone once the rename is stored.
 func TestSchedRename(t *testing.T) {
 	for _, toFirst := range []bool{false, true} {
 		t.Run(fmt.Sprintf("to first %v", toFirst), func(t *testing.T) {
@@ -1055,7 +1056,7 @@ func TestSchedRename(t *testing.T) {
 				t.Errorf("version of the new path = %d, want 8", e.Version)
 			}
 			h.after(time.Second)
-			h.want()
+			h.want(tomb("a.txt", 7)) // the old path's, once the rename is stored
 		})
 	}
 }
@@ -1652,7 +1653,7 @@ func TestSchedRenameDirty(t *testing.T) {
 		h.after(150 * time.Millisecond)
 		h.want()
 		h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
-		h.want(read("b.txt"))
+		h.want(tomb("a.txt", 7), read("b.txt"))
 	})
 	t.Run("target", func(t *testing.T) {
 		h := newSched(t)
@@ -1668,6 +1669,85 @@ func TestSchedRenameDirty(t *testing.T) {
 		h.wantState("b.txt", PathClean)
 		h.after(time.Second)
 		h.want()
+	})
+}
+
+// TestSchedRenameAway: the source of a rename gets its tombstone once the
+// rename is stored, unless a file was made at it again by then (scenario
+// S-07, vim with backupcopy=no: notes.txt is renamed to notes.txt~, a new
+// notes.txt is written and the backup deleted). The path then keeps its
+// history: the new file is read as a modify, and it gets the tombstone of
+// the earlier version if it goes before its read; a rename of it gives
+// the new name no version of the earlier content (section 5.4).
+func TestSchedRenameAway(t *testing.T) {
+	// saved runs the save up to the commit of the rename: the new
+	// notes.txt is made but not read yet.
+	saved := func(t *testing.T) *sched {
+		h := newSched(t)
+		put(t, h.root, "notes.txt", "v1")
+		h.durable("notes.txt", 7)
+		h.mv("notes.txt", "notes.txt~", 5)
+		h.want(renamed("notes.txt", "notes.txt~", 7))
+		put(t, h.root, "notes.txt", "v1 and v2")
+		h.ev(OpCreate, "notes.txt")
+		h.ev(OpModify, "notes.txt")
+		h.ev(OpCloseWrite, "notes.txt")
+		h.rm("notes.txt~")
+		h.want()
+		h.s.Complete(renamed("notes.txt", "notes.txt~", 7), durableResult(Stat{}, 8))
+		h.want(tomb("notes.txt~", 8))
+		if e, _ := h.tab.Lookup("notes.txt"); e.Version != 7 {
+			t.Errorf("entry of the new notes.txt %+v, want the version 7 of the earlier file", e)
+		}
+		return h
+	}
+	t.Run("save", func(t *testing.T) {
+		h := saved(t)
+		h.after(150 * time.Millisecond)
+		h.want(read("notes.txt"))
+	})
+	t.Run("deleted before its read", func(t *testing.T) {
+		h := saved(t)
+		at := h.clock.now()
+		h.rm("notes.txt")
+		h.want(missed("notes.txt", at), tomb("notes.txt", 7))
+	})
+	t.Run("renamed before its read", func(t *testing.T) {
+		h := saved(t)
+		h.mv("notes.txt", "other.txt", 6)
+		h.want(tomb("notes.txt", 7))
+		h.after(150 * time.Millisecond)
+		h.want(read("other.txt"))
+	})
+	// Review of the rename-away fix, should-fix 1 (spec 2.2): a barrier
+	// that began after the rename and before the new file was made saw
+	// the path absent, so the path keeps its tombstone, which goes out
+	// with the rename's generation: the barrier waits for it (the worker
+	// holds it once offered), not for the new file.
+	t.Run("barrier before the new file", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "notes.txt", "v1")
+		h.durable("notes.txt", 7)
+		h.mv("notes.txt", "notes.txt~", 5)
+		h.want(renamed("notes.txt", "notes.txt~", 7))
+		h.begin()
+		put(t, h.root, "notes.txt", "v1 and v2")
+		h.ev(OpCreate, "notes.txt")
+		h.ev(OpCloseWrite, "notes.txt")
+		h.s.Complete(renamed("notes.txt", "notes.txt~", 7), durableResult(Stat{}, 8))
+		h.want(tomb("notes.txt", 7))
+		if e, _ := h.tab.Lookup("notes.txt"); e.Version != 0 || e.Earlier {
+			t.Errorf("entry of the new notes.txt %+v, want a new file with no version", e)
+		}
+	})
+	t.Run("nothing made again", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "a.txt", "a")
+		h.durable("a.txt", 7)
+		h.mv("a.txt", "b.txt", 5)
+		h.want(renamed("a.txt", "b.txt", 7))
+		h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
+		h.want(tomb("a.txt", 7))
 	})
 }
 
@@ -2076,7 +2156,7 @@ func TestSchedRenameThenDelete(t *testing.T) {
 	h.ev(OpDelete, "b.txt")
 	h.want()
 	h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
-	h.want(tomb("b.txt", 8))
+	h.want(tomb("a.txt", 7), tomb("b.txt", 8))
 }
 
 // TestSchedAtomicSaveTempRead is the regression test of PR 57 review
@@ -2138,7 +2218,7 @@ func TestSchedRenameOrder(t *testing.T) {
 		h.mv("c.txt", "b.txt", 2)
 		h.want()
 		h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
-		h.want(tomb("b.txt", 8), renamed("c.txt", "b.txt", 9))
+		h.want(tomb("a.txt", 7), tomb("b.txt", 8), renamed("c.txt", "b.txt", 9))
 	})
 	t.Run("mv a b; mv b c; mv d b", func(t *testing.T) {
 		h := newSched(t)
@@ -2152,9 +2232,9 @@ func TestSchedRenameOrder(t *testing.T) {
 		h.mv("d.txt", "b.txt", 3)
 		h.want()
 		h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
-		h.want(renamed("b.txt", "c.txt", 8))
+		h.want(tomb("a.txt", 7), renamed("b.txt", "c.txt", 8))
 		h.s.Complete(renamed("b.txt", "c.txt", 8), durableResult(Stat{}, 9))
-		h.want(renamed("d.txt", "b.txt", 20))
+		h.want(tomb("b.txt", 8), renamed("d.txt", "b.txt", 20))
 	})
 	t.Run("mv a b; mv b c; rm c", func(t *testing.T) {
 		h := newSched(t)
@@ -2166,9 +2246,9 @@ func TestSchedRenameOrder(t *testing.T) {
 		h.rm("c.txt")
 		h.want()
 		h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
-		h.want(renamed("b.txt", "c.txt", 8))
+		h.want(tomb("a.txt", 7), renamed("b.txt", "c.txt", 8))
 		h.s.Complete(renamed("b.txt", "c.txt", 8), durableResult(Stat{}, 9))
-		h.want(tomb("c.txt", 9))
+		h.want(tomb("b.txt", 8), tomb("c.txt", 9))
 	})
 }
 
@@ -2414,7 +2494,7 @@ func (m *modelStore) completeRename(s *Scheduler, i int) {
 	m.renames = slices.Delete(m.renames, i, i+1)
 	m.next++
 	m.content[m.next], m.pathOf[m.next] = m.content[w.Version], w.Path
-	m.latest[w.Path], m.latest[w.From] = m.next, 0
+	m.latest[w.Path] = m.next // the source's tombstone is queued now
 	s.Complete(w, durableResult(Stat{}, m.next))
 }
 

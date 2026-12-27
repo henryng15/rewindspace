@@ -32,9 +32,10 @@ const (
 	WorkTombstone
 	// WorkRename records the rename of From to Path (P1-FR-16): Path
 	// gets a content version with the object of Version, the last
-	// durable version of From, and From gets a tombstone with
-	// renamed_to Path. Nothing is read. It is reported back with
-	// Complete, with the id of the new version of Path.
+	// durable version of From. Nothing is read. It is reported back with
+	// Complete, with the id of the new version of Path. From gets its
+	// tombstone as a WorkTombstone after that, unless a file was made at
+	// From again by then (phase 1 section 5.4, "Rename away").
 	WorkRename
 	// WorkMissed records a missed-version marker for Path (P1-FR-15): a
 	// change seen at LastEvent was not captured.
@@ -86,7 +87,8 @@ type Work struct {
 	// scan mode), when the scan found it; it is zero for the read of a
 	// change any other scan or the ingest found, and for a second read
 	// (Recheck). For a WorkTombstone it is when such a folder scan found
-	// the file gone, else zero.
+	// the file gone, or the time of the stored rename that took the file
+	// away (Result.At), else zero.
 	LastEvent time.Time
 	// Reconcile says that a scan found the change, not an event: the
 	// version's source is reconcile (P1-FR-19).
@@ -184,6 +186,11 @@ type Result struct {
 	// Racy, with OutcomeChanged, says nothing was read because the file
 	// changed in the current tick (spec section 8).
 	Racy bool
+	// At, on a durable WorkRename, is the time its version was stamped
+	// with. The source's tombstone takes it as its LastEvent, so the two
+	// rows of the rename have one time and fall in one action (phase 1
+	// section 5.6; review of the rename-away fix, should-fix 2).
+	At time.Time
 }
 
 // storeFail is why a path is not stored (Scheduler.unstored).
@@ -1081,20 +1088,21 @@ func (s *Scheduler) ingestStats(st *Stats) {
 // was deleted or renamed over during the read, as that change was never
 // read.
 //
-// For a rename, OutcomeDurable says both versions were stored: it gives
-// w.Path its version r.Version, in the table and in every waiting item
-// that took the placeholder, and lets the work on w.From and w.Path that
-// waited for it go. Every WorkRename must be reported, or that work
-// waits for good. Any other outcome says the rename was not stored, or
-// not whole: w.Path has no version of its own (0 in place of the
-// placeholder, and a tombstone of it waiting for the rename is dropped),
-// it is read again as new content if the table still knows it (in a
-// folder in scan mode it is forgotten, so the folder's scan finds it as
-// new), and w.From gets its tombstone again, ahead of the later work on
-// w.From. A rename waiting to copy the version of w.Path has nothing to
-// copy: it is not offered, and its target is handled the same way. A
-// part that was stored after all is then stored a second time, a
-// duplicate row but never a wrong latest version.
+// For a rename, OutcomeDurable says the version of w.Path was stored: it
+// gives w.Path its version r.Version, in the table and in every waiting
+// item that took the placeholder, queues the tombstone of w.From
+// (renamedAway), and lets the work on w.From and w.Path that waited for
+// it go. Every WorkRename must be reported, or that work waits for good.
+// Any other outcome says the rename was not stored: w.Path has no
+// version of its own (0 in place of the placeholder, and a tombstone of
+// it waiting for the rename is dropped), it is read again as new content
+// if the table still knows it (in a folder in scan mode it is forgotten,
+// so the folder's scan finds it as new), and w.From gets its tombstone,
+// ahead of the later work on w.From. A rename waiting to copy the
+// version of w.Path has nothing to copy: it is not offered, and its
+// target is handled the same way. A version that was stored after all
+// is then stored a second time, a duplicate row but never a wrong latest
+// version.
 //
 // After Close, Complete still records the outcome, and the tombstones
 // and missed markers it makes are offered (see Close).
@@ -1121,6 +1129,7 @@ func (s *Scheduler) Complete(w Work, r Result) {
 				delete(s.unstored, w.Path)
 			}
 			s.resolve(w.Path, ph, r.Version)
+			s.renamedAway(w, cr.gen, r.At)
 			break
 		}
 		s.renameLost(w, ph, now, r)
@@ -1136,6 +1145,33 @@ func (s *Scheduler) Complete(w Work, r Result) {
 	}
 	s.stamp = 0
 	s.pump(now)
+}
+
+// renamedAway ends the history of the source of the rename w, stored
+// with the generation gen: its tombstone, unless a file was made at the
+// source again since (an editor that renames the file away to a backup
+// and writes a new one, phase 1 section 5.4, "Rename away") and no
+// barrier began in between. That file then goes on with the source's
+// history: it is read as a modify, and its entry takes the source's
+// version, marked Earlier, so it gets the tombstone of that version if it
+// goes before it is read. Its oldest unread change must be of gen: a
+// barrier that began after the rename and before the new file saw the
+// path absent and waits for the tombstone, which has gen (review of the
+// rename-away fix, should-fix 1, spec 2.2). Reads and work on the source
+// wait for the rename, so nothing at the source is stored yet, and the
+// work waiting on it came after the rename. With such work (a file
+// renamed onto the source, a missed marker), the file there now is not
+// the next one after the rename. In every other case the source gets its
+// tombstone, ahead of that work, as in renameLost, with the time at of
+// the rename's version.
+func (s *Scheduler) renamedAway(w Work, gen int64, at time.Time) {
+	later := slices.ContainsFunc(s.notes, func(n note) bool { return n.w.Path == w.From || n.w.From == w.From })
+	e, known := s.table.Lookup(w.From)
+	if d := s.debts[w.From]; known && !later && e.Version == 0 && d != nil && d.unread != 0 && d.unread <= gen {
+		_ = s.table.Upsert(w.From, func(e *Entry) { e.Version, e.Earlier = w.Version, true })
+		return
+	}
+	s.notes = slices.Insert(s.notes, 0, note{w: Work{Kind: WorkTombstone, Path: w.From, Version: w.Version, LastEvent: at}, gen: gen})
 }
 
 // renameLost handles the rename w with the placeholder ph that was not
@@ -2325,10 +2361,11 @@ func (s *Scheduler) landFile(from *half, h held, q string, now time.Time, checkS
 		}
 		return
 	}
-	if h.raced != 0 {
+	if h.raced != 0 || h.entry.Earlier {
 		// The version stored for h is of the file made at h since
-		// (racedRead), not of the file moved to q: q gets no version of
-		// it, and is read for the change h owes (T1.2.22).
+		// (racedRead), or of the file there before (Earlier), not of the
+		// file moved to q: q gets no version of it, and is read for the
+		// change h owes (T1.2.22).
 		s.note(Work{Kind: WorkTombstone, Path: h.path, Version: h.entry.Version})
 		s.dirty(q, now, settleDelay)
 		return
