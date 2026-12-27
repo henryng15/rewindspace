@@ -23,6 +23,13 @@ const usage = `Usage:
   rws purge --workspace <path> | --all
                       delete the history of a protected folder, or of
                       all of them, after you type yes on a terminal
+  rws key export <file>
+                      write the master key to a new file, after you
+                      type yes on a terminal; anyone who has the file
+                      can read the history
+  rws key import <file>
+                      install a file that rws key export wrote, on a
+                      store whose key is lost (stop the daemon first)
   rws --version       print the version
 `
 
@@ -52,6 +59,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runStatus(stdout, stderr)
 	case cmd == "purge":
 		return purgeCommand(rest[1:], stdout, stderr)
+	case cmd == "key":
+		return keyCommand(rest[1:], stdout, stderr)
 	case cmd == "fsck":
 		return fsckCommand(rest[1:], stdout, stderr)
 	case cmd == "doctor" && len(rest) <= 2:

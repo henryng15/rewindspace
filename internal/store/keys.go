@@ -61,6 +61,25 @@ var (
 	// ErrKeyCorrupt: a stored key does not decode, or the keys directory
 	// holds both a key file and a keychain marker.
 	ErrKeyCorrupt = errors.New("master key: corrupt")
+	// ErrKeyMismatch: a key offered to ImportMasterKey does not open the
+	// store, or the store holds nothing to check it against.
+	ErrKeyMismatch = errors.New("master key: does not open this store")
+	// ErrKeyNotLost: ImportMasterKey found a key that works, or one it
+	// cannot call lost, and changed nothing.
+	ErrKeyNotLost = errors.New("master key: not lost")
+	// ErrKeyImportUnfinished: ImportMasterKey changed the keys directory
+	// and then failed. Before the key file was linked, running it again
+	// finishes the import; after the link, the key file is in place but
+	// its entry may not be durable yet, and a rerun finds a key that works
+	// (ErrKeyNotLost).
+	ErrKeyImportUnfinished = errors.New("master key: import unfinished")
+)
+
+// linkFile is os.Link and createTemp is os.CreateTemp; tests replace
+// them to fail the link step or the temporary file.
+var (
+	linkFile   = os.Link
+	createTemp = os.CreateTemp
 )
 
 // ErrNotInKeychain is what a Keychain returns when it has no such item.
@@ -272,14 +291,21 @@ func readKeyFile(path string, uid int) ([MasterKeySize]byte, error) {
 	if err != nil {
 		return zero, fmt.Errorf("%w: %w", ErrKeyUnavailable, err)
 	}
-	key, err := decodeKey(bytes.TrimSuffix(b, []byte("\n")))
-	if err == nil && (len(b) == 0 || b[len(b)-1] != '\n') {
-		err = errors.New("no newline at the end")
-	}
+	key, err := parseKeyFile(b)
 	if err != nil {
 		return zero, fmt.Errorf("%w: %s: %v", ErrKeyCorrupt, path, err)
 	}
 	return key, nil
+}
+
+// parseKeyFile decodes the content of a key file: the encoding and a
+// newline.
+func parseKeyFile(b []byte) ([MasterKeySize]byte, error) {
+	key, err := decodeKey(bytes.TrimSuffix(b, []byte("\n")))
+	if err == nil && (len(b) == 0 || b[len(b)-1] != '\n') {
+		err = errors.New("no newline at the end")
+	}
+	return key, err
 }
 
 // checkPrivate checks that path, if it exists, is a directory (dir) or a
@@ -370,32 +396,261 @@ func writeMarker(keysDir, marker, storeID string, uid int) error {
 // fs.ErrExist and leaves an existing file alone. A crash leaves either no
 // file or the whole file: data goes to a temporary file that is synced and
 // then hard-linked into place, and the directory is synced after.
-func writeNew(dir, path string, data []byte) (err error) {
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*") // mode 0600
+func writeNew(dir, path string, data []byte) error {
+	tmp, err := writeTemp(dir, path, data)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
+	defer os.Remove(tmp)
+	if err := linkFile(tmp, path); err != nil {
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
+	return syncDir(dir)
+}
+
+// writeTemp writes data to a new 0600 temporary file in dir named after
+// path, synced, and returns its name. The caller removes it.
+func writeTemp(dir, path string, data []byte) (string, error) {
+	tmp, err := createTemp(dir, "."+filepath.Base(path)+".tmp-*") // mode 0600
+	if err != nil {
+		return "", err
 	}
-	if err := tmp.Close(); err != nil {
-		return err
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Sync()
 	}
-	if err := os.Link(tmp.Name(), path); err != nil {
-		return err
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
 	}
-	d, err := os.Open(dir)
+	if err != nil {
+		os.Remove(tmp.Name())
+		return "", err
+	}
+	return tmp.Name(), nil
+}
+
+// WriteKeyFile writes key to the new file path in the key file encoding,
+// for rws key export (T1.6.6). It takes the steps of the key file: a 0600
+// temporary file in the same directory, synced, hard-linked into place,
+// and the directory synced. A filesystem without hard links (FAT, exFAT
+// and some FUSE and network filesystems, where link fails with EPERM,
+// ENOTSUP or ENOSYS) gets the file written in place instead: created
+// with O_EXCL and mode 0600, written, synced, and the directory synced; a
+// torn copy fails the check value at import. Such a filesystem may ignore the mode,
+// so the caller checks it. An existing path, also a symlink, is never
+// replaced: the error then matches fs.ErrExist.
+func WriteKeyFile(path string, key [MasterKeySize]byte) error {
+	dir, data := filepath.Dir(path), append(encodeKey(key), '\n')
+	err := writeNew(dir, path, data)
+	var le *os.LinkError
+	if errors.As(err, &le) && (errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.ENOSYS)) {
+		return writeInPlace(dir, path, data)
+	}
+	return err
+}
+
+// writeInPlace creates path with O_EXCL and mode 0600, writes data, and
+// syncs the file and dir. A file it created and could not finish is
+// removed.
+func writeInPlace(dir, path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
-	defer d.Close()
-	return d.Sync()
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(path)
+		return err
+	}
+	return syncDir(dir)
+}
+
+// ImportMasterKey installs the key file src, as WriteKeyFile writes it,
+// as keys/master.key of the store in dataDir (rws key import, T1.6.6). It
+// does so only when the store's key is lost, and never replaces a key
+// that works:
+//
+//   - The store's key opens, or the store's key is damaged or unsafe
+//     (ErrKeyCorrupt, ErrKeyPermissions): ErrKeyNotLost. A keychain that
+//     has no item or does not answer is a lost key: the check below
+//     proves the file holds the same key.
+//   - src is not a whole version 1 key file: ErrKeyCorrupt.
+//   - The key authenticates no pack record of the store, or the store
+//     holds none to check it against: ErrKeyMismatch.
+//
+// A keychain store loses its marker, so the key file is the store's key
+// from then on. The marker goes before the key file is linked: a crash in
+// between leaves neither, which is still a lost key, and the import can
+// run again. A failure after the marker is gone, or after the link, is
+// ErrKeyImportUnfinished; any other error changed nothing. The caller
+// holds the daemon lock.
+func ImportMasterKey(dataDir, storeID string, kc Keychain, src string) error {
+	uid := os.Getuid()
+	var sid [16]byte
+	if len(storeID) != 2*len(sid) {
+		return fmt.Errorf("master key: store id %q is not 32 hex digits", storeID)
+	}
+	if _, err := hex.Decode(sid[:], []byte(storeID)); err != nil {
+		return fmt.Errorf("master key: store id %q is not 32 hex digits", storeID)
+	}
+	keysDir := filepath.Join(dataDir, KeysDirName)
+	keyFile := filepath.Join(keysDir, KeyFileName)
+	marker := filepath.Join(keysDir, KeychainMarkerName)
+
+	_, _, openErr := openMasterKey(dataDir, storeID, kc, uid, false)
+	switch {
+	case openErr == nil:
+		return fmt.Errorf("%w: the key of this store works; nothing was changed", ErrKeyNotLost)
+	case errors.Is(openErr, ErrKeyCorrupt) || errors.Is(openErr, ErrKeyPermissions) || !errors.Is(openErr, ErrKeyUnavailable):
+		return fmt.Errorf("%w: %w; a key is imported only when the store's key is missing", ErrKeyNotLost, openErr)
+	}
+	// A keychain store whose keychain has no item, or does not answer
+	// (for now or for good), goes on: the key is checked against the
+	// store's records below, so it is the same key, and installing it as
+	// the key file replaces nothing that works.
+	haveMarker, err := present(marker)
+	if err != nil {
+		return err
+	}
+
+	key, err := readImportFile(src)
+	if err != nil {
+		return err
+	}
+	if err := keyOpensStore(dataDir, sid, key); err != nil {
+		return err
+	}
+
+	// The keys directory may be lost too; its new entry is synced, so a
+	// crash cannot drop the key file with it.
+	if err := mkdirAllSync(keysDir); err != nil {
+		return fmt.Errorf("%w: cannot make %s: %w", ErrKeyUnavailable, keysDir, err)
+	}
+	if _, err := checkPrivate(keysDir, true, uid); err != nil {
+		return err
+	}
+	// The steps most likely to fail, writing and syncing the key, come
+	// before the first change: the key goes to a temporary file, then the
+	// marker goes, then the key file is linked into place.
+	tmp, err := writeTemp(keysDir, keyFile, append(encodeKey(key), '\n'))
+	if err != nil {
+		return fmt.Errorf("%w: cannot write %s: %w", ErrKeyUnavailable, keyFile, err)
+	}
+	defer os.Remove(tmp)
+	unfinished := func(err error) error {
+		return fmt.Errorf("%w: the keychain marker %s was removed, but %s was not written (%w); the store now holds neither, and running the import again finishes it", ErrKeyImportUnfinished, marker, keyFile, err)
+	}
+	if haveMarker {
+		if err := os.Remove(marker); err != nil {
+			return fmt.Errorf("%w: cannot remove %s: %w", ErrKeyUnavailable, marker, err)
+		}
+		if err := syncDir(keysDir); err != nil {
+			return unfinished(err)
+		}
+	}
+	if err := linkFile(tmp, keyFile); err != nil {
+		if haveMarker {
+			return unfinished(err)
+		}
+		return fmt.Errorf("%w: cannot write %s: %w", ErrKeyUnavailable, keyFile, err)
+	}
+	if err := syncDir(keysDir); err != nil {
+		return fmt.Errorf("%w: %s is in place, but %s could not be synced (%w), so a crash before the next sync could still lose it", ErrKeyImportUnfinished, keyFile, keysDir, err)
+	}
+	return nil
+}
+
+// readImportFile reads a key file that rws key export wrote. Its mode is
+// not checked: a copy may have lost it on the way, and the store's key
+// file is written new with mode 0600.
+func readImportFile(path string) ([MasterKeySize]byte, error) {
+	var zero [MasterKeySize]byte
+	// O_NONBLOCK: opening a FIFO would wait for a writer.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return zero, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return zero, err
+	}
+	if !fi.Mode().IsRegular() {
+		return zero, fmt.Errorf("%w: %s is not a regular file", ErrKeyCorrupt, path)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 4096))
+	if err != nil {
+		return zero, err
+	}
+	key, err := parseKeyFile(b)
+	if err != nil {
+		return zero, fmt.Errorf("%w: %s: %v", ErrKeyCorrupt, path, err)
+	}
+	return key, nil
+}
+
+// keyRecordsPerPack bounds how many records of one pack keyOpensStore
+// tries. A wrong key fails every record, the right one fails only a
+// damaged record.
+const keyRecordsPerPack = 3
+
+// keyOpensStore checks that key opens the store in dataDir: that its AEAD
+// key authenticates a pack record of a workspace. One record is enough:
+// a wrong key authenticates none. It tries the first records of each
+// pack, so a damaged record does not make the right key look wrong.
+func keyOpensStore(dataDir string, storeID [16]byte, key [MasterKeySize]byte) error {
+	k := DeriveKeys(key)
+	codec, err := NewRecordCodec(k.AEAD[:])
+	if err != nil {
+		return err
+	}
+	packs, err := filepath.Glob(filepath.Join(PackDir(filepath.Join(dataDir, WorkspacesDirName, "*")), "*"))
+	if err != nil {
+		return err
+	}
+	tried := 0
+	for _, p := range packs {
+		if _, _, err := parsePackFileName(p); err != nil {
+			continue
+		}
+		ok, n := keyOpensPack(p, storeID, codec)
+		if ok {
+			return nil
+		}
+		tried += n
+	}
+	if tried == 0 {
+		return fmt.Errorf("%w: it holds no stored copy to check the key against, so there is no history to recover; to start over, stop Rewindspace and move %s away", ErrKeyMismatch, dataDir)
+	}
+	return fmt.Errorf("%w: the key authenticates none of the %d stored records it was tried on", ErrKeyMismatch, tried)
+}
+
+// keyOpensPack reports whether codec authenticates one of the first
+// records of the pack at path, and how many records it tried. A pack
+// that cannot be read counts as none tried.
+func keyOpensPack(path string, storeID [16]byte, codec *RecordCodec) (bool, int) {
+	r, err := OpenPackReader(path, storeID)
+	if err != nil {
+		return false, 0
+	}
+	defer r.Close()
+	n := 0
+	for e, err := range r.Records() {
+		if err != nil || n == keyRecordsPerPack {
+			break
+		}
+		n++
+		if _, _, err := codec.open(nil, e.Raw); err == nil {
+			return true, n
+		}
+	}
+	return false, n
 }
 
 // DerivedKeys are the per-purpose keys of a store.

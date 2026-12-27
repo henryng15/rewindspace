@@ -37,7 +37,19 @@ Rewindspace stores nothing from outside the folders you protect.
 
 **The key.** When the store is created, Rewindspace makes a random 32-byte master key and puts it in your OS keychain (Secret Service, service name `rewindspace`). If no keychain is available, the key goes to `keys/master.key` inside the store, with mode `0600`, and VS Code warns once: "Rewindspace stores its encryption key in a 0600 file because no OS keychain was found." In that case a copy of the whole store folder includes the key, so encryption does not protect that copy.
 
-**Losing the key means losing your history.** Rewindspace never replaces a lost key with a new one, because a new key cannot read the old history.
+**Losing the key means losing your history.** Rewindspace never replaces a lost key with a new one, because a new key cannot read the old history. You can keep a copy of the key, see [Backing up the key](#backing-up-the-key).
+
+## Backing up the key
+
+The key can be lost: a keychain reset or a new login keyring loses it, and so does deleting `keys/master.key` or restoring the store folder from a backup without it. A copy of the key, kept somewhere else, lets you read the history again.
+
+**The trade-off.** The copy is the key itself. Anyone who has the file and a copy of the store can read every stored file version, command line and timeline label of every protected folder. Without a copy, a lost key loses the history; with one, the copy needs the same care as a password. Keep it away from the store and from this computer, for example on a USB stick in a drawer or in a password manager, and do not put it in a protected folder, a Git repository or a synced folder.
+
+**Export.** In a terminal, run `rws key export <file>`, for example `rws key export /media/usb/rewindspace.key`. It asks first: "Anyone who has this file can read the history of every protected folder." Type `yes` to write the file. It writes a new file with mode `0600`, readable only by you, and never prints the key. A USB stick formatted as FAT or exFAT does not keep file modes: then the file is readable by whoever can read the stick, and the command warns you to keep it safe. It refuses a file that already exists, a file inside a protected folder, whose history would keep the key, and a file inside the store folder itself. With the key in your keychain, the keychain may ask you to unlock it.
+
+**Import.** If Rewindspace reports that the key of the store is lost, stop the daemon and run `rws key import <file>` with the file you exported. It checks that the file is a whole key file and that the key opens your history, then installs it as `keys/master.key` in the store; start Rewindspace again to use it. It also works when the key was in a keychain that no longer answers. It changes nothing when the key of the store still works, when the file is damaged, when the key belongs to another store, or when the store holds no stored file version to check the key against: then there is no history to recover, and you can start over by stopping Rewindspace and moving the store folder away. After an import the key stays in that file, not in the keychain, with the warning about a key in a file.
+
+Moving the key between the keychain and a file is not offered.
 
 ## Secret files
 
@@ -77,6 +89,7 @@ Purge cannot remove copies that a backup or sync tool made before, and Rewindspa
 - **Paths and times** are readable by anyone who can read the store (see [Encryption at rest](#encryption-at-rest)).
 - **Programs running as your user**, including coding agents, can read your workspace itself, and Rewindspace does not protect its history from them. Store permissions (`0700` folders, `0600` files) keep other local users out, not programs that run as you.
 - **A key in a file** travels with every copy of the store folder.
+- **An exported key** lets anyone who has it read the history (see [Backing up the key](#backing-up-the-key)).
 - **Masking** of command lines covers only the token shapes listed above, and only on screen.
 - **Git objects** hard-linked into the store are not encrypted, including secrets committed to Git (see [Secret files](#secret-files)).
 - **The daemon log** stays after a purge (see [Where it is stored](#where-it-is-stored)).
@@ -88,7 +101,6 @@ This page describes the design of Phase 1. On the current development version:
 
 - Editor saves, terminal commands with their command lines, and the HEAD changes VS Code reports are recorded (task T1.3.1), encrypted as described above. The Timeline groups changes by the terminal commands and editor saves (task T1.3.7); the HEAD changes VS Code reports are not used yet. Old events are not removed yet; they stay until you purge the history or unregister the folder with its history deleted. Git operations found from `.git/` changes are stored as Timeline actions with their label encrypted (task T1.3.7), not as events.
 - The VS Code extension shows a basic status bar item and the Purge History command only. Protecting a folder with the secret-file question (task T1.7.1), Reveal diff (T1.7.3), the status tooltip and the key-file warning (T1.7.5, T1.7.6) and Stop Protecting (the daemon side, `workspace.unregister`, is T1.2.17) are not in it yet.
-- There is no way yet to export the key, so a lost key cannot be recovered.
 - The daemon does not rotate or shorten its log yet (task T1.8.8).
 - Retention and the quota are not enforced by the daemon yet (task T1.5.3): no history expires.
 - `rws doctor` checks the mode of the store folder only, not of everything in it; the daemon checks the whole store (task T1.6.1).
