@@ -31,26 +31,31 @@ export interface RiskyDeps {
   folders(): string[];
 }
 
-/** What a button does until the restore preview (T1.7.4) exists. */
+/** What a button does. */
 export interface RiskyActDeps {
   resume(workspaceId: string): void;
-  info(message: string): void;
   /** Reveals the action in the Timeline view (T1.7.2). */
   show(note: ActionRiskyParams): void;
   /** Opens the Protection Report at section (T1.7.5, T1.7.6). */
   report(section: ReportSection): void;
+  /** Opens the restore preview of the action's undo (T1.7.4). */
+  restore(note: ActionRiskyParams): void;
+  /** Resumes protection, then opens the restore preview once the reconcile scan ends (T1.7.4). */
+  review(note: ActionRiskyParams): void;
 }
 
 /** Acts on a button of the notification of note. */
 export function riskyAct(button: RiskyButton, note: ActionRiskyParams, d: RiskyActDeps): void {
   switch (button) {
     case "resume":
-    case "resumeAndReview":
-      // Review comes with the restore preview: for now both only resume.
       d.resume(note.workspace_id);
       return;
+    case "resumeAndReview":
+      d.review(note);
+      return;
     case "restore":
-      d.info("Rewindspace: restoring from a notification is not available yet.");
+      // Every restore goes through the preview (EXPERIENCE).
+      d.restore(note);
       return;
     case "show":
       // The expanded row lists each file with why it cannot be restored.

@@ -114,8 +114,14 @@ describe("walkthrough (T1.7.7)", () => {
     expect(steps.find((s) => s.id === "pause")?.description).toContain("New changes are not captured until you resume.");
     const media = (id: string) => readFileSync(path.join(root, mediaFile(steps.find((s) => s.id === id) as Step)), "utf8");
     expect(media("undo")).toContain(
-      "The current state will be saved first, except files the preview lists as not covered, so you can undo the restore.",
+      "The current state is saved first, except files the preview lists as not covered, so you can undo the restore",
     );
+    // The restore preview is built (T1.7.4): the media no longer calls it coming.
+    expect(media("undo")).toContain("`Restore 198 files` opens the restore preview before anything is written.");
+    expect(media("undo")).not.toMatch(/coming|not available yet/);
+    expect(media("pause")).toContain("marked `not copied`");
+    expect(media("pause")).not.toContain("not shown on the Timeline");
+    expect(media("timeline")).toContain("`Undo this action`");
     expect(media("limits")).toContain("5 GiB or 10% of the free space at registration, whichever is smaller");
   });
 });

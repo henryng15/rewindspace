@@ -25,12 +25,21 @@ import { activate } from "../extension";
 import { versionUri } from "../fileHistory";
 import { StatusNotifier } from "../notify/status";
 import { type Decision, Registrar } from "../register";
+import { RestoreFlow } from "../restore/flow";
 import { SETTING_KEYS, SettingsSync } from "../settings";
 
 import {
   Method,
+  Notification,
   PROTOCOL_VERSION,
   type HelloResult,
+  type FileHistoryResult,
+  type FileVersion,
+  type RestorePlanResult,
+  type RestoreProgressParams,
+  type TimelineAction,
+  type TimelineListResult,
+  type WorkspaceStatusResult,
   type HistoryPurgePrepareResult,
   type SettingKey,
   type StatusResult,
@@ -42,7 +51,7 @@ import { formatTime, presentBar, summarize } from "../status/text";
 import { StatusTracker, timing } from "../status/tracker";
 import { DaemonClient, type DaemonState } from "./client";
 import { daemonPaths } from "./paths";
-import { RpcClient, RpcError } from "./rpc";
+import { MAX_LINE_BYTES, RpcClient, RpcError } from "./rpc";
 import { connectSocket, spawnDaemon, type SpawnedDaemon } from "./spawn";
 
 const statusLabels: string[] = [];
@@ -1059,4 +1068,240 @@ describe.skipIf(!hasGo)("notifications against the real daemon (T1.7.6)", () => 
     tracker.dispose();
     await c.request(Method.Shutdown, {});
   }, 60_000);
+});
+
+describe.skipIf(!hasGo)("restore flow against the real daemon (T1.7.4)", () => {
+  // A connected client on a fresh HOME with app registered and Protected.
+  async function setup(ctx: { skip: () => void }) {
+    const env = tempEnv();
+    // Never touch the developer's keychain: without a bus the key goes to a 0600 file.
+    env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${path.join(env.HOME ?? "", "no-bus")}`;
+    const { socket } = daemonPaths(env);
+    const errors: string[] = [];
+    const box: { flow?: RestoreFlow } = {};
+    const c = new DaemonClient("0.0.0-test", {
+      connect: () => connectSocket(socket),
+      spawn: () => track(spawnDaemon(daemonBin, env)),
+      onState: () => undefined,
+      onError: (e) => errors.push(e),
+      onNotification: (method, params) => {
+        if (method === Notification.RestoreProgress) box.flow?.progress(params as RestoreProgressParams);
+      },
+    });
+    clients.push(c);
+    c.start();
+    await waitUntil("connected", () => c.state === "connected", 10_000);
+
+    const app = mkdtempSync(path.join(env.HOME ?? "", "app-"));
+    const probe = await c.request<WorkspaceProbeResult>(Method.WorkspaceProbe, { root: app });
+    if (!probe.supported) {
+      console.warn(`Skipping: ${app} is on ${probe.fs_type}, which registration refuses.`);
+      ctx.skip();
+    }
+    const { workspace_id: ws } = await c.request<WorkspaceRegisterResult>(Method.WorkspaceRegister, {
+      root: app,
+      protect_secrets: false,
+    });
+    const actions = async () =>
+      (await c.request<TimelineListResult>(Method.TimelineList, { workspace_id: ws, limit: 10 })).actions;
+    // A barrier lifts the initial ingest's rate limit and waits for every file.
+    await c.request(Method.CheckpointBarrier, { workspace_id: ws, timeout_ms: 300_000 }, 310_000);
+    await waitUntil(
+      "Protected",
+      async () => (await c.request<WorkspaceStatusResult>(Method.WorkspaceStatus, { workspace_id: ws })).state === "protected",
+      15_000,
+    );
+
+    const confirms: { message: string; detail: string }[] = [];
+    const infos: string[] = [];
+    const reports: string[] = [];
+    // The answers of Restore to a copy's path prompt.
+    const copies: string[] = [];
+    const flow = new RestoreFlow({
+      request: (method, params, timeoutMs) => c.request(method, params, timeoutMs),
+      now: () => Date.now(),
+      folderName: () => "app",
+      maxFileMiB: () => 32,
+      confirm: (message, detail, buttons) => {
+        confirms.push({ message, detail });
+        return Promise.resolve(buttons[0]);
+      },
+      choose: () => Promise.resolve(undefined),
+      progress: async (_title, task) => {
+        await task((m) => reports.push(m));
+      },
+      info: (message) => {
+        infos.push(message);
+        return Promise.resolve(undefined);
+      },
+      error: (message) => {
+        errors.push(message);
+        return Promise.resolve(undefined);
+      },
+      changed: () => undefined,
+      reveal: () => undefined,
+      showAction: () => undefined,
+      askPath: () => Promise.resolve(copies.shift()),
+    });
+    box.flow = flow;
+    const barrier = () => c.request(Method.CheckpointBarrier, { workspace_id: ws, timeout_ms: 10_000 }, 15_000);
+    return { c, ws, app, actions, barrier, flow, confirms, infos, reports, errors, copies };
+  }
+
+  it("plans, previews, applies and undoes an action restore, and the files on disk follow", async (ctx) => {
+    const { c, ws, app, actions, barrier, flow, confirms, infos, reports, errors } = await setup(ctx);
+    const f = path.join(app, "f");
+    const g = path.join(app, "g");
+    // As the daemon's own restore IPC test does: f is captured by an action
+    // of its own, then a second action changes f and creates g.
+    writeFileSync(f, "before");
+    await barrier();
+    await waitUntil("the action that created f", async () => (await actions()).some((a) => a.path === "f"), 20_000);
+    // Past the capture's second read (capture.RecheckDelay, 2 s), outside that action.
+    await new Promise((r) => setTimeout(r, 2200));
+    writeFileSync(f, "after");
+    writeFileSync(g, "g");
+    let action: TimelineAction | undefined;
+    await waitUntil(
+      "the action that changed f and created g",
+      async () => {
+        action = (await actions()).find((a) => a.modified === 1 && a.created === 1);
+        return action !== undefined;
+      },
+      20_000,
+    );
+    if (action === undefined) throw new Error("no action");
+
+    await flow.undoAction(ws, action);
+    // The preview counts what restore.plan returned: f written back ("before", 6 bytes), g deleted.
+    expect(confirms[0]?.message).toMatch(/^Restore 2 files to (\w{3} )?\d\d:\d\d:\d\d\?$/);
+    expect(confirms[0]?.detail).toBe(
+      "6 bytes will be written. 1 file will be deleted. The current state is saved first, so you can undo this restore.",
+    );
+    expect(readFileSync(f, "utf8")).toBe("before");
+    expect(existsSync(g)).toBe(false);
+    await waitUntil("the result", () => infos.includes("Restored 2 files."), 5000);
+    expect(reports.at(-1)).toBe("2 of 2");
+    const [done] = flow.records(ws);
+    expect(done).toMatchObject({ state: "committed", total: 2, skipped: [] });
+    if (done === undefined) throw new Error("no restore record");
+
+    await flow.undoRestore(done);
+    // Undo restore previews the restore.undo plan: both files back from the pre-restore checkpoint.
+    expect(confirms[1]?.detail).toBe("6 bytes will be written. The current state is saved first, so you can undo this restore.");
+    expect(readFileSync(f, "utf8")).toBe("after");
+    expect(readFileSync(g, "utf8")).toBe("g");
+    expect(flow.records(ws)[0]).toMatchObject({ state: "committed", words: "restore" });
+    expect(flow.records(ws)[1]?.undone).toBe(true);
+    expect(errors).toEqual([]);
+
+    await c.request(Method.Shutdown, {});
+  }, 60_000);
+
+  it("restores a version of File History, then a copy of it, and the files on disk follow (T1.7.3 seam)", async (ctx) => {
+    const { c, ws, app, actions, barrier, flow, confirms, infos, errors, copies } = await setup(ctx);
+    const f = path.join(app, "f");
+    writeFileSync(f, "one");
+    await barrier();
+    await waitUntil("the action that created f", async () => (await actions()).some((a) => a.path === "f"), 20_000);
+    // Past the capture's second read (capture.RecheckDelay, 2 s), outside that action.
+    await new Promise((r) => setTimeout(r, 2200));
+    writeFileSync(f, "two");
+    await barrier();
+    let versions: FileVersion[] = [];
+    await waitUntil(
+      "two versions of f",
+      async () => {
+        versions = (await c.request<FileHistoryResult>(Method.FileHistory, { workspace_id: ws, path: "f", limit: 10 })).versions;
+        return versions.filter((v) => v.kind === "content").length >= 2;
+      },
+      20_000,
+    );
+    const first = versions.filter((v) => v.kind === "content").at(-1);
+    if (first === undefined) throw new Error("no version");
+
+    await flow.restoreVersion({ ws, path: "f", version: first }, false);
+    expect(confirms[0]?.message).toMatch(/^Restore 1 file to (\w{3} )?\d\d:\d\d:\d\d\?$/);
+    expect(readFileSync(f, "utf8")).toBe("one");
+    await waitUntil("the result", () => infos.includes("Restored 1 file."), 5000);
+
+    copies.push("f-copy");
+    await flow.restoreVersion({ ws, path: "f", version: first }, true);
+    expect(confirms[1]?.message).toMatch(/^Restore a copy from (\w{3} )?\d\d:\d\d:\d\d to f-copy\?$/);
+    expect(readFileSync(path.join(app, "f-copy"), "utf8")).toBe("one");
+    expect(readFileSync(f, "utf8")).toBe("one");
+    expect(errors).toEqual([]);
+
+    await c.request(Method.Shutdown, {});
+  }, 60_000);
+
+  it("undoes an action whose plan and undo plan are each over 1 MiB, and keeps the connection (review B1)", async (ctx) => {
+    const { c, ws, app, actions, barrier, flow, confirms, infos, errors } = await setup(ctx);
+    // 4,000 paths of about 300 characters give a plan line of about 1.3 MiB,
+    // as some 17k node_modules-style paths would. Far fewer files keep the
+    // capture short and the delete within one inotify queue, so the delete
+    // stays one action.
+    const N = 4000;
+    const files: string[] = [];
+    const long = (s: string, n: number) => s.padEnd(n, "-x");
+    for (let d = 0; d < 10; d++) {
+      const dir = path.join(app, "packages", long(`package-${String(d)}`, 80), "lib", long("generated", 100));
+      mkdirSync(dir, { recursive: true });
+      for (let i = 0; i < N / 10; i++) {
+        const file = path.join(dir, long(`module-${String(i).padStart(4, "0")}`, 100) + ".js");
+        // One content for all: the store keeps one object, so the capture is quicker.
+        writeFileSync(file, "x");
+        files.push(file);
+      }
+    }
+    await c.request(Method.CheckpointBarrier, { workspace_id: ws, timeout_ms: 300_000 }, 310_000);
+    await waitUntil(
+      "the actions that created every file",
+      async () => {
+        const all = (await c.request<TimelineListResult>(Method.TimelineList, { workspace_id: ws, limit: 500 })).actions;
+        if (all.reduce((n, a) => n + a.created, 0) >= N) return true;
+        await new Promise((r) => setTimeout(r, 500));
+        return false;
+      },
+      300_000,
+    );
+    // Past the capture's second read (capture.RecheckDelay, 2 s), outside those actions.
+    await new Promise((r) => setTimeout(r, 2200));
+    rmSync(path.join(app, "packages"), { recursive: true, force: true });
+    await barrier();
+    let action: TimelineAction | undefined;
+    await waitUntil(
+      "the action that deleted every file",
+      async () => {
+        action = (await actions()).find((a) => a.deleted === N);
+        return action !== undefined;
+      },
+      120_000,
+    );
+    if (action === undefined) throw new Error("no action");
+    // The test is about replies over 1 MiB: check that the plan is one.
+    const planned = await c.request<RestorePlanResult>(
+      Method.RestorePlan,
+      { workspace_id: ws, kind: "action_undo", action_id: action.action_id },
+      60_000,
+    );
+    expect(Buffer.byteLength(JSON.stringify(planned))).toBeGreaterThan(MAX_LINE_BYTES);
+
+    await flow.undoAction(ws, action);
+    expect(confirms[0]?.message).toMatch(/^Restore 4,000 files to /);
+    await waitUntil("the result", () => infos.includes("Restored 4,000 files."), 120_000);
+    expect(files.filter((x) => !existsSync(x))).toEqual([]);
+    expect(c.state).toBe("connected");
+    const [done] = flow.records(ws);
+    if (done === undefined) throw new Error("no restore record");
+
+    await flow.undoRestore(done);
+    expect(confirms[1]?.detail).toBe("4,000 files will be deleted. The current state is saved first, so you can undo this restore.");
+    await waitUntil("the undo", () => flow.records(ws)[0]?.state === "committed" && flow.records(ws)[1]?.undone === true, 120_000);
+    expect(files.filter((x) => existsSync(x))).toEqual([]);
+    expect(c.state).toBe("connected");
+    expect(errors).toEqual([]);
+
+    await c.request(Method.Shutdown, {});
+  }, 400_000);
 });

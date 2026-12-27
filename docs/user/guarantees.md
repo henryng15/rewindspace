@@ -57,13 +57,13 @@ Checkpoints are refused while protection is paused. The command to create one, *
 
 ## Restore
 
-These rules hold for every restore. The restore engine applies them today. The restore preview, which lets you start a restore from your own folders, is coming; the [restore demo](guide.md#try-the-restore-demo) shows one now.
+These rules hold for every restore. Every restore starts from the [restore preview](guide.md#restore), which shows what will be written, skipped and left as it is before you confirm.
 
 - **A single file** is written to a temporary file in the same folder, synced, and renamed over the target. After a crash, the file holds its old content or its new content, never a partial file.
 - **Never over newer work.** Rewindspace checks each file right before it replaces or deletes it. If the file changed since the restore was planned, it is a **conflict**: it is skipped and reported. Rewindspace never overwrites a change newer than the plan expected without your explicit confirmation.
 - **Undoable.** Before a restore writes anything, it saves the current state of every file it will change. Undo restore brings that state back. A file whose current state cannot be saved (for example over the size limit, or the quota reached) is not covered. The preview lists such files before you confirm. A file shown as covered that cannot be saved when the restore starts is skipped, not overwritten.
 - **Multi-file restores are journaled.** A crash in the middle leaves each file in its state before the restore or fully restored. When the background service starts again, it finishes the restore, or rolls it back if it cannot.
-- **A restore that stops on an error** (for example a full disk) stays partial until you resume it or undo it. It is never resumed on its own.
+- **A restore that stops on an error** (for example a full disk) stays partial until you resume it or undo it. It is never resumed on its own. Its Timeline row, the failed restore, offers **Resume** and **Undo restore**.
 - A restore never writes into a folder on an unsupported filesystem.
 
 Restoring a folder to a checkpoint is coming. When it lands, files created after the checkpoint are kept, unless you choose an exact restore.

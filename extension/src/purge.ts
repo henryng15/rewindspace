@@ -16,6 +16,8 @@ export interface PurgeDeps {
   confirm(message: string, detail: string, button: string): Promise<boolean>;
   info(message: string): void;
   error(message: string): void;
+  /** The history of a workspace was deleted (T1.7.4: its restore rows go). */
+  purged?(workspaceId: string): void;
 }
 
 /** history.purge.prepare only reads; history.purge stops the capture and removes the history. */
@@ -50,6 +52,7 @@ export async function purgeHistory(deps: PurgeDeps): Promise<void> {
       { workspace_id: target.workspace_id, confirm_token: prepared.confirm_token },
       PURGE_TIMEOUT_MS,
     );
+    deps.purged?.(target.workspace_id);
   } catch (err) {
     deps.error(`Rewindspace could not delete history: ${err instanceof Error ? err.message : String(err)}`);
     return;

@@ -57,7 +57,7 @@ export const CMD = {
   restoreCopy: "rewindspace.fileHistory.restoreToCopy",
 } as const;
 
-/** A version to restore, for the restore flow of T1.7.4. */
+/** A version to restore, for the restore flow of T1.7.4 (its VersionTarget). */
 export interface RestoreTarget {
   ws: string;
   path: string;
@@ -70,8 +70,8 @@ export interface FileHistoryDeps {
   workspaces(): readonly TimelineWorkspace[];
   now(): number;
   /**
-   * Restore This Version and Restore to a copy. Until the restore flow of
-   * T1.7.4 takes them, they are absent and the actions say so.
+   * Restore This Version and Restore to a copy: the restore flow of T1.7.4
+   * (extension.ts). When absent, the actions say they are not available.
    */
   restore?: ((target: RestoreTarget, toCopy: boolean) => Promise<void>) | undefined;
   /** How the temp files of object.read are read and deleted; node:fs by default. */

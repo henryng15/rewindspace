@@ -4,9 +4,23 @@ import type { Duplex } from "node:stream";
 
 import { ErrorCode, type ProtocolMismatchData } from "../protocol";
 
-/** The daemon reads lines of at most 1 MiB, newline included; so does the client. */
+/** The daemon reads lines of at most 1 MiB, newline included: the most a request may be. */
 export const MAX_LINE_BYTES = 1 << 20;
 export const DEFAULT_TIMEOUT_MS = 5000;
+/**
+ * Responses and notifications may be longer: a restore plan lists every item
+ * (T1.7.4 review B1), so the client reads lines of up to 64 MiB. Requests
+ * stay within MAX_LINE_BYTES.
+ */
+export const MAX_INCOMING_LINE_BYTES = 64 * MAX_LINE_BYTES;
+
+const requestLine = (id: number, method: string, params: unknown) => JSON.stringify({ jsonrpc: "2.0", id, method, params });
+
+/** Whether a request of method with params fits in the daemon's line limit. */
+export function requestFits(method: string, params: unknown): boolean {
+  return Buffer.byteLength(requestLine(Number.MAX_SAFE_INTEGER, method, params)) + 1 <= MAX_LINE_BYTES;
+}
+
 
 const CLOSED = "connection to the background service closed";
 
@@ -88,7 +102,7 @@ export class RpcClient {
   request<R>(method: string, params: unknown, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<R> {
     if (this.isClosed || this.socket.destroyed) return Promise.reject(new Error(CLOSED));
     const id = this.nextId++;
-    const line = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+    const line = requestLine(id, method, params);
     if (Buffer.byteLength(line) + 1 > MAX_LINE_BYTES) {
       return Promise.reject(new Error(`${method} request is longer than 1 MiB`));
     }
@@ -110,8 +124,8 @@ export class RpcClient {
     let start = 0;
     for (let nl = chunk.indexOf(10); nl !== -1; nl = chunk.indexOf(10, start)) {
       const part = chunk.subarray(start, nl);
-      if (this.partialBytes + part.length > MAX_LINE_BYTES) {
-        this.fail("response line longer than 1 MiB");
+      if (this.partialBytes + part.length > MAX_INCOMING_LINE_BYTES) {
+        this.fail("response line longer than 64 MiB");
         return;
       }
       const line = this.partialBytes === 0 ? part : Buffer.concat([...this.partial, part]);
@@ -122,8 +136,8 @@ export class RpcClient {
       start = nl + 1;
     }
     const rest = chunk.subarray(start);
-    if (this.partialBytes + rest.length > MAX_LINE_BYTES) {
-      this.fail("response line longer than 1 MiB");
+    if (this.partialBytes + rest.length > MAX_INCOMING_LINE_BYTES) {
+      this.fail("response line longer than 64 MiB");
       return;
     }
     if (rest.length > 0) {

@@ -9,11 +9,13 @@ import {
   type ActionFile,
   type ActionGetResult,
   type IngestProgress,
+  type RestorePath,
   type TimelineAction,
   type WorkspaceStatusResult,
   Method,
 } from "./protocol";
 import { formatTime } from "./status/text";
+import { type RestoreRecord, restoreRow, skippedRow } from "./restore/text";
 import {
   FILTER_KINDS,
   RANGES,
@@ -58,6 +60,8 @@ export interface TimelineDeps {
   now(): number;
   /** The view was opened: the risky badge clears (P1-FR-46). */
   opened(): void;
+  /** The restores this window started in a workspace, newest first (T1.7.4). */
+  restores?(ws: string): readonly RestoreRecord[];
 }
 
 export type TimelineNode =
@@ -66,10 +70,13 @@ export type TimelineNode =
   | { type: "catchingUp"; ws: string; ingest: IngestProgress | undefined }
   | { type: "action"; ws: string; action: TimelineAction }
   | { type: "file"; ws: string; action: number; file: ActionFile }
+  | { type: "restore"; ws: string; record: RestoreRecord }
+  | { type: "skipped"; ws: string; record: RestoreRecord; file: RestorePath }
   | { type: "more"; ws: string }
   | { type: "error"; ws: string; message: string };
 
 type ActionNode = Extract<TimelineNode, { type: "action" }>;
+type RestoreNode = Extract<TimelineNode, { type: "restore" }>;
 type FolderNode = Extract<TimelineNode, { type: "folder" }>;
 
 export interface TimelineView extends vscode.TreeDataProvider<TimelineNode> {
@@ -84,6 +91,8 @@ export interface TimelineView extends vscode.TreeDataProvider<TimelineNode> {
   setBadge(n: number): void;
   /** Focuses the view and reveals, selects and expands the action, when it is listed. */
   reveal(workspaceId: string, actionId?: number): Promise<void>;
+  /** Focuses the view and reveals, selects and expands the row of a restore (T1.7.4). */
+  revealRestore(r: RestoreRecord): Promise<void>;
   readonly filter: ViewFilter;
   dispose(): void;
 }
@@ -101,6 +110,19 @@ const FILE_ICON_COLORS: Record<string, string> = {
 };
 
 const actionKey = (ws: string, id: number) => `${ws}/${String(id)}`;
+/** The plan id it was started with: unique, unlike restore ids, which start again after a purge (review S2). */
+const restoreKeys = new WeakMap<RestoreRecord, string>();
+function restoreKey(r: RestoreRecord): string {
+  let key = restoreKeys.get(r);
+  if (key === undefined) {
+    key = `${r.ws}/restore/${r.planId}`;
+    restoreKeys.set(r, key);
+  }
+  return key;
+}
+
+/** Whether Undo this action can plan anything: an action with files, not all known to be lost (T1.7.4). */
+const undoable = (a: TimelineAction) => a.kind !== "manual_checkpoint" && a.files > 0 && a.restorable !== 0;
 
 /** The expanded actions whose files are kept, the most recent first out last. */
 export const DETAILS_KEPT = 50;
@@ -129,6 +151,7 @@ class Timeline implements TimelineView, vscode.TreeDataProvider<TimelineNode> {
   private pagers = new Map<string, TimelinePager>();
   private readonly folders = new Map<string, FolderNode>();
   private readonly actions = new Map<string, ActionNode>();
+  private readonly restoreNodes = new WeakMap<RestoreRecord, RestoreNode>();
   private readonly details = new Map<string, Promise<ActionGetResult>>();
   private readonly moreErrors = new Map<string, string>();
   private readonly context = new Map<string, boolean>();
@@ -185,6 +208,8 @@ class Timeline implements TimelineView, vscode.TreeDataProvider<TimelineNode> {
         const res = await this.actionDetails(node.ws, node.action.action_id);
         return res.files.map((file) => ({ type: "file" as const, ws: node.ws, action: node.action.action_id, file }));
       }
+      case "restore":
+        return node.record.skipped.map((file) => ({ type: "skipped" as const, ws: node.ws, record: node.record, file }));
       default:
         return [];
     }
@@ -242,7 +267,7 @@ class Timeline implements TimelineView, vscode.TreeDataProvider<TimelineNode> {
         );
         item.id = actionKey(node.ws, node.action.action_id);
         item.accessibilityInformation = { label: row.accessibility };
-        item.contextValue = "action";
+        item.contextValue = undoable(node.action) ? "action.undoable" : "action";
         return item;
       }
       case "file": {
@@ -261,6 +286,31 @@ class Timeline implements TimelineView, vscode.TreeDataProvider<TimelineNode> {
         const state = node.file.restorable ? "can be restored" : `cannot be restored, ${row.description}`;
         item.accessibilityInformation = { label: `${node.file.path}, ${node.file.change}, ${state}` };
         item.contextValue = "file";
+        return item;
+      }
+      case "restore": {
+        const row = restoreRow(node.record, this.deps.now());
+        const item = new vscode.TreeItem(
+          row.label,
+          node.record.skipped.length > 0 ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None,
+        );
+        item.description = row.description;
+        item.tooltip = row.tooltip;
+        item.iconPath = new vscode.ThemeIcon(row.icon, row.color === undefined ? undefined : new vscode.ThemeColor(row.color));
+        item.id = restoreKey(node.record);
+        item.accessibilityInformation = { label: row.accessibility };
+        item.contextValue = row.contextValue;
+        return item;
+      }
+      case "skipped": {
+        const row = skippedRow(node.file, node.record.words);
+        const item = new vscode.TreeItem(row.label, vscode.TreeItemCollapsibleState.None);
+        item.description = row.description;
+        item.iconPath = new vscode.ThemeIcon("warning", new vscode.ThemeColor("problemsWarningIcon.foreground"));
+        item.id = `${restoreKey(node.record)}/${node.file.path}`;
+        item.tooltip = node.file.path;
+        item.accessibilityInformation = { label: `${row.label}, ${row.description}` };
+        item.contextValue = "skipped";
         return item;
       }
       case "more": {
@@ -291,6 +341,8 @@ class Timeline implements TimelineView, vscode.TreeDataProvider<TimelineNode> {
         return undefined;
       case "file":
         return this.actions.get(actionKey(node.ws, node.action));
+      case "skipped":
+        return this.restoreNode(node.record);
       default:
         return this.parentOf(node.ws);
     }
@@ -357,6 +409,12 @@ class Timeline implements TimelineView, vscode.TreeDataProvider<TimelineNode> {
     await this.view.reveal(this.actionNode(workspaceId, a), { select: true, focus: true, expand: true });
   }
 
+  async revealRestore(r: RestoreRecord): Promise<void> {
+    await vscode.commands.executeCommand(`${TIMELINE_VIEW}.focus`);
+    this.emitter.fire(undefined);
+    await this.view.reveal(this.restoreNode(r), { select: true, focus: true, expand: true });
+  }
+
   // Internals
 
   private pager(ws: string): TimelinePager {
@@ -395,7 +453,11 @@ class Timeline implements TimelineView, vscode.TreeDataProvider<TimelineNode> {
     this.drawnTops = JSON.stringify(this.deps.workspaces().map((w) => this.topRow(w.id)));
     const p = this.pager(ws);
     if (!p.loaded) return [...this.topRows(ws), { type: "error", ws, message: p.error ?? "unknown error" }];
-    const out: TimelineNode[] = [...this.topRows(ws), ...p.actions.map((a) => this.actionNode(ws, a))];
+    const out: TimelineNode[] = [
+      ...this.topRows(ws),
+      ...(this.deps.restores?.(ws) ?? []).map((r) => this.restoreNode(r)),
+      ...p.actions.map((a) => this.actionNode(ws, a)),
+    ];
     // Forget the nodes of actions no longer listed (another filter, a purge).
     const shown = new Set(p.actions.map((a) => actionKey(ws, a.action_id)));
     for (const key of this.actions.keys()) {
@@ -403,6 +465,15 @@ class Timeline implements TimelineView, vscode.TreeDataProvider<TimelineNode> {
     }
     if (p.hasMore) out.push({ type: "more", ws });
     return out;
+  }
+
+  private restoreNode(r: RestoreRecord): RestoreNode {
+    let node = this.restoreNodes.get(r);
+    if (node === undefined) {
+      node = { type: "restore", ws: r.ws, record: r };
+      this.restoreNodes.set(r, node);
+    }
+    return node;
   }
 
   private actionNode(ws: string, a: TimelineAction): ActionNode {

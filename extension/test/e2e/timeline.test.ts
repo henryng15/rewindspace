@@ -74,7 +74,7 @@ describe("Timeline view", () => {
       const nodes = (await api.timeline.getChildren()) ?? [];
       for (const n of nodes) {
         const item = await api.timeline.getTreeItem(n);
-        // fileHistory.test.ts runs first in the same folder: find the row of a.txt and b.txt.
+        // fileHistory.test.ts and restore.test.ts run first in the same folder: find the row of a.txt and b.txt.
         if (typeof item.description === "string" && /^\+2 · 8 bytes · .*· best-effort$/.test(item.description)) return item;
       }
       return undefined;

@@ -14,7 +14,7 @@ This page lists what Rewindspace cannot do, and what the current development ver
 
 Rewindspace reads a file shortly after it changes (150 ms after the last change by default). It cannot read a version that is already gone:
 
-- If a file changes again, or is deleted, before that read, the earlier version is lost. When Rewindspace knows it missed one, the expanded action in the Timeline marks the file `never captured`; File History (coming) will name the missed change. Some losses cannot be detected and get no such note, for example a rare case where Linux merges two moves onto the same path into one event.
+- If a file changes again, or is deleted, before that read, the earlier version is lost. When Rewindspace knows it missed one, the expanded action in the Timeline marks the file `never captured`; File History shows it as `Not captured: newer change at` with the time of the change that replaced it. Some losses cannot be detected and get no such note, for example a rare case where Linux merges two moves onto the same path into one event.
 - A change that does not update the file's change time is not seen, for example a write through a shared memory map until the kernel updates the time.
 - A long write in place that is still running while Rewindspace reads the file can be stored as a mix of old and new bytes. Rewindspace reads the file again when the write ends, or shortly after, so the final content is captured too in the common cases. In a folder without a live watch, or for a write that ends while the service is not running, the mixed version can stay the latest one until the file changes again.
 
@@ -105,14 +105,13 @@ The Timeline groups changes into actions by their source and time. The grouping 
 
 - A command or a save that reaches the background service late (for example while it was restarting) can leave its changes in an `External` row.
 - After a crash, the changes of its last seconds that a Git operation made can be grouped by another source.
-- An action taken while protection was paused gets a notification but no Timeline row yet.
 - Gap rows on the Timeline are not shown yet. The Protection Report counts the gaps of the last 24 hours.
 
 ## Restore
 
-The restore preview, which starts a restore from your own folders, is not built yet. Neither is recovery from the command line (`rws timeline`, `rws history`, `rws restore`). The [restore demo](guide.md#try-the-restore-demo) runs a restore in a temporary folder.
+Recovery from the command line (`rws timeline`, `rws history`, `rws restore`) is not built yet. The Timeline shows only the restore rows of the current window session; once the window closes, a restore shows as its `Restore` action, and a failed restore can no longer be resumed or undone from VS Code.
 
-When restore lands, these limits apply:
+These limits apply:
 
 - A file whose current state cannot be saved before the restore (over the size limit, a secret file you did not opt in, the quota reached, the disk full) is not covered. Its change cannot be undone. The preview lists such files.
 - A file changed by another program between Rewindspace's last check and its write is not detected.
@@ -124,7 +123,7 @@ No background check of stored copies runs in the current version. The contract a
 
 ## Not built yet
 
-These parts of Phase 1 are not in the current version: File History, the restore preview and Undo restore, Create Checkpoint, a command to protect a folder you answered `Never`, Stop Protecting, command line recovery, the Storage view's top paths and `Free space now`, and log rotation (the service log grows with no limit). [Coming next](guide.md#coming-next) in the user guide lists them.
+These parts of Phase 1 are not in the current version: Restore File To..., Create Checkpoint, a command to protect a folder you answered `Never`, Stop Protecting, command line recovery, the Storage view's top paths and `Free space now`, and log rotation (the service log grows with no limit). [Coming next](guide.md#coming-next) in the user guide lists them.
 
 ## Privacy limits
 

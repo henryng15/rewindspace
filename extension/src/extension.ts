@@ -11,10 +11,18 @@ import { daemonPaths, locateDaemon } from "./daemon/paths";
 import { connectSocket, spawnDaemon } from "./daemon/spawn";
 import { RiskyNotifier, resolveFolders, riskyAct } from "./notify/risky";
 import { StatusNotifier, statusAct } from "./notify/status";
-import { type ActionRiskyParams, Method, Notification, type StatusChangedParams } from "./protocol";
+import {
+  type ActionRiskyParams,
+  Method,
+  Notification,
+  type RestoreProgressParams,
+  type StatusChangedParams,
+} from "./protocol";
 import { type PauseDeps, pauseProtection, resumeProtection } from "./pause";
 import { purgeHistory } from "./purge";
 import { type Decision, type Folder, Registrar } from "./register";
+import type { RestoreFlow } from "./restore/flow";
+import { registerRestore } from "./restore/ui";
 import { SETTING_DEFAULTS, SettingsSync } from "./settings";
 import { startEventSources } from "./sources";
 import { StatusTracker } from "./status/tracker";
@@ -28,10 +36,11 @@ const NOTIFIED_KEY = "rewindspace.notified";
 /** globalState key of the restore demo workspaces whose cleanup is not done (T1.7.7 review S1). */
 const DEMO_PENDING_KEY = "rewindspace.demoPending";
 
-/** What activate returns, for the e2e tests: the Timeline view (T1.7.2) and the File History view (T1.7.3). */
+/** What activate returns, for the e2e tests: the Timeline view (T1.7.2), the File History view (T1.7.3) and the restore flow (T1.7.4). */
 export interface ExtensionApi {
   timeline: TimelineView;
   fileHistory: FileHistoryView;
+  restore: RestoreFlow;
 }
 
 // Activation stays synchronous and cheap (P0-NFR-01, < 200 ms): it creates
@@ -139,8 +148,7 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
   }
 
   // Risky actions (P1-FR-46, P1-FR-93). The Timeline view shows the badge
-  // and the action; the restore preview comes with T1.7.4, until then
-  // Restore only says so (riskyAct).
+  // and the action; Restore and Resume and review open the restore preview (T1.7.4).
   const risky = new RiskyNotifier({
     now: () => Date.now(),
     show: (message, labels) => Promise.resolve(vscode.window.showWarningMessage(message, ...labels)),
@@ -159,11 +167,12 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
             void vscode.window.showErrorMessage(`Rewindspace could not resume protection: ${String(err)}`);
           });
         },
-        info: (message) => void vscode.window.showInformationMessage(message),
         show: (n) => void timeline.reveal(n.workspace_id, n.action_id),
         report: (section) => {
           ui.showReport(section);
         },
+        restore: (n) => void restore.flow.fromRisky(n),
+        review: (n) => void restore.flow.reviewPaused(n),
       });
     },
   });
@@ -229,16 +238,32 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
     opened: () => {
       risky.timelineOpened();
     },
+    restores: (ws) => restore.flow.records(ws),
   });
   context.subscriptions.push(timeline);
   statusChanged = () => {
     timeline.statusChanged();
   };
-  // The File History view (T1.7.3); its restore actions wait for the restore flow of T1.7.4.
+  // The restore preview, progress and results (T1.7.4).
+  const folderOf = (ws: string) =>
+    (vscode.workspace.workspaceFolders ?? []).find((f) => f.uri.scheme === "file" && registrar.workspaceId(f.uri.fsPath) === ws);
+  const restore = registerRestore({
+    request: (method, params, timeoutMs) => client.request(method, params, timeoutMs),
+    folderName: (ws) => folderOf(ws)?.name ?? ws,
+    maxFileMiB: (ws) => {
+      const f = folderOf(ws);
+      return f === undefined ? 32 : numberSetting(f.uri.fsPath, "maxFileSizeMiB", 32);
+    },
+    timeline: () => timeline,
+  });
+  context.subscriptions.push(restore);
+  // The File History view (T1.7.3); Restore This Version and Restore to a
+  // copy go through the restore flow (T1.7.4).
   const fileHistory = registerFileHistory({
     request: (method, params, timeoutMs) => client.request(method, params, timeoutMs),
     workspaces: protectedFolders,
     now: () => Date.now(),
+    restore: (target, toCopy) => restore.flow.restoreVersion(target, toCopy),
   });
   context.subscriptions.push(fileHistory);
   const syncFolders = () => {
@@ -301,7 +326,7 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
             void vscode.window.showErrorMessage(`Rewindspace could not remove an earlier restore demo: ${String(err)}`);
           });
         }
-      }
+      } else restore.flow.disconnected();
     },
     onError: (message) => {
       void vscode.window.showErrorMessage(message);
@@ -312,6 +337,7 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
         timeline.changed();
       }
       if (method === Notification.StatusChanged) tracker.notify(params as StatusChangedParams);
+      if (method === Notification.RestoreProgress) restore.flow.progress(params as RestoreProgressParams);
     },
   });
   context.subscriptions.push(client);
@@ -331,6 +357,10 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
           (await vscode.window.showWarningMessage(message, { modal: true, detail }, button)) === button,
         info: (message) => void vscode.window.showInformationMessage(message),
         error: (message) => void vscode.window.showErrorMessage(message),
+        // Restore ids start again in the new history: its restore rows go (T1.7.4 review S2).
+        purged: (ws) => {
+          restore.flow.forget(ws);
+        },
       }),
     ),
   );
@@ -385,7 +415,7 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
   // Saves, terminal commands and Git HEAD changes, sent with events.ingest (T1.3.1).
   context.subscriptions.push(startEventSources((method, params) => client.request(method, params)));
   client.start();
-  return { timeline, fileHistory };
+  return { timeline, fileHistory, restore: restore.flow };
 }
 
 export function deactivate(): void {

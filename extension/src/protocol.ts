@@ -617,9 +617,8 @@ export interface RestoreUndoParams {
   restore_id: number;
 }
 
-export interface RestoreUndoResult {
-  plan_id: string;
-}
+/** The plan that undoes the restore, with the preview restore.plan gives (T1.7.4). */
+export type RestoreUndoResult = RestorePlanResult;
 
 export type RestoreState = "applying" | "committed" | "failed" | "rolled_back";
 

@@ -19,6 +19,7 @@ function deps(confirmed: boolean, folders = [app]) {
     confirm: vi.fn(() => Promise.resolve(confirmed)),
     info: vi.fn(),
     error: vi.fn(),
+    purged: vi.fn(),
   };
   return { d, request };
 }
@@ -41,6 +42,15 @@ describe("purgeHistory", () => {
       expect.any(Number),
     );
     expect(d.info).toHaveBeenCalledWith("Deleted all history for app. Files in the folder were not changed.");
+  });
+
+  it("tells the extension which workspace it purged, so its restore rows go (T1.7.4 review S2)", async () => {
+    const { d } = deps(true);
+    await purgeHistory(d);
+    expect(d.purged).toHaveBeenCalledWith("id1");
+    const none = deps(false);
+    await purgeHistory(none.d);
+    expect(none.d.purged).not.toHaveBeenCalled();
   });
 
   it("deletes nothing when the user does not confirm", async () => {

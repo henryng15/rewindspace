@@ -20,6 +20,7 @@ import {
   type TimelineListResult,
   type WorkspaceStatusResult,
 } from "./protocol";
+import type { RestoreRecord } from "./restore/text";
 import { type Request } from "./timeline";
 import { POLL_MS, TIMELINE_VIEW, type TimelineNode, type TimelineView, registerTimeline } from "./timelineView";
 
@@ -281,6 +282,7 @@ function open(
   request: Request,
   workspaces = [{ id: WS, name: "app", path: "/home/ana/app" }],
   opened: () => void = () => undefined,
+  restores: (ws: string) => readonly RestoreRecord[] = () => [],
 ) {
   const tv = registerTimeline({
     request,
@@ -288,6 +290,7 @@ function open(
     status: (w) => statusOf(w.id),
     now: () => now,
     opened,
+    restores,
   });
   views.push(tv);
   const fake = mock.views.at(-1) as FakeView;
@@ -739,6 +742,80 @@ describe("Timeline badge and Show (P1-FR-46)", () => {
     // An action that is not listed only focuses the view.
     await tv.reveal(WS, 99);
     expect(view.reveal).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Restore rows and Undo this action (T1.7.4)", () => {
+  const restore = (over: Partial<RestoreRecord>): RestoreRecord => ({
+    ws: WS,
+    planId: "p1",
+    restoreId: 7,
+    words: "action",
+    total: 198,
+    done: 198,
+    state: "committed",
+    skipped: [],
+    startedAt: at(15, 44),
+    undone: false,
+    ...over,
+  });
+
+  it("lists the restores of this window above the actions, a failed one with Resume and Undo restore", async () => {
+    const failed = restore({ restoreId: 8, state: "failed", done: 120, error: "write: no space left on device" });
+    const done = restore({ skipped: [{ path: "src/auth.py", reason: "conflict" }, { path: "data/big.bin", reason: "quota_reached" }] });
+    const { provider } = open(fakeDaemon({ [WS]: [risky] }).request, undefined, undefined, (ws) => (ws === WS ? [failed, done] : []));
+    const nodes = await children(provider);
+    const rows = await Promise.all(nodes.map((n) => item(provider, n)));
+    expect(rows.map((r) => [r.label, r.contextValue])).toEqual([
+      ["Restore stopped at 120 of 198 files: the disk is full", "restore.failed"],
+      ["Restored 196 files", "restore.committed"],
+      ["15:42  Terminal  rm -rf dist/ data/", "action.undoable"],
+    ]);
+    expect(rows[0]?.iconPath).toEqual({ id: "reply", color: { id: "problemsErrorIcon.foreground" } });
+    expect(rows[0]?.collapsibleState).toBe(0);
+    expect(rows[1]?.collapsibleState).toBe(1);
+    expect(rows[1]?.id).toBe(`${WS}/restore/p1`);
+
+    // The skipped files are the children of their restore row (DESIGN Restore rows).
+    const skipped = await items(provider, nodes[1]);
+    expect(skipped.map((r) => [r.label, r.description])).toEqual([
+      ["src/auth.py", "changed after this action, skipped"],
+      ["data/big.bin", "current state could not be saved (history quota reached), skipped"],
+    ]);
+    expect(skipped[0]?.iconPath).toEqual({ id: "warning", color: { id: "problemsWarningIcon.foreground" } });
+  });
+
+  it("keeps tree ids unique when a purge gives a restore id again (review S2)", async () => {
+    const old = restore({ restoreId: 1, planId: "p1" });
+    const again = restore({ restoreId: 1, planId: "p2" });
+    const { provider } = open(fakeDaemon({ [WS]: [] }).request, undefined, undefined, () => [again, old]);
+    const rows = await items(provider);
+    expect(rows.map((r) => r.id)).toEqual([`${WS}/restore/p2`, `${WS}/restore/p1`]);
+  });
+
+  it("offers Refresh Timeline on a restore whose state is not known (review S3)", async () => {
+    const { provider } = open(fakeDaemon({ [WS]: [] }).request, undefined, undefined, () => [restore({ state: "unknown" })]);
+    expect((await items(provider))[0]?.contextValue).toBe("restore.unknown");
+  });
+
+  it("offers Undo this action only on an action with files that can be restored", async () => {
+    const none = { ...risky, action_id: 4, started_seq: 40, restorable: 0 };
+    const unknown = { ...risky, action_id: 5, started_seq: 50 };
+    delete (unknown as Partial<TimelineAction>).restorable;
+    const { provider } = open(fakeDaemon({ [WS]: [unknown, none, risky, checkpoint] }).request);
+    const rows = await items(provider);
+    expect(rows.map((r) => r.contextValue)).toEqual(["action.undoable", "action", "action.undoable", "action"]);
+  });
+
+  it("reveals, selects and expands a restore row", async () => {
+    const r = restore({ skipped: [{ path: "a", reason: "conflict" }] });
+    const { tv, view, provider } = open(fakeDaemon({ [WS]: [] }).request, undefined, undefined, () => [r]);
+    await children(provider);
+    await tv.revealRestore(r);
+    expect(mock.executed).toContainEqual([`${TIMELINE_VIEW}.focus`]);
+    const [node, opts] = view.reveal.mock.calls[0] as [TimelineNode, unknown];
+    expect((await item(provider, node)).id).toBe(`${WS}/restore/p1`);
+    expect(opts).toEqual({ select: true, focus: true, expand: true });
   });
 });
 
