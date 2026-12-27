@@ -73,6 +73,12 @@ const fake = vi.hoisted(() => ({
   content: new Map<string, unknown>(),
   /** The editor open when activate runs (T1.7.3). */
   activeEditor: undefined as { document: { uri: { scheme: string; fsPath: string } } } | undefined,
+  /** The commands activate registers, by id (T1.7.9). */
+  commands: new Map<string, (...args: unknown[]) => unknown>(),
+  /** Information messages (T1.7.9). */
+  infos: [] as string[],
+  /** What the InputBox answers (T1.7.9). */
+  input: undefined as string | undefined,
 }));
 // The real `vscode` module exists only inside the extension host.
 vi.mock("vscode", () => ({
@@ -113,7 +119,10 @@ vi.mock("vscode", () => ({
   },
   Uri: { from: (c: unknown) => c },
   commands: {
-    registerCommand: () => ({ dispose: () => undefined }),
+    registerCommand: (id: string, f: (...args: unknown[]) => unknown) => {
+      fake.commands.set(id, f);
+      return { dispose: () => undefined };
+    },
     executeCommand: () => Promise.resolve(),
   },
   workspace: {
@@ -149,6 +158,11 @@ vi.mock("vscode", () => ({
       hide: () => undefined,
       dispose: () => undefined,
     }),
+    showInformationMessage: (m: string) => {
+      fake.infos.push(m);
+      return Promise.resolve(undefined);
+    },
+    showInputBox: () => Promise.resolve(fake.input),
     showWarningMessage: (m: string) => {
       fake.warnings.push(m);
       return Promise.resolve(undefined);
@@ -879,6 +893,77 @@ describe.skipIf(!hasGo)("Timeline view against the real daemon (T1.7.2)", () => 
     }
     await shutdown(socket);
   }, 40_000);
+});
+
+describe.skipIf(!hasGo)("Create Checkpoint against the real daemon (T1.7.9 review B1)", () => {
+  it("reports the best-effort checkpoint, not a client timeout, when the barrier runs to its 5 s deadline", async () => {
+    const env = tempEnv();
+    env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${path.join(env.HOME ?? "", "no-bus")}`;
+    const { socket } = daemonPaths(env);
+    const ext = path.join(env.HOME ?? "", "ext");
+    const bin = path.join(ext, "bin", `${process.platform}-${process.arch}`, "rewindspaced");
+    mkdirSync(path.dirname(bin), { recursive: true });
+    copyFileSync(daemonBin, bin);
+    const app = mkdtempSync(path.join(env.HOME ?? "", "app-"));
+    const name = path.basename(app);
+    fake.folders = [{ name, uri: { fsPath: app, scheme: "file" } }];
+    fake.config = new Map();
+    fake.commands.clear();
+    fake.infos.length = 0;
+    fake.warnings.length = 0;
+    fake.input = "busy";
+    const decisions = { [app]: { decision: "protect", protectSecrets: false } };
+    const context = {
+      subscriptions: [] as { dispose(): void }[],
+      extensionPath: ext,
+      extension: { packageJSON: { version: "0.0.0" } },
+      globalState: { get: () => decisions, update: () => Promise.resolve() },
+    };
+    const saved = process.env;
+    process.env = env;
+    try {
+      activate(context as unknown as ExtensionContext);
+    } finally {
+      process.env = saved;
+    }
+    // The command as activate registers it, with the extension's own wiring.
+    const run = fake.commands.get("rewindspace.createCheckpoint");
+    expect(run).toBeDefined();
+    if (run === undefined) return;
+    const created = (m: string) => m.startsWith(`Created checkpoint "busy" for ${name}.`);
+    try {
+      await waitUntil("the folder registered", () => isRegistered(socket, app), 10_000);
+      const { status } = await helloAndStatus(socket);
+      pids.add(status.pid);
+      // Until the extension has the folder's workspace id the command only
+      // says so; the first checkpoint, on an empty folder, comes fast.
+      await waitUntil(
+        "a first checkpoint",
+        async () => {
+          fake.infos.length = 0;
+          await run();
+          return fake.infos.some(created);
+        },
+        15_000,
+      );
+      // A backlog the barrier cannot clear in its 5 s, as the review reproduced it.
+      for (let d = 0; d < 100; d++) mkdirSync(path.join(app, `d${String(d)}`));
+      for (let i = 0; i < 40_000; i++) writeFileSync(path.join(app, `d${String(i % 100)}`, `f${String(i)}`), "x");
+      fake.infos.length = 0;
+      fake.warnings.length = 0;
+      const t0 = Date.now();
+      await run();
+      const ms = Date.now() - t0;
+      console.log(`Create Checkpoint with a 40,000 file backlog took ${String(ms)} ms`);
+      expect(fake.errors).toEqual([]);
+      const warning = fake.warnings.find(created);
+      expect(warning).toContain("Level: best-effort.");
+      expect(warning).toContain("Checkpoint incomplete: the workspace was not fully checked in time.");
+    } finally {
+      for (const d of context.subscriptions) d.dispose();
+    }
+    await shutdown(socket);
+  }, 90_000);
 });
 
 describe.skipIf(!hasGo)("File History view against the real daemon (T1.7.3)", () => {

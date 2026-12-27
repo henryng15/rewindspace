@@ -17,7 +17,8 @@ import {
 import type { Folder } from "./register";
 
 export interface ResumeDeps {
-  request<R>(method: string, params: unknown): Promise<R>;
+  /** A daemon request; timeoutMs overrides the client's default of 5 s. */
+  request<R>(method: string, params: unknown, timeoutMs?: number): Promise<R>;
   /** An information message with buttons; the button pressed, or undefined when dismissed. */
   info(message: string, buttons: readonly string[]): Promise<string | undefined>;
   error(message: string): void;
@@ -131,13 +132,13 @@ async function resume(d: ResumeDeps, name: string, id: string): Promise<void> {
 
 /**
  * The folder a command acts on (EXPERIENCE: Pause Protection and Resume
- * Protection): the registered folder of the active editor; else, in a
+ * Protection; Create Checkpoint, T1.7.9, chooses it the same way): the registered folder of the active editor; else, in a
  * multi-root window, the one picked from the registered folders; else the
  * window's folder. With no registered folder it says why: the daemon is
  * not reachable, a folder answered Protect is not registered yet (or its
  * registration failed), or no folder is protected (review nit 4).
  */
-async function chooseFolder(
+export async function chooseFolder(
   d: PauseDeps,
   placeHolder: string,
 ): Promise<{ name: string; id: string } | undefined> {

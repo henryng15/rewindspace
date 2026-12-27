@@ -47,6 +47,11 @@
         "icon": "$(debug-continue)"
       },
       {
+        "command": "rewindspace.createCheckpoint",
+        "title": "Create Checkpoint",
+        "category": "Rewindspace"
+      },
+      {
         "command": "rewindspace.tryRestoreDemo",
         "title": "Try the Restore Demo",
         "category": "Rewindspace"

@@ -4,6 +4,7 @@ import * as path from "node:path";
 
 import * as vscode from "vscode";
 
+import { createCheckpoint } from "./checkpoint";
 import { DaemonClient } from "./daemon/client";
 import { type DemoDeps, DemoRunner, cleanPendingDemos, demoRecords, nodeDemoFs, runDemo } from "./demo";
 import { type FileHistoryView, registerFileHistory } from "./fileHistoryView";
@@ -384,7 +385,7 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
           { placeHolder },
         )
       )?.folder,
-    request: (method, params) => client.request(method, params),
+    request: (method, params, timeoutMs) => client.request(method, params, timeoutMs),
     info: (message, buttons) => Promise.resolve(vscode.window.showInformationMessage(message, ...buttons)),
     error: (message) => void vscode.window.showErrorMessage(message),
   };
@@ -393,6 +394,21 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
     // The Timeline's Paused row runs it inline with the row, which names the workspace.
     vscode.commands.registerCommand("rewindspace.resumeProtection", (row?: { type?: unknown; ws?: unknown }) =>
       resumeProtection(pauseDeps, row?.type === "paused" && typeof row.ws === "string" ? row.ws : undefined),
+    ),
+  );
+  // Create Checkpoint (P1-FR-45, T1.7.9) chooses its folder as Pause Protection does.
+  const checkpointsInFlight = new Set<string>();
+  context.subscriptions.push(
+    vscode.commands.registerCommand("rewindspace.createCheckpoint", () =>
+      createCheckpoint({
+        ...pauseDeps,
+        input: (prompt, placeHolder) => Promise.resolve(vscode.window.showInputBox({ prompt, placeHolder })),
+        warn: (message) => void vscode.window.showWarningMessage(message),
+        refresh: () => timeline.refresh(),
+        progress: (title, task) =>
+          Promise.resolve(vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title }, task)),
+        inFlight: checkpointsInFlight,
+      }),
     ),
   );
   // The restore demo of the walkthrough (T1.7.7), one run at a time.

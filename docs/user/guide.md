@@ -126,7 +126,7 @@ Open the Rewindspace icon in the activity bar. The **Timeline** view lists actio
 | `Editor` | Files saved in VS Code |
 | `External` | Files changed by another program |
 | `Restore` | The files a restore wrote |
-| `Checkpoint` | A checkpoint you created (coming, with Create Checkpoint) |
+| `Checkpoint` | A checkpoint you created with [Create Checkpoint](#create-a-checkpoint), with its label |
 
 Each row says how many files were created, modified and deleted, and how many can be restored. Expand a row to see each file. A file that cannot be restored shows why, for example `never captured`, `excluded` or `over the size limit`. Right-click a row with files that can be restored and choose **Undo this action** to open the [restore preview](#restore).
 
@@ -135,7 +135,7 @@ An action taken while protection was paused is listed too, once it ends. Its lev
 The level of an action is in words, with its code in the tooltip:
 
 - `best-effort` (L1): changes captured as they happened. A version can be missed if a file changed again before Rewindspace read it.
-- `checkpoint` (L2): a checkpoint whose files were all stored. No checkpoint row appears today; checkpoint rows, with this level when the checkpoint covered every file, come with Create Checkpoint.
+- `checkpoint` (L2): a checkpoint whose files were all stored. A checkpoint that could not check every file is `best-effort`.
 - `not copied` (L0): nothing was stored, as for an action taken while paused.
 - `verified copy` (L3) is the level of one stored version a restore can put back, shown in [File History](#file-history).
 
@@ -198,6 +198,19 @@ The Timeline keeps the restore rows of the current window session. [Restore](gua
 
 A message then says how each step went. The walkthrough **Get Started with Rewindspace** (Help, then Welcome) has the demo and a short tour.
 
+## Create a checkpoint
+
+**Rewindspace: Create Checkpoint** records a named moment of one folder, for example before you let a tool rewrite your code. It picks the folder as Pause Protection does: the folder of the active editor; in a multi-root window with no such editor, it asks which folder. It then asks for a label, which you can leave empty. Press Escape to cancel.
+
+Rewindspace first checks the whole folder and stores every changed file (see [Checkpoints](guarantees.md#checkpoints)), which can take a few seconds; a notification shows `Creating a checkpoint of app...` meanwhile, and running the command again for that folder does nothing until it is done. A message then names the level:
+
+- `Created checkpoint "before refactor" for app. Level: checkpoint.` when every file was checked.
+- `Level: best-effort.`, followed by what could not be checked, for example `Checkpoint incomplete: secret could not be read (permission denied).` It lists at most 5 such files or folders, then how many more.
+
+The checkpoint shows on the Timeline at once, as a `Checkpoint` row with its label and level. A label is at most 256 bytes and has no control characters; Rewindspace says why when it refuses one. While protection is paused, no checkpoint is created and the message offers Resume.
+
+Restoring a folder to a checkpoint is not in the current version.
+
 ## Pause protection
 
 **Rewindspace: Pause Protection** stops capture for one folder, for example while a tool rewrites thousands of generated files. It acts on the folder of the active editor; in a multi-root window with no such editor, it asks which folder.
@@ -250,7 +263,7 @@ The history store is outside your folders, so deleting a folder does not delete 
 These are planned for the Phase 1 beta and are not in the current version:
 
 - **Rewindspace: Restore File To...**, a list of the versions of the current file to restore one from.
-- **Rewindspace: Create Checkpoint**, a checkpoint with a label.
+- **Rewindspace: Restore Workspace To...**, to restore a folder to a checkpoint.
 - A command to protect a folder later, and a command to stop protecting a folder.
 - Recovery from the command line: `rws timeline`, `rws history`, `rws restore`.
 - Gap rows on the Timeline, and the storage details above.

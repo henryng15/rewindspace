@@ -123,7 +123,7 @@ No background check of stored copies runs in the current version. The contract a
 
 ## Not built yet
 
-These parts of Phase 1 are not in the current version: Restore File To..., Create Checkpoint, a command to protect a folder you answered `Never`, Stop Protecting, command line recovery, the Storage view's top paths and `Free space now`, and log rotation (the service log grows with no limit). [Coming next](guide.md#coming-next) in the user guide lists them.
+These parts of Phase 1 are not in the current version: Restore File To..., Restore Workspace To... (restoring a folder to a checkpoint), a command to protect a folder you answered `Never`, Stop Protecting, command line recovery, the Storage view's top paths and `Free space now`, and log rotation (the service log grows with no limit). [Coming next](guide.md#coming-next) in the user guide lists them.
 
 ## Privacy limits
 
