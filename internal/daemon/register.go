@@ -138,6 +138,12 @@ type registry struct {
 	// holdRelieve is a seam for tests: a run of the quota policy that
 	// acts calls it first, with the run's context.
 	holdRelieve func(context.Context)
+	// holdScrub is a seam for tests: each run of the scrubber calls it
+	// first, with the run's context (scrub.go).
+	holdScrub func(context.Context)
+	// scrubPace is a seam for tests: when set, the scrubber paces its
+	// reads with it instead of the read rate limit.
+	scrubPace func(context.Context, int64) error
 	// clock is the trusted point of the clocks (quota.go), set at daemon
 	// start and shared by every capture.
 	clock trustedClock

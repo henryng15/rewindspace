@@ -46,6 +46,19 @@ type ScrubReport struct {
 // Scrub runs alongside Put, Get, GC and Compact. A pack that Compact
 // retired during the run is skipped.
 func (s *ObjectStore) Scrub(ctx context.Context, now time.Time, maxAge time.Duration) (ScrubReport, error) {
+	return s.ScrubPaced(ctx, now, maxAge, nil)
+}
+
+// ScrubPaced is Scrub with a pace for its reads (T1.5.10, P1-FR-72). It
+// calls pace, outside the store lock, with the size of each pack file
+// Verify read, and with each piece of content it streams: a blob, or one
+// chunk of a manifest, wherever the chunk is stored, so no call takes more
+// than a pack file or a chunk (review of T1.5.10, blocking 1). Content is
+// counted at its plain size, which is at least what was read for it when
+// it was compressed. It stops with the error pace returns; the packs
+// checked before keep their check time. The second read of what failed,
+// which holds the store lock, is not paced. A nil pace is Scrub.
+func (s *ObjectStore) ScrubPaced(ctx context.Context, now time.Time, maxAge time.Duration, pace func(context.Context, int64) error) (ScrubReport, error) {
 	var rep ScrubReport
 	due, err := s.duePacks(ctx, now, maxAge)
 	if err != nil {
@@ -55,7 +68,7 @@ func (s *ObjectStore) Scrub(ctx context.Context, now time.Time, maxAge time.Dura
 	for _, seq := range due {
 		err := ctx.Err()
 		if err == nil {
-			err = s.scrubPack(ctx, seq, now, &rep)
+			err = s.scrubPack(ctx, seq, now, pace, &rep)
 		}
 		if err == nil {
 			continue
@@ -89,10 +102,16 @@ func (s *ObjectStore) duePacks(ctx context.Context, now time.Time, maxAge time.D
 	return seqs, q.Err()
 }
 
-// scrubPack checks pack seq and writes what it found. An object it could not
-// read does not stop it: its error is returned after the marks are written.
-func (s *ObjectStore) scrubPack(ctx context.Context, seq uint64, now time.Time, rep *ScrubReport) error {
-	problem, err := s.verifyPack(ctx, seq)
+// scrubPack checks pack seq and writes what it found, with its reads paced
+// by pace (ScrubPaced). An object it could not read does not stop it: its
+// error is returned after the marks are written.
+func (s *ObjectStore) scrubPack(ctx context.Context, seq uint64, now time.Time, pace func(context.Context, int64) error, rep *ScrubReport) error {
+	problem, read, err := s.verifyPack(ctx, seq)
+	if pace != nil && read > 0 {
+		if perr := pace(ctx, read); perr != nil {
+			return perr
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -108,6 +127,11 @@ func (s *ObjectStore) scrubPack(ctx context.Context, seq uint64, now time.Time, 
 	if sink == nil {
 		sink = io.Discard
 	}
+	// The first reads are paced, outside the store lock.
+	paced := sink
+	if pace != nil {
+		paced = pacedWriter{ctx: ctx, w: sink, pace: pace}
+	}
 	type failure struct {
 		id  [32]byte
 		err error
@@ -116,7 +140,7 @@ func (s *ObjectStore) scrubPack(ctx context.Context, seq uint64, now time.Time, 
 	var stale []int // indexes of marked objects that verify
 	var unread []error
 	for i, id := range ids {
-		err := s.GetWriter(ctx, id, sink)
+		err := s.GetWriter(ctx, id, paced)
 		switch {
 		case err == nil:
 			if marked[id] {
@@ -198,6 +222,21 @@ func (s *ObjectStore) scrubPack(ctx context.Context, seq uint64, now time.Time, 
 	return nil
 }
 
+// pacedWriter calls pace with the size of each write before it passes it
+// on: the scrubber's reads of content (ScrubPaced).
+type pacedWriter struct {
+	ctx  context.Context
+	w    io.Writer
+	pace func(context.Context, int64) error
+}
+
+func (p pacedWriter) Write(b []byte) (int, error) {
+	if err := p.pace(p.ctx, int64(len(b))); err != nil {
+		return 0, err
+	}
+	return p.w.Write(b)
+}
+
 // markedObjects returns the ids of the rows of pack seq marked corrupt.
 func (s *ObjectStore) markedObjects(ctx context.Context, seq uint64) (map[[32]byte]bool, error) {
 	q, err := s.meta.db.QueryContext(ctx, `SELECT id FROM objects WHERE pack_id = ? AND corrupt <> 0`, int64(seq))
@@ -252,8 +291,9 @@ func (s *ObjectStore) confirm(ctx context.Context, id [32]byte, first error, chu
 }
 
 // verifyPack verifies pack seq if it is sealed. problem is damage to the
-// pack; err is a failure to read it.
-func (s *ObjectStore) verifyPack(ctx context.Context, seq uint64) (problem, err error) {
+// pack; err is a failure to read it. read is the size of the file when
+// Verify read it.
+func (s *ObjectStore) verifyPack(ctx context.Context, seq uint64) (problem error, read int64, err error) {
 	// No Compact removes the pack before it is open. An open file outlives
 	// its removal, so Compact and Get do not wait for Verify.
 	s.moveMu.RLock()
@@ -261,18 +301,22 @@ func (s *ObjectStore) verifyPack(ctx context.Context, seq uint64) (problem, err 
 	s.moveMu.RUnlock()
 	switch {
 	case errors.Is(err, ErrObjectCorrupt) && !ioFailure(err):
-		return err, nil
+		return err, 0, nil
 	case err != nil:
-		return nil, err
+		return nil, 0, err
 	}
 	defer r.Close()
 	if !r.Sealed() {
-		return nil, nil
+		return nil, 0, nil
+	}
+	fi, err := r.f.Stat()
+	if err != nil {
+		return nil, 0, err
 	}
 	if err := r.Verify(); ioFailure(err) {
-		return nil, err
+		return nil, fi.Size(), err
 	} else if err != nil {
-		return err, nil
+		return err, fi.Size(), nil
 	}
-	return nil, nil
+	return nil, fi.Size(), nil
 }

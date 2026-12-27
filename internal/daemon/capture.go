@@ -163,6 +163,10 @@ type wsCapture struct {
 	// quotaCtx is the context of quotaLoop, which stop cancels first.
 	quotaCtx    context.Context
 	quotaCancel context.CancelFunc
+	// scrubCtx is the context of scrubLoop (scrub.go), which stop cancels
+	// first.
+	scrubCtx    context.Context
+	scrubCancel context.CancelFunc
 	// complete is the seq when the last reconcile ended with the initial
 	// ingest done and the quota refusing nothing, 0 while a reconcile runs
 	// or before (completeSince, restore_ipc.go). restoreRun says a restore
@@ -376,6 +380,7 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	}
 	c.loop = capture.NewUnwatchedLoop(c.watcher, c.sched)
 	c.ctx, c.cancel = context.WithCancel(context.Background())
+	c.scrubCtx, c.scrubCancel = context.WithCancel(context.Background())
 	c.links = newLinker(c.root, filepath.Join(dir, gitlinksDir), c.log, c.currentScope, c.watcher.UnwatchedDirs)
 	if hold := r.holdLink; hold != nil {
 		c.links.hold = func(rel string) { hold(c.ctx, rel) }
@@ -389,8 +394,9 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		w.inScope(func(rel string) bool { return c.currentScope().Decide(rel, false).Class == capture.InScope })
 		c.refresh()
 		go c.statusLoop(statusTick)
-		c.wg.Add(1)
+		c.wg.Add(2)
 		go c.watchPaused(w)
+		go c.scrubLoop()
 		c.log.Info("capture paused: watching only", "root", c.root)
 		return c, nil
 	}
@@ -415,12 +421,13 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	// recorded.
 	c.refresh()
 	go c.statusLoop(statusTick)
-	c.wg.Add(captureWorkers + 7)
+	c.wg.Add(captureWorkers + 8)
 	for range captureWorkers {
 		go c.worker()
 	}
 	go c.run()
 	go c.quotaLoop()
+	go c.scrubLoop()
 	go c.timelineLoop()
 	go c.restoreEnder()
 	go c.rescanner()
@@ -521,6 +528,7 @@ func (c *wsCapture) stop(deadline time.Time) {
 	if c.quotaCancel != nil {
 		c.quotaCancel()
 	}
+	c.scrubCancel()
 	close(c.statusStop)
 	<-c.statusDone
 	c.refresh() // records the periods of scan mode that ended
