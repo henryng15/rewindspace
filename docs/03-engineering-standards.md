@@ -93,10 +93,10 @@ Exact file counts and sizes are measured and stored with every result.
 |---|---|
 | `ingest_time_s` | Registration until status becomes Protected |
 | `ingest_mib_s` | In-scope bytes / ingest time |
-| `capture_latency_ms` p50/p95/p99 | Time from the workload's write completion to the version being durable (daemon exposes per-version timing in debug builds) |
+| `capture_latency_ms` p50/p95/p99 | Time from the workload's write completion to the version being durable. The harness takes, for each write, the `captured_at_ms` of the first content version of its path at least as new as the write (its mtime not older): its own version, or for a write written over before it was read, the version of a later write, so every write counts and a lagging capture shows. `captured_at_ms` is set just before the group commit, so up to about 40 ms early (T1.8.3); the daemon's `lag_ms_p99` is recorded next to it. A run with a write no version covers, or with no latency, fails |
 | `missed_versions` | Count of missed-version markers under a given churn |
 | `barrier_latency_ms` p50/p95/p99 | Barrier call to return |
-| `restore_time_s` | 1 file, 1k files, all files of C-MEDIUM, after `rm -rf` |
+| `restore_time_s` | 1 file, 1k files, all files of C-MEDIUM, after `rm -rf`. Phase 1 measures only all files, the case of P1-NFR-09 (T1.8.3) |
 | `idle_cpu_pct`, `idle_rss_mib` | 10 min idle after ingest |
 | `busy_cpu_pct`, `busy_rss_mib` | Under C-CHURN at 100 changes/s |
 | `store_ratio` | Store bytes / in-scope plaintext bytes after ingest |
@@ -105,7 +105,7 @@ Exact file counts and sizes are measured and stored with every result.
 
 ### 3.4 Reporting
 
-- Each run writes `<date>-<machine>-<git sha>.json` (schema in `bench/harness/result.go`); the runs kept as evidence go to `bench/results/` (`-out bench/results`) with a Markdown summary.
+- Each run writes `<date>-<machine>-<git sha>.json` (schema in `bench/harness/result.go`), and `-runs N` writes the median and spread of the N runs in `<date>-<machine>-<git sha>-<corpus>-<benchmark>-summary.json` (T1.8.3); the runs kept as evidence go to `bench/results/` (`-out bench/results`) with a Markdown summary. `bench/README.md` lists the command of each P1-NFR.
 - A release MUST include a benchmark summary in the changelog.
 - Report medians of at least 5 runs and the spread. Never report a single best run.
 
