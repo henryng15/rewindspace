@@ -419,6 +419,35 @@ func TestSchedAttrib(t *testing.T) {
 	h.want(read("a.sh"))
 }
 
+// TestSchedAttribDuringRead: a chmod that comes while the path is read,
+// after the read's last stat, makes it dirty again once the read is
+// committed, even when the new mode is the one of the last durable
+// version in the table: the read may store the mode it saw before the
+// chmod (spec 1.2, the latest version has the file's mode bits).
+func TestSchedAttribDuringRead(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "a.sh", "echo")
+	chmod := func(perm os.FileMode) {
+		t.Helper()
+		if err := os.Chmod(filepath.Join(h.root, "a.sh"), perm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	chmod(0o644)
+	h.durable("a.sh", 1)
+	chmod(0o700)
+	h.ev(OpAttrib, "a.sh")
+	h.after(150 * time.Millisecond)
+	h.want(read("a.sh"))
+	seen := diskStat(t, h.root, "a.sh") // the read's stat: mode 700
+	chmod(0o644)                        // back to the table's mode
+	h.ev(OpAttrib, "a.sh")
+	h.s.Complete(read("a.sh"), durableResult(seen, 2))
+	h.wantState("a.sh", PathDirty)
+	h.after(150 * time.Millisecond)
+	h.want(read("a.sh"))
+}
+
 // TestSchedExcluded: the scheduler applies the scope to every event.
 func TestSchedExcluded(t *testing.T) {
 	h := newSched(t, "*.log")
