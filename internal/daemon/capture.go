@@ -92,6 +92,11 @@ type wsCapture struct {
 	pooled     sync.WaitGroup
 	poolMu     sync.Mutex
 	poolClosed bool
+	// waiter is the capture's place in the pool's queue when an ingest
+	// read was refused a thread: a thread that frees, in turn with the
+	// other workspaces, kicks the scheduler, so the read is offered at
+	// once and not at its retry 10 ms later (P1-NFR-02).
+	waiter *lowWaiter
 	// hurryMu guards hurryN, the barriers running, and hurryCh, which is
 	// closed while one runs: the ingest reads in progress are not paced
 	// then, since a barrier waits for them (spec 2.2).
@@ -359,6 +364,10 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		return fail(err)
 	}
 	c.sched = capture.NewScheduler(c.root, c.scope, c.table, c)
+	// The kick pumps the scheduler under its lock, which events and
+	// barriers wait for: at the normal priority, not on the pool's
+	// low-priority thread (review of the ingest fix, nit 1).
+	c.waiter = &lowWaiter{kick: func() { r.res.normal(c.sched.Kick) }}
 	// Over the memory ceiling, the ingest waits (P1-FR-73). The caller
 	// holds r.mu, so checkMemory sees this capture once it is listed.
 	c.sched.HoldIngest(r.res.over.Load())
@@ -529,6 +538,7 @@ func (c *wsCapture) stop(deadline time.Time) {
 	c.poolMu.Lock()
 	c.poolClosed = true
 	c.poolMu.Unlock()
+	c.reg.res.low.forget(c.waiter)
 	c.pooled.Wait()
 	c.wg.Wait()
 	// Every read has reported now.
@@ -867,7 +877,7 @@ func (c *wsCapture) Offer(w capture.Work) bool {
 func (c *wsCapture) offerIngest(w capture.Work) bool {
 	c.poolMu.Lock()
 	defer c.poolMu.Unlock()
-	if c.poolClosed || !c.reg.res.low.take() {
+	if c.poolClosed || !c.reg.res.low.takeOrWait(c.waiter) {
 		return false
 	}
 	j := job{w: w, seq: c.seq.Add(1)}
@@ -1243,7 +1253,15 @@ func (c *wsCapture) commitRead(j job, w store.Write, st capture.Stat, young bool
 	restoreID := c.restoreOf(j.w.Path, j.seq, &w)
 	var p *store.Pending
 	var err error
-	c.storeLocked(j, func() { p, err = c.submit(j.w.Path, w) })
+	c.storeLocked(j, func() {
+		p, err = c.submit(j.w.Path, w)
+		if err == nil && j.w.Ingest {
+			// At most lowWorkers ingest reads wait for a commit, so the
+			// group window, sized for many writers, would cost each file
+			// its whole length. Its error, if any, reaches p.Wait.
+			_ = c.commit.Flush()
+		}
+	})
 	var done store.Committed
 	if err == nil {
 		done, err = p.Wait(context.Background())

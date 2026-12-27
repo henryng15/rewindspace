@@ -665,3 +665,159 @@ func TestPauseDuringOtherPacedIngest(t *testing.T) {
 		t.Errorf("workspace.pause of the workspace with the paced ingest took %v, want within %v", d, bound)
 	}
 }
+
+// Slow initial ingest: an ingest read commits its version at once
+// instead of waiting for the group window. At most lowWorkers of them
+// wait for a commit, so the window, sized for many writers, cost every
+// file 20 ms (79 files/s on C-SMALL).
+func TestIngestCommitSkipsGroupWindow(t *testing.T) {
+	fastStatus(t)
+	old := store.GroupWindow
+	store.GroupWindow = time.Hour
+	t.Cleanup(func() { store.GroupWindow = old })
+	r := resRegistry(t, func(*resources) {})
+	root := realTemp(t)
+	for i := range 4 {
+		writeFile(t, filepath.Join(root, "f"+strconv.Itoa(i)), strconv.Itoa(i))
+	}
+	id := register(t, r, root, false)
+	c := captureOf(r, id)
+	caught := func() bool {
+		c.refresh()
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.catchReason == ""
+	}
+	end := time.Now().Add(captureTimeout)
+	for !caught() && time.Now().Before(end) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !caught() {
+		t.Errorf("ingest of 4 files not done after %v with a group window of %v", captureTimeout, store.GroupWindow)
+		// Commit what waits until the committer closes, so the registry
+		// can stop.
+		go func() {
+			for !errors.Is(c.commit.Flush(), store.ErrCommitterClosed) {
+				time.Sleep(10 * time.Millisecond)
+			}
+		}()
+	}
+}
+
+// Review of the ingest fix, should-fix 1: a thread of the pool that
+// frees goes to the workspaces refused one in turn, not back to the
+// workspace whose read just ended, so the initial ingest of a workspace
+// registered during another one's large ingest is not starved by it.
+// Reads are paced (1 MiB/s, 8 KiB files, about 128 files/s in all), so
+// the first ingest still has work queued while both are counted.
+func TestIngestFairAcrossWorkspaces(t *testing.T) {
+	old := youngAge
+	youngAge = 0
+	t.Cleanup(func() { youngAge = old })
+	fastStatus(t)
+	r := resRegistry(t, func(rs *resources) { rs.limit = newRateLimiter(1 << 20) })
+	fill := func(n int) string {
+		root := realTemp(t)
+		for i := range n {
+			name := "f" + strconv.Itoa(i)
+			writeFile(t, filepath.Join(root, name), strings.Repeat(name, (8<<10)/len(name)))
+		}
+		return root
+	}
+	const filesA, filesB = 600, 200
+	rootA, rootB := fill(filesA), fill(filesB)
+	protected := func(id string) int64 { return statusOf(t, r, id).Ingest.FilesProtected }
+	a := ingestFed(t, r, rootA, filesA)
+	waitFor(t, "ingest reads of the first workspace", func() bool { return protected(a) >= 10 })
+	b := ingestFed(t, r, rootB, filesB)
+	a0, b0 := protected(a), protected(b)
+	var doneA, doneB int64
+	waitFor(t, "80 ingest reads after the second workspace's scan", func() bool {
+		doneA, doneB = protected(a)-a0, protected(b)-b0
+		return doneA+doneB >= 80
+	})
+	if a0+doneA >= filesA {
+		t.Fatalf("the first workspace's ingest ended (%d files) before the count: the test proves nothing", filesA)
+	}
+	t.Logf("while both had work queued, the first workspace stored %d files and the second %d", doneA, doneB)
+	if doneB*4 < doneA+doneB {
+		t.Errorf("while the first workspace had work queued, the second stored %d files and the first %d: the second workspace's ingest is starved", doneB, doneA)
+	}
+}
+
+// Review of the ingest fix, should-fix 1: a thread that frees is offered
+// to the users the pool refused, oldest first and each once, with the
+// thread free: one that takes nothing passes it on to the next.
+func TestLowPoolKicksWaitersInOrder(t *testing.T) {
+	rs := newResources(slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	t.Cleanup(rs.stopMemory)
+	busy, end := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(busy) }) // runs before stopMemory
+	for range lowWorkers - 1 {
+		if !rs.low.take() {
+			t.Fatal("a free thread was refused")
+		}
+		rs.low.give(func() { <-busy })
+	}
+	if !rs.low.take() {
+		t.Fatal("a free thread was refused")
+	}
+	rs.low.give(func() { <-end })
+	kicked := make(chan string, 4)
+	a := &lowWaiter{kick: func() { kicked <- "a" }} // takes nothing
+	b := &lowWaiter{kick: func() {
+		if !rs.low.take() {
+			kicked <- "b refused"
+			return
+		}
+		rs.low.give(func() {})
+		kicked <- "b took"
+	}}
+	for _, w := range []*lowWaiter{a, b, a} {
+		if rs.low.takeOrWait(w) {
+			t.Fatal("a thread was free while every thread was busy")
+		}
+	}
+	if n := rs.low.waiting(); n != 2 {
+		t.Errorf("%d users wait for a thread, want 2: one refused twice waits once", n)
+	}
+	close(end)
+	var got []string
+	for range 2 {
+		select {
+		case k := <-kicked:
+			got = append(got, k)
+		case <-time.After(captureTimeout):
+			t.Fatalf("kicked %v, then nothing for %v", got, captureTimeout)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	for len(kicked) > 0 {
+		got = append(got, <-kicked)
+	}
+	if !slices.Equal(got, []string{"a", "b took"}) {
+		t.Errorf("kicked %v, want [a b took]", got)
+	}
+	if n := rs.low.waiting(); n != 0 {
+		t.Errorf("%d users still wait for a thread, want 0", n)
+	}
+}
+
+// Review of the ingest fix, nit 2: an ingest read refused a thread puts
+// its capture in the pool's queue, so the next thread that frees kicks
+// its scheduler (TestLowPoolKicksWaitersInOrder) instead of leaving the
+// read to the scheduler's retry. Two paced reads hold both threads.
+func TestIngestRefusedWaitsForThread(t *testing.T) {
+	old := youngAge
+	youngAge = 0
+	t.Cleanup(func() { youngAge = old })
+	fastStatus(t)
+	r := resRegistry(t, func(rs *resources) { rs.limit = newRateLimiter(1 << 20) })
+	root := realTemp(t)
+	for _, p := range []string{"a1.bin", "a2.bin"} {
+		writeFile(t, filepath.Join(root, p), strings.Repeat(p[:2], 2<<20))
+	}
+	writeFile(t, filepath.Join(root, "a3.txt"), "a3")
+	register(t, r, root, false)
+	waitFor(t, "capture waiting for a thread of the pool", func() bool { return r.res.low.waiting() == 1 })
+}
