@@ -5,7 +5,8 @@
 // a temporary folder in a downloaded VS Code, and loads out/test/e2e/<entry>.js
 // in the extension host: index (the mocha suite) by default, or the entry
 // named by the first argument (s5Probe for spike S5, listingCapture for the
-// Marketplace screenshots of T1.8.5). XDG_RUNTIME_DIR,
+// Marketplace screenshots of T1.8.5, activationTime for P1-NFR-12, which gets
+// a running daemon and an extension with no activationEvents). XDG_RUNTIME_DIR,
 // XDG_STATE_HOME and XDG_DATA_HOME point into the temporary folder, and the
 // session bus nowhere, so the daemon the extension starts never touches the
 // user's own store or keychain. VS Code needs a display: run it under
@@ -40,7 +41,7 @@ import { runTests } from "@vscode/test-electron";
 
 import { daemonPaths } from "../../src/daemon/paths";
 import { RpcClient } from "../../src/daemon/rpc";
-import { connectSocket } from "../../src/daemon/spawn";
+import { connectSocket, spawnDaemon } from "../../src/daemon/spawn";
 import { Method } from "../../src/protocol";
 
 // This file runs as out/test/e2e/runTest.js.
@@ -69,6 +70,25 @@ const LISTING_SETTINGS = {
 
 /** How long the daemon gets to exit after daemon.shutdown before it is killed. */
 const SHUTDOWN_WAIT_MS = 10_000;
+
+/** Starts the staged daemon and waits until it listens (activationTime). */
+async function startDaemon(binary: string, env: NodeJS.ProcessEnv, socket: string): Promise<void> {
+  let exit: number | null | undefined;
+  void spawnDaemon(binary, env).exited.then((code) => {
+    exit = code;
+  });
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    const sock = await connectSocket(socket);
+    if (sock !== undefined) {
+      sock.destroy();
+      return;
+    }
+    if (exit !== undefined) throw new Error(`the daemon exited at once, code ${String(exit)}`);
+    if (Date.now() > deadline) throw new Error(`no daemon on ${socket}`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
 
 /**
  * Stops the daemon the test started: daemon.shutdown, bounded, then SIGKILL
@@ -143,6 +163,14 @@ async function main(): Promise<number> {
     if (go.status !== 0) throw new Error(`go build failed: ${go.error?.message ?? go.stderr}`);
     mkdirSync(env.XDG_RUNTIME_DIR, { mode: 0o700 });
     if (env.HOME !== undefined) mkdirSync(env.HOME);
+    if (entry === "activationTime") {
+      // Only the test's own call activates the extension, so it can time it.
+      const file = path.join(stage, "package.json");
+      const manifest = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+      delete manifest.activationEvents;
+      writeFileSync(file, JSON.stringify(manifest));
+      await startDaemon(env.RWS_E2E_DAEMON, { ...process.env, ...env }, socket);
+    }
     const workspace = path.join(tmp, "workspace");
     mkdirSync(workspace);
     const workspaceFile = path.join(tmp, "e2e.code-workspace");
