@@ -5,13 +5,14 @@ import * as vscode from "vscode";
 import { DaemonClient } from "./daemon/client";
 import { daemonPaths, locateDaemon } from "./daemon/paths";
 import { connectSocket, spawnDaemon } from "./daemon/spawn";
-import { StatusBar } from "./daemon/statusBar";
 import { RiskyNotifier, resolveFolders, riskyAct } from "./notify/risky";
-import { type ActionRiskyParams, Method, Notification } from "./protocol";
+import { type ActionRiskyParams, Method, Notification, type StatusChangedParams } from "./protocol";
 import { purgeHistory } from "./purge";
 import { type Decision, type Folder, Registrar } from "./register";
-import { SettingsSync } from "./settings";
+import { SETTING_DEFAULTS, SettingsSync } from "./settings";
 import { startEventSources } from "./sources";
+import { StatusTracker } from "./status/tracker";
+import { STORAGE_VIEW, StatusUi } from "./status/ui";
 
 /** globalState key of the answers to "Protect this folder?", by folder path (P1-FR-01). */
 const DECISIONS_KEY = "rewindspace.folders";
@@ -19,12 +20,45 @@ const DECISIONS_KEY = "rewindspace.folders";
 // Activation stays synchronous and cheap (P0-NFR-01, < 200 ms): it creates
 // the status bar item and starts the connection loop without waiting for it.
 export function activate(context: vscode.ExtensionContext): void {
-  const status = new StatusBar();
-  context.subscriptions.push(status);
+  // Status bar, Protection Report and Storage view (T1.7.5).
+  const numberSetting = (p: string, key: string, fallback: number): number => {
+    const folder = vscode.workspace.workspaceFolders?.find((f) => f.uri.fsPath === p);
+    const v = vscode.workspace.getConfiguration("rewindspace", folder).get(key);
+    return typeof v === "number" ? v : fallback;
+  };
+  // The retention the daemon accepted per folder, so a value it refused is
+  // never shown (T1.7.5 review nit 3); the default until one is accepted.
+  const retention = new Map<string, number>();
+  const tracker = new StatusTracker({
+    request: (method, params) => client.request(method, params),
+    changed: () => {
+      ui.render();
+    },
+  });
+  const ui = new StatusUi({
+    folders: () =>
+      (vscode.workspace.workspaceFolders ?? [])
+        .filter((f) => f.uri.scheme === "file")
+        .map((f) => ({ name: f.name, path: f.uri.fsPath })),
+    tracker,
+    retentionDays: (p) => retention.get(p) ?? Number(SETTING_DEFAULTS.retentionDays),
+    maxFileMiB: (p) => numberSetting(p, "maxFileSizeMiB", 32),
+    now: () => new Date(),
+  });
+  context.subscriptions.push(
+    tracker,
+    ui,
+    vscode.commands.registerCommand("rewindspace.showReport", () => {
+      ui.showReport();
+    }),
+    vscode.commands.registerCommand("rewindspace.openStorage", () =>
+      vscode.commands.executeCommand(`${STORAGE_VIEW}.focus`),
+    ),
+  );
 
   const binary = locateDaemon(context.extensionPath);
   if (binary === undefined) {
-    status.set("not running");
+    tracker.setConnection("not running");
     void vscode.window.showErrorMessage("This platform is not supported yet");
     return;
   }
@@ -35,7 +69,7 @@ export function activate(context: vscode.ExtensionContext): void {
   try {
     socket = daemonPaths(env).socket;
   } catch (err) {
-    status.set("not running");
+    tracker.setConnection("not running");
     void vscode.window.showErrorMessage(`Rewindspace: ${(err as Error).message}`);
     return;
   }
@@ -76,6 +110,10 @@ export function activate(context: vscode.ExtensionContext): void {
     request: (method, params) => client.request(method, params),
     warn: (message) => void vscode.window.showWarningMessage(message),
     applied: (folder, key, value) => {
+      if (key === "retentionDays" && typeof value === "number") {
+        retention.set(folder, value);
+        ui.render();
+      }
       if (key === "protectSecrets" && typeof value === "boolean") {
         registrar.rememberSecrets(folder, value).catch((err: unknown) => {
           void vscode.window.showErrorMessage(`Rewindspace could not remember the protectSecrets answer: ${String(err)}`);
@@ -99,7 +137,10 @@ export function activate(context: vscode.ExtensionContext): void {
     ask: (message, buttons) => Promise.resolve(vscode.window.showInformationMessage(message, ...buttons)),
     warn: (message) => void vscode.window.showWarningMessage(message),
     error: (message) => void vscode.window.showErrorMessage(message),
-    registered: (folder, workspaceId) => settings.sendAll(folder.path, workspaceId),
+    registered: (folder, workspaceId) => {
+      tracker.track(folder.path, workspaceId);
+      return settings.sendAll(folder.path, workspaceId);
+    },
   });
   const syncFolders = () => {
     if (client.state !== "connected") return;
@@ -109,13 +150,19 @@ export function activate(context: vscode.ExtensionContext): void {
   };
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration("rewindspace")) void settings.changed();
+      if (e.affectsConfiguration("rewindspace")) {
+        void settings.changed();
+        ui.render();
+      }
     }),
     vscode.workspace.onDidChangeWorkspaceFolders((e) => {
       for (const f of e.removed) {
         registrar.forget(f.uri.fsPath);
         settings.forget(f.uri.fsPath);
+        tracker.untrack(f.uri.fsPath);
+        retention.delete(f.uri.fsPath);
       }
+      ui.render();
       if (e.added.length > 0) syncFolders();
     }),
   );
@@ -125,7 +172,7 @@ export function activate(context: vscode.ExtensionContext): void {
     connect: () => connectSocket(socket),
     spawn: () => spawnDaemon(binary, env),
     onState: (state) => {
-      status.set(state);
+      tracker.setConnection(state);
       if (state === "connected") syncFolders();
     },
     onError: (message) => {
@@ -133,6 +180,7 @@ export function activate(context: vscode.ExtensionContext): void {
     },
     onNotification: (method, params) => {
       if (method === Notification.ActionRisky) risky.notify(params as ActionRiskyParams);
+      if (method === Notification.StatusChanged) tracker.notify(params as StatusChangedParams);
     },
   });
   context.subscriptions.push(client);

@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildSync } from "esbuild";
 import type { ExtensionContext } from "vscode";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { activate } from "../extension";
 import { type Decision, Registrar } from "../register";
@@ -19,16 +19,21 @@ import {
   Method,
   PROTOCOL_VERSION,
   type HelloResult,
+  type HistoryPurgePrepareResult,
   type SettingKey,
   type StatusResult,
   type WorkspaceProbeResult,
+  type WorkspaceRegisterResult,
 } from "../protocol";
+import { storageRows } from "../status/storage";
+import { formatTime, presentBar, summarize } from "../status/text";
+import { StatusTracker, timing } from "../status/tracker";
 import { DaemonClient, type DaemonState } from "./client";
 import { daemonPaths } from "./paths";
 import { RpcClient, RpcError } from "./rpc";
 import { connectSocket, spawnDaemon, type SpawnedDaemon } from "./spawn";
 
-const statusTexts: string[] = [];
+const statusLabels: string[] = [];
 // What the activation test drives: the folders of the window, their
 // settings, the listeners activate registers, and the messages it shows.
 const fake = vi.hoisted(() => ({
@@ -37,11 +42,34 @@ const fake = vi.hoisted(() => ({
   configListeners: [] as ((e: { affectsConfiguration(section: string): boolean }) => void)[],
   folderListeners: [] as ((e: { added: unknown[]; removed: { uri: { fsPath: string } }[] }) => void)[],
   warnings: [] as string[],
+  // The Storage view's tree provider, as activate gives it (T1.7.5).
+  storage: undefined as { getChildren(): { label: string }[] } | undefined,
 }));
 // The real `vscode` module exists only inside the extension host.
 vi.mock("vscode", () => ({
   StatusBarAlignment: { Left: 1, Right: 2 },
-  commands: { registerCommand: () => ({ dispose: () => undefined }) },
+  TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+  ThemeColor: class {
+    constructor(public id: string) {}
+  },
+  MarkdownString: class {
+    appendText() {
+      return this;
+    }
+    appendMarkdown() {
+      return this;
+    }
+  },
+  EventEmitter: class {
+    event = () => ({ dispose: () => undefined });
+    fire() {
+      return undefined;
+    }
+    dispose() {
+      return undefined;
+    }
+  },
+  commands: { registerCommand: () => ({ dispose: () => undefined }), executeCommand: () => undefined },
   workspace: {
     get workspaceFolders() {
       return fake.folders.length > 0 ? fake.folders : undefined;
@@ -64,12 +92,17 @@ vi.mock("vscode", () => ({
     onDidStartTerminalShellExecution: () => ({ dispose: () => undefined }),
     onDidEndTerminalShellExecution: () => ({ dispose: () => undefined }),
     createStatusBarItem: () => ({
-      set text(t: string) {
-        statusTexts.push(t);
+      set accessibilityInformation(a: { label: string }) {
+        statusLabels.push(a.label);
       },
       show: () => undefined,
+      hide: () => undefined,
       dispose: () => undefined,
     }),
+    createTreeView: (_id: string, opts: { treeDataProvider: typeof fake.storage }) => {
+      fake.storage = opts.treeDataProvider;
+      return { dispose: () => undefined };
+    },
     showWarningMessage: (m: string) => {
       fake.warnings.push(m);
       return Promise.resolve(undefined);
@@ -356,7 +389,7 @@ describe.skipIf(!hasGo)("DaemonClient against the real binary (P0-FR-05, P0-FR-0
 });
 
 describe.skipIf(!hasGo)("activate against the real binary", () => {
-  it("spawns the bundled daemon, shows connected and leaves it running on dispose", async () => {
+  it("spawns the bundled daemon, shows nothing with no folder open and leaves it running on dispose", async () => {
     const env = tempEnv();
     const { socket } = daemonPaths(env);
     const root = path.join(env.HOME ?? "", "ext");
@@ -378,10 +411,12 @@ describe.skipIf(!hasGo)("activate against the real binary", () => {
       process.env = saved;
     }
     try {
-      await waitUntil("Rewindspace: connected", () => statusTexts.at(-1) === "Rewindspace: connected", 10_000);
-      expect(statusTexts).toEqual(["Rewindspace: starting", "Rewindspace: connected"]);
+      await waitUntil("the daemon socket", socketUp(socket), 10_000);
       const { status } = await helloAndStatus(socket);
       pids.add(status.pid);
+      // No folder is open, so the status bar item stays hidden (T1.7.5).
+      await new Promise((r) => setTimeout(r, 2500));
+      expect(statusLabels).toEqual([]);
     } finally {
       for (const d of context.subscriptions as { dispose(): void }[]) d.dispose();
     }
@@ -483,6 +518,19 @@ describe.skipIf(!hasGo)("registration and settings against the real daemon (T1.7
 });
 
 /** Whether the daemon on socketPath has root registered (history.purge.prepare only reads). */
+/** One call over a fresh connection. */
+async function call<R>(socketPath: string, method: string, params: unknown): Promise<R> {
+  const sock = await connectSocket(socketPath);
+  if (sock === undefined) throw new Error(`no daemon on ${socketPath}`);
+  const rpc = new RpcClient(sock);
+  try {
+    await rpc.request(Method.Hello, { client: "vscode", client_version: "0.0.0-test", protocol: PROTOCOL_VERSION });
+    return await rpc.request<R>(method, params);
+  } finally {
+    rpc.close();
+  }
+}
+
 async function isRegistered(socketPath: string, root: string): Promise<boolean> {
   const sock = await connectSocket(socketPath);
   if (sock === undefined) return false;
@@ -517,7 +565,15 @@ describe.skipIf(!hasGo)("activate wires registration and settings to the real da
       [two]: { decision: "protect", protectSecrets: false },
     };
     fake.folders = [folder(one)];
-    fake.config = new Map([[one, new Map<string, unknown>([["riskyAction.minChangedMiB", 0]])]]);
+    fake.config = new Map([
+      [
+        one,
+        new Map<string, unknown>([
+          ["riskyAction.minChangedMiB", 0],
+          ["retentionDays", 14],
+        ]),
+      ],
+    ]);
     fake.configListeners.length = 0;
     fake.folderListeners.length = 0;
     fake.warnings.length = 0;
@@ -526,6 +582,11 @@ describe.skipIf(!hasGo)("activate wires registration and settings to the real da
       for (const l of fake.configListeners) l({ affectsConfiguration: (s) => s === "rewindspace" });
     };
 
+    const savedPoll = timing.pollMs;
+    timing.pollMs = 60_000;
+    onTestFinished(() => {
+      timing.pollMs = savedPoll;
+    });
     const saved = process.env;
     process.env = env;
     const context = {
@@ -551,6 +612,33 @@ describe.skipIf(!hasGo)("activate wires registration and settings to the real da
       await waitUntil("every setting sent", () => refused("riskyAction.minChangedMiB"), 10_000);
       const { status } = await helloAndStatus(socket);
       pids.add(status.pid);
+      // The registered folder reaches the status bar (T1.7.5).
+      await waitUntil(
+        "the status bar showing the folder",
+        () => /^Rewindspace: (Protected|Catching up)\./.test(statusLabels.at(-1) ?? ""),
+        15_000,
+      );
+
+      // status.changed reaches the status bar through activate: the poll is
+      // a minute away, so only the notification can show the pause in 3 s
+      // (T1.7.5 review S3).
+      const prepared = await call<HistoryPurgePrepareResult>(socket, Method.HistoryPurgePrepare, { root: one });
+      const id = prepared.workspaces[0]?.workspace_id;
+      await call(socket, Method.WorkspacePause, { workspace_id: id });
+      await waitUntil("Paused at in the status bar", () => (statusLabels.at(-1) ?? "").startsWith("Rewindspace: Paused at "), 3000);
+      await call(socket, Method.WorkspaceResume, { workspace_id: id });
+
+      // The Storage view shows the retention the daemon accepted, not a
+      // value it refused (T1.7.5 review nit 3).
+      const rows = () => (fake.storage?.getChildren() ?? []).map((r) => r.label);
+      expect(rows()).toContain("Retention 14 days");
+      fake.config.get(one)?.set("retentionDays", 0);
+      change();
+      await waitUntil("the refused retention", () => refused("retentionDays"), 10_000);
+      expect(rows()).toContain("Retention 14 days");
+      fake.config.get(one)?.set("retentionDays", 14);
+      change();
+      fake.warnings.length = 0;
 
       // A setting change leads to settings.set (the daemon refuses 0).
       fake.config.get(one)?.set("maxFileSizeMiB", 0);
@@ -577,5 +665,69 @@ describe.skipIf(!hasGo)("activate wires registration and settings to the real da
       for (const d of context.subscriptions) d.dispose();
     }
     await shutdown(socket);
+  }, 40_000);
+});
+
+describe.skipIf(!hasGo)("status against the real daemon (T1.7.5)", () => {
+  it("shows a registered folder, then Paused at its paused_at, then not paused after resume", async (ctx) => {
+    const env = tempEnv();
+    // Never touch the developer's keychain: without a bus the key goes to a 0600 file.
+    env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${path.join(env.HOME ?? "", "no-bus")}`;
+    const { socket } = daemonPaths(env);
+    const errors: string[] = [];
+    const tracker: StatusTracker = new StatusTracker({ request: (m, p) => c.request(m, p), changed: () => undefined });
+    const c = new DaemonClient("0.0.0-test", {
+      connect: () => connectSocket(socket),
+      spawn: () => track(spawnDaemon(daemonBin, env)),
+      onState: (s) => {
+        tracker.setConnection(s);
+      },
+      onError: (e) => errors.push(e),
+      onNotification: (method, params) => {
+        if (method === "status.changed") tracker.notify(params as never);
+      },
+    });
+    clients.push(c);
+    c.start();
+    await waitUntil("connected", () => c.state === "connected", 10_000);
+
+    const folder = mkdtempSync(path.join(env.HOME ?? "", "app-"));
+    writeFileSync(path.join(folder, "main.go"), "package main\n");
+    const probe = await c.request<WorkspaceProbeResult>(Method.WorkspaceProbe, { root: folder });
+    if (!probe.supported) {
+      console.warn(`Skipping: ${folder} is on ${probe.fs_type}, which registration refuses.`);
+      tracker.dispose();
+      ctx.skip();
+    }
+    const { workspace_id: id } = await c.request<WorkspaceRegisterResult>(Method.WorkspaceRegister, {
+      root: folder,
+      protect_secrets: false,
+    });
+    tracker.track(folder, id);
+
+    const roots = () => [{ name: "app", path: folder, status: tracker.status(folder) }];
+    const text = () => presentBar(roots(), tracker.reachable, new Date(), { maxFileMiB: () => 32 })?.text ?? "";
+    await waitUntil("Protected", () => text().startsWith("$(shield) Protected · "), 15_000);
+    const used = storageRows([summarize(roots()[0] ?? { name: "", path: "" }, true, new Date())], () => 7);
+    expect(used[0]?.label).toMatch(/^Used /);
+    expect(used[1]?.label).toBe("Retention 7 days");
+
+    await c.request(Method.WorkspacePause, { workspace_id: id });
+    // status.changed brings the pause without waiting for the next poll.
+    await waitUntil("Paused", () => text() === "$(debug-pause) Paused", 3000);
+    const pausedAt = tracker.status(folder)?.paused_at ?? 0;
+    expect(Math.abs(Date.now() - pausedAt)).toBeLessThan(10_000);
+    const p = presentBar(roots(), true, new Date(), { maxFileMiB: () => 32 });
+    expect(p?.lines[0]).toBe(
+      `Rewindspace: Paused at ${formatTime(pausedAt, new Date())}. New changes are not captured until you run Resume Protection.`,
+    );
+
+    await c.request(Method.WorkspaceResume, { workspace_id: id });
+    await waitUntil("not paused", () => text() !== "$(debug-pause) Paused", 3000);
+    expect(tracker.status(folder)?.paused_at).toBeUndefined();
+    expect(errors).toEqual([]);
+
+    tracker.dispose();
+    await c.request(Method.Shutdown, {});
   }, 40_000);
 });
