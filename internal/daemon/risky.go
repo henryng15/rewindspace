@@ -24,6 +24,7 @@ import (
 
 	"github.com/henryng15/rewindspace/internal/capture"
 	"github.com/henryng15/rewindspace/internal/proto"
+	"github.com/henryng15/rewindspace/internal/restore"
 	"github.com/henryng15/rewindspace/internal/store"
 )
 
@@ -63,7 +64,8 @@ type riskCheck struct {
 }
 
 // assessRisk reports whether an action whose files are files is risky,
-// and fills Change, Files, Bytes, Restorable and Paused. It is risky when
+// fills Change, Files, Bytes, Restorable and Paused, and returns the paths
+// that Files counts. It is risky when
 // it deleted at least lim.minDeleted files, or a folder that held at least
 // riskyDirFiles of them and is gone from root now, or when the files it
 // changed total at least lim.minChangedMiB MiB. The first two count the
@@ -71,13 +73,16 @@ type riskCheck struct {
 // file the action changed or deleted (one created and deleted within it
 // is not), their size after (before, for a deleted one), and those that
 // can be brought back as they were: a created one, which the undo deletes,
-// or one with a copy. A file moved to another path of the action is not
+// or one with a copy. That Restorable is the rule of an action taken while
+// paused; for any other, assess counts it again by the rule of the plan
+// builders (restorable). A file moved to another path of the action is not
 // counted: its new path is. Nor is a file of the root .git/ while that
 // folder is still there: Git's own churn (git gc, the end of a rebase) is
 // not the user's. The root .git/ gone (rm -rf .git) counts like any
 // folder.
-func assessRisk(root string, files []store.FileChange, lim riskLimits, paused bool) (proto.ActionRiskyParams, bool) {
+func assessRisk(root string, files []store.FileChange, lim riskLimits, paused bool) (proto.ActionRiskyParams, []string, bool) {
 	var deleted, deletedBytes, copies, changed, changedBytes, restorable int64
+	var deletedPaths, changedPaths []string
 	inDir := map[string]int64{}
 	gitGone := false
 	if slices.ContainsFunc(files, func(f store.FileChange) bool { return gitInternal(f.Path) }) {
@@ -89,6 +94,7 @@ func assessRisk(root string, files []store.FileChange, lim riskLimits, paused bo
 			continue
 		}
 		changed++
+		changedPaths = append(changedPaths, f.Path)
 		if f.After {
 			changedBytes += f.AfterSize
 		} else {
@@ -99,6 +105,7 @@ func assessRisk(root string, files []store.FileChange, lim riskLimits, paused bo
 		}
 		if f.Before && !f.After {
 			deleted++
+			deletedPaths = append(deletedPaths, f.Path)
 			deletedBytes += f.BeforeSize
 			if f.Copy {
 				copies++
@@ -112,12 +119,12 @@ func assessRisk(root string, files []store.FileChange, lim riskLimits, paused bo
 	switch {
 	case deleted >= lim.minDeleted || folderGone(root, inDir):
 		p.Change, p.Files, p.Bytes, p.Restorable = proto.RiskyDeleted, deleted, deletedBytes, copies
+		return p, deletedPaths, true
 	case changedBytes >= lim.minChangedMiB<<20:
 		p.Change, p.Files, p.Bytes, p.Restorable = proto.RiskyChanged, changed, changedBytes, restorable
-	default:
-		return proto.ActionRiskyParams{}, false
+		return p, changedPaths, true
 	}
-	return p, true
+	return proto.ActionRiskyParams{}, nil, false
 }
 
 // folderGone reports whether a folder of inDir with at least riskyDirFiles
@@ -277,7 +284,8 @@ func (w *timelineWriter) actionID(ctx context.Context, a store.Action) int64 {
 // would otherwise be a risky change of its whole size). The deletes a
 // reconcile scan found are not in found: an overflow of the watcher's
 // queue must not hide a large delete. A check that fails is logged and
-// counts as not risky.
+// counts as not risky; only the count of restorable files failing does
+// not (restorable 0).
 func (w *timelineWriter) assess(ctx context.Context, a store.Action, closed bool, paths map[int64]pausedChange, found map[int64]bool) (proto.ActionRiskyParams, bool) {
 	var files []store.FileChange
 	var err error
@@ -313,9 +321,17 @@ func (w *timelineWriter) assess(ctx context.Context, a store.Action, closed bool
 		w.log.Warn("cannot check an action for risk", "err", err)
 		return proto.ActionRiskyParams{}, false
 	}
-	p, ok := assessRisk(w.riskRoot, files, w.limits(), w.paused)
+	p, counted, ok := assessRisk(w.riskRoot, files, w.limits(), w.paused)
 	if !ok {
 		return p, false
+	}
+	if !w.paused {
+		// A count that fails does not hide a risky action: it is sent with
+		// restorable 0, which claims nothing.
+		if p.Restorable, err = w.restorable(ctx, a.VersionIDs, counted); err != nil {
+			w.log.Warn("cannot count the restorable files of a risky action", "err", err)
+			p.Restorable = 0
+		}
 	}
 	p.WorkspaceID, p.Root, p.Kind, p.Label, p.StartedAtMS = w.wsID, w.riskRoot, a.Kind.String(), store.MaskCommand(a.Label), a.StartedAtMS
 	if !w.paused {
@@ -325,6 +341,35 @@ func (w *timelineWriter) assess(ctx context.Context, a store.Action, closed bool
 		}
 	}
 	return p, true
+}
+
+// restorable counts the paths of rels that the undo of the action holding
+// versionIDs can restore, by the rule of the plan builders
+// (restore.Planner.Restorable), which action.get and the protection
+// summary of timeline.list count too (T1.3.9): so the notification, the
+// Timeline row and the restore preview give one number. It reads the
+// history of every path of the action once (RestorableMany), and only for
+// a risky action.
+func (w *timelineWriter) restorable(ctx context.Context, versionIDs []int64, rels []string) (int64, error) {
+	var since int64
+	if w.since != nil {
+		since = w.since()
+	}
+	entries, err := (&restore.Planner{Meta: w.meta, CompleteSince: since}).RestorableMany(ctx, [][]int64{versionIDs})
+	if err != nil {
+		return 0, err
+	}
+	keep := make(map[string]bool, len(rels))
+	for _, rel := range rels {
+		keep[rel] = true
+	}
+	var n int64
+	for _, e := range entries[0] {
+		if e.Reason == "" && keep[e.Path] {
+			n++
+		}
+	}
+	return n, nil
 }
 
 // pausedDeletes returns the paths that the paused changes ids (in id

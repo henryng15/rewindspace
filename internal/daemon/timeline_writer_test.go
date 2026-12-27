@@ -326,6 +326,11 @@ func newWriterAt(t *testing.T) *writerAt {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { m.Close() })
+	// The workspace row, whose settings the plan builders read (the risky
+	// action detector's restorable count, T1.3.9).
+	if err := m.SetWorkspace(context.Background(), dir, false); err != nil {
+		t.Fatal(err)
+	}
 	labels, err := store.NewLabelCipher([store.MasterKeySize]byte{1}, [16]byte{2})
 	if err != nil {
 		t.Fatal(err)

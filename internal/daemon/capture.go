@@ -347,6 +347,7 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 			return fail(err)
 		}
 		c.timeline.risky(c.root, c.id, c.sendRisky, c.riskLimits)
+		c.timeline.since = c.completeSince
 	}
 	switch _, err := os.Stat(filepath.Join(dir, ingestedName)); {
 	case errors.Is(err, fs.ErrNotExist):

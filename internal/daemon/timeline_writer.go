@@ -81,13 +81,16 @@ type timelineWriter struct {
 	pending []store.Change
 
 	// The risky action detector (risky.go): notify is nil when it is off.
-	// Only write uses riskRoot, wsID, notify, limits and checks.
+	// Only write uses riskRoot, wsID, notify, limits, since and checks.
+	// since gives the capture's CompleteSince to the plan builders'
+	// count of restorable files (restorable); nil is 0.
 	// scanDeletes are the versions of pending that a reconcile scan
 	// deleted, which count although NoEvent (scanDelete); it is guarded
 	// by mu.
 	riskRoot, wsID string
 	notify         func(proto.ActionRiskyParams)
 	limits         func() riskLimits
+	since          func() int64
 	checks         []*riskCheck
 	scanDeletes    map[int64]bool
 	// paused says the writer is a paused workspace's (newPausedWriter):
