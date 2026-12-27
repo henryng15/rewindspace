@@ -126,6 +126,10 @@ func (e *env) gitRepo(files []string, tag string) {
 		e.write(n, content(tag, i))
 	}
 	e.run("git", "init", "-q", "-b", "main")
+	// A commit may start a detached git maintenance run, whose lock
+	// files would change .git/ behind the test's back.
+	e.run("git", "config", "maintenance.auto", "false")
+	e.run("git", "config", "gc.auto", "0")
 	e.run("git", "add", ".")
 	e.run("git", "commit", "-q", "-m", "first")
 }
