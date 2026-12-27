@@ -1046,7 +1046,13 @@ func (c *wsCapture) do(j job) {
 	case capture.WorkRename:
 		c.sched.Complete(w, c.rename(j))
 	case capture.WorkTombstone:
-		c.mark(j, store.VersionTombstone, time.Now())
+		// A folder scan found it gone then, or it is the source of a
+		// rename stored then: both rows of the rename get one time.
+		at := time.Now()
+		if !w.LastEvent.IsZero() {
+			at = w.LastEvent
+		}
+		c.mark(j, store.VersionTombstone, at)
 	case capture.WorkMissed:
 		c.mark(j, store.VersionMissed, w.LastEvent)
 	}
@@ -1278,12 +1284,12 @@ func (c *wsCapture) commitRead(j job, w store.Write, st capture.Stat, young bool
 }
 
 // rename records the rename of w.From to w.Path: w.Path gets a version
-// with the object of w.Version, the last durable version of w.From, and
-// w.From a tombstone. The versions table has no renamed_to column, so
-// the tombstone does not name w.Path. It is durable only if both rows
-// committed; otherwise the scheduler reads w.Path again and queues the
-// tombstone again (Scheduler.Complete). Both rows go in one group commit,
-// so they almost always commit or fail together.
+// with the object of w.Version, the last durable version of w.From. The
+// scheduler queues the tombstone of w.From once this is stored, unless a
+// file was made at w.From again by then (phase 1 section 5.4, "Rename
+// away"), with the time of this version (Result.At), so both rows fall in
+// one action. If the version does not commit, the scheduler reads w.Path
+// again and queues the tombstone (Scheduler.Complete).
 func (c *wsCapture) rename(j job) capture.Result {
 	w := j.w
 	src, ok, err := c.meta.Version(c.ctx, w.Version)
@@ -1300,36 +1306,18 @@ func (c *wsCapture) rename(j job) capture.Result {
 		Seq: j.seq, Kind: src.Kind, Size: src.Size, Mode: src.Mode, MtimeNS: src.MtimeNS, CapturedAtMS: now}}
 	toRestore := c.restoreOf(w.Path, j.seq, &toW)
 	to, err := c.submit(w.Path, toW)
+	var done store.Committed
+	if err == nil {
+		done, err = to.Wait(context.Background())
+		c.knownPath(w.Path, done.PathID)
+	}
+	c.noteStore(err)
 	if err != nil {
-		c.noteStore(err)
-		// Nothing is stored: the tombstone is not tried either, since it
-		// is queued again.
 		c.log.Error("rename: storing the new path failed", "from", w.From, "to", w.Path, "err", err)
 		return storeFailed(err)
 	}
-	fromW := store.Write{Version: &store.Version{Seq: j.seq, Kind: store.VersionTombstone, CapturedAtMS: now}}
-	fromRestore := c.restoreOf(w.From, j.seq, &fromW)
-	from, ferr := c.submit(w.From, fromW)
-	var fdone store.Committed
-	if ferr == nil {
-		fdone, ferr = from.Wait(context.Background())
-		c.knownPath(w.From, fdone.PathID)
-	}
-	done, err := to.Wait(context.Background())
-	c.knownPath(w.Path, done.PathID)
-	c.noteStore(errors.Join(err, ferr))
-	if err != nil {
-		c.log.Error("rename: committing the new path failed", "from", w.From, "to", w.Path, "err", err)
-	}
-	if ferr != nil {
-		c.log.Error("rename: storing the tombstone of the old path failed", "from", w.From, "err", ferr)
-	}
-	if err != nil || ferr != nil {
-		return storeFailed(errors.Join(err, ferr))
-	}
 	c.timeline.add(store.Change{VersionID: done.VersionID, Seq: j.seq, Path: w.Path, AtMS: now, RestoreID: toRestore})
-	c.timeline.add(store.Change{VersionID: fdone.VersionID, Seq: j.seq, Path: w.From, AtMS: now, RestoreID: fromRestore})
-	return capture.Result{Outcome: capture.OutcomeDurable, Version: done.VersionID}
+	return capture.Result{Outcome: capture.OutcomeDurable, Version: done.VersionID, At: time.UnixMilli(now)}
 }
 
 // mark stores a tombstone or a missed marker. It returns once the row is

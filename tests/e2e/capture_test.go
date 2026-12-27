@@ -25,7 +25,6 @@ import (
 // its default matches $TMPDIR, where vim would write in place; the inode
 // check makes sure every save is a rename-away save.
 func TestS07AtomicSaves(t *testing.T) {
-	t.Skip("vim rename-away save leaves a tombstone per save (section 5.3); fix in progress on fix/rename-away-save")
 	lookPath(t, "vim")
 	e := newEnv(t, opts{})
 	text := "line 0\n"

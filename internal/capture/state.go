@@ -76,6 +76,12 @@ type Entry struct {
 	// 0 when none or unknown. A rename over the path handled after that
 	// read uses it for the change's missed marker (T1.2.20).
 	Event int64
+	// Earlier says that Version is of an earlier file at the path, not of
+	// the file there now, which is not read yet: that file was made there
+	// before the rename that took the earlier one away was stored (phase
+	// 1 section 5.4, "Rename away"). A delete still gives the path the
+	// tombstone of Version, but a rename gives the new name no version.
+	Earlier bool
 }
 
 // ErrInvalidPath is returned for a path the table cannot hold.
@@ -140,6 +146,7 @@ type node struct {
 	nameLen                   uint8
 	state                     PathState // 0: no entry
 	used                      bool
+	earlier                   bool // in the padding: no byte more
 }
 
 // blockLen is the number of nodes per block: 88 KiB, a whole number of
@@ -179,12 +186,13 @@ func (n *node) entry() Entry {
 		State:    n.state,
 		Deadline: n.deadline,
 		Event:    n.event,
+		Earlier:  n.earlier,
 	}
 }
 
 func (n *node) setEntry(e Entry) {
 	n.mode, n.size, n.mtime, n.ctime, n.inode = e.Stat.Mode, e.Stat.Size, e.Stat.MtimeNs, e.Stat.CtimeNs, e.Stat.Inode
-	n.version, n.state, n.deadline, n.event = e.Version, e.State, e.Deadline, e.Event
+	n.version, n.state, n.deadline, n.event, n.earlier = e.Version, e.State, e.Deadline, e.Event, e.Earlier
 }
 
 // name returns the name of the node id without copying it out of the

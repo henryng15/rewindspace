@@ -10,12 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -205,7 +207,7 @@ func TestCaptureWritesVersions(t *testing.T) {
 
 	// A rename (PR #99 review, finding 6): the target gets a version that
 	// reuses the source's object, nothing is read, and the source gets a
-	// tombstone; both rows take the rename's sequence number.
+	// tombstone after it (phase 1 section 5.4, "Rename away").
 	writeFile(t, filepath.Join(root, "ren/a.txt"), "renamed")
 	waitLatest(t, r, id, "ren/a.txt", content("renamed"))
 	if err := os.Rename(filepath.Join(root, "ren/a.txt"), filepath.Join(root, "ren/b.txt")); err != nil {
@@ -214,8 +216,8 @@ func TestCaptureWritesVersions(t *testing.T) {
 	waitLatest(t, r, id, "ren/b.txt", content("renamed"))
 	waitLatest(t, r, id, "ren/a.txt", version{kind: store.VersionTombstone})
 	src, dst := rowsOf(t, r, id, "ren/a.txt"), rowsOf(t, r, id, "ren/b.txt")
-	if len(src) != 2 || len(dst) != 1 || dst[0].object != src[0].object || dst[0].seq != src[1].seq {
-		t.Errorf("rows of ren/a.txt %+v and ren/b.txt %+v: want b's one row with a's object and the seq of a's tombstone", src, dst)
+	if len(src) != 2 || len(dst) != 1 || dst[0].object != src[0].object || dst[0].seq >= src[1].seq {
+		t.Errorf("rows of ren/a.txt %+v and ren/b.txt %+v: want b's one row with a's object, before a's tombstone", src, dst)
 	}
 
 	// A missed marker (P1-FR-15): a file created and deleted before it is
@@ -234,6 +236,117 @@ func TestCaptureWritesVersions(t *testing.T) {
 	vs := waitLatest(t, n, id, "dir/new.txt", content("newer"))
 	if vs[0] != content("new") {
 		t.Errorf("versions of dir/new.txt after a restart: %v, want the earlier ones kept", vs)
+	}
+}
+
+// Scenario S-07 (phase 1 section 8.2): vim with backupcopy=no saves by
+// renaming the file away to a backup, writing a new file at its path and
+// deleting the backup. The path keeps a continuous history, a version
+// per save and no tombstone, since a file is there again before the
+// rename is stored; the backup gets the renamed version and its
+// tombstone, and no action counts a delete. The rename is held until the
+// scheduler knows the new file, so the test does not depend on timing.
+func TestCaptureRenameAwaySave(t *testing.T) {
+	r := testRegistry(t, rootExt4)
+	held, release := make(chan struct{}, 1), make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	var armed atomic.Bool
+	r.holdWork = func(ctx context.Context, w capture.Work) {
+		if w.Kind == capture.WorkRename && w.From == "notes.txt" && armed.Load() {
+			held <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+	}
+	root := realTemp(t)
+	writeFile(t, filepath.Join(root, "notes.txt"), "save 0")
+	id := register(t, r, root, false)
+	waitLatest(t, r, id, "notes.txt", content("save 0"))
+	settle(t, r, id, root)
+	c := captureOf(r, id)
+	armed.Store(true)
+
+	file, backup := filepath.Join(root, "notes.txt"), filepath.Join(root, "notes.txt~")
+	for i := 1; i <= 2; i++ {
+		if err := os.Rename(file, backup); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, file, fmt.Sprintf("save %d", i))
+		<-held // the scheduler has handled the rename
+		if err := os.Remove(backup); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "the scheduler knows the new notes.txt", func() bool {
+			_, ok := c.table.Lookup("notes.txt")
+			return ok
+		})
+		release <- struct{}{}
+		wantOK(t, barrier(t, r, id, 10*time.Second))
+	}
+
+	want := []version{content("save 0"), content("save 1"), content("save 2")}
+	if vs := versionsOf(t, r, id, "notes.txt"); !slices.Equal(vs, want) {
+		t.Errorf("versions of notes.txt: %v, want %v", vs, want)
+	}
+	tomb := version{kind: store.VersionTombstone}
+	want = []version{content("save 0"), tomb, content("save 1"), tomb}
+	if vs := versionsOf(t, r, id, "notes.txt~"); !slices.Equal(vs, want) {
+		t.Errorf("versions of notes.txt~: %v, want %v", vs, want)
+	}
+	waitAction(t, openDB(t, r, id), 0, "notes.txt~")
+	res, rerr := r.timeline(context.Background(), proto.TimelineListParams{WorkspaceID: id, Limit: proto.TimelineMaxLimit})
+	if rerr != nil {
+		t.Fatalf("timeline.list: %+v", rerr)
+	}
+	for _, a := range res.Actions {
+		if a.Deleted != 0 {
+			t.Errorf("action %+v counts a delete", a)
+		}
+	}
+}
+
+// Review of the rename-away fix, should-fix 2: the source's tombstone is
+// stored after the rename's version, here more than a command's 500 ms
+// tail later, but it has the rename's time, so both rows are in the
+// command's action and its undo brings the source back.
+func TestCaptureRenameOneAction(t *testing.T) {
+	fastStatus(t)
+	r := testRegistry(t, rootExt4)
+	var armed atomic.Bool
+	r.holdWork = func(ctx context.Context, w capture.Work) {
+		if w.Kind == capture.WorkTombstone && w.Path == "a.txt" && armed.Load() {
+			select {
+			case <-time.After(time.Second):
+			case <-ctx.Done():
+			}
+		}
+	}
+	root := realTemp(t)
+	writeFile(t, filepath.Join(root, "a.txt"), "moved")
+	id := register(t, r, root, false)
+	waitStatus(t, r, id, inState(proto.StateProtected))
+	db := openDB(t, r, id)
+	waitAction(t, db, 0, "a.txt")
+	time.Sleep(capture.RecheckDelay + 200*time.Millisecond) // outside that action
+	base := lastActionID(t, db)
+	armed.Store(true)
+	runCommand(t, r, root, "w1.1", "mv a.txt b.txt", func() {
+		if err := os.Rename(filepath.Join(root, "a.txt"), filepath.Join(root, "b.txt")); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	})
+	aid := waitActionWith(t, db, base, "a.txt", "b.txt")
+	if actions, _ := actionsAfter(t, db, base); len(actions) != 1 || actions[0].kind != store.ActionTerminalCommand {
+		t.Errorf("actions %+v, want one terminal command", actions)
+	}
+	cl := newIPCClient(t, r)
+	cl.applied(cl.plan(proto.RestorePlanParams{WorkspaceID: id, Kind: proto.RestoreKindActionUndo, ActionID: aid}).PlanID)
+	wantFile(t, filepath.Join(root, "a.txt"), "moved")
+	if _, err := os.Lstat(filepath.Join(root, "b.txt")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("b.txt after the undo: %v, want it gone", err)
 	}
 }
 
