@@ -67,6 +67,21 @@ func Set(name, action string, hit int) error {
 	return nil
 }
 
+// Also arms failpoint name as Set does, keeping the failpoints already
+// armed and every count, so a test can make two steps fail.
+func Also(name, action string, hit int) error {
+	if action != Crash && action != Error {
+		return fmt.Errorf("failpoint: unknown action %q", action)
+	}
+	if hit < 1 {
+		return fmt.Errorf("failpoint: hit %d, want 1 or more", hit)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	arms[name] = armed{action, hit + hits[name]}
+	return nil
+}
+
 // Reset disarms every failpoint and clears the counts.
 func Reset() {
 	mu.Lock()

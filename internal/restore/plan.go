@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -66,6 +67,12 @@ const (
 	ChangedSince          Reason = "changed_since"    // changed, and what is there cannot be captured
 	FileFolderSwap        Reason = "file_folder_swap" // a delete that goes with a path left as it is
 )
+
+// ErrInvalid is a plan asked of something that does not exist or does not
+// fit the kind: an unknown version, action or checkpoint, a path that is
+// not the action's, a checkpoint or restore past its retention. The
+// restore.plan and restore.undo IPC methods return it as invalid params.
+var ErrInvalid = errors.New("restore plan: invalid request")
 
 // Version is the content a plan item restores.
 type Version struct {
@@ -150,6 +157,8 @@ type CheckpointOptions struct {
 
 // builder is one plan in the making, with what it needs of the workspace.
 type builder struct {
+	// ctx ends the reads of the disk state too.
+	ctx     context.Context
 	p       *Planner
 	plan    Plan
 	root    string
@@ -181,8 +190,14 @@ func (p *Planner) builder(ctx context.Context, kind Kind) (*builder, error) {
 	if err != nil {
 		return nil, fmt.Errorf("restore plan: %w", err)
 	}
-	return &builder{p: p, plan: Plan{Kind: kind}, root: info.Root, scope: scope, maxSize: s.MaxFileSizeMiB << 20,
-		cutoffMS: time.Now().Add(-time.Duration(s.RetentionDays) * 24 * time.Hour).UnixMilli()}, nil
+	return &builder{ctx: ctx, p: p, plan: Plan{Kind: kind}, root: info.Root, scope: scope, maxSize: s.MaxFileSizeMiB << 20,
+		cutoffMS: cutoff(s)}, nil
+}
+
+// cutoff is the capture time before which a version whose successor was
+// captured may have been removed by GC (section 5.8).
+func cutoff(s store.Settings) int64 {
+	return time.Now().Add(-time.Duration(s.RetentionDays) * 24 * time.Hour).UnixMilli()
 }
 
 func (b *builder) refuse(rel string, why Reason) {
@@ -261,7 +276,9 @@ func (b *builder) diskState(rel string, fi fs.FileInfo) (State, Reason) {
 		if link {
 			target, res, err = capture.ReadLink(b.root, rel)
 		} else {
-			res, err = capture.ReadFile(b.root, rel, b.p.Objects.ObjectID)
+			res, err = capture.ReadFile(b.root, rel, func(r io.Reader) ([32]byte, error) {
+				return b.p.Objects.ObjectID(cancelable{b.ctx, r})
+			})
 		}
 		if err == nil && link && res.Status == capture.ReadDone {
 			res.ID, err = b.p.Objects.ObjectID(strings.NewReader(target))
@@ -423,7 +440,7 @@ func (p *Planner) version(ctx context.Context, id int64) (store.PathHistory, sto
 		}
 	}
 	if err == nil {
-		err = fmt.Errorf("restore plan: no version %d", id)
+		err = fmt.Errorf("%w: no version %d", ErrInvalid, id)
 	}
 	return store.PathHistory{}, store.HistoryRow{}, err
 }
@@ -451,9 +468,6 @@ func (p *Planner) File(ctx context.Context, versionID int64) (Plan, error) {
 // UndoAction plans the undo of the action that holds versionIDs (section
 // 5.7.2). paths narrows it to selected files of the action.
 func (p *Planner) UndoAction(ctx context.Context, versionIDs []int64, paths []string) (Plan, error) {
-	if len(versionIDs) == 0 {
-		return Plan{}, errors.New("restore plan: the action has no versions")
-	}
 	kind := KindActionUndo
 	if paths != nil {
 		kind = KindSelection
@@ -462,25 +476,183 @@ func (p *Planner) UndoAction(ctx context.Context, versionIDs []int64, paths []st
 	if err != nil {
 		return Plan{}, err
 	}
+	decided, err := p.undoHistory(ctx, versionIDs, b.cutoffMS)
+	if err != nil {
+		return Plan{}, err
+	}
+	selected := slices.Sorted(maps.Keys(decided))
+	if paths != nil {
+		selected = slices.Compact(slices.Sorted(slices.Values(paths)))
+		for _, rel := range selected {
+			if _, ok := decided[rel]; !ok {
+				return Plan{}, fmt.Errorf("%w: %q is not a path of the action", ErrInvalid, rel)
+			}
+		}
+	}
+	for _, rel := range selected {
+		d := decided[rel]
+		if d.why != "" {
+			b.refuse(rel, d.why)
+			continue
+		}
+		b.add(change{path: rel, target: d.target, expected: d.expected})
+	}
+	var unselected []string
+	for rel := range decided {
+		if !slices.Contains(selected, rel) {
+			unselected = append(unselected, rel)
+		}
+	}
+	return b.finish(unselected...), nil
+}
+
+// Restorable says, for each path of the action that holds versionIDs, by
+// path, whether its history holds what an undo of the action restores
+// (section 5.7.2), and if not why (action.get). It reads only the store:
+// what is on disk now, which restore.plan checks too, is not looked at.
+func (p *Planner) Restorable(ctx context.Context, versionIDs []int64) ([]Entry, error) {
+	s, err := p.Meta.Settings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	decided, err := p.undoHistory(ctx, versionIDs, cutoff(s))
+	if err != nil {
+		return nil, err
+	}
+	return entriesOf(decided), nil
+}
+
+// entriesOf lists decided by path, with the reason of each.
+func entriesOf(decided map[string]undoDecision) []Entry {
+	out := make([]Entry, 0, len(decided))
+	for _, rel := range slices.Sorted(maps.Keys(decided)) {
+		out = append(out, Entry{Path: rel, Reason: decided[rel].why})
+	}
+	return out
+}
+
+// RestorableMany is Restorable for each group of versionIDs (the versions
+// of one action each), reading the store once for all of them: the
+// histories of every path they touch in one query, the settings and the
+// gaps once (timeline.list). An empty group gets no entries.
+func (p *Planner) RestorableMany(ctx context.Context, groups [][]int64) ([][]Entry, error) {
+	out := make([][]Entry, len(groups))
+	var all []int64
+	for _, g := range groups {
+		all = append(all, g...)
+	}
+	if len(all) == 0 {
+		return out, nil
+	}
+	s, err := p.Meta.Settings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	gaps, err := p.Meta.Gaps(ctx)
+	if err != nil {
+		return nil, err
+	}
+	hs, err := p.Meta.VersionHistories(ctx, all)
+	if err != nil {
+		return nil, err
+	}
+	byID := map[int64]versionAt{}
+	for _, h := range hs {
+		for _, r := range h.Rows {
+			byID[r.ID] = versionAt{h, r}
+		}
+	}
+	find := func(id int64) (store.PathHistory, store.HistoryRow, error) {
+		v, ok := byID[id]
+		if !ok {
+			return store.PathHistory{}, store.HistoryRow{}, fmt.Errorf("%w: no version %d", ErrInvalid, id)
+		}
+		return v.h, v.row, nil
+	}
+	cut := cutoff(s)
+	for i, g := range groups {
+		if len(g) == 0 {
+			continue
+		}
+		decided, err := p.decideUndo(g, find, gaps, cut)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = entriesOf(decided)
+	}
+	return out, nil
+}
+
+// versionAt is a versions row with the history of its path.
+type versionAt struct {
+	h   store.PathHistory
+	row store.HistoryRow
+}
+
+// undoDecision is what the undo of an action does with one of its paths,
+// from the store alone: the target it restores and the state the action
+// left, or why it cannot.
+type undoDecision struct {
+	target   *Version
+	expected State
+	why      Reason
+}
+
+// undoHistory decides, for each path of the action that holds versionIDs,
+// what its undo restores (section 5.7.2), with cutoffMS the retention
+// cutoff. It reads the store only.
+func (p *Planner) undoHistory(ctx context.Context, versionIDs []int64, cutoffMS int64) (map[string]undoDecision, error) {
+	if len(versionIDs) == 0 {
+		return nil, fmt.Errorf("%w: the action has no versions", ErrInvalid)
+	}
+	loaded := map[int64]versionAt{} // every row of the touched paths
+	find := func(id int64) (store.PathHistory, store.HistoryRow, error) {
+		if v, ok := loaded[id]; ok {
+			return v.h, v.row, nil
+		}
+		h, row, err := p.version(ctx, id)
+		if err != nil {
+			return h, row, err
+		}
+		for _, r := range h.Rows {
+			loaded[r.ID] = versionAt{h, r}
+		}
+		return h, row, nil
+	}
+	// The versions first, so an unknown one is ErrInvalid.
+	for _, id := range versionIDs {
+		if _, _, err := find(id); err != nil {
+			return nil, err
+		}
+	}
+	gaps, err := p.Meta.Gaps(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return p.decideUndo(versionIDs, find, gaps, cutoffMS)
+}
+
+// decideUndo decides, for each path of the action that holds versionIDs,
+// what its undo restores (section 5.7.2), with find giving each version
+// and the history of its path, gaps the gaps rows and cutoffMS the
+// retention cutoff.
+func (p *Planner) decideUndo(versionIDs []int64, find func(int64) (store.PathHistory, store.HistoryRow, error),
+	gaps []store.Gap, cutoffMS int64) (map[string]undoDecision, error) {
+	if len(versionIDs) == 0 {
+		return nil, fmt.Errorf("%w: the action has no versions", ErrInvalid)
+	}
 	inAction := map[int64]bool{}
 	for _, id := range versionIDs {
 		inAction[id] = true
 	}
 	touched := map[string]store.PathHistory{}
 	var startSeq, startMS, endMS int64
-	loaded := map[int64]store.HistoryRow{} // every row of the touched paths
 	for _, id := range versionIDs {
-		row, ok := loaded[id]
-		if !ok {
-			var h store.PathHistory
-			if h, row, err = p.version(ctx, id); err != nil {
-				return Plan{}, err
-			}
-			touched[h.Path] = h
-			for _, r := range h.Rows {
-				loaded[r.ID] = r
-			}
+		h, row, err := find(id)
+		if err != nil {
+			return nil, err
 		}
+		touched[h.Path] = h
 		if startSeq == 0 || row.Seq < startSeq {
 			startSeq = row.Seq
 		}
@@ -489,21 +661,8 @@ func (p *Planner) UndoAction(ctx context.Context, versionIDs []int64, paths []st
 		}
 		endMS = max(endMS, row.CapturedAtMS)
 	}
-	selected := slices.Sorted(maps.Keys(touched))
-	if paths != nil {
-		selected = slices.Compact(slices.Sorted(slices.Values(paths)))
-		for _, rel := range selected {
-			if _, ok := touched[rel]; !ok {
-				return Plan{}, fmt.Errorf("restore plan: %q is not a path of the action", rel)
-			}
-		}
-	}
-	gaps, err := p.Meta.Gaps(ctx)
-	if err != nil {
-		return Plan{}, err
-	}
-	for _, rel := range selected {
-		h := touched[rel]
+	decided := make(map[string]undoDecision, len(touched))
+	for rel, h := range touched {
 		first := slices.IndexFunc(h.Rows, func(r store.HistoryRow) bool { return inAction[r.ID] })
 		last := first
 		for i, r := range h.Rows {
@@ -515,18 +674,18 @@ func (p *Planner) UndoAction(ctx context.Context, versionIDs []int64, paths []st
 		// with it (issue #136, and combined commands).
 		before := upTo(h.Rows, startSeq-1)
 		if slices.ContainsFunc(h.Rows[before:last+1], func(r store.HistoryRow) bool { return !inAction[r.ID] }) {
-			b.refuse(rel, OtherActionBetween)
+			decided[rel] = undoDecision{why: OtherActionBetween}
 			continue
 		}
 		after, ok := state(h.Rows[last])
 		if !ok {
-			b.refuse(rel, MissedVersion)
+			decided[rel] = undoDecision{why: MissedVersion}
 			continue
 		}
 		var target *Version
 		var why Reason
 		switch {
-		case before > 0 && h.Rows[first].CapturedAtMS < b.cutoffMS:
+		case before > 0 && h.Rows[first].CapturedAtMS < cutoffMS:
 			why = HistoryExpired
 		case before > 0:
 			target, why = wanted(h.Rows[before-1])
@@ -541,19 +700,9 @@ func (p *Planner) UndoAction(ctx context.Context, versionIDs []int64, paths []st
 				why = AbsenceUnknown
 			}
 		}
-		if why != "" {
-			b.refuse(rel, why)
-			continue
-		}
-		b.add(change{path: rel, target: target, expected: after})
+		decided[rel] = undoDecision{target: target, expected: after, why: why}
 	}
-	var unselected []string
-	for rel := range touched {
-		if !slices.Contains(selected, rel) {
-			unselected = append(unselected, rel)
-		}
-	}
-	return b.finish(unselected...), nil
+	return decided, nil
 }
 
 // UndoPausedAction plans the undo of an action taken while paused: every
@@ -599,7 +748,7 @@ func (p *Planner) UndoPausedAction(ctx context.Context, a PausedAction) (Plan, e
 // Checkpoint plans a restore to the checkpoint id (section 5.7.3).
 func (p *Planner) Checkpoint(ctx context.Context, id int64, o CheckpointOptions) (Plan, error) {
 	if o.Subtree != "" && !fs.ValidPath(o.Subtree) {
-		return Plan{}, fmt.Errorf("restore plan: bad subtree %q", o.Subtree)
+		return Plan{}, fmt.Errorf("%w: bad subtree %q", ErrInvalid, o.Subtree)
 	}
 	b, err := p.builder(ctx, KindCheckpoint)
 	if err != nil {
@@ -610,10 +759,10 @@ func (p *Planner) Checkpoint(ctx context.Context, id int64, o CheckpointOptions)
 		return Plan{}, err
 	}
 	if !ok {
-		return Plan{}, fmt.Errorf("restore plan: no checkpoint %d", id)
+		return Plan{}, fmt.Errorf("%w: no checkpoint %d", ErrInvalid, id)
 	}
 	if !store.CheckpointKept(cp.AtMS, time.Now()) {
-		return Plan{}, fmt.Errorf("restore plan: checkpoint %d is past its retention", id)
+		return Plan{}, fmt.Errorf("%w: checkpoint %d is past its retention", ErrInvalid, id)
 	}
 	var gaps []store.Gap
 	if !cp.BarrierOK {
@@ -682,7 +831,7 @@ func (p *Planner) ToCopy(ctx context.Context, versionID int64, dest string) (Pla
 		return Plan{}, err
 	}
 	if row.Kind == store.VersionTombstone {
-		return Plan{}, fmt.Errorf("restore plan: version %d of %q is a deletion, with no content to copy", versionID, h.Path)
+		return Plan{}, fmt.Errorf("%w: version %d of %q is a deletion, with no content to copy", ErrInvalid, versionID, h.Path)
 	}
 	target, why := wanted(row)
 	if why != "" {
@@ -718,7 +867,7 @@ func (p *Planner) UndoRestore(ctx context.Context, id int64) (Plan, error) {
 	// pre-restore checkpoint is past retention; it does not run while
 	// one is failed (section 5.8).
 	if rec.State == store.RestoreCommitted && !store.CheckpointKept(rec.CreatedAtMS, time.Now()) {
-		return Plan{}, fmt.Errorf("restore plan: restore %d is past its checkpoint retention", id)
+		return Plan{}, fmt.Errorf("%w: restore %d is past its checkpoint retention", ErrInvalid, id)
 	}
 	b, err := p.builder(ctx, KindUndo)
 	if err != nil {

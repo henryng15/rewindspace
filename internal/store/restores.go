@@ -52,6 +52,10 @@ func (m *Meta) AddRestore(ctx context.Context, plan []byte, atMS int64) (int64, 
 	return res.LastInsertId()
 }
 
+// ErrRestoreNotApplying is a failure recorded for a restore that is no
+// longer applying: FailRestore leaves it as it is.
+var ErrRestoreNotApplying = errors.New("store: the restore is not applying")
+
 // ErrRestoreNotUndoable is an undo of a restore that is neither committed
 // nor failed (spec section 4.3 step 6).
 var ErrRestoreNotUndoable = errors.New("store: the restore is neither committed nor failed")
@@ -212,12 +216,19 @@ func (m *Meta) SetRestoreRedo(ctx context.Context, id int64, redo int) error {
 	return m.updateRestore(ctx, id, `UPDATE restores SET redo_batch = `+lowerRedo+` WHERE id = ?`, redo, redo, redo, id)
 }
 
-// FailRestore marks restore id failed. redo >= 0 is the first item of a
-// batch to write again in full, recorded in the same statement as in
-// SetRestoreRedo; with -1 the pending redo stays.
+// FailRestore marks restore id failed when it is applying. redo >= 0 is
+// the first item of a batch to write again in full, recorded in the same
+// statement as in SetRestoreRedo; with -1 the pending redo stays. A
+// restore that is not applying is left as it is (ErrRestoreNotApplying).
 func (m *Meta) FailRestore(ctx context.Context, id int64, redo int) error {
-	return m.updateRestore(ctx, id, `UPDATE restores SET state = ?, redo_batch = `+lowerRedo+` WHERE id = ?`,
-		RestoreFailed, redo, redo, redo, id)
+	err := m.updateRestore(ctx, id, `UPDATE restores SET state = ?, redo_batch = `+lowerRedo+` WHERE id = ? AND state = ?`,
+		RestoreFailed, redo, redo, redo, id, RestoreApplying)
+	if errors.Is(err, ErrNoRestore) {
+		if _, rerr := m.Restore(ctx, id); rerr == nil {
+			return fmt.Errorf("record restore %d: %w", id, ErrRestoreNotApplying)
+		}
+	}
+	return err
 }
 
 // RestartRestore marks restore id applying again when it is failed, and

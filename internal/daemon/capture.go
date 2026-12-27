@@ -152,6 +152,12 @@ type wsCapture struct {
 	// quotaCtx is the context of quotaLoop, which stop cancels first.
 	quotaCtx    context.Context
 	quotaCancel context.CancelFunc
+	// complete is the seq when the last reconcile ended with the initial
+	// ingest done and the quota refusing nothing, 0 while a reconcile runs
+	// or before (completeSince, restore_ipc.go). restoreRun says a restore
+	// that restore.apply started runs.
+	complete   atomic.Int64
+	restoreRun atomic.Bool
 	// Read and written by quotaLoop only: the newest capture time of the
 	// rows up to the id newestID (clockSuspect), and the back-off of each
 	// step of retention whose last GC removed nothing (gcDue), for the
@@ -313,6 +319,7 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	if c.objs, err = store.OpenObjectStore(ctx, meta, store.PackDir(dir), sid, keys); err != nil {
 		return fail(err)
 	}
+	c.objs.SetRestoreClaim(c.restoreRun.Load) // GC removes nothing from restore.apply's claim on
 	if c.labels, err = newLabelCipher(keys, id); err != nil {
 		return fail(err)
 	}
@@ -320,7 +327,7 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	if err := c.recoverGaps(ctx, r.swapping); err != nil {
 		return fail(err)
 	}
-	if r.starting {
+	if r.starting || !c.idle {
 		c.recoverRestores(ctx)
 	}
 	if !c.idle {
@@ -614,6 +621,7 @@ func (c *wsCapture) request(scope *capture.Scope, full bool) {
 
 // startCatchUp marks a reconcile in progress. The caller holds c.mu.
 func (c *wsCapture) startCatchUp(reason string) {
+	c.complete.Store(0)
 	c.catchGen++
 	if c.catchReason == "" {
 		c.catchReason, c.catchFrom = reason, time.Now().UnixMilli()
@@ -1430,6 +1438,8 @@ func (r *registry) stop() {
 	r.stopMounts()
 	r.stopCaptures()
 	r.mu.Unlock()
+	r.fillCancel()
+	r.fills.Wait()
 	r.res.stopMemory()
 }
 

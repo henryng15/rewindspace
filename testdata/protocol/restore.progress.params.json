@@ -1,0 +1,10 @@
+{
+  "workspace_id": "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
+  "restore_id": 7,
+  "plan_id": "9b1c0e7a2f4d4c8e8a6b5d3f1e0c2a47",
+  "state": "failed",
+  "done": 1000,
+  "total": 1200,
+  "skipped": [{ "path": "src/auth.py", "reason": "conflict" }],
+  "error": "restore apply: items 1000 to 1199: syncfs: input/output error"
+}

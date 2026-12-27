@@ -114,6 +114,8 @@ func newServer(version string, log *slog.Logger, reg *registry) *server {
 		reg.notify.Store(&notify)
 		risky := s.notifyRisky
 		reg.notifyRisky.Store(&risky)
+		notifyRestore := s.notifyRestore
+		reg.notifyRestore.Store(&notifyRestore)
 	}
 	return s
 }
@@ -126,6 +128,11 @@ func (s *server) notifyStatus(p proto.StatusChangedParams) {
 // notifyRisky sends action.risky to every client that said hello.
 func (s *server) notifyRisky(p proto.ActionRiskyParams) {
 	s.broadcast(proto.NotifyActionRisky, p)
+}
+
+// notifyRestore sends restore.progress to every client that said hello.
+func (s *server) notifyRestore(p proto.RestoreProgressParams) {
+	s.broadcast(proto.NotifyRestoreProgress, p)
 }
 
 // broadcast sends the notification method with params to every client
@@ -510,6 +517,50 @@ func (s *server) dispatch(method string, params json.RawMessage) (any, *rpcError
 			return nil, err
 		}
 		res, rerr := s.reg.timeline(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
+
+	case proto.MethodRestorePlan:
+		var p proto.RestorePlanParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.restorePlan(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
+
+	case proto.MethodRestoreApply:
+		var p proto.RestoreApplyParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.restoreApply(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
+
+	case proto.MethodRestoreUndo:
+		var p proto.RestoreUndoParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.restoreUndo(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
+
+	case proto.MethodActionGet:
+		var p proto.ActionGetParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.actionGet(context.Background(), p)
 		if rerr != nil {
 			return nil, rerr
 		}

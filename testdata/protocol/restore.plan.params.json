@@ -1,0 +1,12 @@
+{
+  "workspace_id": "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
+  "kind": "checkpoint",
+  "version_id": 1204,
+  "action_id": 17,
+  "paths": ["data/users.csv"],
+  "checkpoint_id": 42,
+  "subtree": "data",
+  "exact": true,
+  "dest": "data/users.restored.csv",
+  "restore_id": 7
+}

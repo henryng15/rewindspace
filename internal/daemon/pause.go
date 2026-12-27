@@ -41,6 +41,9 @@ func (r *registry) pause(ctx context.Context, p proto.WorkspacePauseParams) (pro
 			return none, &rpcError{Code: proto.CodeRestoreApplying, Message: "restore_applying",
 				Data: proto.RestoreApplyingData{WorkspaceID: p.WorkspaceID, RestoreID: restore}}
 		}
+		if rerr := r.restoreRunning(p.WorkspaceID); rerr != nil {
+			return none, rerr
+		}
 		c := r.captures[p.WorkspaceID]
 		if c != nil {
 			c.settle()

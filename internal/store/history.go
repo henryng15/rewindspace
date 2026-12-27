@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"time"
 )
 
@@ -99,6 +100,35 @@ func (m *Meta) histories(ctx context.Context, f func(PathHistory) error, query s
 		return nil
 	}
 	return f(h)
+}
+
+// VersionHistories returns the history of every path that holds one of
+// the versions rows ids, in one query (by path id, not by path).
+func (m *Meta) VersionHistories(ctx context.Context, ids []int64) ([]PathHistory, error) {
+	var out []PathHistory
+	if len(ids) == 0 {
+		return out, nil
+	}
+	err := m.histories(ctx, func(h PathHistory) error {
+		out = append(out, h)
+		return nil
+	}, historyQuery+` WHERE p.id IN (SELECT path_id FROM versions WHERE id IN (SELECT value FROM json_each(?)))
+		ORDER BY v.path_id, v.seq`, jsonIDs(ids))
+	return out, err
+}
+
+// jsonIDs is ids as a JSON array, for json_each: one parameter, however
+// many ids.
+func jsonIDs(ids []int64) string {
+	b := make([]byte, 0, 8*len(ids)+2)
+	b = append(b, '[')
+	for i, id := range ids {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = strconv.AppendInt(b, id, 10)
+	}
+	return string(append(b, ']'))
 }
 
 // VersionPath returns the path of the versions row id. ok is false when there

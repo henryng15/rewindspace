@@ -86,16 +86,24 @@ func TestTimelineListOverRPC(t *testing.T) {
 	seedActions(t, r, id)
 	s := newServer("test", r.log, r)
 
+	// A first call starts the background fill of the summaries (T1.4.6).
+	if _, rerr := timelineList(t, s, `{"workspace_id":"`+id+`","limit":10}`); rerr != nil {
+		t.Fatalf("timeline.list: %+v", rerr)
+	}
+	r.fills.Wait()
 	res, rerr := timelineList(t, s, `{"workspace_id":"`+id+`","limit":2}`)
 	if rerr != nil {
 		t.Fatalf("timeline.list: %+v", rerr)
 	}
 	next := int64(100003)
+	one, zero := int64(1), int64(0)
 	want := proto.TimelineListResult{
 		Actions: []proto.TimelineAction{
-			{ActionID: 1003, Kind: "manual_checkpoint", Label: "before refactor", StartedSeq: 100004, StartedAtMS: 4000, Paused: true},
+			{ActionID: 1003, Kind: "manual_checkpoint", Label: "before refactor", StartedSeq: 100004, StartedAtMS: 4000, Paused: true,
+				Restorable: &zero},
 			{ActionID: 1002, Kind: "git_op", Label: "checkout: moving from main to fix", StartedSeq: 100003, EndedSeq: 100003,
-				StartedAtMS: 3000, EndedAtMS: 3100, Files: 1, Path: "seeded/new.go", Created: 1, BytesChanged: 12},
+				StartedAtMS: 3000, EndedAtMS: 3100, Files: 1, Path: "seeded/new.go", Created: 1, BytesChanged: 12,
+				Restorable: &one}, // the protection summary (T1.4.6): its undo can delete the created file
 		},
 		NextBeforeSeq: &next,
 	}
@@ -110,7 +118,8 @@ func TestTimelineListOverRPC(t *testing.T) {
 	want = proto.TimelineListResult{Actions: []proto.TimelineAction{
 		// The token is masked (section 5.6).
 		{ActionID: 1001, Kind: "terminal_command", Label: "gh auth login --with-token ghp_…", StartedSeq: 100002, EndedSeq: 100002,
-			StartedAtMS: 2000, EndedAtMS: 2500, Files: 1, Path: "seeded/data.csv", Deleted: 1, BytesChanged: 4096},
+			StartedAtMS: 2000, EndedAtMS: 2500, Files: 1, Path: "seeded/data.csv", Deleted: 1, BytesChanged: 4096,
+			Restorable: &zero}, // its undo needs the content of data.csv, which has none stored
 	}}
 	if !reflect.DeepEqual(res, want) {
 		t.Fatalf("last page:\n got %+v\nwant %+v", res, want)

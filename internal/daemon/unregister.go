@@ -69,12 +69,16 @@ func (r *registry) unregister(ctx context.Context, p proto.WorkspaceUnregisterPa
 		return none, &rpcError{Code: proto.CodeRestoreApplying, Message: "restore_applying",
 			Data: proto.RestoreApplyingData{WorkspaceID: p.WorkspaceID, RestoreID: restore}}
 	}
+	if rerr := r.restoreRunning(p.WorkspaceID); rerr != nil {
+		return none, rerr
+	}
 
 	if !*p.KeepHistory {
 		// Closed first: nothing of ours writes into the store as it goes.
 		meta.Close()
 		meta = nil
 		moved, err := r.removeStore(p.WorkspaceID)
+		r.summaries.drop(p.WorkspaceID)
 		if !moved {
 			// Nothing was deleted: the workspace stays protected.
 			r.captureRegistered(ctx, p.WorkspaceID)

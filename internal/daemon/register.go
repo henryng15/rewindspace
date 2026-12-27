@@ -138,10 +138,28 @@ type registry struct {
 	mountPoke chan struct{}
 	// res are the resource limits of the daemon (resources.go).
 	res *resources
+	// plans are the restore plans of restore.plan and restore.undo, and
+	// notifyRestore sends restore.progress to the connected clients
+	// (restore_ipc.go).
+	plans     restorePlans
+	summaries summaryCache          // the protection summaries of timeline.list
+	fills     sync.WaitGroup        // background fills of summaryCache
+	holdFill  func(context.Context) // tests: called as a fill starts
+	// fillCtx is the context of the fills, which stop cancels.
+	fillCtx       context.Context
+	fillCancel    context.CancelFunc
+	notifyRestore atomic.Pointer[func(proto.RestoreProgressParams)]
+	// holdRestore is a seam for tests: a restore that restore.apply
+	// started calls it, with the capture's context, once it is recorded
+	// as applying.
+	holdRestore func(context.Context)
 }
 
 func newRegistry(dataDir string, kc store.Keychain, log *slog.Logger) *registry {
+	fillCtx, fillCancel := context.WithCancel(context.Background())
 	return &registry{
+		fillCtx:    fillCtx,
+		fillCancel: fillCancel,
 		dataDir:    dataDir,
 		kc:         kc,
 		log:        log,

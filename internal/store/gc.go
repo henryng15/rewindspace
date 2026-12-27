@@ -90,6 +90,29 @@ func gcPause(ctx context.Context, d time.Duration) error {
 // needs it and no writer holds it. A run that stops part way, on an error
 // or a restore that started, keeps what it removed; the store is
 // consistent after each transaction.
+// SetRestoreClaim gives GC a check of a restore that is about to start
+// but not recorded yet (restore.apply's claim, T1.4.6): while it says
+// true, GC removes nothing, as for an unfinished restore.
+func (s *ObjectStore) SetRestoreClaim(claimed func() bool) {
+	s.claimed.Store(&claimed)
+}
+
+// WaitGC returns once no GC transaction runs: after a restore claim, every
+// later one sees it (SetRestoreClaim).
+func (s *ObjectStore) WaitGC() {
+	s.mu.Lock()
+	//lint:ignore SA2001 the wait for the lock is the point
+	s.mu.Unlock()
+}
+
+// restoring reports whether a restore is unfinished or claimed.
+func (s *ObjectStore) restoring(ctx context.Context, q queryer) (bool, error) {
+	if claimed := s.claimed.Load(); claimed != nil && *claimed != nil && (*claimed)() {
+		return true, nil
+	}
+	return restoring(ctx, q)
+}
+
 func (s *ObjectStore) GC(ctx context.Context, now time.Time, retention time.Duration) (GCReport, error) {
 	var rep GCReport
 	if retention <= 0 {
@@ -101,7 +124,7 @@ func (s *ObjectStore) GC(ctx context.Context, now time.Time, retention time.Dura
 	if closed {
 		return rep, errStoreClosed
 	}
-	if busy, err := restoring(ctx, s.meta.db); err != nil {
+	if busy, err := s.restoring(ctx, s.meta.db); err != nil {
 		return rep, fmt.Errorf("gc: %w", err)
 	} else if busy {
 		rep.Busy = true
@@ -359,7 +382,7 @@ func (s *ObjectStore) expireBatch(ctx context.Context, r *gcRules, batch []gcPat
 		return 0, false, err
 	}
 	defer tx.Rollback()
-	if busy, err := restoring(ctx, tx); err != nil || busy {
+	if busy, err := s.restoring(ctx, tx); err != nil || busy {
 		return 0, busy, err
 	}
 	if err := r.readCheckpoints(ctx, tx); err != nil {
@@ -436,7 +459,7 @@ func (s *ObjectStore) sweepBatch(ctx context.Context, ids [][32]byte) (objects, 
 		return 0, 0, 0, false, err
 	}
 	defer tx.Rollback()
-	if busy, err := restoring(ctx, tx); err != nil || busy {
+	if busy, err := s.restoring(ctx, tx); err != nil || busy {
 		return 0, 0, 0, busy, err
 	}
 	args := make([]any, 0, len(ids))

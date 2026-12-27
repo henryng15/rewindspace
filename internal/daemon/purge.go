@@ -320,6 +320,9 @@ func (r *registry) readTarget(ctx context.Context, t *purgeTarget) *rpcError {
 		return &rpcError{Code: proto.CodeRestoreApplying, Message: "restore_applying",
 			Data: proto.RestoreApplyingData{WorkspaceID: t.id, RestoreID: restore}}
 	}
+	if rerr := r.restoreRunning(t.id); rerr != nil {
+		return rerr
+	}
 	info, ok, err := meta.Workspace(ctx)
 	if err == nil && (!ok || info.Root != t.root) {
 		err = fmt.Errorf("workspace database gives the root %q, want %q", info.Root, t.root)
@@ -382,6 +385,7 @@ func (r *registry) purgeWorkspace(ctx context.Context, t purgeTarget) error {
 		return fmt.Errorf("purge %s: nothing was deleted: %w", t.root, err)
 	}
 	// tmp holds the old history now.
+	r.summaries.drop(t.id)
 	syncErr := syncDir(filepath.Dir(dir))
 	if err := failpoint.Inject("purge-remove"); err != nil {
 		r.captureRegistered(ctx, t.id)
