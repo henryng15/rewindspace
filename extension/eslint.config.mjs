@@ -3,7 +3,7 @@ import { defineConfig } from "eslint/config";
 import tseslint from "typescript-eslint";
 
 export default defineConfig(
-  { ignores: ["dist/"] },
+  { ignores: ["dist/", "out/", ".vscode-test/"] },
   js.configs.recommended,
   {
     files: ["**/*.ts"],
