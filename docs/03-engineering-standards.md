@@ -45,7 +45,16 @@ These rules apply to every phase. Phase documents add phase-specific tests and t
 
 ### 2.2 Model-based test design
 
-The model is an in-memory map `path → content` plus a list of operations. The generator emits: create, overwrite, append, truncate, rename (file and directory), delete (file and recursive), chmod, symlink, and "crash daemon". After each operation and settle, the test checks that the daemon's latest durable version of each path equals the model (or that a missed-version marker exists, when the operation sequence was faster than the settle delay, which the model knows).
+The model is an in-memory map `path → node` (file content and mode bits, symlink target, or folder) plus the contents that died since the last check. The test (`tests/model`, T1.2.10) runs a real daemon process on a real temp workspace and drives it over its socket. The generator emits: create, overwrite, append, same-size rewrite in place, truncate, rename (file and directory, also over a file or symlink), delete (file and recursive), a change deleted before it can be read, chmod, symlink, rename into and out of the workspace, sleeps, barriers, and "crash daemon": a `SIGKILL` of the daemon process, then a start, so nothing in flight is finished and the start reconciles the workspace.
+
+The settle is a barrier (spec 2.2) that returns `barrier_ok = true`; one with gaps is run again. The checks run after each such barrier (owner decision of 2026-12-26, in chat), both the ones the generator places among the operations and the one that ends each sequence, not after every operation, so that several operations race the capture between two checks. After each barrier:
+
+- the latest durable version of every file and symlink in scope equals the model (content, kind, mode bits);
+- every stored path that is gone has a tombstone or a missed-version marker as its latest version, and nothing out of scope is stored;
+- every content that died since the last check (deleted, renamed or moved over, or in a deleted folder) has a row of its own in the history of its path: a version of that content stored after it came there and before the same content came there again (a later copy does not stand for the lost one), or a missed-version marker of a change made after that. No other death may use that row, so two contents lost at one path need two markers. Otherwise a gap must cover its path from its death up to the barrier. The one exception is the inotify merge limit of spec 2.2 (the `timeout` reason; owner decision of 2026-12-26, in chat): a file moved or renamed onto a path, then replaced by a file moved onto that path from outside the workspace or from a folder the daemon does not watch, with no other operation on the path, its folder or a folder above it and no wait between the two, may lack a marker; only the first of the two;
+- after a crash, the same holds: only what was durable survives, the start's reconcile scan captures the files as they are, and a content lost while the daemon did not run is covered by the gap of the downtime.
+
+The model allows the limits of spec section 8, which the generator stays out of, and the no-event limit of spec 2.2 below a folder made since the last barrier.
 
 ### 2.3 Coverage
 

@@ -1222,14 +1222,16 @@ func TestSchedMoveOutCreate(t *testing.T) {
 		h := newSched(t)
 		put(t, h.root, "b", "old")
 		h.durable("b", 1)
-		for i := range 3 {
+		// Every new file is read and stored before it is moved out in
+		// turn: each round's tombstone names the version stored in the
+		// round before, and comes before the read of the next file.
+		for i := range int64(4) {
 			out(h, "b", uint32(i+1))
 			save(h, "b")
 			h.after(80 * time.Millisecond)
-			if i == 0 {
-				// The first new file is read before it is moved out.
-				h.want(tomb("b", 1), read("b"))
-			}
+			h.want(tomb("b", i+1), read("b"))
+			h.s.Complete(read("b"), durableResult(diskStat(t, h.root, "b"), i+2))
+			h.want()
 		}
 	})
 	t.Run("barrier after a save through a backup folder", func(t *testing.T) {
