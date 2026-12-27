@@ -195,6 +195,9 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 	}
 	// The mark is here, before the waits below, which can be long: losses
 	// are tracked from it.
+	// The ingest reads it waits for are not paced while it runs (T1.5.4).
+	c.hurry(true)
+	defer c.hurry(false)
 	mark, modes := c.sched.Begin(since)
 	defer c.sched.End(mark)
 	if hook := c.reg.holdMarked; hook != nil {

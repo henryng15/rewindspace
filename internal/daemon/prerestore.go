@@ -175,7 +175,7 @@ func (c *wsCapture) snapshotOne(ctx context.Context, scope *capture.Scope, maxSi
 			}
 		} else {
 			res, err = capture.ReadFile(c.root, rel, func(r io.Reader) ([32]byte, error) {
-				id, err := c.put(rel, r, &storeErr)
+				id, err := c.put(c.ctx, rel, r, &storeErr)
 				if err == nil {
 					*held = append(*held, id)
 				}

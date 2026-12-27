@@ -45,6 +45,8 @@ In scope:
 
 Out of scope: MCP server (Phase 3), drafts and sandbox (Phase 4), Copilot or Cursor agent identity beyond what terminal and editor events show.
 
+Deferred from Phase 1 with a task: the RSS ceiling setting (T1.5.4, spec section 5), task T2.11.1 (owner decision of 2026-12-26 (in chat)). Phase 1 keeps the ceiling fixed at 256 MiB.
+
 Deferred from Phase 1, with no task yet (owner decision of 2026-12-25, issue #93): linking the history kept by unregister (P1-FR-08, T1.2.17) to a moved or re-registered root, a user action of spec section 8.
 
 ## 4. Requirements
@@ -276,6 +278,7 @@ Copilot agent mode and Cursor: terminal commands that run in VS Code terminals a
 | T2.9.1 | OTLP export (MAY) | `internal/trace/otel.go` | Collector test |
 | T2.10.1 | Benchmarks: hook latency, ingestion throughput, store growth | `bench/results/` | P2-NFR measured |
 | T2.10.2 | Docs: user guide "Agents", privacy update, integration troubleshooting | `docs/user/` | Reviewed |
+| T2.11.1 | RSS ceiling setting, deferred from T1.5.4 (owner decision of 2026-12-26 (in chat)): a daemon-wide setting for the RSS ceiling of spec section 5, default 256 MiB, with a validated range; the soft memory limit follows it (three quarters) | daemon settings, `internal/daemon/resources.go`, architecture section 8 | A test sets a lower ceiling and shows the ingest held and `memory_ceiling` reported at it, and the soft limit logged at three quarters of it |
 
 ## 7. Test plan
 

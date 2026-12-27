@@ -122,7 +122,7 @@ func TestPutReadErrorIsNotAStoreError(t *testing.T) {
 	id := register(t, r, realTemp(t), false)
 	broken := errors.New("changed during the read")
 	var storeErr error
-	if _, err := captureOf(r, id).put("a", iotest.ErrReader(broken), &storeErr); !errors.Is(err, broken) || storeErr != nil {
+	if _, err := captureOf(r, id).put(t.Context(), "a", iotest.ErrReader(broken), &storeErr); !errors.Is(err, broken) || storeErr != nil {
 		t.Errorf("put = %v, store error %v; want the read error and no store error", err, storeErr)
 	}
 }

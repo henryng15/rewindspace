@@ -56,7 +56,11 @@ func (e sourceError) Unwrap() error { return e.error }
 // A pack that cannot be read is kept, counted in Kept, and the run goes on;
 // those errors are returned joined at the end. Any other error stops the
 // run.
-func (s *ObjectStore) Compact(ctx context.Context) (CompactReport, error) {
+// CompactPaced is Compact with a pace for its reads (P1-FR-72, T1.5.4):
+// after each pack it read, and outside the store lock, it calls pace with
+// the size of that pack, and stops with the error pace returns. A nil
+// pace is Compact.
+func (s *ObjectStore) CompactPaced(ctx context.Context, pace func(context.Context, int64) error) (CompactReport, error) {
 	var rep CompactReport
 	files, err := listPackFiles(s.dir)
 	if err != nil {
@@ -67,19 +71,27 @@ func (s *ObjectStore) Compact(ctx context.Context) (CompactReport, error) {
 		if err := ctx.Err(); err != nil {
 			return rep, errors.Join(append(unreadable, err)...)
 		}
-		err := s.compactPack(ctx, seq, files[seq], &rep)
-		if err == nil {
-			continue
+		read, err := s.compactPack(ctx, seq, files[seq], &rep)
+		if err != nil {
+			err = fmt.Errorf("compact pack %d: %w", seq, err)
+			var source sourceError
+			if !errors.As(err, &source) {
+				return rep, errors.Join(append(unreadable, err)...)
+			}
+			rep.Kept++
+			unreadable = append(unreadable, err)
 		}
-		err = fmt.Errorf("compact pack %d: %w", seq, err)
-		var source sourceError
-		if !errors.As(err, &source) {
-			return rep, errors.Join(append(unreadable, err)...)
+		if pace != nil && read > 0 {
+			if err := pace(ctx, read); err != nil {
+				return rep, errors.Join(append(unreadable, err)...)
+			}
 		}
-		rep.Kept++
-		unreadable = append(unreadable, err)
 	}
 	return rep, errors.Join(unreadable...)
+}
+
+func (s *ObjectStore) Compact(ctx context.Context) (CompactReport, error) {
+	return s.CompactPaced(ctx, nil)
 }
 
 // copyRecord is a record compactPack copies out of its pack.
@@ -88,28 +100,30 @@ type copyRecord struct {
 	off int64        // in the pack being compacted
 }
 
-// compactPack compacts pack seq, the file name, if it is due.
-func (s *ObjectStore) compactPack(ctx context.Context, seq uint64, name string, rep *CompactReport) error {
+// compactPack compacts pack seq, the file name, if it is due. read is the
+// size of the pack when it was opened to be read, else 0.
+func (s *ObjectStore) compactPack(ctx context.Context, seq uint64, name string, rep *CompactReport) (int64, error) {
+	var read int64
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return errStoreClosed
+		return read, errStoreClosed
 	}
 	isDamaged := name == packName(seq, DamagedPackExt)
 	if !isDamaged && name != PackFileName(seq, true) || s.w != nil && s.w.Seq() == seq || s.pending[seq] > 0 {
-		return nil
+		return read, nil
 	}
 	path := filepath.Join(s.dir, name)
 	fi, err := os.Stat(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil // another call removed it
+		return read, nil // another call removed it
 	}
 	if err != nil {
-		return sourceError{err}
+		return read, sourceError{err}
 	}
 	ids, rows, err := s.packObjects(ctx, seq)
 	if err != nil {
-		return err
+		return read, err
 	}
 	if !isDamaged {
 		var live int64
@@ -117,27 +131,28 @@ func (s *ObjectStore) compactPack(ctx context.Context, seq uint64, name string, 
 			live += row.storedLen.Int64 + RecordHeaderSize + RecordTagSize
 		}
 		if len(rows) > 0 && live*2 >= fi.Size()-PackHeaderSize-PackFooterSize {
-			return nil
+			return read, nil
 		}
 	}
 	var incomplete bool
 	if err := s.meta.db.QueryRowContext(ctx, `SELECT
 		EXISTS (SELECT 1 FROM versions WHERE object_id IS NOT NULL AND object_id NOT IN (SELECT id FROM objects))
 		OR EXISTS (SELECT 1 FROM chunks WHERE chunk_id NOT IN (SELECT id FROM objects))`).Scan(&incomplete); err != nil {
-		return fmt.Errorf("check the index: %w", err)
+		return read, fmt.Errorf("check the index: %w", err)
 	}
 	if incomplete {
-		return errIndexIncomplete
+		return read, errIndexIncomplete
 	}
 	r, err := OpenPackReader(path, s.storeID)
 	if ioFailure(err) {
-		return sourceError{err}
+		return read, sourceError{err}
 	}
 	if err != nil {
 		rep.Kept++
-		return nil
+		return read, nil
 	}
 	defer r.Close()
+	read = fi.Size()
 
 	// Every record is checked before any is copied, so a pack that is kept
 	// adds nothing to the open pack.
@@ -149,36 +164,36 @@ func (s *ObjectStore) compactPack(ctx context.Context, seq uint64, name string, 
 		case err == nil:
 			k, err := objectKindOf(kind)
 			if err != nil {
-				return err
+				return read, err
 			}
 			moves = append(moves, copyRecord{off: rows[i].offset.Int64, p: placedRecord{id: id, kind: k, plainLen: plainLen,
 				storedLen: rows[i].storedLen.Int64, size: rows[i].storedLen.Int64 + RecordHeaderSize + RecordTagSize}})
 		case !damaged(err):
-			return sourceError{err}
+			return read, sourceError{err}
 		case !isDamaged:
 			rep.Kept++
-			return nil
+			return read, nil
 		default:
 			lost = append(lost, id)
 		}
 	}
 	repairs, intact, err := s.intactCopies(ctx, seq, r, moves, lost)
 	if err != nil {
-		return err
+		return read, err
 	}
 	if isDamaged && len(moves) == 0 && !intact {
 		rep.Kept++
-		return nil
+		return read, nil
 	}
 
 	for _, list := range [][]copyRecord{moves, repairs} {
 		for i := range list {
 			rec, err := r.ReadRecord(list[i].off)
 			if err != nil {
-				return sourceError{err}
+				return read, sourceError{err}
 			}
 			if list[i].p.w, list[i].p.off, err = s.append(ctx, rec); err != nil {
-				return err
+				return read, err
 			}
 		}
 	}
@@ -191,7 +206,7 @@ func (s *ObjectStore) compactPack(ctx context.Context, seq uint64, name string, 
 		if !synced[c.p.w] {
 			synced[c.p.w] = true
 			if err := sync(c.p.w); err != nil {
-				return err
+				return read, err
 			}
 		}
 	}
@@ -201,23 +216,23 @@ func (s *ObjectStore) compactPack(ctx context.Context, seq uint64, name string, 
 	defer s.moveMu.Unlock()
 	nLost, err := s.retire(ctx, seq, moves, repairs, lost)
 	if err != nil {
-		return err
+		return read, err
 	}
 	err = failpoint.Inject("compact-remove")
 	if err == nil {
 		err = os.Remove(path)
 	}
 	if err != nil {
-		return fmt.Errorf("remove the retired pack: %w", err)
+		return read, fmt.Errorf("remove the retired pack: %w", err)
 	}
 	if err := syncDirAt(s.dir, "compact-syncdir"); err != nil {
-		return err
+		return read, err
 	}
 	rep.Packs++
 	rep.Moved += len(moves) + len(repairs)
 	rep.Lost += nLost
 	rep.Bytes += fi.Size()
-	return nil
+	return read, nil
 }
 
 // intactCopies returns the records of pack seq, read by r, that hold an

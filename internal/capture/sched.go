@@ -523,16 +523,19 @@ type Scheduler struct {
 	lowPaths, highPaths int
 	maxBytes            int64
 
-	mu        sync.Mutex
-	pending   map[string]*item
-	timers    itemHeap
-	ready     [numPrio]itemHeap
-	live      int // items of prioLive
-	liveBytes int64
-	flights   map[string]*flight
-	notes     []note
-	scans     []scanReq
-	halves    map[uint32]*half
+	mu sync.Mutex
+	// ingestHeld says the initial ingest reads are not offered
+	// (HoldIngest).
+	ingestHeld bool
+	pending    map[string]*item
+	timers     itemHeap
+	ready      [numPrio]itemHeap
+	live       int // items of prioLive
+	liveBytes  int64
+	flights    map[string]*flight
+	notes      []note
+	scans      []scanReq
+	halves     map[uint32]*half
 	// reconciling counts the items of prioLive that are scan candidates.
 	reconciling int
 	modes       map[string]*modeDir
@@ -2474,6 +2477,22 @@ func (s *Scheduler) inScanMode(p string) bool {
 	}
 }
 
+// HoldIngest stops the offers of initial ingest reads while hold is true,
+// and starts them again when it is false (the daemon's memory ceiling,
+// P1-FR-73, T1.5.4). A read already offered goes on. Live changes, scans,
+// renames, tombstones and barriers are not held.
+func (s *Scheduler) HoldIngest(hold bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ingestHeld == hold {
+		return
+	}
+	s.ingestHeld = hold
+	if !hold && !s.closed {
+		s.pump(s.now())
+	}
+}
+
 // paused reports whether low-priority work waits: the live queue holds
 // more than the low bound of paths or pending bytes.
 func (s *Scheduler) paused() bool {
@@ -2659,7 +2678,7 @@ func (s *Scheduler) pump(now time.Time) {
 		}
 		s.rechecks = append(stay, s.rechecks...)
 		for p := range numPrio {
-			if p > prioLive && s.paused() {
+			if p > prioLive && (s.paused() || s.ingestHeld) {
 				break
 			}
 			q := &s.ready[p]

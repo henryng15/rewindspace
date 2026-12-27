@@ -543,9 +543,8 @@ func (s *ObjectStore) PutReader(ctx context.Context, r io.Reader) (_ [32]byte, e
 	eof := false
 	var b batch
 	defer func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.endBatch(&b, err != nil)
+		failed := err != nil
+		s.locked(ctx, func() { s.endBatch(&b, failed) })
 	}()
 	var entries []manifestEntry
 	var total int64
@@ -609,17 +608,19 @@ func sumID(h *blake3.Hasher) [32]byte {
 
 // stageStreamed adds r to b, as stage does, unless the objects table or b
 // already has its id: a row marked corrupt does not count, and the new
-// record replaces it. It takes s.mu to look the id up and to append, and
-// encodes r outside it. Between the two another writer may store the same
-// id; the record appended here then stays unreferenced, as after a bloom
-// filter miss (insert).
+// record replaces it. It takes s.mu (locked) to look the id up and to
+// append, and encodes r outside it. Between the two another writer may
+// store the same id; the record appended here then stays unreferenced, as
+// after a bloom filter miss (insert).
 func (s *ObjectStore) stageStreamed(ctx context.Context, b *batch, r newRecord) error {
 	if b.ids[r.id] {
 		return nil
 	}
-	s.mu.Lock()
 	known, corrupt, err := false, false, errStoreClosed
-	if !s.closed {
+	s.locked(ctx, func() {
+		if s.closed {
+			return
+		}
 		// A chunk is held until b commits, which puts it in the manifest's
 		// chunks rows; a whole content until its caller releases it.
 		s.hold(r.id)
@@ -629,8 +630,7 @@ func (s *ObjectStore) stageStreamed(ctx context.Context, b *batch, r newRecord) 
 			b.kept = append(b.kept, r.id)
 		}
 		known, corrupt, err = s.lookup(ctx, r.id)
-	}
-	s.mu.Unlock()
+	})
 	if err != nil || known && !corrupt {
 		return err
 	}
@@ -639,28 +639,57 @@ func (s *ObjectStore) stageStreamed(ctx context.Context, b *batch, r newRecord) 
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return errStoreClosed
-	}
-	p, err := s.appendEncoded(ctx, e)
-	if err != nil {
-		return err
-	}
-	if b.ids == nil {
-		b.ids = map[[32]byte]bool{}
-	}
-	b.ids[p.id] = true
-	s.addPlaced(b, p)
-	return nil
+	s.locked(ctx, func() {
+		if s.closed {
+			err = errStoreClosed
+			return
+		}
+		var p placedRecord
+		if p, err = s.appendEncoded(ctx, e); err != nil {
+			return
+		}
+		if b.ids == nil {
+			b.ids = map[[32]byte]bool{}
+		}
+		b.ids[p.id] = true
+		s.addPlaced(b, p)
+	})
+	return err
 }
 
-// commitStreamed commits b, taking s.mu.
-func (s *ObjectStore) commitStreamed(ctx context.Context, b *batch) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.commit(ctx, b)
+// lockRunnerKey is the context key of WithLockRunner.
+type lockRunnerKey struct{}
+
+// WithLockRunner returns a context under which PutReader runs each part
+// that holds the store lock through run, which must call the function it
+// gets once and return when it has returned. Reading and encoding the
+// content stay on the caller's thread. The daemon hands those parts to a
+// thread at the normal priority while an ingest read runs at low priority
+// (T1.5.4), so a writer waiting for the lock never waits for a starved
+// thread.
+func WithLockRunner(ctx context.Context, run func(func())) context.Context {
+	return context.WithValue(ctx, lockRunnerKey{}, run)
+}
+
+// locked runs f holding s.mu, through the lock runner of ctx if it has
+// one.
+func (s *ObjectStore) locked(ctx context.Context, f func()) {
+	g := func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		f()
+	}
+	if run, ok := ctx.Value(lockRunnerKey{}).(func(func())); ok {
+		run(g)
+		return
+	}
+	g()
+}
+
+// commitStreamed commits b, taking s.mu (locked).
+func (s *ObjectStore) commitStreamed(ctx context.Context, b *batch) (err error) {
+	s.locked(ctx, func() { err = s.commit(ctx, b) })
+	return err
 }
 
 // batch holds what commits together: the records appended for one or

@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -104,6 +105,11 @@ func Run(ctx context.Context, p Paths, version string) error {
 	log := slog.New(slog.NewJSONHandler(logFile, nil))
 
 	reg := newRegistry(p.DataDir, store.OSKeychain{}, log)
+	// The runtime collects harder as the heap nears this soft limit, below
+	// the RSS ceiling (engineering standards section 1, P1-FR-73). The
+	// start line logs the limit the runtime reports back.
+	ceiling := reg.res.ceiling.Load()
+	debug.SetMemoryLimit(memoryLimit(ceiling))
 	reg.start(ctx)
 	defer reg.stop()
 
@@ -114,7 +120,8 @@ func Run(ctx context.Context, p Paths, version string) error {
 		return err
 	}
 	log.Info("daemon started", "pid", os.Getpid(), "version", version,
-		"protocol", proto.ProtocolVersion, "socket", sockPath)
+		"protocol", proto.ProtocolVersion, "socket", sockPath,
+		"rss_ceiling", ceiling, "memory_limit", debug.SetMemoryLimit(-1))
 	reason := newServer(version, log, reg).serve(ctx, ln)
 	log.Info("daemon stopped", "reason", reason)
 	return nil

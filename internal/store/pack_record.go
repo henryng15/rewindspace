@@ -277,18 +277,32 @@ func worthCompressing(plainLen, compLen int) bool {
 	return plainLen > 0 && 20*uint64(compLen) <= 19*uint64(plainLen)
 }
 
+// codecConcurrency is the encoder and decoder concurrency of the zstd
+// codec; 0 is the library's default (one encoder per CPU). The benchmark
+// of T1.5.4 builds with the rws_codec1 tag to measure 1 (codec1.go); the
+// setting changes only with the owner's approval.
+var codecConcurrency int
+
 // One zstd encoder and decoder for the process; EncodeAll and DecodeAll
 // are safe for concurrent use.
 var (
 	zstdEncoder = sync.OnceValues(func() (*zstd.Encoder, error) {
-		enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(3)))
+		opts := []zstd.EOption{zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(3))}
+		if codecConcurrency > 0 {
+			opts = append(opts, zstd.WithEncoderConcurrency(codecConcurrency))
+		}
+		enc, err := zstd.NewWriter(nil, opts...)
 		if err != nil {
 			return nil, fmt.Errorf("pack record: zstd encoder: %w", err)
 		}
 		return enc, nil
 	})
 	zstdDecoder = sync.OnceValues(func() (*zstd.Decoder, error) {
-		dec, err := zstd.NewReader(nil, zstd.WithDecodeAllCapLimit(true))
+		opts := []zstd.DOption{zstd.WithDecodeAllCapLimit(true)}
+		if codecConcurrency > 0 {
+			opts = append(opts, zstd.WithDecoderConcurrency(codecConcurrency))
+		}
+		dec, err := zstd.NewReader(nil, opts...)
 		if err != nil {
 			return nil, fmt.Errorf("pack record: zstd decoder: %w", err)
 		}

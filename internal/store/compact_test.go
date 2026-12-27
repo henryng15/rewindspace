@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 )
@@ -113,6 +114,60 @@ func TestCompactRewritesMostlyDeadSealedPacks(t *testing.T) {
 		t.Fatalf("moved object after reopen: %v", err)
 	}
 	checkFsck(t, s, o)
+}
+
+// CompactPaced paces once for each pack it opens, with the size of that
+// pack, and not while it holds the store lock; a pack it skips from its
+// rows alone is not paced; an error of the pace stops the run.
+func TestCompactPaced(t *testing.T) {
+	smallPacks(t)
+	setup := func(t *testing.T) (*objStore, []int64) {
+		s := openObjStore(t, t.TempDir(), testKeys(1))
+		ids := putBlobs(t, s, 17) // packs 1 to 3 sealed, pack 4 open
+		// Pack 1 keeps one of five, pack 2 none, pack 3 three.
+		sweptRows(t, s, ids[1], ids[2], ids[3], ids[4])
+		sweptRows(t, s, ids[5:10]...)
+		sweptRows(t, s, ids[10], ids[11])
+		var sizes []int64
+		for _, seq := range []uint64{1, 2} {
+			fi, err := os.Stat(filepath.Join(objPacksDir(s.dir), PackFileName(seq, true)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			sizes = append(sizes, fi.Size())
+		}
+		return s, sizes
+	}
+	t.Run("paced", func(t *testing.T) {
+		s, sizes := setup(t)
+		var paced []int64
+		r, err := s.CompactPaced(t.Context(), func(_ context.Context, n int64) error {
+			if !s.mu.TryLock() {
+				t.Error("pace called with the store lock held")
+			} else {
+				s.mu.Unlock()
+			}
+			paced = append(paced, n)
+			return nil
+		})
+		if err != nil || r.Packs != 2 {
+			t.Fatalf("CompactPaced = %+v, %v, want packs 1 and 2 removed", r, err)
+		}
+		if !slices.Equal(paced, sizes) {
+			t.Errorf("paced %v, want the sizes of packs 1 and 2, %v", paced, sizes)
+		}
+	})
+	t.Run("error", func(t *testing.T) {
+		s, _ := setup(t)
+		stop := errors.New("injected pace error")
+		r, err := s.CompactPaced(t.Context(), func(context.Context, int64) error { return stop })
+		if !errors.Is(err, stop) || r.Packs != 1 {
+			t.Fatalf("CompactPaced = %+v, %v, want pack 1 removed and the pace error", r, err)
+		}
+		if !packExists(s, 2, SealedPackExt) {
+			t.Error("pack 2 compacted after the pace failed")
+		}
+	})
 }
 
 // The newest pack of a store can be sealed or be removed entirely; new
@@ -379,8 +434,8 @@ func TestCompactGoesOnPastAnUnreadablePack(t *testing.T) {
 func TestCompactPackAlreadyRemoved(t *testing.T) {
 	s := openObjStore(t, t.TempDir(), testKeys(1))
 	var rep CompactReport
-	if err := s.compactPack(t.Context(), 7, PackFileName(7, true), &rep); err != nil || rep != (CompactReport{}) {
-		t.Fatalf("compactPack of a missing pack = %+v, %v; want nothing", rep, err)
+	if read, err := s.compactPack(t.Context(), 7, PackFileName(7, true), &rep); err != nil || read != 0 || rep != (CompactReport{}) {
+		t.Fatalf("compactPack of a missing pack = %+v, %d bytes read, %v; want nothing", rep, read, err)
 	}
 }
 

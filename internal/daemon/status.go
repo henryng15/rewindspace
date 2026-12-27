@@ -424,8 +424,9 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		writeFailed:  c.writeFailed.Load() || stats.StoreFailed > 0,
 		quotaReached: c.quotaFiles(), quotaAll: c.refuseAt.Load() == 0, retentionDays: c.shortened.Load(),
 		unwatched: c.watcher.UnwatchedDirs(), unsupportedFS: st.unsupportedFS,
-		unsupported: unsupportedSubtrees(scope, protectGitDir),
-		captureSlow: stats.Slow,
+		unsupported:   unsupportedSubtrees(scope, protectGitDir),
+		captureSlow:   stats.Slow,
+		memoryCeiling: c.reg.res.over.Load() && c.ingesting.Load() && !c.idle && c.pausedAt.Load() == 0,
 	}
 	for _, p := range open {
 		if protectGitDir || p.Dir != ".git" && !strings.HasPrefix(p.Dir, ".git/") {

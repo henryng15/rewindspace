@@ -486,6 +486,25 @@ func TestSchedIngestPaused(t *testing.T) {
 	})
 }
 
+// TestSchedHoldIngest: while the ingest is held (the memory ceiling of
+// T1.5.4), no ingest read is offered and live reads still are; the
+// release offers the held reads at once, without another event or tick.
+func TestSchedHoldIngest(t *testing.T) {
+	h := newSched(t)
+	h.s.HoldIngest(true)
+	h.s.Ingest("ingest.go", IngestUntracked, Stat{Size: 1})
+	h.ev(OpModify, "live.go")
+	h.after(150 * time.Millisecond)
+	h.want(read("live.go"))
+	h.after(time.Second)
+	h.want()
+	if d, ok := h.s.NextDeadline(); ok && !d.After(h.clock.now().Add(retryDelay)) {
+		t.Errorf("NextDeadline %v while the ingest is held: the held read is retried every %v", d.Sub(h.clock.now()), retryDelay)
+	}
+	h.s.HoldIngest(false)
+	h.want(read("ingest.go"))
+}
+
 // TestSchedBackpressure: above the high bound (50k paths) the folders
 // with the most pending paths switch to scan mode until the queue is
 // back at the low bound; their events no longer queue reads but deletes
