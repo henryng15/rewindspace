@@ -30,10 +30,12 @@ export interface RiskyDeps {
   folders(): string[];
 }
 
-/** What a button does until the Timeline view (T1.7.2) and the restore preview (T1.7.4) exist. */
+/** What a button does until the restore preview (T1.7.4) exists. */
 export interface RiskyActDeps {
   resume(workspaceId: string): void;
   info(message: string): void;
+  /** Reveals the action in the Timeline view (T1.7.2). */
+  show(note: ActionRiskyParams): void;
 }
 
 /** Acts on a button of the notification of note. */
@@ -41,7 +43,7 @@ export function riskyAct(button: RiskyButton, note: ActionRiskyParams, d: RiskyA
   switch (button) {
     case "resume":
     case "resumeAndReview":
-      // Review comes with the Timeline view: for now both only resume.
+      // Review comes with the restore preview: for now both only resume.
       d.resume(note.workspace_id);
       return;
     case "restore":
@@ -49,7 +51,8 @@ export function riskyAct(button: RiskyButton, note: ActionRiskyParams, d: RiskyA
       return;
     case "show":
     case "why":
-      d.info("Rewindspace: the Timeline view is not available yet.");
+      // The expanded row lists each file with why it cannot be restored.
+      d.show(note);
       return;
   }
 }
