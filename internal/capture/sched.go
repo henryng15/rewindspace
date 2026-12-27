@@ -1435,6 +1435,16 @@ func (s *Scheduler) Advance() {
 	s.pump(now)
 }
 
+// Kick offers the work the worker refused in the last pump again at
+// once: the worker calls it when it can take work again.
+func (s *Scheduler) Kick() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.refused && !s.closed {
+		s.pump(s.now())
+	}
+}
+
 // NextDeadline returns the next time Advance has something to do: a
 // settle deadline, the end of a pairing window, quiet period or delete
 // grace, or the retry of a failed scan. It is in the past when that fell

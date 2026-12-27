@@ -4685,3 +4685,18 @@ func TestSchedSubtreeScanTombstone(t *testing.T) {
 	h.want(Work{Kind: WorkTombstone, Path: "build/a.o", Version: 1, Reconcile: true, LastEvent: found},
 		Work{Kind: WorkTombstone, Path: "c.txt", Version: 2, Reconcile: true})
 }
+
+// TestSchedKick: work the worker refused is offered again at once when
+// the worker kicks the scheduler, not at the retry deadline (slow initial
+// ingest: a freed ingest thread waited for the 10 ms retry, which every
+// nudge pushed back).
+func TestSchedKick(t *testing.T) {
+	h := newSched(t)
+	h.w.room = 0
+	h.s.Ingest("a.go", IngestUntracked, Stat{Size: 1})
+	h.s.Advance()
+	h.want()
+	h.w.room = -1
+	h.s.Kick()
+	h.want(read("a.go"))
+}

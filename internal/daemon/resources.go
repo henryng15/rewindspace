@@ -13,6 +13,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -302,6 +303,13 @@ type lowPool struct {
 	stop  chan struct{}
 	once  sync.Once
 	wg    sync.WaitGroup
+	// mu guards queue and the queued mark of its users. queue holds the
+	// users refused a thread, oldest first (takeOrWait): a thread that
+	// frees is offered to them in turn (kickWaiting), so no workspace
+	// takes every thread back while another one's ingest waits (review
+	// of the ingest fix, should-fix 1).
+	mu    sync.Mutex
+	queue []*lowWaiter
 }
 
 func newLowPool(log *slog.Logger) *lowPool {
@@ -334,8 +342,67 @@ func (p *lowPool) take() bool {
 	}
 }
 
+// lowWaiter is a user of the pool, such as the ingest of one workspace:
+// kick offers the work it was refused a thread for again.
+type lowWaiter struct {
+	kick   func()
+	queued bool // in lowPool.queue, under lowPool.mu
+}
+
+// takeOrWait takes a free thread like take. With none free it queues w,
+// unless w waits already, and reports false: once a thread frees and the
+// users refused before w had their turn, w.kick runs.
+func (p *lowPool) takeOrWait(w *lowWaiter) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.take() {
+		return true
+	}
+	if !w.queued {
+		w.queued = true
+		p.queue = append(p.queue, w)
+	}
+	return false
+}
+
+// forget takes w out of the queue: its user stops.
+func (p *lowPool) forget(w *lowWaiter) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if w.queued {
+		w.queued = false
+		p.queue = slices.DeleteFunc(p.queue, func(q *lowWaiter) bool { return q == w })
+	}
+}
+
+// waiting returns how many users wait for a thread.
+func (p *lowPool) waiting() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.queue)
+}
+
+// kickWaiting offers the free threads to the users waiting, oldest
+// first: each is kicked once, until none waits or no thread is free (a
+// user kicked took it, or one that was not waiting did).
+func (p *lowPool) kickWaiting() {
+	for {
+		p.mu.Lock()
+		if len(p.queue) == 0 || len(p.slots) == 0 {
+			p.mu.Unlock()
+			return
+		}
+		w := p.queue[0]
+		p.queue = p.queue[1:]
+		w.queued = false
+		p.mu.Unlock()
+		w.kick()
+	}
+}
+
 // give runs fn on the thread take took, and returns at once. The thread
-// is free again when fn returns.
+// is free again when fn returns, and is then offered to the users
+// waiting for one (kickWaiting).
 func (p *lowPool) give(fn func()) {
 	p.jobs <- fn // never waits: a slot was taken for it
 }
@@ -355,6 +422,7 @@ func (p *lowPool) worker() {
 		case fn := <-p.jobs:
 			fn()
 			p.slots <- struct{}{}
+			p.kickWaiting()
 		case <-p.stop:
 			return
 		}
