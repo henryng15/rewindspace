@@ -36,7 +36,7 @@ Out of scope: capture, storage, restore, any UI beyond the status bar.
 | `debug.SetMemoryLimit` in the daemon ([engineering standards](../03-engineering-standards.md) section 1), set below the RSS ceiling | Done in T1.5.4, with the RSS ceiling (P1-FR-73) |
 | Extension integration tests in a real VS Code (`@vscode/test-electron`) | Done in T1.7.0 |
 | Spike S5 (terminal shell integration) | Done in T1.7.0 ([report](../spikes/S5.md)) |
-| Spike S6 (LazyFS in CI) | T1.8.2 |
+| Spike S6 (LazyFS in CI) | Done in T1.8.2 ([report](../spikes/S6.md)): nightly and local, not in `ci` |
 | `rws` on the user's `PATH` | Phase 2 |
 
 ## 2. Inputs

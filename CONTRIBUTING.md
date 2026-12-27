@@ -68,6 +68,7 @@ cd ..
 - **Quick loop:** `go test ./...` skips the race detector and is faster while you work.
 - **Little RAM** (for example WSL2 with a small memory limit): add `-p 2` to `go test`, for example `CGO_ENABLED=1 go test -race -p 2 ./...`.
 - Protocol golden tests (`testdata/protocol/`) run inside `go test` and `npm test`; there is no separate step.
+- **Power-loss suite** (T1.8.2, [S6](docs/spikes/S6.md)): not in `ci`, it runs nightly ([.github/workflows/nightly.yml](.github/workflows/nightly.yml)). Locally it needs FUSE (`/dev/fuse`, `fusermount3`), git, cmake, a C++ compiler and pkg-config, no root: `RWS_LAZYFS="$(tests/fault/powerloss/build-lazyfs.sh)" go test ./tests/fault/powerloss/`. Without `RWS_LAZYFS` its tests skip.
 
 ## Run the daemon and CLI
 
