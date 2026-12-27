@@ -31,6 +31,7 @@ var migrations = [...]string{
 	migrationV5,
 	migrationV6,
 	migrationV7,
+	migrationV8,
 }
 
 // SchemaVersion is the newest metadata schema version this binary knows.
@@ -174,6 +175,14 @@ const migrationV7 = `
 CREATE INDEX objects_pack ON objects(pack_id);       -- live bytes and compaction, per pack
 CREATE INDEX versions_object ON versions(object_id); -- GC: does a version name this object
 CREATE INDEX chunks_chunk ON chunks(chunk_id);       -- GC: does a manifest list this chunk
+`
+
+// migrationV8 adds the risky flag of an action and whether a version had
+// an event of its own (T1.3.4), docs/02-architecture.md section 4.2
+// "Migration 8".
+const migrationV8 = `
+ALTER TABLE actions ADD COLUMN risky INTEGER NOT NULL DEFAULT 0;     -- 1: the risky action detector found it risky
+ALTER TABLE versions ADD COLUMN no_event INTEGER NOT NULL DEFAULT 0; -- 1: no event of its own reported it (ingest, reconcile scan, second read)
 `
 
 // busyTimeoutMS is how long a connection waits for a lock before SQLITE_BUSY.

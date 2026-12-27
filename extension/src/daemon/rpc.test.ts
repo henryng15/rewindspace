@@ -129,6 +129,17 @@ describe("RpcClient framing", () => {
     expect(socket.destroyed).toBe(true);
   });
 
+  it("passes notifications to the callback", async () => {
+    const { socket, reply } = fakeSocket();
+    const got: [string, unknown][] = [];
+    const rpc = new RpcClient(socket, (method, params) => got.push([method, params]));
+    reply(JSON.stringify({ jsonrpc: "2.0", method: "action.risky", params: { files: 3 } }) + "\n");
+    reply(JSON.stringify({ jsonrpc: "2.0", id: 99, result: {} }) + "\n");
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(got).toEqual([["action.risky", { files: 3 }]]);
+    rpc.close();
+  });
+
   it("ignores notifications and responses to unknown ids", async () => {
     const { socket, reply } = fakeSocket();
     const rpc = new RpcClient(socket);

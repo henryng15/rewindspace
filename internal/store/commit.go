@@ -54,6 +54,9 @@ type Version struct {
 	CapturedAtMS int64
 	EventID      sql.NullInt64
 	ActionID     sql.NullInt64
+	// NoEvent: no event of its own reported the change (versions.no_event,
+	// store.Change.NoEvent).
+	NoEvent bool
 }
 
 // Write is one item of a group: Content to store as an object (Put) and,

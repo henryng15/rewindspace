@@ -112,14 +112,27 @@ func newServer(version string, log *slog.Logger, reg *registry) *server {
 	if reg != nil {
 		notify := s.notifyStatus
 		reg.notify.Store(&notify)
+		risky := s.notifyRisky
+		reg.notifyRisky.Store(&risky)
 	}
 	return s
 }
 
 // notifyStatus sends status.changed to every client that said hello.
 func (s *server) notifyStatus(p proto.StatusChangedParams) {
+	s.broadcast(proto.NotifyStatusChanged, p)
+}
+
+// notifyRisky sends action.risky to every client that said hello.
+func (s *server) notifyRisky(p proto.ActionRiskyParams) {
+	s.broadcast(proto.NotifyActionRisky, p)
+}
+
+// broadcast sends the notification method with params to every client
+// that said hello.
+func (s *server) broadcast(method string, params any) {
 	// The params are plain structs; encoding them cannot fail.
-	line, _ := json.Marshal(notification{JSONRPC: "2.0", Method: proto.NotifyStatusChanged, Params: p})
+	line, _ := json.Marshal(notification{JSONRPC: "2.0", Method: method, Params: params})
 	s.mu.Lock()
 	var to []*client
 	for _, cl := range s.conns {

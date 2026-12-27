@@ -1137,8 +1137,8 @@ func insertVersion(ctx context.Context, tx *sql.Tx, bv *batchVersion, obj any) e
 	v := bv.v
 	args := []any{v.PathID, v.Seq, v.Kind, obj, v.Size, v.Mode, v.MtimeNS, v.CtimeNS, v.Inode, v.CapturedAtMS, v.EventID, v.ActionID}
 	res, err := tx.ExecContext(ctx, `INSERT INTO versions(path_id, seq, kind, object_id, size, mode, mtime_ns,
-		ctime_ns, inode, captured_at_ms, event_id, action_id, young) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(path_id, seq) DO NOTHING`, append(slices.Clip(args), v.Young)...)
+		ctime_ns, inode, captured_at_ms, event_id, action_id, young, no_event) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(path_id, seq) DO NOTHING`, append(slices.Clip(args), v.Young, v.NoEvent)...)
 	if err != nil {
 		return fmt.Errorf("object store: insert version: %w", err)
 	}

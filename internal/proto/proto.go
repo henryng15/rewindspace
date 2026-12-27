@@ -43,6 +43,9 @@ const (
 	// NotifyStatusChanged carries a StatusChangedParams when the state,
 	// the reasons or paused_at of a workspace change.
 	NotifyStatusChanged = "status.changed"
+	// NotifyActionRisky carries an ActionRiskyParams when an action is
+	// risky (P1-FR-46, P1-FR-93, T1.3.4), once per action.
+	NotifyActionRisky = "action.risky"
 )
 
 // Error codes. The JSON-RPC 2.0 standard codes are listed only where the
@@ -319,6 +322,49 @@ func StatusChanged(id string, st WorkspaceStatusResult) StatusChangedParams {
 	}
 }
 
+// The values of ActionRiskyParams.Change.
+const (
+	RiskyDeleted = "deleted"
+	RiskyChanged = "changed"
+)
+
+// ActionRiskyParams is the action.risky notification (T1.3.4, phase 1
+// section 5.6 "Risky action"): what the EXPERIENCE text of the risky
+// notification needs.
+type ActionRiskyParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	// Root is the workspace root, so a window shows only the risky
+	// actions of its own folders.
+	Root string `json:"root"`
+	// ActionID is the actions row. It is absent for an action still open
+	// (notified after 3 s) and for one taken while paused, which have no
+	// row.
+	ActionID int64  `json:"action_id,omitempty"`
+	Kind     string `json:"kind"`  // an action kind, as in timeline.list
+	Label    string `json:"label"` // masked, as in timeline.list
+	// StartedAtMS is when the first change of the action happened.
+	StartedAtMS int64 `json:"started_at_ms"`
+	// StartedSeq is the started_seq of the action when it was first sent;
+	// an update repeats it, so it names the notification. It is 0 for an
+	// action taken while paused.
+	StartedSeq int64 `json:"started_seq"`
+	// Update says that this is the second and last notification of an
+	// action first sent while open: it closed and was written, and
+	// ActionID names its row. It is not shown again.
+	Update bool `json:"update"`
+	// Change is RiskyDeleted when the action is risky by what it deleted,
+	// else RiskyChanged. Files counts the files the text names: the
+	// deleted ones, or every file the action changed; Bytes is their size.
+	Change string `json:"change"`
+	Files  int64  `json:"files"`
+	Bytes  int64  `json:"bytes"`
+	// Restorable counts those of Files that can be brought back as they
+	// were before the action. While paused it counts the files that have
+	// a copy from before the pause.
+	Restorable int64 `json:"restorable"`
+	Paused     bool  `json:"paused"` // the action was taken while paused
+}
+
 // CheckpointBarrierParams asks for a barrier (spec section 2.2).
 type CheckpointBarrierParams struct {
 	WorkspaceID string `json:"workspace_id"`
@@ -504,6 +550,9 @@ type TimelineAction struct {
 	BytesChanged int64 `json:"bytes_changed"`
 	// Paused says the action started while protection was paused.
 	Paused bool `json:"paused"`
+	// Risky says the risky action detector found the action risky when it
+	// was written (T1.3.4).
+	Risky bool `json:"risky"`
 }
 
 // Event sources (T1.3.1). Kept in a block of its own.

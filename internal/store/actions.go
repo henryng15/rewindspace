@@ -63,6 +63,9 @@ type TimelineAction struct {
 	BytesChanged               int64
 	// Paused: started_at_ms is inside a gap with reason "paused".
 	Paused bool
+	// Risky: the risky action detector found the action risky
+	// (actions.risky, T1.3.4).
+	Risky bool
 	// LabelErr says the stored label could not be decrypted
 	// (ErrLabelMalformed or ErrLabelAuth); Label is then empty.
 	LabelErr error
@@ -129,7 +132,7 @@ func (m *Meta) Timeline(ctx context.Context, labels *LabelCipher, q TimelineQuer
 // existing file whose content is not known.
 const timelineQuery = `
 WITH page AS MATERIALIZED (
-	SELECT a.id, a.kind, a.label, a.started_seq, a.ended_seq, a.started_at_ms, a.ended_at_ms FROM actions a
+	SELECT a.id, a.kind, a.label, a.started_seq, a.ended_seq, a.started_at_ms, a.ended_at_ms, a.risky FROM actions a
 	WHERE %s ORDER BY a.started_seq DESC, a.id DESC LIMIT ?
 ), last AS MATERIALIZED (
 	SELECT v.action_id AS aid, v.path_id AS pid, max(v.seq) AS seq, v.kind AS kind, v.size AS size
@@ -150,7 +153,8 @@ SELECT pg.id, pg.kind, pg.label, pg.started_seq, coalesce(pg.ended_seq, 0), pg.s
 	coalesce(sum(f.before AND NOT f.after), 0),
 	coalesce(sum(CASE WHEN f.after THEN coalesce(f.after_size, 0) WHEN f.before THEN coalesce(f.before_size, 0) ELSE 0 END), 0),
 	EXISTS (SELECT 1 FROM gaps g WHERE g.reason = 'paused' AND g.from_ms <= pg.started_at_ms
-		AND (g.to_ms IS NULL OR pg.started_at_ms < g.to_ms))
+		AND (g.to_ms IS NULL OR pg.started_at_ms < g.to_ms)),
+	pg.risky
 FROM page pg LEFT JOIN files f ON f.aid = pg.id
 GROUP BY pg.id ORDER BY pg.started_seq DESC, pg.id DESC`
 
@@ -167,7 +171,7 @@ func (m *Meta) timelinePage(ctx context.Context, labels *LabelCipher, where stri
 		var a TimelineAction
 		var label []byte
 		if err := rows.Scan(&a.ID, &a.Kind, &label, &a.StartedSeq, &a.EndedSeq, &a.StartedAtMS, &a.EndedAtMS,
-			&a.Files, &a.Path, &a.Created, &a.Modified, &a.Deleted, &a.BytesChanged, &a.Paused); err != nil {
+			&a.Files, &a.Path, &a.Created, &a.Modified, &a.Deleted, &a.BytesChanged, &a.Paused, &a.Risky); err != nil {
 			return nil, fmt.Errorf("read timeline: %w", err)
 		}
 		if a.Kind < 0 || int(a.Kind) >= len(actionKindNames) {
@@ -254,11 +258,19 @@ func (m *Meta) AddActions(ctx context.Context, labels *LabelCipher, actions []Ac
 	return nil
 }
 
+// MarkRisky sets actions.risky of the action id (T1.3.4).
+func (m *Meta) MarkRisky(ctx context.Context, id int64) error {
+	if _, err := m.db.ExecContext(ctx, `UPDATE actions SET risky = 1 WHERE id = ?`, id); err != nil {
+		return fmt.Errorf("mark action %d risky: %w", id, err)
+	}
+	return nil
+}
+
 // Ungrouped returns the versions that belong to no action, by seq, as
-// changes at their captured_at_ms: those of a daemon that stopped before
-// it grouped them (T1.3.7).
+// changes at their captured_at_ms with their NoEvent: those of a daemon
+// that stopped before it grouped them (T1.3.7).
 func (m *Meta) Ungrouped(ctx context.Context) ([]Change, error) {
-	rows, err := m.db.QueryContext(ctx, `SELECT v.id, v.seq, p.rel_path, v.captured_at_ms
+	rows, err := m.db.QueryContext(ctx, `SELECT v.id, v.seq, p.rel_path, v.captured_at_ms, v.no_event
 		FROM versions v JOIN paths p ON p.id = v.path_id WHERE v.action_id IS NULL ORDER BY v.seq, v.id`)
 	if err != nil {
 		return nil, fmt.Errorf("read ungrouped versions: %w", err)
@@ -267,7 +279,7 @@ func (m *Meta) Ungrouped(ctx context.Context) ([]Change, error) {
 	var out []Change
 	for rows.Next() {
 		var c Change
-		if err := rows.Scan(&c.VersionID, &c.Seq, &c.Path, &c.AtMS); err != nil {
+		if err := rows.Scan(&c.VersionID, &c.Seq, &c.Path, &c.AtMS, &c.NoEvent); err != nil {
 			return nil, fmt.Errorf("read ungrouped versions: %w", err)
 		}
 		out = append(out, c)

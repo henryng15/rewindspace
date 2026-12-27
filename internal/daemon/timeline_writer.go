@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/henryng15/rewindspace/internal/capture"
+	"github.com/henryng15/rewindspace/internal/proto"
 	"github.com/henryng15/rewindspace/internal/store"
 )
 
@@ -78,6 +79,28 @@ type timelineWriter struct {
 	ops []store.GitOp
 	// pending are the durable versions that no written action holds.
 	pending []store.Change
+
+	// The risky action detector (risky.go): notify is nil when it is off.
+	// Only write uses riskRoot, wsID, notify, limits and checks.
+	// scanDeletes are the versions of pending that a reconcile scan
+	// deleted, which count although NoEvent (scanDelete); it is guarded
+	// by mu.
+	riskRoot, wsID string
+	notify         func(proto.ActionRiskyParams)
+	limits         func() riskLimits
+	checks         []*riskCheck
+	scanDeletes    map[int64]bool
+	// paused says the writer is a paused workspace's (newPausedWriter):
+	// pending holds the changes the watcher reported, under ids of their
+	// own (lastID, pausedPaths), and nothing is written. cookies maps
+	// the cookie of a move away to the id of its change; pausedScope
+	// says which paths count (inScope). lastID, pausedPaths, cookies and
+	// pausedScope are guarded by mu.
+	paused      bool
+	lastID      int64
+	pausedPaths map[int64]pausedChange
+	cookies     map[uint32]int64
+	pausedScope func(rel string) bool
 }
 
 // newTimelineWriter returns the writer of the workspace at root, whose
@@ -222,7 +245,9 @@ func (w *timelineWriter) add(c store.Change) {
 // most timelineMaxHold. It first reads the events rows stored since its
 // last call. final writes every action, open ones included: the capture
 // stops, so their windows end here. A write that fails keeps its versions
-// pending, to be written by a later call. Calls of write must not overlap.
+// pending, to be written by a later call. Then it checks the actions for
+// risk (checkRisk). A paused writer writes nothing and only checks. Calls
+// of write must not overlap.
 func (w *timelineWriter) write(ctx context.Context, now time.Time, unread time.Time, ok bool, final bool) error {
 	if err := w.readEvents(ctx); err != nil {
 		return err
@@ -244,21 +269,36 @@ func (w *timelineWriter) write(ctx context.Context, now time.Time, unread time.T
 	}
 	// Grouped without the lock, so the watcher's events do not wait.
 	pending, ops := slices.Clone(w.pending), slices.Clone(w.ops)
+	paths := maps.Clone(w.pausedPaths)
+	if !w.paused {
+		paths = make(map[int64]pausedChange, len(pending))
+	}
+	found := map[int64]bool{}
+	for _, c := range pending {
+		if c.NoEvent && !w.scanDeletes[c.VersionID] {
+			found[c.VersionID] = true
+		}
+		if !w.paused {
+			paths[c.VersionID] = pausedChange{path: c.Path}
+		}
+	}
 	w.mu.Unlock()
 	commands := w.signals(now, pending)
 
 	var closed []store.Action
-	for _, a := range store.Group(pending, ops, commands) {
+	groups := store.Group(pending, ops, commands)
+	for _, a := range groups {
 		if a.ClosesAtMS <= horizon {
 			closed = append(closed, a)
 		}
 	}
 
-	if len(closed) > 0 {
+	if len(closed) > 0 && !w.paused {
 		if err := w.meta.AddActions(ctx, w.labels, closed); err != nil {
 			return err
 		}
 	}
+	w.checkRisk(ctx, now, groups, horizon, paths, found)
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -269,6 +309,10 @@ func (w *timelineWriter) write(ctx context.Context, now time.Time, unread time.T
 		}
 	}
 	w.pending = slices.DeleteFunc(w.pending, func(c store.Change) bool { return done[c.VersionID] })
+	maps.DeleteFunc(w.scanDeletes, func(id int64, _ bool) bool { return done[id] })
+	if w.paused {
+		w.forgetPaused(done)
+	}
 	// An operation whose window closed before the horizon holds no change
 	// to come, and none pending once its action is written.
 	w.ops = slices.DeleteFunc(w.ops, func(op store.GitOp) bool {

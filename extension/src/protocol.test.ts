@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import {
+  type ActionRiskyParams,
   ErrorCode,
   Method,
   PROTOCOL_VERSION,
@@ -218,6 +219,7 @@ const samples: Record<string, unknown> = {
         deleted: 1,
         bytes_changed: 40055,
         paused: false,
+        risky: true,
       },
     ],
     next_before_seq: 1180,
@@ -239,6 +241,21 @@ const samples: Record<string, unknown> = {
     dropped: 3,
   } satisfies DeepRequired<EventsIngestParams>,
   [`${Method.EventsIngest}.result.json`]: {} satisfies DeepRequired<EventsIngestResult>,
+  [`${Notification.ActionRisky}.params.json`]: {
+    workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
+    root: "/home/dev/app",
+    action_id: 17,
+    kind: "terminal_command",
+    label: "rm -rf dist/ data/",
+    started_at_ms: 1766677200000,
+    started_seq: 1180,
+    update: true,
+    change: "deleted",
+    files: 214,
+    bytes: 40055603,
+    restorable: 198,
+    paused: false,
+  } satisfies DeepRequired<ActionRiskyParams>,
 };
 
 function readGolden(file: string): unknown {

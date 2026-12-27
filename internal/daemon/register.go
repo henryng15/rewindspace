@@ -85,6 +85,8 @@ type registry struct {
 	// swapping is set, under mu, while a pause or a resume replaces a
 	// running capture: the daemon does not stop, and records no gap for it.
 	swapping bool
+	// resuming is set, under mu, while a resume starts the capture again.
+	resuming bool
 	// starting is set, under mu, while the daemon starts the captures of
 	// the registered workspaces: only then are interrupted restores
 	// resumed (restore.go).
@@ -96,6 +98,9 @@ type registry struct {
 	unreadableCount atomic.Int32
 	// notify sends status.changed to the connected clients (server.go).
 	notify atomic.Pointer[func(proto.StatusChangedParams)]
+	// notifyRisky sends action.risky to the connected clients (server.go,
+	// risky.go).
+	notifyRisky atomic.Pointer[func(proto.ActionRiskyParams)]
 	// purgeTokens are the confirmations history.purge.prepare gave and
 	// no history.purge used yet (purge.go).
 	purgeTokens []purgeToken

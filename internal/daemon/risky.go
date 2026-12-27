@@ -1,0 +1,459 @@
+package daemon
+
+// This file is the risky action detector (T1.3.4, P1-FR-46, P1-FR-93;
+// docs/phases/phase-1-workspace-protection.md section 5.6, "Risky
+// action"). The timeline writer checks each action it groups: a closed one
+// once it is written, an open one from 3 s after its first change. A risky
+// action is sent once as action.risky. While paused, nothing is stored, so
+// a writer of the watcher's deletes (newPausedWriter) groups them by the
+// same rules and only checks them.
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"log/slog"
+	"maps"
+	"math"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/henryng15/rewindspace/internal/capture"
+	"github.com/henryng15/rewindspace/internal/proto"
+	"github.com/henryng15/rewindspace/internal/store"
+)
+
+const (
+	// riskyOpenAfter is how long after its first change an open action
+	// is checked first. A check that finds it not risky yet is repeated
+	// after twice the wait of the last one (3 s, 6 s, 12 s and so on, at
+	// most riskyMaxWait), so a long command is not read again and again.
+	riskyOpenAfter = 3 * time.Second
+	// riskyMaxWait bounds the wait between two checks of an open action.
+	riskyMaxWait = time.Minute
+	// riskyDirFiles is how many deleted files a folder must have held for
+	// its delete to make the action risky.
+	riskyDirFiles = 10
+)
+
+// riskLimits are the thresholds of the workspace settings
+// riskyAction.minDeletedFiles and riskyAction.minChangedMiB.
+type riskLimits struct {
+	minDeleted, minChangedMiB int64
+}
+
+// riskCheck is what the detector keeps of an action it checks while
+// open, from one round of the writer to the next. Grouping again can
+// change the action's start and its first version (a Git operation found
+// later takes versions of a command), so the action is known by its
+// versions: a group that holds most of them is the same action. Kept:
+// its started seq when first checked, when the next check is due and the
+// wait before it, whether it was sent (with what), and whether its update
+// was.
+type riskCheck struct {
+	versions   map[int64]bool
+	startedSeq int64
+	next, wait int64 // Unix ms, ms
+	sent       *proto.ActionRiskyParams
+	seen       bool // in this round
+}
+
+// assessRisk reports whether an action whose files are files is risky,
+// and fills Change, Files, Bytes, Restorable and Paused. It is risky when
+// it deleted at least lim.minDeleted files, or a folder that held at least
+// riskyDirFiles of them and is gone from root now, or when the files it
+// changed total at least lim.minChangedMiB MiB. The first two count the
+// deleted files, their size before, and those with a copy; the last every
+// file the action changed or deleted (one created and deleted within it
+// is not), their size after (before, for a deleted one), and those that
+// can be brought back as they were: a created one, which the undo deletes,
+// or one with a copy. A file moved to another path of the action is not
+// counted: its new path is. Nor is a file of the root .git/ while that
+// folder is still there: Git's own churn (git gc, the end of a rebase) is
+// not the user's. The root .git/ gone (rm -rf .git) counts like any
+// folder.
+func assessRisk(root string, files []store.FileChange, lim riskLimits, paused bool) (proto.ActionRiskyParams, bool) {
+	var deleted, deletedBytes, copies, changed, changedBytes, restorable int64
+	inDir := map[string]int64{}
+	gitGone := false
+	if slices.ContainsFunc(files, func(f store.FileChange) bool { return gitInternal(f.Path) }) {
+		_, err := os.Lstat(filepath.Join(root, ".git"))
+		gitGone = errors.Is(err, fs.ErrNotExist)
+	}
+	for _, f := range files {
+		if !f.Before && !f.After || f.Moved || gitInternal(f.Path) && !gitGone {
+			continue
+		}
+		changed++
+		if f.After {
+			changedBytes += f.AfterSize
+		} else {
+			changedBytes += f.BeforeSize
+		}
+		if !f.Before || f.Copy {
+			restorable++
+		}
+		if f.Before && !f.After {
+			deleted++
+			deletedBytes += f.BeforeSize
+			if f.Copy {
+				copies++
+			}
+			for d := path.Dir(f.Path); d != "." && d != "/"; d = path.Dir(d) {
+				inDir[d]++
+			}
+		}
+	}
+	p := proto.ActionRiskyParams{Paused: paused}
+	switch {
+	case deleted >= lim.minDeleted || folderGone(root, inDir):
+		p.Change, p.Files, p.Bytes, p.Restorable = proto.RiskyDeleted, deleted, deletedBytes, copies
+	case changedBytes >= lim.minChangedMiB<<20:
+		p.Change, p.Files, p.Bytes, p.Restorable = proto.RiskyChanged, changed, changedBytes, restorable
+	default:
+		return proto.ActionRiskyParams{}, false
+	}
+	return p, true
+}
+
+// folderGone reports whether a folder of inDir with at least riskyDirFiles
+// deleted files in it is gone from root: the action deleted it whole.
+func folderGone(root string, inDir map[string]int64) bool {
+	for _, d := range slices.Sorted(maps.Keys(inDir)) {
+		if inDir[d] < riskyDirFiles {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(root, filepath.FromSlash(d))); errors.Is(err, fs.ErrNotExist) {
+			return true
+		}
+	}
+	return false
+}
+
+// risky makes w check the actions it groups and send the risky ones to
+// notify, for the workspace wsID at root, with the thresholds limits
+// returns at each check.
+func (w *timelineWriter) risky(root, wsID string, notify func(proto.ActionRiskyParams), limits func() riskLimits) {
+	w.riskRoot, w.wsID, w.notify, w.limits = root, wsID, notify, limits
+}
+
+// gitInternal reports whether rel is the root .git or under it.
+func gitInternal(rel string) bool {
+	return rel == ".git" || strings.HasPrefix(rel, ".git/")
+}
+
+// checkRisk checks the actions of groups at now: those that close by
+// horizon, written already unless paused, and those open since
+// riskyOpenAfter or more, when their check is due. Each action is sent at
+// most once. One sent while open is sent again once it closes and is
+// written, as an update that names its actions row and is not shown again
+// (proto.ActionRiskyParams.Update). paths are the paths of the changes,
+// by id, with what the watcher reported for a paused writer; found are the
+// versions not counted (store.Change.NoEvent, except the deletes of a
+// reconcile scan).
+func (w *timelineWriter) checkRisk(ctx context.Context, now time.Time, groups []store.Action, horizon int64, paths map[int64]pausedChange, found map[int64]bool) {
+	if w.notify == nil {
+		return
+	}
+	for _, c := range w.checks {
+		c.seen = false
+	}
+	for _, a := range groups {
+		if a.Kind == store.ActionRestore {
+			continue // the daemon's own restore, which Undo restore reverts
+		}
+		c := w.checkOf(a)
+		closed := a.ClosesAtMS <= horizon
+		switch {
+		case closed && (c == nil || c.sent == nil):
+			if p, ok := w.assess(ctx, a, true, paths, found); ok {
+				w.send(ctx, p)
+			}
+		case closed:
+			if !w.paused {
+				w.update(ctx, a, c, paths, found)
+			}
+		default:
+			if c == nil {
+				wait := riskyOpenAfter.Milliseconds()
+				c = &riskCheck{versions: map[int64]bool{}, startedSeq: a.StartedSeq, next: a.StartedAtMS + wait, wait: wait}
+				w.checks = append(w.checks, c)
+			}
+			c.seen = true
+			for _, id := range a.VersionIDs {
+				c.versions[id] = true
+			}
+			if c.sent != nil || now.UnixMilli() < c.next {
+				continue
+			}
+			if p, ok := w.assess(ctx, a, false, paths, found); ok {
+				if !w.paused {
+					p.StartedSeq = c.startedSeq
+				}
+				c.sent = &p
+				w.send(ctx, p)
+			} else {
+				c.wait = min(c.wait*2, riskyMaxWait.Milliseconds())
+				c.next = now.UnixMilli() + c.wait
+			}
+		}
+	}
+	w.checks = slices.DeleteFunc(w.checks, func(c *riskCheck) bool { return !c.seen })
+}
+
+// checkOf returns the check of an open action that a is, or nil: the one
+// most of whose versions a holds, not taken by another group this round.
+func (w *timelineWriter) checkOf(a store.Action) *riskCheck {
+	for _, c := range w.checks {
+		if c.seen {
+			continue
+		}
+		n := 0
+		for _, id := range a.VersionIDs {
+			if c.versions[id] {
+				n++
+			}
+		}
+		if 2*n > len(c.versions) {
+			c.seen = true
+			return c
+		}
+	}
+	return nil
+}
+
+// update sends the update of the action a, closed and written, whose
+// check c sent it while open: with its actions row and the counts of now
+// if it is still risky, else those sent.
+func (w *timelineWriter) update(ctx context.Context, a store.Action, c *riskCheck, paths map[int64]pausedChange, found map[int64]bool) {
+	p, ok := w.assess(ctx, a, true, paths, found)
+	if !ok {
+		p = *c.sent
+		p.ActionID = w.actionID(ctx, a)
+	}
+	if p.ActionID <= 0 {
+		return
+	}
+	p.StartedSeq, p.Update = c.startedSeq, true
+	w.send(ctx, p)
+}
+
+// send logs and sends p, and marks its actions row risky (timeline.list).
+func (w *timelineWriter) send(ctx context.Context, p proto.ActionRiskyParams) {
+	w.log.Info("risky action", "action_id", p.ActionID, "kind", p.Kind, "change", p.Change, "files", p.Files,
+		"paused", p.Paused, "update", p.Update)
+	if p.ActionID > 0 {
+		if err := w.meta.MarkRisky(ctx, p.ActionID); err != nil {
+			w.log.Warn("cannot mark an action risky", "err", err)
+		}
+	}
+	w.notify(p)
+}
+
+// actionID is the actions row of a, written, or 0 if it cannot be read.
+func (w *timelineWriter) actionID(ctx context.Context, a store.Action) int64 {
+	for _, v := range a.VersionIDs {
+		id, err := w.meta.VersionAction(ctx, v)
+		if err != nil {
+			w.log.Warn("cannot read the action of a version", "err", err)
+			return 0
+		}
+		if id > 0 {
+			return id
+		}
+	}
+	return 0
+}
+
+// assess checks the action a and returns its notification when it is
+// risky; closed says it is written (unless paused), so its actions row is
+// named. The versions of found are left out: the initial ingest, the
+// reconcile scan of the whole root and second reads found them, with no
+// time of their own, so they are not what the action did (a first ingest
+// would otherwise be a risky change of its whole size). The deletes a
+// reconcile scan found are not in found: an overflow of the watcher's
+// queue must not hide a large delete. A check that fails is logged and
+// counts as not risky.
+func (w *timelineWriter) assess(ctx context.Context, a store.Action, closed bool, paths map[int64]pausedChange, found map[int64]bool) (proto.ActionRiskyParams, bool) {
+	var files []store.FileChange
+	var err error
+	if w.paused {
+		rels := pausedDeletes(a.VersionIDs, paths)
+		if len(rels) == 0 {
+			return proto.ActionRiskyParams{}, false
+		}
+		// Each file existed before the action. Its copy is its newest
+		// version: nothing is stored while paused.
+		files, err = w.meta.FilesBefore(ctx, rels, math.MaxInt64)
+		for i := range files {
+			files[i].Before, files[i].After = true, false
+		}
+	} else {
+		// Every version goes to FileChanges, so that a rename the
+		// reconcile scan found (a counted tombstone and a found read of
+		// the same content) is moved; only the paths with a counted
+		// version are counted.
+		counted := map[string]bool{}
+		for _, id := range a.VersionIDs {
+			if !found[id] {
+				counted[paths[id].path] = true
+			}
+		}
+		if len(counted) == 0 {
+			return proto.ActionRiskyParams{}, false
+		}
+		files, err = w.meta.FileChanges(ctx, a.StartedSeq, a.VersionIDs)
+		files = slices.DeleteFunc(files, func(f store.FileChange) bool { return !counted[f.Path] })
+	}
+	if err != nil {
+		w.log.Warn("cannot check an action for risk", "err", err)
+		return proto.ActionRiskyParams{}, false
+	}
+	p, ok := assessRisk(w.riskRoot, files, w.limits(), w.paused)
+	if !ok {
+		return p, false
+	}
+	p.WorkspaceID, p.Root, p.Kind, p.Label, p.StartedAtMS = w.wsID, w.riskRoot, a.Kind.String(), store.MaskCommand(a.Label), a.StartedAtMS
+	if !w.paused {
+		p.StartedSeq = a.StartedSeq
+		if closed {
+			p.ActionID = w.actionID(ctx, a)
+		}
+	}
+	return p, true
+}
+
+// pausedDeletes returns the paths that the paused changes ids (in id
+// order) deleted and that existed before them: those whose last change is
+// a delete and whose first is not a create. A file created and deleted
+// within the action is not counted.
+func pausedDeletes(ids []int64, paths map[int64]pausedChange) []string {
+	ids = slices.Sorted(slices.Values(ids))
+	first, last := map[string]pausedChange{}, map[string]pausedChange{}
+	for _, id := range ids {
+		c, ok := paths[id]
+		if !ok {
+			continue
+		}
+		if _, ok := first[c.path]; !ok {
+			first[c.path] = c
+		}
+		last[c.path] = c
+	}
+	var rels []string
+	for rel, c := range last {
+		if c.op == pausedDelete && first[rel].op != pausedCreate {
+			rels = append(rels, rel)
+		}
+	}
+	slices.Sort(rels)
+	return rels
+}
+
+// pausedChange is a change that the watcher reported while paused.
+type pausedChange struct {
+	path string
+	op   pausedOp
+}
+
+type pausedOp int
+
+const (
+	pausedDelete pausedOp = iota // deleted or moved away
+	pausedCreate                 // created, or moved in from outside
+	pausedMoved                  // moved in from a path of the workspace: it existed
+)
+
+// newPausedWriter returns the writer of a paused workspace at root: it
+// groups the changes the watcher reports (pausedEvent) by the rules of
+// the timeline, with the terminal commands of the events rows from at most
+// timelineCommandMaxOpen before now, and checks each action for risk. It
+// writes nothing.
+func newPausedWriter(ctx context.Context, root string, meta *store.Meta, labels *store.LabelCipher, payload *store.PayloadCipher, log *slog.Logger, now time.Time) (*timelineWriter, error) {
+	afterID, err := meta.EventIDBefore(ctx, 0, now.UnixMilli()-timelineCommandMaxOpen.Milliseconds())
+	if err != nil {
+		return nil, err
+	}
+	return &timelineWriter{meta: meta, labels: labels, payload: payload, log: log, afterID: afterID,
+		commands: map[string]*store.Command{}, saves: map[string][]int64{},
+		git: capture.NewGitDetector(root), paused: true,
+		pausedPaths: map[int64]pausedChange{}, cookies: map[uint32]int64{}}, nil
+}
+
+// pausedEvent takes a watcher event of a paused workspace, received at at,
+// in the order received. A file deleted, moved away, created or moved in
+// is a change to group, with an id of its own, so that the action knows
+// which files existed before it. A move whose two halves are in the
+// workspace (the same cookie) is a rename: the change of its old path is
+// taken back, and its new path held a file from before. A folder's own
+// event is not counted, as no event names its files, nor a path out of
+// scope (inScope). The files of the root .git/ are kept: assessRisk counts
+// them only if that folder is gone.
+func (w *timelineWriter) pausedEvent(ev capture.Event, at time.Time) {
+	w.event(ev, at)
+	if ev.Dir || ev.Path == "" {
+		return
+	}
+	w.mu.Lock()
+	keep := w.pausedScope
+	w.mu.Unlock()
+	if keep != nil && !keep(ev.Path) {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var op pausedOp
+	switch ev.Op {
+	case capture.OpMovedTo:
+		op = pausedCreate
+		if id, ok := w.cookies[ev.Cookie]; ok && ev.Cookie != 0 {
+			delete(w.cookies, ev.Cookie)
+			delete(w.pausedPaths, id)
+			w.pending = slices.DeleteFunc(w.pending, func(c store.Change) bool { return c.VersionID == id })
+			op = pausedMoved
+		}
+	case capture.OpCreate:
+		op = pausedCreate
+	case capture.OpDelete, capture.OpMovedFrom:
+		op = pausedDelete
+	default:
+		return
+	}
+	w.lastID++
+	w.pausedPaths[w.lastID] = pausedChange{path: ev.Path, op: op}
+	w.pending = append(w.pending, store.Change{VersionID: w.lastID, Seq: w.lastID, Path: ev.Path, AtMS: at.UnixMilli()})
+	if ev.Op == capture.OpMovedFrom && ev.Cookie != 0 {
+		w.cookies[ev.Cookie] = w.lastID
+	}
+}
+
+// forgetPaused drops what pausedEvent keeps for the changes done, whose
+// actions were checked. w.mu must be held.
+func (w *timelineWriter) forgetPaused(done map[int64]bool) {
+	maps.DeleteFunc(w.cookies, func(_ uint32, id int64) bool { return done[id] })
+	maps.DeleteFunc(w.pausedPaths, func(id int64, _ pausedChange) bool { return done[id] })
+}
+
+// inScope makes a paused writer count only the paths keep accepts: those
+// the capture would store.
+func (w *timelineWriter) inScope(keep func(rel string) bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.pausedScope = keep
+}
+
+// scanDelete says that the change id, a tombstone that a reconcile scan
+// wrote, counts toward the risk of its action although no event of its
+// own reported it.
+func (w *timelineWriter) scanDelete(id int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.scanDeletes == nil {
+		w.scanDeletes = map[int64]bool{}
+	}
+	w.scanDeletes[id] = true
+}

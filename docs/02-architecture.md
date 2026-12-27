@@ -468,6 +468,15 @@ CREATE INDEX chunks_chunk ON chunks(chunk_id);       -- GC: does a manifest list
 
 GC finds what to remove with reads outside the store lock and removes it in short transactions, each of which checks again that a version or manifest does not need the object it removes (Phase 1 section 5.8 step 3). These indexes make that check and the read of one pack's objects by compaction cost the rows they need instead of a scan of the table. Without them one GC on a store of 500k versions held the write lock for 7 s, past the 5 s busy timeout of the other writers (review of T1.5.3).
 
+Migration 8 (the risky flag and the event mark, T1.3.4; T1.4.5 also adds a migration 8, and whichever lands second renumbers):
+
+```sql
+ALTER TABLE actions ADD COLUMN risky INTEGER NOT NULL DEFAULT 0;     -- 1: the risky action detector found it risky
+ALTER TABLE versions ADD COLUMN no_event INTEGER NOT NULL DEFAULT 0; -- 1: no event of its own reported it (ingest, reconcile scan, second read)
+```
+
+`actions.risky` is set by the timeline writer when the risky action detector finds a written action risky (Phase 1 section 5.6, "Risky action detector"), with the thresholds in force then; `timeline.list` returns it as `risky`. `versions.no_event` is the `NoEvent` of the version (Phase 1 section 5.6, "Command scope"), so after a restart the versions a stop left in no action still claim no command and are still left out of the risky check; the detector's in-memory exception for the deletes of a reconcile scan is not stored, so those are left out too. Before migration 8 every version reads 0.
+
 ## 5. IPC protocol
 
 - **Transport:** JSON-RPC 2.0, newline-delimited, over a Unix domain socket at `$STATE_DIR/daemon.sock` with mode `0600`. Windows later: named pipe with an ACL for the current user.
