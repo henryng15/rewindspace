@@ -1,0 +1,28 @@
+name: Feature request
+description: An idea or a change you would like.
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the [Coming next](https://github.com/henryng15/rewindspace/blob/HEAD/docs/user/guide.md#coming-next) list of the user guide first: some features are already planned.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you are trying to do, and what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you would like
+      description: How you would like it to work.
+    validations:
+      required: true
+  - type: textarea
+    id: other
+    attributes:
+      label: Anything else
+      description: Workarounds you use today, or other tools that do it well.

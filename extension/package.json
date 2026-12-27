@@ -1,15 +1,42 @@
 {
   "name": "rewindspace",
   "displayName": "Rewindspace",
-  "description": "A rewindable workspace for developers and AI coding agents.",
+  "description": "Local history for a whole folder: keeps versions of the files changed by the editor, terminal commands, Git or AI coding agents, and undoes what one action changed. Runs on your machine only.",
   "version": "0.0.0",
   "private": true,
   "publisher": "henryng15",
+  "preview": true,
+  "icon": "media/icon.png",
+  "galleryBanner": {
+    "color": "#1f2937",
+    "theme": "dark"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/henryng15/rewindspace.git",
+    "directory": "extension"
+  },
+  "homepage": "https://github.com/henryng15/rewindspace#readme",
+  "bugs": {
+    "url": "https://github.com/henryng15/rewindspace/issues"
+  },
   "engines": {
     "vscode": "^1.140.0"
   },
   "categories": [
     "Other"
+  ],
+  "keywords": [
+    "local history",
+    "undo",
+    "restore",
+    "recovery",
+    "backup",
+    "timeline",
+    "file history",
+    "snapshot",
+    "terminal",
+    "ai agents"
   ],
   "extensionKind": [
     "workspace"
@@ -525,7 +552,8 @@
     "lint": "eslint . --max-warnings 0",
     "test": "vitest run --dir src",
     "test:e2e": "npm run build && rm -rf out/test/e2e && esbuild test/e2e/*.ts --bundle --platform=node --format=cjs --target=node22 --external:vscode --external:mocha --external:@vscode/test-electron --outdir=out/test/e2e --log-level=warning && node out/test/e2e/runTest.js",
-    "package": "vsce package --target linux-x64 --no-dependencies --skip-license --allow-missing-repository --out rewindspace-linux-x64.vsix"
+    "package": "vsce package --target linux-x64 --no-dependencies --skip-license --baseContentUrl https://github.com/henryng15/rewindspace/blob/HEAD/extension --baseImagesUrl https://github.com/henryng15/rewindspace/raw/HEAD/extension --out rewindspace-linux-x64.vsix",
+    "capture:listing": "npm run test:e2e -- listingCapture"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
@@ -537,6 +565,7 @@
     "esbuild": "^0.28.2",
     "eslint": "^10.17.0",
     "mocha": "^12.0.3",
+    "ovsx": "1.5.0",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.77.0",
     "vitest": "^5.1.2"

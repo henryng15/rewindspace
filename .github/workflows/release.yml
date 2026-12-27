@@ -1,35 +1,70 @@
-# Manual packaging build (T0.8, P0-FR-11): static linux-x64 binaries inside a
-# target-specific VSIX, uploaded as a workflow artifact. It publishes nothing
-# and uses no secrets; tag trigger, signing and publishing come with T1.8.5.
-# CONTRIBUTING.md copies the build commands: change both together.
+# Release (T0.8, T1.8.5): static linux-x64 binaries inside a target-specific
+# pre-release VSIX.
+#
+# - Run by hand (workflow_dispatch), on any branch or tag: a build only. It
+#   uploads the unsigned files as a workflow artifact, signs nothing and
+#   publishes nothing.
+# - On a tag push v*: the same build, then Sigstore keyless signing with the
+#   workflow's GitHub OIDC identity in a job of its own, a GitHub pre-release
+#   with the signed files, and the same VSIX published as a pre-release to
+#   the Marketplace and Open VSX. The store tokens live in the GitHub
+#   environment "release".
+#
+# Every job that signs, releases or publishes is gated on the event and the
+# ref together (tests/workflows/release_test.go checks it). Actions are pinned
+# by commit SHA here (engineering standards section 4). CONTRIBUTING.md copies
+# the build commands: change both together.
 name: release
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  vsix:
-    name: vsix linux-x64
+  build:
+    name: build linux-x64
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       # No caches: a release build starts from the pinned sources only.
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: lts/*
           package-manager-cache: false
+
+      # Engineering standards 4.2: the tag names the package.json version,
+      # and a pre-release has an odd minor version.
+      - name: tag matches the version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(node -p 'require("./extension/package.json").version')"
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG is not v$version, the version in extension/package.json"
+            exit 1
+          fi
+          minor="$(cut -d. -f2 <<<"$version")"
+          if [ $((minor % 2)) -ne 1 ]; then
+            echo "::error::a pre-release needs an odd minor version: $version"
+            exit 1
+          fi
 
       - name: npm ci
         working-directory: extension
@@ -50,13 +85,13 @@ jobs:
             -o extension/bin/linux-x64/ ./cmd/rewindspaced ./cmd/rws
           for bin in extension/bin/linux-x64/rewindspaced extension/bin/linux-x64/rws; do
             file "$bin"
-            file "$bin" | grep -q 'statically linked'
+            grep -q 'statically linked' <<<"$(file "$bin")"
             "$bin" --version
           done
 
       - name: package VSIX
         working-directory: extension
-        run: npm run package
+        run: npm run package -- --pre-release
 
       # P0-NFR-05: the VSIX stays under 15 MiB.
       - name: VSIX contents and size
@@ -67,12 +102,166 @@ jobs:
           for f in dist/extension.js bin/linux-x64/rewindspaced bin/linux-x64/rws; do
             grep -qx "extension/$f" <<<"$files" || { echo "missing from VSIX: $f"; exit 1; }
           done
+          manifest="$(unzip -p rewindspace-linux-x64.vsix extension.vsixmanifest)"
+          grep -q 'Microsoft.VisualStudio.Code.PreRelease' <<<"$manifest" \
+            || { echo "the VSIX is not marked as a pre-release"; exit 1; }
           size="$(stat -c %s rewindspace-linux-x64.vsix)"
           echo "VSIX size: $size bytes" | tee -a "$GITHUB_STEP_SUMMARY"
           test "$size" -lt $((15 * 1024 * 1024))
 
-      - uses: actions/upload-artifact@v7
+      - name: collect release files
+        run: |
+          mkdir release
+          cp extension/bin/linux-x64/rewindspaced release/rewindspaced-linux-x64
+          cp extension/bin/linux-x64/rws release/rws-linux-x64
+          cp extension/rewindspace-linux-x64.vsix release/
+          cd release
+          sha256sum rewindspaced-linux-x64 rws-linux-x64 rewindspace-linux-x64.vsix > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rewindspace-linux-x64-vsix
-          path: extension/rewindspace-linux-x64.vsix
+          name: rewindspace-linux-x64
+          path: release/
           if-no-files-found: error
+
+  # Signing runs apart from the build: only this job can ask for an OIDC
+  # token, and it runs no npm or Go code, so no dependency of the build can
+  # get a signing certificate.
+  sign:
+    name: sign with Sigstore
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # cosign trades the OIDC token for a short-lived certificate, so there
+      # is no signing key to keep.
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rewindspace-linux-x64
+          path: release
+
+      - name: checksums of the build
+        working-directory: release
+        run: sha256sum -c SHA256SUMS
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+
+      # Each file gets a Sigstore bundle (certificate, signature and
+      # transparency log entry), checked against this workflow's identity.
+      - name: sign and verify
+        working-directory: release
+        run: |
+          identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF"
+          for f in rewindspaced-linux-x64 rws-linux-x64 rewindspace-linux-x64.vsix; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+            cosign verify-blob --bundle "$f.sigstore.json" \
+              --certificate-identity "$identity" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com "$f"
+          done
+          ls -l
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rewindspace-linux-x64-signed
+          path: release/
+          if-no-files-found: error
+
+  github-release:
+    name: GitHub pre-release
+    needs: sign
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rewindspace-linux-x64-signed
+          path: release
+
+      - name: create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+            --title "$TAG" --generate-notes release/*
+
+  # The two stores publish the VSIX signed above, in separate jobs so a
+  # failed one can be run again alone. Both run the tools locked in
+  # package-lock.json, installed without install scripts.
+  marketplace:
+    name: publish to the Marketplace
+    needs: github-release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+
+      - name: npm ci
+        working-directory: extension
+        run: npm ci --ignore-scripts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rewindspace-linux-x64-signed
+          path: release
+
+      - name: vsce publish
+        working-directory: extension
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: npx --no-install vsce publish --pre-release --packagePath ../release/rewindspace-linux-x64.vsix
+
+  open-vsx:
+    name: publish to Open VSX
+    needs: github-release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+
+      - name: npm ci
+        working-directory: extension
+        run: npm ci --ignore-scripts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rewindspace-linux-x64-signed
+          path: release
+
+      - name: ovsx publish
+        working-directory: extension
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: npx --no-install ovsx publish --pre-release --packagePath ../release/rewindspace-linux-x64.vsix

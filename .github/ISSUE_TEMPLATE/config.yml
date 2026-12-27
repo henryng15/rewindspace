@@ -1,0 +1,9 @@
+# Issue forms only (T1.8.5): no blank issues.
+blank_issues_enabled: false
+contact_links:
+  - name: User guide
+    url: https://github.com/henryng15/rewindspace/blob/HEAD/docs/user/guide.md
+    about: How to protect a folder, read the status, and restore.
+  - name: Limitations
+    url: https://github.com/henryng15/rewindspace/blob/HEAD/docs/user/limitations.md
+    about: What Rewindspace cannot do, or does not do yet. Check here before you report a bug.

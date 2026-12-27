@@ -1,7 +1,12 @@
-# Allowlist: only what the installed extension runs goes into the VSIX.
+# Allowlist: only what the installed extension runs, and the listing page
+# with its icon and changelog, goes into the VSIX. The listing screenshots under
+# media/listing/ stay out: the packaged README links them in the repository.
 **
 !package.json
+!README.md
+!CHANGELOG.md
 !dist/extension.js
 !bin/linux-x64/**
+!media/icon.png
 !media/rewindspace.svg
 !media/walkthrough/**
