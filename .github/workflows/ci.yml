@@ -87,11 +87,13 @@ jobs:
         shell: bash
         run: go test -v -tags failpoint -timeout 30m ./internal/failpoint/... ./tests/fault/... ./internal/daemon/... ./internal/restore/... 2>&1 | tee "$RUNNER_TEMP/test-failpoint.log"
 
-      # S-11 of the scenario suite (T1.8.1): only TestS11, the rest of
-      # tests/e2e already ran in the race step above.
-      - name: scenario S-11 (failpoint tag)
+      # S-11 of the scenario suite (T1.8.1), and S-18 at its full size of
+      # 10,000 files with its time budget, which the race step above runs
+      # with 2,000 files and no budget; the rest of tests/e2e already ran
+      # there.
+      - name: scenarios S-11 and S-18 (failpoint tag, no race)
         shell: bash
-        run: go test -v -tags failpoint -run TestS11 -timeout 30m ./tests/e2e/ 2>&1 | tee "$RUNNER_TEMP/test-failpoint-e2e.log"
+        run: go test -v -tags failpoint -run 'TestS11|TestS18' -timeout 30m ./tests/e2e/ 2>&1 | tee "$RUNNER_TEMP/test-failpoint-e2e.log"
 
       - name: go build (cgo off, as in release)
         run: CGO_ENABLED=0 go build ./...
