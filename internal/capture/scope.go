@@ -196,13 +196,6 @@ func (s *Scope) rootUnsupported() bool {
 	return ok
 }
 
-// hidden reports whether the known path rel, whose latest version has the
-// id version, was captured before a mount point at or above it was first
-// seen (Mounts.Since): that mount hides it.
-func (s *Scope) hidden(rel string, version int64) bool {
-	return len(s.hiders(rel, version)) > 0
-}
-
 // hiders returns the mount points of Mounts.Since at or above rel whose
 // Since is not below version: each may hide the known path rel, whose
 // latest version has the id version.
