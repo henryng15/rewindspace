@@ -1,0 +1,47 @@
+# Benchmark corpora (engineering standards section 3.2, T1.8.0).
+#
+# `go run ./bench/harness fetch <id>` fetches a git corpus into
+# $XDG_CACHE_HOME/rewindspace-bench (~/.cache/rewindspace-bench when unset),
+# never into the repository. files and bytes are the exact counts of the
+# fetched tree: regular files and symlinks, a symlink counting the length
+# of its target. The fetch fails when they differ.
+#
+# Keys: id, description, git_url, git_commit (40 hex digits), git_path (one
+# folder of the tree), generate_files (text files added under generated/),
+# generator (a corpus made by its benchmark, not fetched), files, bytes.
+
+[[corpus]]
+id = "C-SMALL"
+description = "Typical student project: the create-vite package (its app templates) plus generated source files"
+git_url = "https://github.com/vitejs/vite.git"
+git_commit = "843a47da6b93dbd3ce28c4ffae33a8ef338c6f05" # tag create-vite@9.1.2
+git_path = "packages/create-vite"                     # 246 files, 1008640 bytes
+generate_files = 754
+files = 1000
+bytes = 4429874
+
+[[corpus]]
+id = "C-MEDIUM"
+description = "Typical project: django/django"
+git_url = "https://github.com/django/django.git"
+git_commit = "839abf0081a919cce3b73c11830df1a3482f2443" # tag 6.1.4 (spike S2)
+files = 7089
+bytes = 46932591
+
+[[corpus]]
+id = "C-LARGE"
+description = "Stress: torvalds/linux"
+git_url = "https://github.com/torvalds/linux.git"
+git_commit = "87b69755cfd30f028f8f8822a7f1ea88036f7d88" # tag v7.4 (spike S2)
+files = 97400
+bytes = 1678107092
+
+[[corpus]]
+id = "C-BINARY"
+description = "Chunking and quota: 200 files of 1-100 MiB, mixed compressible and random, about 5 GiB; the generator comes with T1.8.3"
+generator = "binary"
+
+[[corpus]]
+id = "C-CHURN"
+description = "Capture latency: N writes/s across M files with a size distribution (P1-NFR-03: 100 changes/s, 4 KiB-1 MiB files); the generator comes with T1.8.3"
+generator = "churn"
