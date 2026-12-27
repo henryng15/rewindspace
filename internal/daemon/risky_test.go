@@ -100,6 +100,31 @@ func countVersions(t *testing.T, r *registry, id string) int64 {
 // stored action, and the undo of that action restores all 300 files byte
 // for byte.
 func TestRiskyScenarioS01(t *testing.T) {
+	scenarioS01(t, func(r *registry, root string, rm func()) {
+		runCommand(t, r, root, "s01.1", "rm -rf dist/ data/", rm)
+	})
+}
+
+// Scenario S-01 with the start reported late, as spike S5 measured in bash
+// (up to 133 ms): the deletes happen, then the start arrives, stamped
+// 150 ms after the deletes began. The command still claims every delete
+// (phase 1 section 5.6, "Start lead").
+func TestRiskyScenarioS01LateStart(t *testing.T) {
+	scenarioS01(t, func(r *registry, root string, rm func()) {
+		t0 := time.Now()
+		rm()
+		start := t0.Add(150 * time.Millisecond)
+		time.Sleep(time.Until(start))
+		cmd := proto.TerminalCommandEvent{ID: "s01.2", Line: "rm -rf dist/ data/", Cwd: ".", StartMS: start.UnixMilli()}
+		ingest(t, r, root, proto.EventsIngestParams{Commands: []proto.TerminalCommandEvent{cmd}})
+		cmd.EndMS = time.Now().UnixMilli()
+		ingest(t, r, root, proto.EventsIngestParams{Commands: []proto.TerminalCommandEvent{cmd}})
+	})
+}
+
+// scenarioS01 runs scenario S-01, with run sending the command around rm,
+// the deletes.
+func scenarioS01(t *testing.T, run func(r *registry, root string, rm func())) {
 	r, id, root := idle(t, "seed")
 	notes := collectRisky(r)
 	for i := range 300 {
@@ -115,7 +140,7 @@ func TestRiskyScenarioS01(t *testing.T) {
 	}
 
 	var ended time.Time
-	runCommand(t, r, root, "s01.1", "rm -rf dist/ data/", func() {
+	run(r, root, func() {
 		if err := os.RemoveAll(filepath.Join(root, "dist")); err != nil {
 			t.Fatal(err)
 		}

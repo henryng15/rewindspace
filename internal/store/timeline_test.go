@@ -107,10 +107,45 @@ func TestGroup(t *testing.T) {
 			changes: []Change{saved(1, 1000, "a"), ch(2, 2000, "a"), saved(3, 3000, "a")},
 			want:    "edit[1]; burst[2]; edit[3]"},
 
-		{name: "terminal window is start to end plus 500 ms",
-			changes:  []Change{ch(1, 9999, "a"), ch(2, 10000, "b"), ch(3, 20500, "c"), ch(4, 20501, "d")},
+		{name: "terminal window is start less 250 ms to end plus 500 ms",
+			changes:  []Change{ch(1, 9749, "a"), ch(2, 9750, "b"), ch(3, 20500, "c"), ch(4, 20501, "d")},
 			commands: []Command{cmd(10000, 20000, "make", ".")},
 			want:     "burst[1]; term[2 3] make; burst[4]"},
+		// Scenario S-01: the reported start is up to 133 ms late (spike S5).
+		{name: "a command claims changes up to 250 ms before its reported start",
+			changes:  rmChanges(),
+			commands: []Command{cmd(1150, 1200, "rm -rf dist/ data/", ".")},
+			want:     fmt.Sprintf("term%v rm -rf dist/ data/", ids(1, 305))},
+		{name: "a change more than 250 ms before the start stays a burst",
+			changes:  []Change{ch(1, 899, "a")},
+			commands: []Command{cmd(1150, 1200, "rm -rf dist/ data/", ".")},
+			want:     "burst[1]"},
+		{name: "a command never claims an editor save in its lead",
+			changes:  []Change{saved(1, 1100, "a")},
+			commands: []Command{cmd(1150, 1200, "rm -rf dist/ data/", ".")},
+			want:     "edit[1]"},
+		{name: "a command never claims a scanned change in its lead",
+			changes:  []Change{scanned(1, 1100, "a")},
+			commands: []Command{cmd(1150, 1200, "rm -rf dist/ data/", ".")},
+			want:     "burst[1]"},
+		{name: "a change in the lead of one command while another runs combines them",
+			changes:  []Change{ch(1, 1500, "a"), ch(2, 1900, "a"), ch(3, 2500, "a")},
+			commands: []Command{cmd(1000, 3000, "one", "."), cmd(2000, 4000, "two", ".")},
+			want:     "term[1] one; term[2 3] 2 terminal commands"},
+		// Review of S-01, finding 1: B runs after A in one terminal (type
+		// ahead, an agent), so A's last changes are A's alone.
+		{name: "a change in the lead of a command that starts after another ended stays with that one",
+			changes:  dataDeletes(300, 1000),
+			commands: []Command{cmd(990, 1300, "rm -rf data/", "."), cmd(1400, 1420, "ls", ".")},
+			want:     fmt.Sprintf("term%v rm -rf data/", ids(1, 300))},
+		{name: "a change in the lead of a command that starts before another ends combines them",
+			changes:  []Change{ch(1, 1100, "a"), ch(2, 1300, "a")},
+			commands: []Command{cmd(1000, 1300, "one", "."), cmd(1250, 1500, "two", ".")},
+			want:     "term[1 2] 2 terminal commands"},
+		{name: "the lead of a running command wins over the tail of an ended one",
+			changes:  []Change{ch(1, 2050, "a")},
+			commands: []Command{cmd(1000, 2000, "one", "."), cmd(2100, 3000, "two", ".")},
+			want:     "term[1] two"},
 		{name: "running command has no end",
 			changes:  []Change{ch(1, 1000, "a"), ch(2, 900000, "b")},
 			commands: []Command{cmd(1000, 0, "npm run dev", ".")},
@@ -214,6 +249,28 @@ func TestGroupRange(t *testing.T) {
 	if !slices.Equal(changes, in) {
 		t.Errorf("Group changed its input: %v", changes)
 	}
+}
+
+// rmChanges are the deletes of "rm -rf dist/ data/": 5 dist/ files at
+// 1000-1004, then 300 data/ files at 1005-1035.
+func rmChanges() []Change {
+	var out []Change
+	for i := range int64(5) {
+		out = append(out, ch(i+1, 1000+i, fmt.Sprintf("dist/b%d.js", i)))
+	}
+	for i := range int64(300) {
+		out = append(out, ch(i+6, 1005+i*30/299, fmt.Sprintf("data/f%03d.csv", i)))
+	}
+	return out
+}
+
+// dataDeletes are n deletes of data/ files, one per ms from fromMS.
+func dataDeletes(n, fromMS int64) []Change {
+	var out []Change
+	for i := range n {
+		out = append(out, ch(i+1, fromMS+i, fmt.Sprintf("data/f%03d.csv", i)))
+	}
+	return out
 }
 
 func steadyChanges(n, stepMS int64) []Change {
