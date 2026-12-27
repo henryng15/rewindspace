@@ -4,6 +4,8 @@ Rewindspace keeps a history of your workspace on your own machine. This page say
 
 Rewindspace is in development. Some parts below are not built yet; [Development status](#development-status) lists them.
 
+The other user pages: the [user guide](guide.md), [Guarantees](guarantees.md) and [Limitations](limitations.md).
+
 ## What Rewindspace stores
 
 - **Versions of your files.** Each time a file in a protected folder changes, the daemon stores its content. A deleted file gets a deletion marker that points back to its last stored content. A symlink is stored as its target text and is never followed. With each version it stores the size, the mode bits, the modification and change times and the inode number. Only files in scope are stored: inside a folder you chose to protect, not excluded by a rule (`node_modules/` and other rebuildable folders are excluded by default, and you can add rules with `rewindspace.exclude`), and at most 32 MiB by default.
@@ -100,7 +102,8 @@ Purge cannot remove copies that a backup or sync tool made before, and Rewindspa
 This page describes the design of Phase 1. On the current development version:
 
 - Editor saves, terminal commands with their command lines, and the HEAD changes VS Code reports are recorded (task T1.3.1), encrypted as described above. The Timeline groups changes by the terminal commands and editor saves (task T1.3.7); the HEAD changes VS Code reports are not used yet. Old events are not removed yet; they stay until you purge the history or unregister the folder with its history deleted. Git operations found from `.git/` changes are stored as Timeline actions with their label encrypted (task T1.3.7), not as events.
-- The VS Code extension shows a basic status bar item and the Purge History command only. Protecting a folder with the secret-file question (task T1.7.1), Reveal diff (T1.7.3), the status tooltip and the key-file warning (T1.7.5, T1.7.6) and Stop Protecting (the daemon side, `workspace.unregister`, is T1.2.17) are not in it yet.
+- The VS Code extension asks to protect each folder, with the secret-file question (task T1.7.1), and shows the status bar with its tooltip, the Protection Report (T1.7.5), the key-file warning (T1.7.6) and Purge History. Not in it yet: the tooltip line "secret files not protected" (T1.7.5), Reveal diff, which comes with File History (T1.7.3), and Stop Protecting (the daemon side, `workspace.unregister`, is done in T1.2.17; no command offers it yet).
 - The daemon does not rotate or shorten its log yet (task T1.8.8).
-- Retention and the quota are not enforced by the daemon yet (task T1.5.3): no history expires.
+- The quota is enforced (task T1.5.3), but retention is applied only when history reaches its quota. Below the quota, no history expires yet, so versions and Git object links can stay longer than the retention period, until the quota is reached or you purge.
+- The per-file size limit is stored but not applied by capture yet (proposed task T1.2.23), so a file over 32 MiB may be stored. See [Large files](limitations.md#large-files).
 - `rws doctor` checks the mode of the store folder only, not of everything in it; the daemon checks the whole store (task T1.6.1).

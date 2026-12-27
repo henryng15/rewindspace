@@ -233,7 +233,7 @@
           "minimum": 1,
           "maximum": 2147483647,
           "scope": "resource",
-          "markdownDescription": "Largest file, in MiB, that Rewindspace saves. Larger files are listed as not protected."
+          "markdownDescription": "Largest file, in MiB, that Rewindspace saves. Stored by the background service; capture does not apply it yet."
         },
         "rewindspace.quotaGiB": {
           "type": [

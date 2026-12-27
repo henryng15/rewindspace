@@ -45,7 +45,7 @@ Decision: no doc says that devcontainers are supported. Two layouts were **obser
 - Rootless Docker or Podman.
 - Running the daemon itself inside a container, as opposed to the inotify probe.
 
-Until those are checked, the limitations page (T1.8.4) lists them as "not verified". Each check records the filesystem type seen inside the container, the result of registering, and whether edits made inside the container and on the host are captured, and its results go in this file.
+Until those are checked, the [limitations page](../user/limitations.md#containers-and-devcontainers) (T1.8.4) lists them as "not verified". Each check records the filesystem type seen inside the container, the result of registering, and whether edits made inside the container and on the host are captured, and its results go in this file.
 
 ## Cleanup
 

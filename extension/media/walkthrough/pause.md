@@ -4,8 +4,8 @@
 
 While paused:
 
-- The status bar shows `Paused` and the time you paused.
-- Changes are not saved. The Timeline marks actions of that time `not copied`.
+- The status bar shows `Paused`; its tooltip gives the time you paused.
+- Changes made while paused are not saved, and they are not shown on the Timeline.
 - A command that deletes many files is still reported, with the files that have a copy from before the pause.
 - Checkpoints and restores are refused until you resume.
 

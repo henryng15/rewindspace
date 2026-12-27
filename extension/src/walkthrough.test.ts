@@ -114,7 +114,7 @@ describe("walkthrough (T1.7.7)", () => {
     expect(steps.find((s) => s.id === "pause")?.description).toContain("New changes are not captured until you resume.");
     const media = (id: string) => readFileSync(path.join(root, mediaFile(steps.find((s) => s.id === id) as Step)), "utf8");
     expect(media("undo")).toContain(
-      "The current state is saved first, except files the preview lists as not covered, so you can undo the restore.",
+      "The current state will be saved first, except files the preview lists as not covered, so you can undo the restore.",
     );
     expect(media("limits")).toContain("5 GiB or 10% of the free space at registration, whichever is smaller");
   });
