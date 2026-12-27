@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -354,12 +355,31 @@ func TestScrubWaitsForIngest(t *testing.T) {
 	t0, _ := fastScrub(t)
 	r := testRegistry(t, rootExt4)
 	g := gateScrub(t, r)
+	// A status refresh ends the ingest of a workspace that has nothing
+	// left to ingest, so none may run while the test sets the flag: the
+	// next one is parked. It holds status.mu, so no other one is running.
+	var park atomic.Bool
+	parked, release := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	r.holdRefresh = func() {
+		if park.CompareAndSwap(true, false) {
+			close(parked)
+			<-release
+		}
+	}
 	id, _ := scrubWorkspace(t, r)
 	c := captureOf(r, id)
+	// Runs before the registry stops, which would wait for the refresh.
+	t.Cleanup(resume)
 
 	g.idle()
+	park.Store(true)
+	select {
+	case <-parked:
+	case <-time.After(captureTimeout):
+		t.Fatal("no status refresh")
+	}
 	c.ingesting.Store(true) // as if the initial ingest still ran
-	t.Cleanup(func() { c.ingesting.Store(false) })
 	g.once()
 	for seq, ms := range packStamps(t, r, id) {
 		if ms != 0 {
@@ -367,6 +387,7 @@ func TestScrubWaitsForIngest(t *testing.T) {
 		}
 	}
 	c.ingesting.Store(false)
+	resume()
 	g.once()
 	wantStamps(t, r, id, "after the ingest", t0, nil)
 }
