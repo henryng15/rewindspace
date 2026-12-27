@@ -99,6 +99,31 @@ type noKeychain struct{}
 func (noKeychain) Get(string, string) (string, error) { return "", errors.New("no keychain") }
 func (noKeychain) Set(string, string, string) error   { return errors.New("no keychain") }
 
+// lockedBuffer holds the daemon's stderr: the copy goroutine of exec.Cmd
+// writes it while a failing test reads it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// captureStderr gives cmd, the daemon, a new stderr buffer, e.stderr.
+func (e *env) captureStderr(cmd *exec.Cmd) {
+	e.stderr = &lockedBuffer{}
+	cmd.Stderr = e.stderr
+}
+
 // opts changes how newEnv starts the daemon.
 type opts struct {
 	tags string // build tags of the daemon binary
@@ -121,11 +146,14 @@ type env struct {
 	root   string // the workspace root
 	paths  daemon.Paths
 	proc   *exec.Cmd
-	stderr *bytes.Buffer
+	stderr *lockedBuffer
 	done   chan error
 	c      *client // connected after each start
 	id     string
 	dbh    *sql.DB
+	// settleWait bounds barrier and settle instead of waitLong when longer: a
+	// test that writes many files raises it (S-18).
+	settleWait time.Duration
 	// after is the newest action when settle returned: waitAction looks
 	// only at newer ones.
 	after int64
@@ -231,8 +259,7 @@ func (e *env) start() {
 		cmd.Env = append(cmd.Env, k+"="+e.getenv(k))
 	}
 	cmd.Env = append(cmd.Env, e.o.env...)
-	e.stderr = &bytes.Buffer{}
-	cmd.Stderr = e.stderr
+	e.captureStderr(cmd)
 	if err := cmd.Start(); err != nil {
 		e.t.Fatalf("start the daemon: %v", err)
 	}
@@ -407,6 +434,11 @@ func (c *client) read() {
 // call sends one request and decodes its result; an error reply is an
 // *rpcError.
 func (c *client) call(method string, params, result any) error {
+	return c.callWithin(waitLong+time.Minute, method, params, result)
+}
+
+// callWithin is call with the reply awaited for at most d.
+func (c *client) callWithin(d time.Duration, method string, params, result any) error {
 	id := c.nextID.Add(1)
 	ch := make(chan reply, 1)
 	c.mu.Lock()
@@ -438,7 +470,7 @@ func (c *client) call(method string, params, result any) error {
 			return nil
 		}
 		return json.Unmarshal(r.Result, result)
-	case <-time.After(waitLong + time.Minute):
+	case <-time.After(d):
 		return fmt.Errorf("%s: no reply", method)
 	}
 }
@@ -494,9 +526,12 @@ func (e *env) call(method string, params, result any) {
 func (e *env) barrier() proto.CheckpointBarrierResult {
 	e.t.Helper()
 	var res proto.CheckpointBarrierResult
-	e.call(proto.MethodCheckpointBarrier, proto.CheckpointBarrierParams{
-		WorkspaceID: e.id, TimeoutMS: waitLong.Milliseconds(),
-	}, &res)
+	d := max(waitLong, e.settleWait)
+	if err := e.c.callWithin(d+time.Minute, proto.MethodCheckpointBarrier, proto.CheckpointBarrierParams{
+		WorkspaceID: e.id, TimeoutMS: d.Milliseconds(),
+	}, &res); err != nil {
+		e.t.Fatal(err)
+	}
 	if !res.BarrierOK {
 		e.t.Fatalf("barrier not ok: %+v\n%s", res, e.stderr)
 	}
@@ -590,7 +625,7 @@ func (e *env) settle() {
 	e.t.Helper()
 	e.barrier()
 	var n int64
-	until(e.t, "every version in a written action", func() bool {
+	untilWithin(e.t, max(waitLong, e.settleWait), "every version in a written action", func() bool {
 		n = e.queryInt(`SELECT count(*) FROM versions WHERE action_id IS NULL`)
 		return n == 0
 	}, func() string { return fmt.Sprintf("%d versions in no action", n) })
@@ -723,10 +758,16 @@ func (e *env) queryInt(q string, args ...any) int64 {
 // until polls cond every 50 ms until it holds, for at most waitLong.
 func until(t *testing.T, what string, cond func() bool, last func() string) {
 	t.Helper()
-	deadline := time.Now().Add(waitLong)
+	untilWithin(t, waitLong, what, cond, last)
+}
+
+// untilWithin is until for at most d.
+func untilWithin(t *testing.T, d time.Duration, what string, cond func() bool, last func() string) {
+	t.Helper()
+	deadline := time.Now().Add(d)
 	for !cond() {
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out after %v waiting for %s: %s", waitLong, what, last())
+			t.Fatalf("timed out after %v waiting for %s: %s", d, what, last())
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -837,4 +878,32 @@ func (e *env) latestObjects(dir string) map[string][]byte {
 	}
 	e.must(rows.Err())
 	return out
+}
+
+// The daemon's stderr, as start sets it up, can be read by a Fatalf of a
+// failing test while the copy goroutine of exec.Cmd still writes it (the
+// data race the race detector found in S-18 on CI). Run it with -race.
+func TestStderrReadWhileWritten(t *testing.T) {
+	e := &env{t: t}
+	cmd := exec.Command("sh", "-c", `i=0; while [ $i -lt 2000 ]; do echo line >&2; i=$((i+1)); done`)
+	e.captureStderr(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	for reading := true; reading; {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+			reading = false
+		default:
+			_ = e.stderr.String() // as Fatalf reads it
+		}
+	}
+	if got := strings.Count(e.stderr.String(), "line\n"); got != 2000 {
+		t.Fatalf("stderr holds %d lines, want 2000", got)
+	}
 }

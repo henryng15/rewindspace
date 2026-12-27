@@ -243,11 +243,15 @@ func TestFileHistory(t *testing.T) {
 		t.Error("file.history of .env: not secret")
 	}
 	// With secret files protected, .env is captured and its history read.
-	mustSet(t, r, id, "protectSecrets", "true")
+	// The file is written before the scope takes it in, so the scan of
+	// the scope change reads it in one state: a write after the change
+	// could be read empty, between its create and its write.
 	writeFile(t, filepath.Join(root, ".env"), "TOKEN=x")
 	step(t, r, id)
-	if vs, secret, _ := cl.fileHistory(id, ".env", 10); !secret || len(vs) != 1 {
-		t.Errorf("file.history of a protected .env: secret %v, %d versions; want secret and 1 version", secret, len(vs))
+	mustSet(t, r, id, "protectSecrets", "true")
+	step(t, r, id)
+	if vs, secret, _ := cl.fileHistory(id, ".env", 10); !secret || len(vs) != 1 || vs[0].Kind != proto.VersionKindContent || vs[0].Size != int64(len("TOKEN=x")) {
+		t.Errorf("file.history of a protected .env: secret %v, versions %+v; want secret and 1 version of %d bytes", secret, vs, len("TOKEN=x"))
 	}
 	if vs, secret, _ := cl.fileHistory(id, "never/there", 10); secret || len(vs) != 0 {
 		t.Errorf("file.history of a path with no version: secret %v, versions %+v; want none", secret, vs)
