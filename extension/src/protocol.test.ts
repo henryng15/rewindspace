@@ -8,6 +8,8 @@ import {
   PROTOCOL_VERSION,
   type CheckpointBarrierParams,
   type CheckpointBarrierResult,
+  type CheckpointCreateParams,
+  type CheckpointCreateResult,
   type EventsIngestParams,
   type EventsIngestResult,
   type RestoreApplyingData,
@@ -33,6 +35,7 @@ import {
   type StoreDamagedData,
   type StorePermissionsData,
   type TimelineListParams,
+  type TimelineAction,
   type TimelineListResult,
   type ActionGetParams,
   type ActionGetResult,
@@ -82,7 +85,9 @@ type DeepRequired<T> = T extends readonly (infer U)[]
 
 // One typed sample per golden file. `satisfies` makes tsc reject a missing
 // field, an extra field or a value outside a literal type; the test below
-// makes vitest reject any difference from the golden file.
+// makes vitest reject any difference from the golden file. An action
+// leaves out the optional fields its kind never sets (the goldenAbsent list
+// of internal/proto/proto_test.go): its Omit names them.
 const samples: Record<string, unknown> = {
   [`${Method.Hello}.params.json`]: {
     client: "vscode",
@@ -228,6 +233,22 @@ const samples: Record<string, unknown> = {
   [`${Method.TimelineList}.result.json`]: {
     actions: [
       {
+        action_id: 18,
+        kind: "manual_checkpoint",
+        label: "before the refactor",
+        started_seq: 1200,
+        started_at_ms: 1766677260000,
+        files: 0,
+        created: 0,
+        modified: 0,
+        deleted: 0,
+        bytes_changed: 0,
+        paused: false,
+        risky: false,
+        restorable: 0,
+        barrier_ok: true,
+      } satisfies Omit<DeepRequired<TimelineAction>, "ended_seq" | "ended_at_ms" | "path">,
+      {
         action_id: 17,
         kind: "terminal_command",
         label: "rm -rf dist/ data/",
@@ -244,10 +265,10 @@ const samples: Record<string, unknown> = {
         paused: false,
         risky: true,
         restorable: 1,
-      },
+      } satisfies Omit<DeepRequired<TimelineAction>, "barrier_ok">,
     ],
     next_before_seq: 1180,
-  } satisfies DeepRequired<TimelineListResult>,
+  } satisfies Required<TimelineListResult>,
   [`${Method.EventsIngest}.params.json`]: {
     root: "/home/dev/app",
     saves: [{ at_ms: 1766677200000, path: "src/main.go" }],
@@ -349,7 +370,7 @@ const samples: Record<string, unknown> = {
       paused: false,
       risky: false,
       restorable: 1,
-    },
+    } satisfies Omit<DeepRequired<TimelineAction>, "barrier_ok">,
     files: [
       {
         path: "data/users.csv",
@@ -359,8 +380,8 @@ const samples: Record<string, unknown> = {
         restorable: false,
         reason: "history_expired",
       },
-    ],
-  } satisfies DeepRequired<ActionGetResult>,
+    ] satisfies DeepRequired<ActionGetResult["files"]>,
+  } satisfies Required<ActionGetResult>,
   [`${Method.FileHistory}.params.json`]: {
     workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
     path: "data/users.csv",
@@ -398,6 +419,16 @@ const samples: Record<string, unknown> = {
     eof: true,
     size: 8,
   } satisfies DeepRequired<ObjectReadResult>,
+  [`${Method.CheckpointCreate}.params.json`]: {
+    workspace_id: "4f9c2a1be07d43c5a8e6b1d2f3c4a5b6",
+    label: "before the refactor",
+  } satisfies DeepRequired<CheckpointCreateParams>,
+  [`${Method.CheckpointCreate}.result.json`]: {
+    checkpoint_id: 43,
+    seq: 1200,
+    barrier_ok: false,
+    gaps: [{ path: "vendor/cache", reason: "unsupported_filesystem", fs_type: "tmpfs" }],
+  } satisfies DeepRequired<CheckpointCreateResult>,
   "error.restore_in_progress.data.json": {
     workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
   } satisfies DeepRequired<RestoreInProgressData>,

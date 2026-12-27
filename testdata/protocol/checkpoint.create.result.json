@@ -1,0 +1,6 @@
+{
+  "checkpoint_id": 43,
+  "seq": 1200,
+  "barrier_ok": false,
+  "gaps": [{ "path": "vendor/cache", "reason": "unsupported_filesystem", "fs_type": "tmpfs" }]
+}

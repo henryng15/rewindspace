@@ -466,6 +466,23 @@ func TestCheckpointWithoutBarrier(t *testing.T) {
 	}
 }
 
+// T1.4.7: a to_copy plan refuses a version past retention with
+// history_expired, as a file plan does (VersionReason); the newest version
+// is copied however old.
+func TestToCopyRefusesExpired(t *testing.T) {
+	e := newEnv(t)
+	old := e.add("x", store.VersionContent, "1", 30*24*time.Hour)
+	newest := e.add("x", store.VersionContent, "2", 8*24*time.Hour)
+	p, err := e.p.ToCopy(context.Background(), old, "copy")
+	e.must(err)
+	if len(p.Items) != 0 {
+		t.Errorf("items %v, want none", p.Items)
+	}
+	wantEntries(t, "not restorable", p.NotRestorable, Entry{"x", HistoryExpired})
+	p, err = e.p.ToCopy(context.Background(), newest, "copy")
+	e.wantTargets(p, err, map[string]int64{"copy": newest})
+}
+
 func TestToCopy(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()

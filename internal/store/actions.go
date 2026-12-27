@@ -75,6 +75,9 @@ type TimelineAction struct {
 	// set once it ended, 0 until then.
 	PausedRow  bool
 	ResumedSeq int64
+	// BarrierOK is the barrier_ok of a manual_checkpoint's checkpoint,
+	// nil for any other kind (T1.4.7).
+	BarrierOK *bool
 	// LabelErr says the stored label could not be decrypted
 	// (ErrLabelMalformed or ErrLabelAuth); Label is then empty.
 	LabelErr error
@@ -143,7 +146,10 @@ func (m *Meta) Timeline(ctx context.Context, labels *LabelCipher, q TimelineQuer
 // no versions: each of its paused_paths rows says whether the path existed
 // before and after it, its size before is that of its newest version below
 // the action's started_seq (all from before the pause), and its size after
-// is not known (nothing was read).
+// is not known (nothing was read). A manual_checkpoint action has no
+// versions; its barrier_ok is that of the checkpoint with its started_seq
+// (seqs are unique) and the reason CheckpointManual (T1.4.7). No index
+// covers checkpoints.seq yet, so each such action scans the checkpoints.
 const timelineQuery = `
 WITH page AS MATERIALIZED (
 	SELECT a.id, a.kind, a.label, a.started_seq, a.ended_seq, a.started_at_ms, a.ended_at_ms, a.risky, a.paused,
@@ -175,7 +181,9 @@ SELECT pg.id, pg.kind, pg.label, pg.started_seq, coalesce(pg.ended_seq, 0), pg.s
 	coalesce(sum(CASE WHEN f.after THEN coalesce(f.after_size, 0) WHEN f.before THEN coalesce(f.before_size, 0) ELSE 0 END), 0),
 	pg.paused OR EXISTS (SELECT 1 FROM gaps g WHERE g.reason = 'paused' AND g.from_ms <= pg.started_at_ms
 		AND (g.to_ms IS NULL OR pg.started_at_ms < g.to_ms)),
-	pg.risky, pg.paused, coalesce(pg.resumed_seq, 0)
+	pg.risky, pg.paused, coalesce(pg.resumed_seq, 0),
+	CASE WHEN pg.kind = 5 THEN (SELECT c.barrier_ok FROM checkpoints c WHERE c.seq = pg.started_seq
+		AND c.reason = 'manual') END
 FROM page pg LEFT JOIN files f ON f.aid = pg.id
 GROUP BY pg.id ORDER BY pg.started_seq DESC, pg.id DESC`
 
@@ -191,13 +199,17 @@ func (m *Meta) timelinePage(ctx context.Context, labels *LabelCipher, where stri
 	for rows.Next() {
 		var a TimelineAction
 		var label []byte
+		var barrierOK sql.NullBool
 		if err := rows.Scan(&a.ID, &a.Kind, &label, &a.StartedSeq, &a.EndedSeq, &a.StartedAtMS, &a.EndedAtMS,
 			&a.Files, &a.Path, &a.Created, &a.Modified, &a.Deleted, &a.BytesChanged, &a.Paused, &a.Risky,
-			&a.PausedRow, &a.ResumedSeq); err != nil {
+			&a.PausedRow, &a.ResumedSeq, &barrierOK); err != nil {
 			return nil, fmt.Errorf("read timeline: %w", err)
 		}
 		if a.Kind < 0 || int(a.Kind) >= len(actionKindNames) {
 			return nil, fmt.Errorf("read timeline: actions row %d has unknown kind %d", a.ID, int(a.Kind))
+		}
+		if barrierOK.Valid {
+			a.BarrierOK = &barrierOK.Bool
 		}
 		if label != nil {
 			a.Label, a.LabelErr = labels.Open(ActionRow{ID: a.ID, Kind: int64(a.Kind), StartedSeq: a.StartedSeq, StartedAtMS: a.StartedAtMS}, label)

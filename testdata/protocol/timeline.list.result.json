@@ -1,6 +1,22 @@
 {
   "actions": [
     {
+      "action_id": 18,
+      "kind": "manual_checkpoint",
+      "label": "before the refactor",
+      "started_seq": 1200,
+      "started_at_ms": 1766677260000,
+      "files": 0,
+      "created": 0,
+      "modified": 0,
+      "deleted": 0,
+      "bytes_changed": 0,
+      "paused": false,
+      "risky": false,
+      "restorable": 0,
+      "barrier_ok": true
+    },
+    {
       "action_id": 17,
       "kind": "terminal_command",
       "label": "rm -rf dist/ data/",

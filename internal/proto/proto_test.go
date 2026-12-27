@@ -17,6 +17,15 @@ import (
 // goldenDir is shared with the TypeScript tests (extension/src/protocol.test.ts).
 const goldenDir = "../../testdata/protocol"
 
+// goldenAbsent names, by golden file, the fields that the file leaves out,
+// by their path in the field check: an omitempty field of an action of a
+// kind that never sets it, so a sample shows the real shape of each kind.
+// Another golden file holds each of them (T1.4.7 review).
+var goldenAbsent = map[string][]string{
+	MethodTimelineList + ".result.json": {"$.actions[0].ended_seq", "$.actions[0].ended_at_ms", "$.actions[0].path", "$.actions[1].barrier_ok"},
+	MethodActionGet + ".result.json":    {"$.action.barrier_ok"},
+}
+
 // goldens maps every golden file to the Go type it must decode into.
 var goldens = []struct {
 	file  string
@@ -70,6 +79,8 @@ var goldens = []struct {
 	{MethodStorageUsage + ".result.json", func() any { return new(StorageUsageResult) }},
 	{MethodStorageGC + ".params.json", func() any { return new(StorageGCParams) }},
 	{MethodStorageGC + ".result.json", func() any { return new(StorageGCResult) }},
+	{MethodCheckpointCreate + ".params.json", func() any { return new(CheckpointCreateParams) }},
+	{MethodCheckpointCreate + ".result.json", func() any { return new(CheckpointCreateResult) }},
 	{NotifyStatusChanged + ".params.json", func() any { return new(StatusChangedParams) }},
 	{NotifyActionRisky + ".params.json", func() any { return new(ActionRiskyParams) }},
 	{NotifyRestoreProgress + ".params.json", func() any { return new(RestoreProgressParams) }},
@@ -88,7 +99,7 @@ var goldens = []struct {
 func TestGoldenFiles(t *testing.T) {
 	for _, g := range goldens {
 		t.Run(g.file, func(t *testing.T) {
-			if err := checkGolden(filepath.Join(goldenDir, g.file), g.value()); err != nil {
+			if err := checkGolden(filepath.Join(goldenDir, g.file), g.value(), goldenAbsent[g.file]...); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -120,7 +131,7 @@ func TestGoldenCheckRejectsUnknownField(t *testing.T) {
 		t.Run(g.file, func(t *testing.T) {
 			obj := readObject(t, filepath.Join(goldenDir, g.file))
 			obj["unknown_field"] = true
-			if err := checkGolden(writeTemp(t, obj), g.value()); err == nil {
+			if err := checkGolden(writeTemp(t, obj), g.value(), goldenAbsent[g.file]...); err == nil {
 				t.Fatal("check passed with an extra field in the golden file")
 			}
 		})
@@ -133,7 +144,7 @@ func TestGoldenCheckRejectsMissingField(t *testing.T) {
 			t.Run(g.file+"/"+key, func(t *testing.T) {
 				obj := readObject(t, filepath.Join(goldenDir, g.file))
 				delete(obj, key)
-				if err := checkGolden(writeTemp(t, obj), g.value()); err == nil {
+				if err := checkGolden(writeTemp(t, obj), g.value(), goldenAbsent[g.file]...); err == nil {
 					t.Fatalf("check passed without field %q", key)
 				}
 			})
@@ -164,18 +175,22 @@ func TestGoldenCheckNested(t *testing.T) {
 		name    string
 		golden  string
 		wantErr string
+		absent  []string
 	}{
-		{"complete", full, ""},
-		{"nested unknown field", strings.Replace(full, `"note": "b"`, `"x": 0`, 1), "decode"},
-		{"nested omitempty missing", strings.Replace(full, `"name": "a", "note": "b"`, `"name": "a"`, 1), "$.inner.note"},
-		{"pointer field missing", strings.Replace(full, `"name": "c", "note": "d"`, `"name": "c"`, 1), "$.ptr.note"},
-		{"pointer null", strings.Replace(full, `{"name": "c", "note": "d"}`, `null`, 1), "$.ptr"},
-		{"second slice element missing", strings.Replace(full, `"name": "g", "note": "h"`, `"name": "g"`, 1), "$.list[1].note"},
-		{"struct slice empty", strings.Replace(full, `[{"name": "e", "note": "f"}, {"name": "g", "note": "h"}]`, `[]`, 1), "$.list"},
-		{"tag without name uses Go name", strings.Replace(full, `, "Tags": ["x"]`, ``, 1), "$.Tags"},
-		{"json:\"-\" field present", strings.Replace(full, `"id": 1`, `"id": 1, "Skipped": "x"`, 1), "decode"},
-		{"key in other case", strings.Replace(full, `"id"`, `"ID"`, 1), "round trip"},
-		{"trailing data", full + ` {}`, "trailing"},
+		{"complete", full, "", nil},
+		{"absent field missing", strings.Replace(full, `"name": "g", "note": "h"`, `"name": "g"`, 1), "", []string{"$.list[1].note"}},
+		{"absent field present", full, "$.list[1].note: listed as absent", []string{"$.list[1].note"}},
+		{"absent only that path", strings.Replace(full, `"name": "e", "note": "f"`, `"name": "e"`, 1), "$.list[0].note", []string{"$.list[1].note"}},
+		{"nested unknown field", strings.Replace(full, `"note": "b"`, `"x": 0`, 1), "decode", nil},
+		{"nested omitempty missing", strings.Replace(full, `"name": "a", "note": "b"`, `"name": "a"`, 1), "$.inner.note", nil},
+		{"pointer field missing", strings.Replace(full, `"name": "c", "note": "d"`, `"name": "c"`, 1), "$.ptr.note", nil},
+		{"pointer null", strings.Replace(full, `{"name": "c", "note": "d"}`, `null`, 1), "$.ptr", nil},
+		{"second slice element missing", strings.Replace(full, `"name": "g", "note": "h"`, `"name": "g"`, 1), "$.list[1].note", nil},
+		{"struct slice empty", strings.Replace(full, `[{"name": "e", "note": "f"}, {"name": "g", "note": "h"}]`, `[]`, 1), "$.list", nil},
+		{"tag without name uses Go name", strings.Replace(full, `, "Tags": ["x"]`, ``, 1), "$.Tags", nil},
+		{"json:\"-\" field present", strings.Replace(full, `"id": 1`, `"id": 1, "Skipped": "x"`, 1), "decode", nil},
+		{"key in other case", strings.Replace(full, `"id"`, `"ID"`, 1), "round trip", nil},
+		{"trailing data", full + ` {}`, "trailing", nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -183,7 +198,7 @@ func TestGoldenCheckNested(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tt.golden), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			err := checkGolden(path, new(outer))
+			err := checkGolden(path, new(outer), tt.absent...)
 			switch {
 			case tt.wantErr == "" && err != nil:
 				t.Fatalf("unexpected error: %v", err)
@@ -270,8 +285,8 @@ func TestErrorCodes(t *testing.T) {
 // checkGolden decodes the golden file at path into v, which must be a
 // pointer to a zero value, and fails if the file holds a field v lacks, if
 // encoding v again does not give the same JSON, or if v has a JSON field the
-// file lacks.
-func checkGolden(path string, v any) error {
+// file lacks, but for the field paths of absent, which it must lack.
+func checkGolden(path string, v any, absent ...string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -298,14 +313,15 @@ func checkGolden(path string, v any) error {
 	if !reflect.DeepEqual(golden, again) {
 		return fmt.Errorf("round trip differs:\ngolden  %s\nencoded %s", bytes.Join(bytes.Fields(data), nil), encoded)
 	}
-	return coversFields(reflect.TypeOf(v), golden, "$")
+	return coversFields(reflect.TypeOf(v), golden, "$", absent)
 }
 
 // coversFields reports the first JSON field of typ that val lacks or holds
 // as null. It walks nested structs, pointers and slice elements; maps and
 // scalars are leaves. Fields tagged json:"-" and unexported fields are
 // skipped. Embedded structs are not used by the protocol and are rejected.
-func coversFields(typ reflect.Type, val any, path string) error {
+// A field whose path is in absent must be missing instead.
+func coversFields(typ reflect.Type, val any, path string, absent []string) error {
 	for typ.Kind() == reflect.Pointer {
 		typ = typ.Elem()
 	}
@@ -332,10 +348,16 @@ func coversFields(typ reflect.Type, val any, path string) error {
 				name = f.Name
 			}
 			fieldVal, ok := obj[name]
+			if slices.Contains(absent, path+"."+name) {
+				if ok {
+					return fmt.Errorf("%s.%s: listed as absent but in the golden file", path, name)
+				}
+				continue
+			}
 			if !ok || fieldVal == nil {
 				return fmt.Errorf("%s.%s: missing or null in the golden file", path, name)
 			}
-			if err := coversFields(f.Type, fieldVal, path+"."+name); err != nil {
+			if err := coversFields(f.Type, fieldVal, path+"."+name, absent); err != nil {
 				return err
 			}
 		}
@@ -355,7 +377,7 @@ func coversFields(typ reflect.Type, val any, path string) error {
 			return fmt.Errorf("%s: empty array, its element fields are not covered", path)
 		}
 		for i, e := range arr {
-			if err := coversFields(typ.Elem(), e, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+			if err := coversFields(typ.Elem(), e, fmt.Sprintf("%s[%d]", path, i), absent); err != nil {
 				return err
 			}
 		}

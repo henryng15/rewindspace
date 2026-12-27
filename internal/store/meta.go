@@ -748,6 +748,19 @@ func (m *Meta) AddCheckpoint(ctx context.Context, seq, atMS int64, reason string
 		return 0, fmt.Errorf("record checkpoint: %w", err)
 	}
 	defer tx.Rollback()
+	id, err := insertCheckpoint(ctx, tx, seq, atMS, reason, barrierOK, gaps)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("record checkpoint: %w", err)
+	}
+	return id, nil
+}
+
+// insertCheckpoint inserts the checkpoints row and its gaps in tx and
+// returns the row's id.
+func insertCheckpoint(ctx context.Context, tx *sql.Tx, seq, atMS int64, reason string, barrierOK bool, gaps []Gap) (int64, error) {
 	res, err := tx.ExecContext(ctx, `INSERT INTO checkpoints(seq, at_ms, reason, barrier_ok) VALUES (?, ?, ?, ?)`,
 		seq, atMS, reason, barrierOK)
 	if err != nil {
@@ -761,9 +774,6 @@ func (m *Meta) AddCheckpoint(ctx context.Context, seq, atMS int64, reason string
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
-		return 0, fmt.Errorf("record checkpoint: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("record checkpoint: %w", err)
 	}
 	return id, nil
