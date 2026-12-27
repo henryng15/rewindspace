@@ -6,6 +6,7 @@ import * as vscode from "vscode";
 
 import { DaemonClient } from "./daemon/client";
 import { type DemoDeps, DemoRunner, cleanPendingDemos, demoRecords, nodeDemoFs, runDemo } from "./demo";
+import { type FileHistoryView, registerFileHistory } from "./fileHistoryView";
 import { daemonPaths, locateDaemon } from "./daemon/paths";
 import { connectSocket, spawnDaemon } from "./daemon/spawn";
 import { RiskyNotifier, resolveFolders, riskyAct } from "./notify/risky";
@@ -27,9 +28,10 @@ const NOTIFIED_KEY = "rewindspace.notified";
 /** globalState key of the restore demo workspaces whose cleanup is not done (T1.7.7 review S1). */
 const DEMO_PENDING_KEY = "rewindspace.demoPending";
 
-/** What activate returns: the Timeline view, for the e2e tests (T1.7.2). */
+/** What activate returns, for the e2e tests: the Timeline view (T1.7.2) and the File History view (T1.7.3). */
 export interface ExtensionApi {
   timeline: TimelineView;
+  fileHistory: FileHistoryView;
 }
 
 // Activation stays synchronous and cheap (P0-NFR-01, < 200 ms): it creates
@@ -209,17 +211,19 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
       tracker.track(folder.path, workspaceId);
       await settings.sendAll(folder.path, workspaceId);
       timeline.workspacesChanged();
+      fileHistory.workspacesChanged();
     },
   });
 
   // The Timeline view (T1.7.2) lists the window's folders that registration protects.
+  const protectedFolders = (): TimelineWorkspace[] =>
+    (vscode.workspace.workspaceFolders ?? []).flatMap((f) => {
+      const id = f.uri.scheme === "file" ? registrar.workspaceId(f.uri.fsPath) : undefined;
+      return id === undefined ? [] : [{ id, name: f.name, path: f.uri.fsPath }];
+    });
   const timeline = registerTimeline({
     request: (method, params, timeoutMs) => client.request(method, params, timeoutMs),
-    workspaces: (): TimelineWorkspace[] =>
-      (vscode.workspace.workspaceFolders ?? []).flatMap((f) => {
-        const id = f.uri.scheme === "file" ? registrar.workspaceId(f.uri.fsPath) : undefined;
-        return id === undefined ? [] : [{ id, name: f.name, path: f.uri.fsPath }];
-      }),
+    workspaces: protectedFolders,
     status: (w) => tracker.status(w.path),
     now: () => Date.now(),
     opened: () => {
@@ -230,6 +234,13 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
   statusChanged = () => {
     timeline.statusChanged();
   };
+  // The File History view (T1.7.3); its restore actions wait for the restore flow of T1.7.4.
+  const fileHistory = registerFileHistory({
+    request: (method, params, timeoutMs) => client.request(method, params, timeoutMs),
+    workspaces: protectedFolders,
+    now: () => Date.now(),
+  });
+  context.subscriptions.push(fileHistory);
   const syncFolders = () => {
     if (client.state !== "connected") return;
     registrar.sync().catch((err: unknown) => {
@@ -251,7 +262,10 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
         retention.delete(f.uri.fsPath);
       }
       ui.render();
-      if (e.removed.length > 0) timeline.workspacesChanged();
+      if (e.removed.length > 0) {
+        timeline.workspacesChanged();
+        fileHistory.workspacesChanged();
+      }
       if (e.added.length > 0) syncFolders();
     }),
   );
@@ -371,7 +385,7 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
   // Saves, terminal commands and Git HEAD changes, sent with events.ingest (T1.3.1).
   context.subscriptions.push(startEventSources((method, params) => client.request(method, params)));
   client.start();
-  return { timeline };
+  return { timeline, fileHistory };
 }
 
 export function deactivate(): void {

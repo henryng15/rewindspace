@@ -3,7 +3,17 @@
 // exit-3 window. They build cmd/rewindspaced with `go build`, so they need
 // Go on PATH; without it they are skipped with a message.
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +22,7 @@ import type { ExtensionContext } from "vscode";
 import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { activate } from "../extension";
+import { versionUri } from "../fileHistory";
 import { StatusNotifier } from "../notify/status";
 import { type Decision, Registrar } from "../register";
 import { SETTING_KEYS, SettingsSync } from "../settings";
@@ -49,6 +60,10 @@ const fake = vi.hoisted(() => ({
   storage: undefined as { getChildren(): { label: string }[] } | undefined,
   /** The tree data providers of the views activate creates (T1.7.2). */
   views: new Map<string, unknown>(),
+  /** The content providers activate registers, by scheme (T1.7.3). */
+  content: new Map<string, unknown>(),
+  /** The editor open when activate runs (T1.7.3). */
+  activeEditor: undefined as { document: { uri: { scheme: string; fsPath: string } } } | undefined,
 }));
 // The real `vscode` module exists only inside the extension host.
 vi.mock("vscode", () => ({
@@ -108,6 +123,10 @@ vi.mock("vscode", () => ({
     getConfiguration: (_section: string, scope?: { uri: { fsPath: string } }) => ({
       get: (key: string) => fake.config.get(scope?.uri.fsPath ?? "")?.get(key),
     }),
+    registerTextDocumentContentProvider: (scheme: string, p: unknown) => {
+      fake.content.set(scheme, p);
+      return { dispose: () => undefined };
+    },
   },
   extensions: { getExtension: () => undefined },
   window: {
@@ -131,11 +150,15 @@ vi.mock("vscode", () => ({
     },
     createTreeView: (id: string, opts: { treeDataProvider: unknown }) => {
       fake.views.set(id, opts.treeDataProvider);
-      if (id !== "rewindspace.timeline") fake.storage = opts.treeDataProvider as typeof fake.storage;
+      if (id === "rewindspace.storage") fake.storage = opts.treeDataProvider as typeof fake.storage;
       return { onDidChangeVisibility: () => ({ dispose: () => undefined }), dispose: () => undefined };
     },
     registerFileDecorationProvider: () => ({ dispose: () => undefined }),
     withProgress: (_opts: unknown, task: () => Promise<unknown>) => task(),
+    onDidChangeActiveTextEditor: () => ({ dispose: () => undefined }),
+    get activeTextEditor() {
+      return fake.activeEditor;
+    },
   },
 }));
 
@@ -847,6 +870,101 @@ describe.skipIf(!hasGo)("Timeline view against the real daemon (T1.7.2)", () => 
     }
     await shutdown(socket);
   }, 40_000);
+});
+
+describe.skipIf(!hasGo)("File History view against the real daemon (T1.7.3)", () => {
+  it("lists a file written three times and deleted, and opens the content of its versions", async () => {
+    const env = tempEnv();
+    env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${path.join(env.HOME ?? "", "no-bus")}`;
+    const { socket, stateDir } = daemonPaths(env);
+    const ext = path.join(env.HOME ?? "", "ext");
+    const bin = path.join(ext, "bin", `${process.platform}-${process.arch}`, "rewindspaced");
+    mkdirSync(path.dirname(bin), { recursive: true });
+    copyFileSync(daemonBin, bin);
+    const app = mkdtempSync(path.join(env.HOME ?? "", "app-"));
+    fake.folders = [{ name: path.basename(app), uri: { fsPath: app, scheme: "file" } }];
+    fake.config = new Map();
+    fake.views.clear();
+    fake.content.clear();
+    // The file is open in an editor when VS Code starts: the view shows it once registration ends.
+    const file = path.join(app, "notes.txt");
+    fake.activeEditor = { document: { uri: { scheme: "file", fsPath: file } } };
+    onTestFinished(() => {
+      fake.activeEditor = undefined;
+    });
+    const decisions = { [app]: { decision: "protect", protectSecrets: false } };
+    const context = {
+      subscriptions: [] as { dispose(): void }[],
+      extensionPath: ext,
+      extension: { packageJSON: { version: "0.0.0" } },
+      globalState: { get: () => decisions, update: () => Promise.resolve() },
+    };
+    const saved = process.env;
+    process.env = env;
+    try {
+      activate(context as unknown as ExtensionContext);
+    } finally {
+      process.env = saved;
+    }
+    type Node = { type: string; pager?: { ws: string; path: string }; version?: { version_id: number } };
+    type Item = { label: string; description?: string };
+    const view = fake.views.get("rewindspace.fileHistory") as {
+      showFile(p: string): Promise<void>;
+      refresh(): Promise<void>;
+      getChildren(n?: Node): Promise<Node[]>;
+      getTreeItem(n: Node): Item;
+    };
+    const content = fake.content.get("rewindspace") as { provideTextDocumentContent(u: unknown): Promise<string> };
+    const versions = async () => {
+      await view.refresh();
+      return (await view.getChildren()).filter((n) => n.type === "version");
+    };
+    try {
+      expect(view).toBeDefined();
+      expect(content).toBeDefined();
+      await waitUntil("the folder registered", () => isRegistered(socket, app), 10_000);
+      const { status } = await helloAndStatus(socket);
+      pids.add(status.pid);
+      // The third version is over 1 MiB, so object.read hands it over in a temp file.
+      const texts = ["one\n", "two two\n", "three\n".repeat(400_000)];
+      for (const [i, text] of texts.entries()) {
+        writeFileSync(file, text);
+        await waitUntil(`version ${String(i + 1)}`, async () => (await versions()).length === i + 1, 20_000);
+      }
+      rmSync(file);
+      let nodes: Node[] = [];
+      await waitUntil(
+        "the tombstone",
+        async () => {
+          nodes = await versions();
+          return nodes.length === 4;
+        },
+        20_000,
+      );
+      const rows = nodes.map((n) => view.getTreeItem(n));
+      expect(rows.map((r) => r.label.replace(/^\d\d:\d\d:\d\d {2}/, ""))).toEqual([
+        "Deleted",
+        "Modified",
+        "Modified",
+        "Created",
+      ]);
+      expect(rows[1]?.description).toMatch(/^2\.3 MiB · (.+ · )?verified copy$/);
+      expect(rows[2]?.description).toMatch(/^8 bytes · (.+ · )?verified copy$/);
+      expect(rows[3]?.description).toMatch(/^4 bytes · (.+ · )?verified copy$/);
+
+      // Each version opens with its exact content, and no temp file is left.
+      for (const [i, text] of [...texts].reverse().entries()) {
+        const n = nodes[i + 1];
+        if (n?.pager === undefined || n.version === undefined) throw new Error("not a version row");
+        const uri = versionUri({ ws: n.pager.ws, path: n.pager.path, versionId: n.version.version_id });
+        expect(await content.provideTextDocumentContent(uri)).toBe(text);
+      }
+      expect(readdirSync(path.join(stateDir, "tmp"))).toEqual([]);
+    } finally {
+      for (const d of context.subscriptions) d.dispose();
+    }
+    await shutdown(socket);
+  }, 60_000);
 });
 
 describe.skipIf(!hasGo)("notifications against the real daemon (T1.7.6)", () => {

@@ -88,7 +88,7 @@ export function protectionSummary(a: TimelineAction): string {
   return `${count(r)} of ${count(a.files)} restorable`;
 }
 
-interface KindWords {
+export interface KindWords {
   /** In the row label. */
   short: string;
   /** In the tooltip and the accessible label. */
@@ -106,7 +106,7 @@ const KINDS: Record<ActionKind, KindWords> = {
 };
 
 /** The words of a kind; a kind this extension does not know (a later daemon) reads as an action. */
-function kindWords(kind: string): KindWords {
+export function kindWords(kind: string): KindWords {
   return (KINDS as Partial<Record<string, KindWords>>)[kind] ?? { short: "Action", long: "action", icon: "circle-outline" };
 }
 
@@ -221,7 +221,7 @@ const REASONS: Partial<Record<string, string>> = {
   file_folder_swap: "a file and a folder swapped",
 };
 
-function reasonText(reason: string): string {
+export function reasonText(reason: string): string {
   return REASONS[reason] ?? reason.replaceAll("_", " ");
 }
 
