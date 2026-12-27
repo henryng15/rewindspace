@@ -44,6 +44,8 @@ const fake = vi.hoisted(() => ({
   warnings: [] as string[],
   // The Storage view's tree provider, as activate gives it (T1.7.5).
   storage: undefined as { getChildren(): { label: string }[] } | undefined,
+  /** The tree data providers of the views activate creates (T1.7.2). */
+  views: new Map<string, unknown>(),
 }));
 // The real `vscode` module exists only inside the extension host.
 vi.mock("vscode", () => ({
@@ -69,7 +71,24 @@ vi.mock("vscode", () => ({
       return undefined;
     }
   },
-  commands: { registerCommand: () => ({ dispose: () => undefined }), executeCommand: () => undefined },
+  ProgressLocation: { Notification: 15 },
+  TreeItem: class {
+    constructor(
+      public label: string,
+      public collapsibleState = 0,
+    ) {}
+  },
+  ThemeIcon: class {
+    constructor(
+      readonly id: string,
+      readonly color?: unknown,
+    ) {}
+  },
+  Uri: { from: (c: unknown) => c },
+  commands: {
+    registerCommand: () => ({ dispose: () => undefined }),
+    executeCommand: () => Promise.resolve(),
+  },
   workspace: {
     get workspaceFolders() {
       return fake.folders.length > 0 ? fake.folders : undefined;
@@ -99,10 +118,6 @@ vi.mock("vscode", () => ({
       hide: () => undefined,
       dispose: () => undefined,
     }),
-    createTreeView: (_id: string, opts: { treeDataProvider: typeof fake.storage }) => {
-      fake.storage = opts.treeDataProvider;
-      return { dispose: () => undefined };
-    },
     showWarningMessage: (m: string) => {
       fake.warnings.push(m);
       return Promise.resolve(undefined);
@@ -110,6 +125,13 @@ vi.mock("vscode", () => ({
     showErrorMessage: (m: string) => {
       throw new Error(`unexpected error message: ${m}`);
     },
+    createTreeView: (id: string, opts: { treeDataProvider: unknown }) => {
+      fake.views.set(id, opts.treeDataProvider);
+      if (id !== "rewindspace.timeline") fake.storage = opts.treeDataProvider as typeof fake.storage;
+      return { onDidChangeVisibility: () => ({ dispose: () => undefined }), dispose: () => undefined };
+    },
+    registerFileDecorationProvider: () => ({ dispose: () => undefined }),
+    withProgress: (_opts: unknown, task: () => Promise<unknown>) => task(),
   },
 }));
 
@@ -729,5 +751,75 @@ describe.skipIf(!hasGo)("status against the real daemon (T1.7.5)", () => {
 
     tracker.dispose();
     await c.request(Method.Shutdown, {});
+  }, 40_000);
+});
+
+describe.skipIf(!hasGo)("Timeline view against the real daemon (T1.7.2)", () => {
+  it("lists a protected folder's action with counts, summary and level, and its files", async () => {
+    const env = tempEnv();
+    env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${path.join(env.HOME ?? "", "no-bus")}`;
+    const { socket } = daemonPaths(env);
+    const ext = path.join(env.HOME ?? "", "ext");
+    const bin = path.join(ext, "bin", `${process.platform}-${process.arch}`, "rewindspaced");
+    mkdirSync(path.dirname(bin), { recursive: true });
+    copyFileSync(daemonBin, bin);
+    const app = mkdtempSync(path.join(env.HOME ?? "", "app-"));
+    fake.folders = [{ name: path.basename(app), uri: { fsPath: app, scheme: "file" } }];
+    fake.config = new Map();
+    fake.views.clear();
+    const decisions = { [app]: { decision: "protect", protectSecrets: false } };
+    const context = {
+      subscriptions: [] as { dispose(): void }[],
+      extensionPath: ext,
+      extension: { packageJSON: { version: "0.0.0" } },
+      globalState: { get: () => decisions, update: () => Promise.resolve() },
+    };
+    const saved = process.env;
+    process.env = env;
+    try {
+      activate(context as unknown as ExtensionContext);
+    } finally {
+      process.env = saved;
+    }
+    type Node = { type: string };
+    type Item = { label: string; description?: string; iconPath?: { id: string } };
+    // The tree data provider is the Timeline view itself.
+    const provider = fake.views.get("rewindspace.timeline") as {
+      refresh(): Promise<void>;
+      getChildren(n?: Node): Promise<Node[]>;
+      getTreeItem(n: Node): Item;
+    };
+    expect(provider).toBeDefined();
+    try {
+      await waitUntil("the folder registered", () => isRegistered(socket, app), 10_000);
+      const { status } = await helloAndStatus(socket);
+      pids.add(status.pid);
+      writeFileSync(path.join(app, "a.txt"), "one\n");
+      writeFileSync(path.join(app, "b.txt"), "two\n");
+
+      // The writer closes the burst after it settles; the view asks again until it is listed.
+      let rows: Item[] = [];
+      let nodes: Node[] = [];
+      await waitUntil(
+        "an action row with a.txt",
+        async () => {
+          await provider.refresh();
+          nodes = (await provider.getChildren()).filter((n) => n.type === "action");
+          rows = nodes.map((n) => provider.getTreeItem(n));
+          for (const n of nodes) {
+            const files = (await provider.getChildren(n)).map((f) => provider.getTreeItem(f).label);
+            if (files.includes("a.txt") && files.includes("b.txt")) return true;
+          }
+          return false;
+        },
+        20_000,
+      );
+      const row = rows.find((r) => /\+2/.test(r.description ?? ""));
+      expect(row?.description).toMatch(/^\+2 · 8 bytes · (all 2 restorable|restorable not known yet) · best-effort$/);
+      expect(row?.label).toMatch(/^\d\d:\d\d {2}External {2}2 files$/);
+    } finally {
+      for (const d of context.subscriptions) d.dispose();
+    }
+    await shutdown(socket);
   }, 40_000);
 });

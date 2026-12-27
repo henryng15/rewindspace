@@ -43,7 +43,7 @@ vi.mock("vscode", () => ({
   },
   commands: {
     registerCommand: vi.fn(() => ({ dispose: vi.fn() })),
-    executeCommand: vi.fn(),
+    executeCommand: vi.fn(() => Promise.resolve()),
   },
   workspace: {
     get workspaceFolders() {
@@ -63,10 +63,11 @@ vi.mock("vscode", () => ({
       items.push(item);
       return item;
     }),
-    createTreeView: vi.fn(() => ({ dispose: vi.fn() })),
     showInformationMessage: vi.fn(),
     showWarningMessage: vi.fn(),
     showErrorMessage: vi.fn(),
+    createTreeView: vi.fn(() => ({ onDidChangeVisibility: vi.fn(() => ({ dispose: vi.fn() })), dispose: vi.fn() })),
+    registerFileDecorationProvider: vi.fn(() => ({ dispose: vi.fn() })),
   },
 }));
 
@@ -208,6 +209,94 @@ interface ConfigProperty {
   description?: unknown;
   markdownDescription?: unknown;
 }
+
+describe("activate, Timeline (T1.7.2)", () => {
+  it("creates the Timeline view with its commands and file decorations", async () => {
+    const vscode = await import("vscode");
+    const bin = path.join(root, "ext", "bin", `${process.platform}-${process.arch}`, "rewindspaced");
+    mkdirSync(path.dirname(bin), { recursive: true });
+    writeFileSync(bin, "#!/bin/sh\nexit 1\n");
+    chmodSync(bin, 0o755);
+
+    activate(context);
+    expect(vscode.window.createTreeView).toHaveBeenCalledWith("rewindspace.timeline", expect.anything());
+    expect(vscode.window.registerFileDecorationProvider).toHaveBeenCalledTimes(1);
+    for (const id of ["refresh", "filter", "clearFilter", "loadMore", "retry"]) {
+      expect(vscode.commands.registerCommand).toHaveBeenCalledWith(`rewindspace.timeline.${id}`, expect.any(Function));
+    }
+    await vi.waitFor(() => {
+      expect(vscode.window.showErrorMessage).toHaveBeenCalled();
+    });
+  });
+});
+
+interface Contributes {
+  commands?: { command: string; title: string; category?: string; icon?: string }[];
+  viewsContainers?: { activitybar?: { id: string; title: string; icon: string }[] };
+  views?: Record<string, { id: string; name: string }[]>;
+  viewsWelcome?: { view: string; contents: string; when?: string }[];
+  menus?: Record<string, { command: string; when?: string; group?: string }[]>;
+}
+
+describe("package.json, Timeline (T1.7.2)", () => {
+  const pkg = JSON.parse(readFileSync(path.join(import.meta.dirname, "..", "package.json"), "utf8")) as {
+    contributes: Contributes;
+  };
+  const c = pkg.contributes;
+
+  it("puts the Timeline view in the Rewindspace view container of the activity bar", () => {
+    expect(c.viewsContainers?.activitybar).toContainEqual({
+      id: "rewindspace",
+      title: "Rewindspace",
+      icon: "media/rewindspace.svg",
+    });
+    expect(c.views?.rewindspace?.[0]).toEqual({ id: "rewindspace.timeline", name: "Timeline" });
+    const svg = readFileSync(path.join(import.meta.dirname, "..", "media", "rewindspace.svg"), "utf8");
+    expect(svg).toContain("currentColor");
+    // The icon ships in the VSIX.
+    expect(readFileSync(path.join(import.meta.dirname, "..", ".vscodeignore"), "utf8")).toContain(
+      "!media/rewindspace.svg",
+    );
+  });
+
+  it("puts filter, clear filter and refresh in the view title, never in the Command Palette", () => {
+    const titles = c.menus?.["view/title"] ?? [];
+    expect(titles).toContainEqual({
+      command: "rewindspace.timeline.filter",
+      when: "view == rewindspace.timeline",
+      group: "navigation@1",
+    });
+    expect(titles).toContainEqual({
+      command: "rewindspace.timeline.clearFilter",
+      when: "view == rewindspace.timeline && rewindspace.timelineFiltered",
+      group: "navigation@2",
+    });
+    expect(titles).toContainEqual({
+      command: "rewindspace.timeline.refresh",
+      when: "view == rewindspace.timeline",
+      group: "navigation@3",
+    });
+    const palette = c.menus?.commandPalette ?? [];
+    for (const id of ["refresh", "filter", "clearFilter", "loadMore", "retry"]) {
+      expect(c.commands?.some((x) => x.command === `rewindspace.timeline.${id}`)).toBe(true);
+      expect(palette).toContainEqual({ command: `rewindspace.timeline.${id}`, when: "false" });
+    }
+    expect(c.commands?.find((x) => x.command === "rewindspace.timeline.filter")?.icon).toBe("$(filter)");
+  });
+
+  it("has the EXPERIENCE welcome texts of the Timeline", () => {
+    expect(c.viewsWelcome).toContainEqual({
+      view: "rewindspace.timeline",
+      contents: "Open a folder to protect it.\n[Open Folder](command:vscode.openFolder)",
+      when: "workbenchState == empty",
+    });
+    expect(c.viewsWelcome).toContainEqual({
+      view: "rewindspace.timeline",
+      contents: "No changes yet. Actions appear here as files change.",
+      when: "rewindspace.timelineEmpty",
+    });
+  });
+});
 
 describe("package.json", () => {
   it("contributes every Phase 1 setting with its default, per folder (T1.7.1)", () => {

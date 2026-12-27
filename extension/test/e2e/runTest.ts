@@ -5,10 +5,11 @@
 // a temporary folder in a downloaded VS Code, and loads out/test/e2e/<entry>.js
 // in the extension host: index (the mocha suite) by default, or the entry
 // named by the first argument (s5Probe for spike S5). XDG_RUNTIME_DIR,
-// XDG_STATE_HOME and XDG_DATA_HOME point into the temporary folder, so the
-// daemon the extension starts never touches the user's own. VS Code needs a
-// display: run it under xvfb-run where there is none. Downloads go to
-// .vscode-test/ (ignored by git).
+// XDG_STATE_HOME and XDG_DATA_HOME point into the temporary folder, and the
+// session bus nowhere, so the daemon the extension starts never touches the
+// user's own store or keychain. VS Code needs a display: run it under
+// xvfb-run where there is none. Downloads go to .vscode-test/ (ignored by
+// git).
 import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -70,6 +71,9 @@ async function main(): Promise<number> {
     XDG_RUNTIME_DIR: path.join(tmp, "run"),
     XDG_STATE_HOME: path.join(tmp, "state"),
     XDG_DATA_HOME: path.join(tmp, "data"),
+    // No session bus: a daemon that registers a folder keeps its key in a
+    // 0600 file under the temporary folder, never in the user's keychain.
+    DBUS_SESSION_BUS_ADDRESS: `unix:path=${path.join(tmp, "no-bus")}`,
     // The test checks that the daemon running is this one.
     RWS_E2E_DAEMON: path.join(tmp, "extension", "bin", "linux-x64", "rewindspaced"),
   };

@@ -13,13 +13,19 @@ import { SETTING_DEFAULTS, SettingsSync } from "./settings";
 import { startEventSources } from "./sources";
 import { StatusTracker } from "./status/tracker";
 import { STORAGE_VIEW, StatusUi } from "./status/ui";
+import { type TimelineView, type TimelineWorkspace, registerTimeline } from "./timelineView";
 
 /** globalState key of the answers to "Protect this folder?", by folder path (P1-FR-01). */
 const DECISIONS_KEY = "rewindspace.folders";
 
+/** What activate returns: the Timeline view, for the e2e tests (T1.7.2). */
+export interface ExtensionApi {
+  timeline: TimelineView;
+}
+
 // Activation stays synchronous and cheap (P0-NFR-01, < 200 ms): it creates
 // the status bar item and starts the connection loop without waiting for it.
-export function activate(context: vscode.ExtensionContext): void {
+export function activate(context: vscode.ExtensionContext): ExtensionApi | undefined {
   // Status bar, Protection Report and Storage view (T1.7.5).
   const numberSetting = (p: string, key: string, fallback: number): number => {
     const folder = vscode.workspace.workspaceFolders?.find((f) => f.uri.fsPath === p);
@@ -74,13 +80,15 @@ export function activate(context: vscode.ExtensionContext): void {
     return;
   }
 
-  // Risky actions (P1-FR-46, P1-FR-93). The Timeline view that shows the
-  // badge and the action, and the restore preview, come with T1.7.2 and
-  // T1.7.4; until then only the resume buttons act (riskyAct).
+  // Risky actions (P1-FR-46, P1-FR-93). The Timeline view shows the badge
+  // and the action; the restore preview comes with T1.7.4, until then
+  // Restore only says so (riskyAct).
   const risky = new RiskyNotifier({
     now: () => Date.now(),
     show: (message, labels) => Promise.resolve(vscode.window.showWarningMessage(message, ...labels)),
-    badge: () => undefined,
+    badge: (n) => {
+      timeline.setBadge(n);
+    },
     folders: () =>
       resolveFolders(
         (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath),
@@ -94,6 +102,7 @@ export function activate(context: vscode.ExtensionContext): void {
           });
         },
         info: (message) => void vscode.window.showInformationMessage(message),
+        show: (n) => void timeline.reveal(n.workspace_id, n.action_id),
       });
     },
   });
@@ -137,11 +146,27 @@ export function activate(context: vscode.ExtensionContext): void {
     ask: (message, buttons) => Promise.resolve(vscode.window.showInformationMessage(message, ...buttons)),
     warn: (message) => void vscode.window.showWarningMessage(message),
     error: (message) => void vscode.window.showErrorMessage(message),
-    registered: (folder, workspaceId) => {
+    registered: async (folder, workspaceId) => {
       tracker.track(folder.path, workspaceId);
-      return settings.sendAll(folder.path, workspaceId);
+      await settings.sendAll(folder.path, workspaceId);
+      timeline.workspacesChanged();
     },
   });
+
+  // The Timeline view (T1.7.2) lists the window's folders that registration protects.
+  const timeline = registerTimeline({
+    request: (method, params, timeoutMs) => client.request(method, params, timeoutMs),
+    workspaces: (): TimelineWorkspace[] =>
+      (vscode.workspace.workspaceFolders ?? []).flatMap((f) => {
+        const id = f.uri.scheme === "file" ? registrar.workspaceId(f.uri.fsPath) : undefined;
+        return id === undefined ? [] : [{ id, name: f.name, path: f.uri.fsPath }];
+      }),
+    now: () => Date.now(),
+    opened: () => {
+      risky.timelineOpened();
+    },
+  });
+  context.subscriptions.push(timeline);
   const syncFolders = () => {
     if (client.state !== "connected") return;
     registrar.sync().catch((err: unknown) => {
@@ -163,6 +188,7 @@ export function activate(context: vscode.ExtensionContext): void {
         retention.delete(f.uri.fsPath);
       }
       ui.render();
+      if (e.removed.length > 0) timeline.workspacesChanged();
       if (e.added.length > 0) syncFolders();
     }),
   );
@@ -179,7 +205,10 @@ export function activate(context: vscode.ExtensionContext): void {
       void vscode.window.showErrorMessage(message);
     },
     onNotification: (method, params) => {
-      if (method === Notification.ActionRisky) risky.notify(params as ActionRiskyParams);
+      if (method === Notification.ActionRisky) {
+        risky.notify(params as ActionRiskyParams);
+        timeline.changed();
+      }
       if (method === Notification.StatusChanged) tracker.notify(params as StatusChangedParams);
     },
   });
@@ -206,6 +235,7 @@ export function activate(context: vscode.ExtensionContext): void {
   // Saves, terminal commands and Git HEAD changes, sent with events.ingest (T1.3.1).
   context.subscriptions.push(startEventSources((method, params) => client.request(method, params)));
   client.start();
+  return { timeline };
 }
 
 export function deactivate(): void {

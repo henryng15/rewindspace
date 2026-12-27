@@ -34,6 +34,34 @@
         "command": "rewindspace.openStorage",
         "title": "Open Storage",
         "category": "Rewindspace"
+      },
+      {
+        "command": "rewindspace.timeline.filter",
+        "title": "Filter Timeline...",
+        "category": "Rewindspace",
+        "icon": "$(filter)"
+      },
+      {
+        "command": "rewindspace.timeline.clearFilter",
+        "title": "Clear Filter",
+        "category": "Rewindspace",
+        "icon": "$(close)"
+      },
+      {
+        "command": "rewindspace.timeline.refresh",
+        "title": "Refresh Timeline",
+        "category": "Rewindspace",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "rewindspace.timeline.loadMore",
+        "title": "Load Older Actions",
+        "category": "Rewindspace"
+      },
+      {
+        "command": "rewindspace.timeline.retry",
+        "title": "Retry Loading the Timeline",
+        "category": "Rewindspace"
       }
     ],
     "viewsContainers": {
@@ -48,8 +76,65 @@
     "views": {
       "rewindspace": [
         {
+          "id": "rewindspace.timeline",
+          "name": "Timeline"
+        },
+        {
           "id": "rewindspace.storage",
           "name": "Storage"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "rewindspace.timeline",
+        "contents": "Open a folder to protect it.\n[Open Folder](command:vscode.openFolder)",
+        "when": "workbenchState == empty"
+      },
+      {
+        "view": "rewindspace.timeline",
+        "contents": "No changes yet. Actions appear here as files change.",
+        "when": "rewindspace.timelineEmpty"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "rewindspace.timeline.filter",
+          "when": "view == rewindspace.timeline",
+          "group": "navigation@1"
+        },
+        {
+          "command": "rewindspace.timeline.clearFilter",
+          "when": "view == rewindspace.timeline && rewindspace.timelineFiltered",
+          "group": "navigation@2"
+        },
+        {
+          "command": "rewindspace.timeline.refresh",
+          "when": "view == rewindspace.timeline",
+          "group": "navigation@3"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "rewindspace.timeline.refresh",
+          "when": "false"
+        },
+        {
+          "command": "rewindspace.timeline.filter",
+          "when": "false"
+        },
+        {
+          "command": "rewindspace.timeline.clearFilter",
+          "when": "false"
+        },
+        {
+          "command": "rewindspace.timeline.loadMore",
+          "when": "false"
+        },
+        {
+          "command": "rewindspace.timeline.retry",
+          "when": "false"
         }
       ]
     },

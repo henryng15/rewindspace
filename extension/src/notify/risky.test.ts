@@ -281,25 +281,30 @@ describe("RiskyNotifier", () => {
 
 describe("riskyAct", () => {
   it("resumes for both resume buttons", () => {
-    const d = { resume: vi.fn(), info: vi.fn() };
+    const d = { resume: vi.fn(), info: vi.fn(), show: vi.fn() };
     riskyAct("resume", pausedNote(), d);
     riskyAct("resumeAndReview", pausedNote(), d);
     expect(d.resume).toHaveBeenCalledTimes(2);
     expect(d.resume).toHaveBeenCalledWith("ws1");
     expect(d.info).not.toHaveBeenCalled();
+    expect(d.show).not.toHaveBeenCalled();
   });
 
-  it("says that restore, show and why are not available yet", () => {
-    const d = { resume: vi.fn(), info: vi.fn() };
+  it("shows the action in the Timeline for show and why (T1.7.2)", () => {
+    const d = { resume: vi.fn(), info: vi.fn(), show: vi.fn() };
+    const n = note();
+    riskyAct("show", n, d);
+    riskyAct("why", n, d);
+    expect(d.show.mock.calls).toEqual([[n], [n]]);
+    expect(d.info).not.toHaveBeenCalled();
+  });
+
+  it("says that restore is not available yet", () => {
+    const d = { resume: vi.fn(), info: vi.fn(), show: vi.fn() };
     riskyAct("restore", note(), d);
-    riskyAct("show", note(), d);
-    riskyAct("why", note(), d);
     expect(d.resume).not.toHaveBeenCalled();
-    expect(d.info.mock.calls).toEqual([
-      ["Rewindspace: restoring from a notification is not available yet."],
-      ["Rewindspace: the Timeline view is not available yet."],
-      ["Rewindspace: the Timeline view is not available yet."],
-    ]);
+    expect(d.show).not.toHaveBeenCalled();
+    expect(d.info.mock.calls).toEqual([["Rewindspace: restoring from a notification is not available yet."]]);
   });
 });
 
