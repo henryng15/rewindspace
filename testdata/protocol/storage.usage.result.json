@@ -1,0 +1,12 @@
+{
+  "total_bytes": 52690944,
+  "pack_bytes": 50331648,
+  "content_bytes": 20971520,
+  "chunk_bytes": 25165824,
+  "manifest_bytes": 4096,
+  "unreferenced_bytes": 4190208,
+  "metadata_bytes": 2097152,
+  "git_link_bytes": 262144,
+  "other_bytes": 0,
+  "top_paths": [{ "path": "data/dump.sql", "bytes": 25169920, "versions": 3 }]
+}

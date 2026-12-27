@@ -156,8 +156,13 @@ type registry struct {
 	fills     sync.WaitGroup        // background fills of summaryCache
 	holdFill  func(context.Context) // tests: called as a fill starts
 	// fillCtx is the context of the fills, which stop cancels.
-	fillCtx       context.Context
-	fillCancel    context.CancelFunc
+	fillCtx    context.Context
+	fillCancel context.CancelFunc
+	// gcRuns holds the storage.gc runs, by workspace id (storage.go); a
+	// purge stops a run before it removes the store. Guarded by mu.
+	gcRuns map[string]*storageRun
+	// notifyGC sends storage.gc.finished to the connected clients.
+	notifyGC      atomic.Pointer[func(proto.StorageGCFinishedParams)]
 	notifyRestore atomic.Pointer[func(proto.RestoreProgressParams)]
 	// holdRestore is a seam for tests: a restore that restore.apply
 	// started calls it, with the capture's context, once it is recorded

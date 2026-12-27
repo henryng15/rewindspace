@@ -434,7 +434,7 @@ func TestCompactGoesOnPastAnUnreadablePack(t *testing.T) {
 func TestCompactPackAlreadyRemoved(t *testing.T) {
 	s := openObjStore(t, t.TempDir(), testKeys(1))
 	var rep CompactReport
-	if read, err := s.compactPack(t.Context(), 7, PackFileName(7, true), &rep); err != nil || read != 0 || rep != (CompactReport{}) {
+	if read, err := s.compactPack(t.Context(), 7, PackFileName(7, true), &rep, false); err != nil || read != 0 || rep != (CompactReport{}) {
 		t.Fatalf("compactPack of a missing pack = %+v, %d bytes read, %v; want nothing", rep, read, err)
 	}
 }

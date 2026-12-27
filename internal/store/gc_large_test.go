@@ -13,7 +13,7 @@ import (
 // 9 days before gcNow, to m in one transaction, with an object of 100
 // bytes for each version spread over 50 packs. With a 1-day retention GC
 // expires the first version of every path and sweeps its object.
-func fillGCStore(t *testing.T, m *Meta, n int) {
+func fillGCStore(t testing.TB, m *Meta, n int) {
 	t.Helper()
 	ctx := t.Context()
 	tx, err := m.db.BeginTx(ctx, nil)

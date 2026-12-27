@@ -164,7 +164,10 @@ type wsCapture struct {
 	// that restore.apply started runs.
 	complete   atomic.Int64
 	restoreRun atomic.Bool
-	// Read and written by quotaLoop only: the newest capture time of the
+	// gcMu makes the runs of the quota policy and of storage.gc (T1.5.9)
+	// on the store one at a time.
+	gcMu sync.Mutex
+	// Read and written under gcMu only: the newest capture time of the
 	// rows up to the id newestID (clockSuspect), and the back-off of each
 	// step of retention whose last GC removed nothing (gcDue), for the
 	// set retention gcDays.

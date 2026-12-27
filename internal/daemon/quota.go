@@ -155,12 +155,24 @@ func (c *wsCapture) quotaLoop() {
 	}
 }
 
-// relieve runs the policy once: while the store is over its quota, or the
-// policy is in force, GC and compaction run at each step of retention
-// until the store is under its quota, and what is refused is set from the
-// size of the store then. A step whose last GC removed nothing is skipped
-// until its back-off ends (gcDue).
+// relieve runs the policy once (relieveStore), then the rescan when the
+// quota refuses less. The rescan reads the workspace, not the store, so a
+// storage.gc run may go on meanwhile: gcMu is not held through it.
 func (c *wsCapture) relieve(ctx context.Context) {
+	if c.relieveStore(ctx) {
+		c.quotaRescan(ctx)
+	}
+}
+
+// relieveStore runs the policy on the store: while the store is over its
+// quota, or the policy is in force, GC and compaction run at each step of
+// retention until the store is under its quota, and what is refused is set
+// from the size of the store then. A step whose last GC removed nothing is
+// skipped until its back-off ends (gcDue). It reports whether the quota
+// refuses less, so the workspace is scanned again.
+func (c *wsCapture) relieveStore(ctx context.Context) bool {
+	c.gcMu.Lock()
+	defer c.gcMu.Unlock()
 	c.mu.Lock()
 	quota, days := c.quotaBytes(c.quotaGiB), c.retentionDays
 	c.mu.Unlock()
@@ -169,7 +181,7 @@ func (c *wsCapture) relieve(ctx context.Context) {
 	size := measureStore(c.dir)
 	if size < quota && !c.pressed() {
 		c.gcIdle = nil
-		return
+		return false
 	}
 	if hold := c.reg.holdRelieve; hold != nil {
 		hold(ctx)
@@ -216,7 +228,7 @@ func (c *wsCapture) relieve(ctx context.Context) {
 					c.log.Warn("quota: compaction failed", "err", err)
 				}
 				if ctx.Err() != nil {
-					return
+					return false
 				}
 				size = measureStore(c.dir)
 			}
@@ -229,7 +241,7 @@ func (c *wsCapture) relieve(ctx context.Context) {
 		}
 	}
 	if ctx.Err() != nil {
-		return
+		return false
 	}
 	from := refuseFrom(size, quota)
 	if from != quotaOff {
@@ -242,9 +254,7 @@ func (c *wsCapture) relieve(ctx context.Context) {
 	if c.shortened.Swap(shortened) != shortened && shortened > 0 {
 		c.log.Warn("quota: retention shortened", "days", shortened)
 	}
-	if from > was {
-		c.quotaRescan(ctx)
-	}
+	return from > was
 }
 
 // canRelease reports whether the links of Git objects may be released

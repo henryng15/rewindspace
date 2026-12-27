@@ -1,0 +1,19 @@
+{
+  "coverage": {
+    "in_scope": 1840,
+    "protected": 1838,
+    "excluded": [
+      { "class": "excluded_default", "rule": "node_modules/", "folders": 3, "files": 0 },
+      { "class": "excluded_secret", "rule": ".env", "folders": 0, "files": 1 }
+    ],
+    "max_file_bytes": 33554432,
+    "oversize": [{ "path": "data/dump.sql", "size": 52428800 }],
+    "oversize_total": 1,
+    "unwatched": ["vendor/big"],
+    "unwatched_total": 1,
+    "partial": false
+  },
+  "last_durable_ms": 1766677201500,
+  "gaps": [{ "from_ms": 1766670000000, "to_ms": 1766670004000, "scope": "vendor/big", "reason": "backpressure" }],
+  "gaps_total": 1
+}

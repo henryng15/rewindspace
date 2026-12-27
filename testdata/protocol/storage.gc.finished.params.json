@@ -1,0 +1,6 @@
+{
+  "workspace_id": "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
+  "freed_bytes": 8388608,
+  "busy": true,
+  "error": "storage.gc stopped: the capture of the workspace stopped, its history was purged or the daemon stopped; what it removed stays removed"
+}
