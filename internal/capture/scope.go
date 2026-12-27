@@ -30,6 +30,11 @@ const (
 	// Whether they are protected depends on Git protection (P1-FR-07):
 	// they are L0 when the store is on another filesystem.
 	GitObjects
+	// Unsupported paths are in an unsupported subtree (spec 6.3, T1.2.16):
+	// at or below a mount point inside the workspace whose filesystem type
+	// is not on the allow-list (Mounts.Unsupported). Nothing there is
+	// watched, scanned or captured. Its Rule is the filesystem type.
+	Unsupported
 )
 
 // String returns a stable id for the class.
@@ -45,6 +50,8 @@ func (c Class) String() string {
 		return "excluded_secret"
 	case GitObjects:
 		return "git_objects"
+	case Unsupported:
+		return "unsupported_subtree"
 	}
 	return fmt.Sprintf("class(%d)", int(c))
 }
@@ -135,7 +142,80 @@ type Scope struct {
 	rules          []userRule
 	protectSecrets bool
 	protectGitDir  bool
+	mounts         Mounts
 }
+
+// Mounts are the mount points inside a workspace, from its mount table
+// (spec 6.3, T1.2.16). Paths are slash-separated and relative to the
+// workspace root. The maps are only read once given to WithMounts.
+type Mounts struct {
+	// Unsupported maps the folder of each mount of a refused type to its
+	// filesystem type: an unsupported subtree. "." is the root itself,
+	// which makes every path of the workspace unsupported.
+	Unsupported map[string]string
+	// Supported holds the folders of the other mounts. A scan enters a
+	// folder that is the root of a mount only when it is one of them, so a
+	// mount made since the mount table was last read is not entered.
+	Supported map[string]bool
+	// Since maps the folder of each mount point, "." included, to the id
+	// of the newest version stored when the mount was first seen there. A
+	// known path below it whose latest version is not newer was captured
+	// before the mount hid it: a scan that does not find it keeps it and
+	// gives it no tombstone, since it was not deleted (spec 6.3).
+	Since map[string]int64
+}
+
+// WithMounts returns a copy of s with the mount points m in place of
+// those s had.
+func (s *Scope) WithMounts(m Mounts) *Scope {
+	c := *s
+	c.mounts = m
+	return &c
+}
+
+// unsupported returns the filesystem type of segs when it is the folder of
+// an unsupported subtree, or any path while the root is one.
+func (s *Scope) unsupported(segs []string) (string, bool) {
+	if len(s.mounts.Unsupported) == 0 {
+		return "", false
+	}
+	if typ, ok := s.mounts.Unsupported["."]; ok {
+		return typ, true // every path is in it
+	}
+	typ, ok := s.mounts.Unsupported[strings.Join(segs, "/")]
+	return typ, ok
+}
+
+// rootUnsupported reports whether the root itself is an unsupported
+// subtree.
+func (s *Scope) rootUnsupported() bool {
+	_, ok := s.mounts.Unsupported["."]
+	return ok
+}
+
+// hidden reports whether the known path rel, whose latest version has the
+// id version, was captured before the deepest mount point at or above it
+// was first seen (Mounts.Since): that mount hides it.
+func (s *Scope) hidden(rel string, version int64) bool {
+	if len(s.mounts.Since) == 0 {
+		return false
+	}
+	for d := rel; ; d = path.Dir(d) {
+		if w, ok := s.mounts.Since[d]; ok {
+			return version <= w
+		}
+		if d == "." {
+			return false
+		}
+	}
+}
+
+// mountPoint reports whether rel is the folder of a supported mount that
+// a scan may enter.
+func (s *Scope) mountPoint(rel string) bool { return s.mounts.Supported[rel] }
+
+// Mounts returns the mount points of s.
+func (s *Scope) Mounts() Mounts { return s.mounts }
 
 // NewScope returns the engine for a workspace. fsys is the workspace root
 // (os.DirFS(root)); positive identification reads marker files from it.
@@ -183,9 +263,13 @@ func (s *Scope) Decide(rel string, isDir bool) Decision {
 // decideOne decides the path segs on its own, ignoring its ancestors.
 // A file under the root .git/ is first checked for protectGitDir and then
 // for being a Git object. Defaults come next, outside .git/ only, then the
-// secret policy, then user rules.
+// secret policy, then user rules, and last the unsupported subtrees: a
+// rule that excludes such a folder wins, so it is excluded and not
+// unsupported (spec 6.3). A default whose marker file is inside the folder
+// is not checked there, since nothing in an unsupported subtree is read.
 func (s *Scope) decideOne(segs []string, isDir bool) Decision {
 	n := len(segs)
+	fsType, fenced := s.unsupported(segs)
 	// Inside the root .git/ the default directory rules do not apply, and
 	// the secret patterns do not apply to the names that Git chooses, under
 	// the refs/, logs/ and objects/ of a Git directory and under the refs/
@@ -204,7 +288,7 @@ func (s *Scope) decideOne(segs []string, isDir bool) Decision {
 		}
 	}
 	if isDir && !inGit {
-		if r, ok := defaultDirs[segs[n-1]]; ok && s.identified(segs, r) {
+		if r, ok := defaultDirs[segs[n-1]]; ok && (!fenced || r.marker == "" || r.sibling && !s.rootUnsupported()) && s.identified(segs, r) {
 			return Decision{Class: ExcludedDefault, Rule: r.rule}
 		}
 	}
@@ -217,6 +301,9 @@ func (s *Scope) decideOne(segs []string, isDir bool) Decision {
 	}
 	if r := s.lastMatch(segs, isDir); r != nil && !r.negate {
 		return Decision{Class: ExcludedUser, Rule: r.text, Secret: secret != ""}
+	}
+	if fenced {
+		return Decision{Class: Unsupported, Rule: fsType}
 	}
 	return Decision{Rule: secret, Secret: secret != ""}
 }

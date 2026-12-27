@@ -219,9 +219,9 @@ Registration MUST refuse a workspace whose root is on any filesystem type that i
 - The status is Degraded with cause `unsupported_subtree`, which names each such folder and its type (section 7).
 - Every barrier returns `barrier_ok = false` with an `unsupported_filesystem` gap for it (section 2.2), unless the user excludes the folder by a rule; then it is listed as excluded and not protected.
 - A mount point whose type is on the allow-list is watched and captured like any other folder, unless it is inside an unsupported subtree: nothing under an unsupported subtree is entered, whatever its type.
-- Versions captured under a folder before a mount hides it are kept. The hidden paths get no tombstone and no missed marker, because they were not deleted; they are shown as not protected while the mount is there. When the mount goes away, a reconcile scan of the folder records what changed, as the reconcile after a daemon restart does.
+- Versions captured under a folder before a mount hides it are kept, whatever the type of the mount, on the allow-list or not. (Owner decision of 2026-12-26, in chat.) The hidden paths get no tombstone and no missed marker, because they were not deleted; under an unsupported subtree they are shown as not protected while the mount is there. The files of a mount whose type is on the allow-list are captured as usual. When the mount goes away, a reconcile scan of the folder records what changed, as the reconcile after a daemon restart does.
 - A restore never writes into an unsupported subtree: `restore.plan` lists each target path there under `not_restorable` with reason `unsupported_filesystem`, and it can be restored to a copy elsewhere (section 4.1).
-- If the workspace root itself becomes a mount of a refused type after registration, the workspace is Unprotected with cause `unsupported_fs`, as a refused registration would be, until the mount goes away.
+- If the workspace root itself becomes a mount of a refused type after registration, the workspace is Unprotected with cause `unsupported_fs`, as a refused registration would be, until the mount goes away. If a change of the mount table leaves the root out of reach (a mount above it goes away), the workspace is Unprotected until the root is back; capture then starts again.
 
 ### 6.4 Later
 

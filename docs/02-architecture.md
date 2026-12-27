@@ -113,6 +113,7 @@ $DATA_DIR/                      # 0700
     meta.sqlite3-wal
     alive                       # empty; its modification time says when capture last ran (T1.2.12)
     ingested                    # empty; there once the initial ingest is done (T1.2.8, Phase 1 section 5.3)
+    mounts.json                 # mount points inside the workspace, by filesystem id, and the newest version id when each was first seen (T1.2.16, spec 6.3)
     packs/
       00/0000000001.pack        # sealed, immutable
       00/0000000002.pack.open   # current pack, append-only
