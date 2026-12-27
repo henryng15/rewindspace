@@ -125,36 +125,72 @@ type mountRecord struct {
 }
 
 // mountFS names the filesystem of m: its f_fsid, or, when it has none, its
-// device number and source. Only a supported mount is asked for its
-// f_fsid: statfs could hang on a network filesystem, and the scans never
-// enter a refused mount, so its Since does not count.
+// device number and source (devFS). Only a supported mount is asked for
+// its f_fsid: statfs could hang on a network filesystem, and the scans
+// never enter a refused mount, so its Since does not count.
 func mountFS(m mounts.Mount) string {
 	if !m.Class().Refused() {
 		if id := fsIDOf(m.Dir); id != 0 {
 			return fmt.Sprintf("fsid:%016x", id)
 		}
 	}
-	return "dev:" + m.MajorMinor + ":" + m.Device
+	return devFS(m)
 }
 
-// since fills fence.Since for the mount points of tops, from the records
-// of the mount points seen before (old, nil when there are none or they
-// cannot be read) and the newest version id now (last), and returns the
-// records to keep. A mount point seen before with the same filesystem,
-// type and folder keeps its id, whatever its source path; any other gets
-// last, since the versions so far were captured before the mount hid them
-// (spec 6.3). Without earlier records a mount point counts as there from
-// the start (0), unless the store has paths below it (known): then the
-// records were lost, and it counts as new, so no file it may hide gets a
-// tombstone. The root always counts as there from the start: as new, no
-// file deleted while the daemon was stopped would get a tombstone.
-func since(fence *capture.Mounts, tops map[string]mounts.Mount, old map[string]mountRecord, last int64, known func(rel string) bool) map[string]mountRecord {
+// devFS names the filesystem of m by its device number and source.
+func devFS(m mounts.Mount) string { return "dev:" + m.MajorMinor + ":" + m.Device }
+
+// covered reports whether a mount later in list than m is on a folder
+// above the folder of m: statfs of the folder of m then resolves through
+// that mount and names its filesystem, not the one of m (T1.2.21).
+func covered(list []mounts.Mount, m mounts.Mount) bool {
+	i := slices.Index(list, m)
+	if i < 0 {
+		return false
+	}
+	dir := filepath.Clean(m.Dir)
+	for _, x := range list[i+1:] {
+		up := filepath.Clean(x.Dir)
+		if up != dir && (up == "/" || strings.HasPrefix(dir, up+"/")) {
+			return true
+		}
+	}
+	return false
+}
+
+// since fills fence.Since for the mount points of tops, from the mount
+// table list, the records of the mount points seen before (old, nil when
+// there are none or they cannot be read) and the newest version id now
+// (last), and returns the records to keep. A mount point seen before with
+// the same filesystem, type and folder keeps its id, whatever its source
+// path; any other gets last, since the versions so far were captured
+// before the mount hid them (spec 6.3). A mount covered by a later mount
+// on a folder above it keeps the filesystem stored for it, as statfs of
+// its folder names the covering one; one first seen covered is stored by
+// devFS, which matches it once it is no longer covered (T1.2.21). Without
+// earlier records a mount point counts as there from the start (0),
+// unless the store has paths below it (known): then the records were
+// lost, and it counts as new, so no file it may hide gets a tombstone.
+// The root always counts as there from the start: as new, no file deleted
+// while the daemon was stopped would get a tombstone.
+func since(fence *capture.Mounts, tops map[string]mounts.Mount, list []mounts.Mount, old map[string]mountRecord, last int64, known func(rel string) bool) map[string]mountRecord {
 	fence.Since = map[string]int64{}
 	recs := map[string]mountRecord{}
 	for rel, m := range tops {
-		fs := mountFS(m)
+		fs := ""
+		if rel == "." || !covered(list, m) {
+			fs = mountFS(m)
+		}
 		r, ok := old[rel]
-		if !ok || r.FS != fs || r.Type != m.Type || r.Root != m.Root {
+		switch {
+		case ok && r.Type == m.Type && r.Root == m.Root && (fs == "" || r.FS == fs || r.FS == devFS(m)):
+			if fs != "" {
+				r.FS = fs
+			}
+		default:
+			if fs == "" {
+				fs = devFS(m)
+			}
 			r = mountRecord{FS: fs, Type: m.Type, Root: m.Root}
 			if old != nil || rel != "." && known(rel) {
 				r.Since = last
@@ -163,6 +199,70 @@ func since(fence *capture.Mounts, tops map[string]mounts.Mount, old map[string]m
 		recs[rel], fence.Since[rel] = r, r.Since
 	}
 	return recs
+}
+
+// shownMounts are the mount points that one scan, run with scope, found
+// to hide nothing (capture.ScanResult.Unhidden).
+type shownMounts struct {
+	scope *capture.Scope
+	dirs  []string
+}
+
+// noteShown keeps the mount points that res, a scan run with scope, found
+// to hide nothing, and asks the poll of the mount table to end their
+// hidden state (show).
+func (c *wsCapture) noteShown(scope *capture.Scope, res capture.ScanResult) {
+	if len(res.Unhidden) == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.shown = append(c.shown, shownMounts{scope, res.Unhidden})
+	c.mu.Unlock()
+	c.reg.pokeMounts()
+}
+
+// show ends the hidden state of the mount points that a scan found to
+// hide nothing (noteShown, T1.2.21). Their Since goes to 0, in mountsFile
+// and in the scope in force, which the scheduler and, through the
+// rescanner, the watcher get, so a known path below one that a later scan
+// does not find gets its tombstone again. A Since that moved although the
+// filesystem did not change (an xfs device renamed, mountsFile lost) so
+// ends at the first full scan of the mount point. A scan counts only
+// while the scope it ran with is in force: a change of the mount table
+// puts another in force, whose mount points it did not check. The caller
+// holds r.mu.
+func (c *wsCapture) show() {
+	c.mu.Lock()
+	var dirs []string
+	for _, s := range c.shown {
+		for _, d := range s.dirs {
+			if s.scope == c.scope && c.fence.Since[d] > 0 && !slices.Contains(dirs, d) {
+				dirs = append(dirs, d)
+			}
+		}
+	}
+	c.shown = nil
+	if len(dirs) == 0 || c.idle {
+		c.mu.Unlock()
+		return
+	}
+	fence, recs := c.fence, maps.Clone(c.records)
+	fence.Since = maps.Clone(fence.Since)
+	for _, d := range dirs {
+		r := recs[d]
+		r.Since, fence.Since[d] = 0, 0
+		recs[d] = r
+	}
+	scope := c.scope.WithMounts(fence)
+	c.fence, c.records, c.scope, c.want = fence, recs, scope, scope
+	c.mu.Unlock()
+	c.sched.SetScope(scope)
+	c.saveMountRecords(recs)
+	c.log.Info("mount points hide nothing: their hidden state ended", "dirs", dirs)
+	select {
+	case c.rescan <- struct{}{}:
+	default:
+	}
 }
 
 // knownUnder reports whether the store has paths below the folder rel; a
@@ -240,7 +340,7 @@ func (c *wsCapture) readFence() {
 		return
 	}
 	c.fence, c.tops = mountsIn(c.root, list)
-	c.records = since(&c.fence, c.tops, c.loadMountRecords(), c.lastVersion(), c.knownUnder)
+	c.records = since(&c.fence, c.tops, list, c.loadMountRecords(), c.lastVersion(), c.knownUnder)
 	c.saveMountRecords(c.records)
 }
 
@@ -259,6 +359,7 @@ func (c *wsCapture) readFence() {
 // force (tops) only once the scope has it and its scans are asked for, so
 // a barrier that waits for it waits for them too. The caller holds r.mu.
 func (c *wsCapture) mountsChanged(list []mounts.Mount) (restart bool) {
+	c.show()
 	fence, tops := mountsIn(c.root, list)
 	if c.rootGone.Load() && c.rootReachable() {
 		// The root is back. Its new mount can have the same line as the
@@ -287,7 +388,7 @@ func (c *wsCapture) mountsChanged(list []mounts.Mount) (restart bool) {
 	if old2 == nil { // the table could not be read at the start
 		old2 = c.loadMountRecords()
 	}
-	recs := since(&fence, tops, old2, c.lastVersion(), c.knownUnder)
+	recs := since(&fence, tops, list, old2, c.lastVersion(), c.knownUnder)
 	c.mu.Lock()
 	for rel, m := range tops {
 		if old[rel] != m {

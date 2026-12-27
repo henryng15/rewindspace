@@ -342,6 +342,7 @@ func (c *wsCapture) barrierScan(ctx context.Context, dir string, gaps map[proto.
 		}
 		if out.err == nil {
 			out.res, out.err = capture.Scan(c.root, scope, dir, c.table)
+			c.noteShown(scope, out.res)
 		}
 		c.sched.Scanned(w, out.res, out.err)
 		c.nudge()

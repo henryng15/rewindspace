@@ -159,9 +159,12 @@ type Mounts struct {
 	Supported map[string]bool
 	// Since maps the folder of each mount point, "." included, to the id
 	// of the newest version stored when the mount was first seen there. A
-	// known path below it whose latest version is not newer was captured
-	// before the mount hid it: a scan that does not find it keeps it and
-	// gives it no tombstone, since it was not deleted (spec 6.3).
+	// known path below one whose latest version is not newer was captured
+	// before that mount hid it: a scan that does not find it keeps it and
+	// gives it no tombstone, since it was not deleted (spec 6.3). Every
+	// mount point at or above the path counts, not only the deepest: a
+	// mount that a later mount on a folder above it covers is still
+	// listed, and the later mount hides its files (T1.2.21).
 	Since map[string]int64
 }
 
@@ -194,18 +197,26 @@ func (s *Scope) rootUnsupported() bool {
 }
 
 // hidden reports whether the known path rel, whose latest version has the
-// id version, was captured before the deepest mount point at or above it
-// was first seen (Mounts.Since): that mount hides it.
+// id version, was captured before a mount point at or above it was first
+// seen (Mounts.Since): that mount hides it.
 func (s *Scope) hidden(rel string, version int64) bool {
+	return len(s.hiders(rel, version)) > 0
+}
+
+// hiders returns the mount points of Mounts.Since at or above rel whose
+// Since is not below version: each may hide the known path rel, whose
+// latest version has the id version.
+func (s *Scope) hiders(rel string, version int64) []string {
 	if len(s.mounts.Since) == 0 {
-		return false
+		return nil
 	}
+	var out []string
 	for d := rel; ; d = path.Dir(d) {
-		if w, ok := s.mounts.Since[d]; ok {
-			return version <= w
+		if w, ok := s.mounts.Since[d]; ok && version <= w {
+			out = append(out, d)
 		}
 		if d == "." {
-			return false
+			return out
 		}
 	}
 }

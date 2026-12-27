@@ -333,3 +333,130 @@ func TestScanHiddenCheckWithWriter(t *testing.T) {
 		t.Fatal("Scan with a writer on the table did not end: deadlock")
 	}
 }
+
+// T1.2.21: a scan that walks the whole folder of a mount point whose
+// Since is above 0 and finds every known path below it that the mount
+// could hide (latest version not newer than Since) reports it as
+// Unhidden, so the daemon can end its hidden state. A path newer than
+// Since that is gone is a real delete and does not count against it. A
+// scan below the mount point, a path kept as hidden, an unreadable folder
+// or a mount root the scope does not know leaves it out.
+func TestScanUnhidden(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "m/a.txt", "a")
+	put(t, root, "m/deep/b.txt", "b")
+	put(t, root, "n/c.txt", "c")
+	put(t, root, "p/d.txt", "d")
+	put(t, root, "q/e.txt", "e")
+	put(t, root, "zero/f.txt", "f")
+	known := NewTable()
+	for p, v := range map[string]int64{
+		"m/a.txt": 5, "m/deep/b.txt": 10, // present, hideable
+		"n/c.txt": 3, "n/gone.txt": 4, // gone.txt hidden by n
+		"p/d.txt": 2, "p/new.txt": 12, // new.txt captured after the mount and deleted
+		"q/e.txt": 1, "q/locked/x.txt": 1, // q/locked cannot be read
+		"zero/f.txt": 1,
+	} {
+		if err := known.Upsert(p, func(e *Entry) {
+			e.Stat, e.Version, e.State = Stat{Mode: unix.S_IFREG | 0o600, Size: 1, Inode: uint64(v)}, v, PathClean
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	locked := os.Geteuid() != 0
+	if locked {
+		if err := os.MkdirAll(filepath.Join(root, "q/locked"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(root, "q/locked"), 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(filepath.Join(root, "q/locked"), 0o700) })
+	}
+	m := Mounts{
+		Supported: map[string]bool{"m": true, "n": true, "p": true, "q": true, "zero": true, "absent": true},
+		Since:     map[string]int64{".": 0, "m": 10, "n": 10, "p": 10, "q": 10, "zero": 0, "absent": 10},
+	}
+	s := fenced(t, root, m)
+	scan := func(dir string) []string {
+		t.Helper()
+		res, err := Scan(root, s, dir, known)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Unhidden
+	}
+	if !locked {
+		// q/locked is then missing, so q/locked/x.txt is kept as hidden.
+		t.Log("running as root: q/locked is not made unreadable")
+	}
+	equal(t, "unhidden after a full scan", scan("."), []string{"m", "p"})
+	equal(t, "unhidden after a scan of m", scan("m"), []string{"m"})
+	equal(t, "unhidden after a scan below m", scan("m/deep"), nil)
+
+	// The root's own mount point, when every known path is found.
+	root2 := t.TempDir()
+	put(t, root2, "a.txt", "a")
+	put(t, root2, "b/c.txt", "c")
+	known2 := NewTable()
+	for p, v := range map[string]int64{"a.txt": 1, "b/c.txt": 2} {
+		if err := known2.Upsert(p, func(e *Entry) {
+			e.Stat, e.Version, e.State = Stat{Mode: unix.S_IFREG | 0o600, Size: 1, Inode: uint64(v)}, v, PathClean
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := Scan(root2, fenced(t, root2, Mounts{Since: map[string]int64{".": 5}}), ".", known2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, "unhidden root", res.Unhidden, []string{"."})
+	// A folder that is the root of a mount the scope does not know is not
+	// entered: the root's paths below it cannot be checked.
+	old := statx
+	statx = func(fd int, p string, flags, mask int, stx *unix.Statx_t) error {
+		err := old(fd, p, flags, mask, stx)
+		var st unix.Stat_t
+		if err == nil && unix.Fstat(fd, &st) == nil {
+			if fi, e := os.Stat(filepath.Join(root2, "b")); e == nil && fi.Sys().(*syscall.Stat_t).Ino == st.Ino {
+				stx.Attributes_mask |= unix.STATX_ATTR_MOUNT_ROOT
+				stx.Attributes |= unix.STATX_ATTR_MOUNT_ROOT
+			}
+		}
+		return err
+	}
+	t.Cleanup(func() { statx = old })
+	res, err = Scan(root2, fenced(t, root2, Mounts{Since: map[string]int64{".": 5}}), ".", known2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, "unhidden root with an unknown mount below it", res.Unhidden, nil)
+}
+
+// T1.2.21 review (blocking 1): a mount on a/b that a later mount on a
+// covers is still a mount point of Mounts.Since. A known path below both
+// is judged by the largest Since among them, so a file of a/b captured
+// before the mount on a hides it is kept, and a is not listed in
+// Unhidden; a file captured after the mount on a and gone is deleted.
+func TestScanCoveredMountHides(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "a/b/here.txt", "here")
+	known := NewTable()
+	for p, v := range map[string]int64{"a/b/here.txt": 3, "a/b/x.txt": 5, "a/b/y.txt": 12} {
+		if err := known.Upsert(p, func(e *Entry) {
+			e.Stat, e.Version, e.State = Stat{Mode: unix.S_IFREG | 0o600, Size: 1, Inode: uint64(v)}, v, PathClean
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := Mounts{Supported: map[string]bool{"a": true, "a/b": true}, Since: map[string]int64{".": 0, "a": 10, "a/b": 0}}
+	res, err := Scan(root, fenced(t, root, m), ".", known)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, "changes", describe(res.Changes), []string{"modified a/b/here.txt", "deleted a/b/y.txt"})
+	if _, ok := res.State["a/b/x.txt"]; !ok {
+		t.Error("a/b/x.txt, hidden by the mount on a, left the scan's state")
+	}
+	equal(t, "unhidden", res.Unhidden, nil)
+}

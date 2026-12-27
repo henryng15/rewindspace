@@ -218,11 +218,13 @@ type wsCapture struct {
 	// scope put in force gets, and tops the mount on top at each of them,
 	// from the last mount table read (mounts.go, spec 6.3). extra are the
 	// folders whose mount changed, which the rescanner scans next.
-	// records are the mount points seen, as kept in mountsFile.
+	// records are the mount points seen, as kept in mountsFile. shown
+	// are the mount points that scans found to hide nothing (show).
 	fence   capture.Mounts
 	tops    map[string]mounts.Mount
 	extra   []string
 	records map[string]mountRecord
+	shown   []shownMounts
 	// want is a scope the watcher does not have yet, or nil; full asks
 	// for a scan of the whole workspace once the watcher has it.
 	want *capture.Scope
@@ -706,6 +708,7 @@ func (c *wsCapture) rescanner() {
 				return
 			}
 			res, err := capture.Scan(c.root, scope, w.Path, c.table)
+			c.noteShown(scope, res)
 			if w.Path == "." && c.ingesting.Load() {
 				c.ingest(&res, err)
 			}
@@ -1007,7 +1010,9 @@ func (c *wsCapture) do(j job) {
 	}
 	switch w.Kind {
 	case capture.WorkScan:
-		res, err := capture.Scan(c.root, c.currentScope(), w.Path, c.table)
+		scope := c.currentScope()
+		res, err := capture.Scan(c.root, scope, w.Path, c.table)
+		c.noteShown(scope, res)
 		c.sched.Scanned(w, res, err)
 		if w.Path == "." && w.Version == 0 {
 			c.mu.Lock()

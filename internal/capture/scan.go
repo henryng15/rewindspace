@@ -117,6 +117,10 @@ type ScanResult struct {
 	// or whose entries could not be stat'ed (EACCES, EPERM). Known paths
 	// below them are neither deleted nor changed: the scan cannot tell.
 	Unreadable []string
+	// Unhidden lists, sorted, the mount points of Mounts.Since with a
+	// Since above 0 whose whole folder the scan walked and below which it
+	// found every known path that the mount could hide (T1.2.21).
+	Unhidden []string
 }
 
 // Scan compares the in-scope files and symlinks at or below dir with
@@ -145,8 +149,10 @@ type ScanResult struct {
 // mount table was read; its known paths keep their known tuple, and the
 // caller scans it once the scope has the mount. A known path that a mount
 // hides is not deleted either: one below a mount point of Mounts.Since
-// whose latest version is not newer than the mount (spec 6.3). Other file
-// types (FIFOs, sockets, devices) are not files in scope. An entry or directory that vanishes or is replaced while the
+// whose latest version is not newer than that mount (spec 6.3); a mount
+// point whose folder the scan walked to the end with no such path kept,
+// and nothing there left unchecked, is listed in Unhidden (T1.2.21).
+// Other file types (FIFOs, sockets, devices) are not files in scope. An entry or directory that vanishes or is replaced while the
 // scan runs (between openat, getdents and fstatat) counts as absent. The
 // root must be a directory that can be opened and listed: a missing root
 // is an error, never the deletion of every known file.
@@ -193,6 +199,9 @@ type scanner struct {
 	// hidden lists the folders not entered because each is the root of a
 	// mount that the scope does not know (T1.2.16).
 	hidden []string
+	// walked lists the mount points of Mounts.Since with a Since above 0
+	// whose folder was walked to the end (T1.2.21).
+	walked []string
 }
 
 // gone reports whether err says that an entry vanished or was replaced
@@ -304,6 +313,9 @@ func (w *scanner) walk(d *os.File, rel string) error {
 			}
 			return err
 		}
+	}
+	if w.scope.mounts.Since[rel] > 0 {
+		w.walked = append(w.walked, rel)
 	}
 	return nil
 }
@@ -421,21 +433,49 @@ func (w *scanner) result(dir string, known Known) ScanResult {
 			gone = append(gone, missing{p, st})
 		}
 	}
+	// The mount points that a known path kept as hidden shows may hide
+	// something (T1.2.21).
+	hiding := map[string]bool{}
 	for _, m := range gone {
 		p := m.path
 		if w.scope.Decide(p, false).Class != InScope {
 			continue
 		}
 		if slices.ContainsFunc(w.unreadable, func(u string) bool { return inSubtree(p, u) }) ||
-			slices.ContainsFunc(w.hidden, func(h string) bool { return inSubtree(p, h) }) ||
-			w.scope.hidden(p, versionOf(known, p)) {
+			slices.ContainsFunc(w.hidden, func(h string) bool { return inSubtree(p, h) }) {
+			w.state[p] = m.st
+			continue
+		}
+		if ds := w.scope.hiders(p, versionOf(known, p)); len(ds) > 0 {
+			for _, d := range ds {
+				hiding[d] = true
+			}
 			w.state[p] = m.st
 			continue
 		}
 		res.Changes = append(res.Changes, Change{Kind: ChangeDeleted, Path: p})
 	}
+	res.Unhidden = w.unhidden(hiding)
 	slices.SortFunc(res.Changes, func(a, b Change) int { return strings.Compare(a.Path, b.Path) })
 	return res
+}
+
+// unhidden returns, sorted, the mount points walked to the end that hide
+// nothing: no known path below one that its Since may hide was kept as
+// hidden (hiding), and no folder at or below it, nor above it, could not
+// be read or was the root of a mount the scope does not know, since the
+// known paths there could not be checked.
+func (w *scanner) unhidden(hiding map[string]bool) []string {
+	var out []string
+	for _, d := range w.walked {
+		overlaps := func(u string) bool { return inSubtree(u, d) || inSubtree(d, u) }
+		if hiding[d] || slices.ContainsFunc(w.unreadable, overlaps) || slices.ContainsFunc(w.hidden, overlaps) {
+			continue
+		}
+		out = append(out, d)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // versionOf is the id of the latest version of the known path p, when
