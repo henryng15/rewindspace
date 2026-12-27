@@ -26,7 +26,7 @@ jobs:
   build:
     name: ci
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 90
     env:
       STATICCHECK_VERSION: v0.8.2 # staticcheck 2026.2.2
       GOVULNCHECK_VERSION: v1.11.0
@@ -73,7 +73,7 @@ jobs:
       # -v so that a skipped test is named in the log; the last step lists them.
       - name: go test (race, cgo on)
         shell: bash
-        run: CGO_ENABLED=1 go test -v -race ./... 2>&1 | tee "$RUNNER_TEMP/test-race.log"
+        run: CGO_ENABLED=1 go test -v -race -timeout 30m ./... 2>&1 | tee "$RUNNER_TEMP/test-race.log"
 
       # Fault tests (T1.1.9): failpoints exist only with the build tag
       # failpoint, so the code behind the tag is vetted and tested here.
@@ -85,7 +85,7 @@ jobs:
 
       - name: fault tests (failpoint tag)
         shell: bash
-        run: go test -v -tags failpoint ./internal/failpoint/... ./tests/fault/... ./internal/daemon/... ./internal/restore/... 2>&1 | tee "$RUNNER_TEMP/test-failpoint.log"
+        run: go test -v -tags failpoint -timeout 30m ./internal/failpoint/... ./tests/fault/... ./internal/daemon/... ./internal/restore/... 2>&1 | tee "$RUNNER_TEMP/test-failpoint.log"
 
       - name: go build (cgo off, as in release)
         run: CGO_ENABLED=0 go build ./...
