@@ -212,6 +212,81 @@ describe("watchTerminal", () => {
     expect(ev.event.cwd).toBe("");
   });
 
+  it("repeats the start's line at an end with an empty line, as fish reports it (T1.3.10)", () => {
+    const sink = recorder();
+    let now = 100;
+    disposables.push(watchTerminal(sink, () => ["/w"], () => now, () => "id"));
+    const exec = execution("npm test", "/w");
+    fake.start.fire({ execution: exec });
+    exec.commandLine.value = "";
+    now = 200;
+    fake.end.fire({ execution: exec, exitCode: 0 });
+    expect(sink.got.map(([, ev]) => ev.event)).toStrictEqual([
+      { id: "id", line: "npm test", cwd: ".", start_ms: 100 },
+      { id: "id", line: "npm test", cwd: ".", start_ms: 100, end_ms: 200, exit_code: 0 },
+    ]);
+  });
+
+  it("sends nothing for an empty Enter: an empty line at the start and at the end, and no exit code (T1.3.10)", () => {
+    const sink = recorder();
+    disposables.push(watchTerminal(sink, () => ["/w"], () => 1, () => "id"));
+    const exec = execution("", "/w");
+    fake.start.fire({ execution: exec });
+    expect(sink.got).toStrictEqual([]);
+    fake.end.fire({ execution: exec, exitCode: undefined });
+    // The same holds for an end whose start came before the extension did.
+    fake.end.fire({ execution: execution("", "/w"), exitCode: undefined });
+    expect(sink.got).toStrictEqual([]);
+  });
+
+  it("holds back the start of an empty line and sends only its end, with its start time, when it has an exit code (T1.3.10)", () => {
+    const sink = recorder();
+    let now = 300;
+    disposables.push(watchTerminal(sink, () => ["/w"], () => now, () => "id"));
+    // A nested `sh` in zsh: an empty line, but an exit code at its end.
+    const exec = execution("", "/w");
+    fake.start.fire({ execution: exec });
+    expect(sink.got).toStrictEqual([]);
+    now = 900;
+    fake.end.fire({ execution: exec, exitCode: 0 });
+    expect(sink.got.map(([, ev]) => ev.event)).toStrictEqual([
+      { id: "id", line: "", cwd: ".", start_ms: 300, end_ms: 900, exit_code: 0 },
+    ]);
+  });
+
+  it("holds back the start of an empty line and sends its end, with its start time, when the end has a line (T1.3.10)", () => {
+    const sink = recorder();
+    let now = 300;
+    disposables.push(watchTerminal(sink, () => ["/w"], () => now, () => "id"));
+    const exec = execution("", "/w");
+    fake.start.fire({ execution: exec });
+    exec.commandLine.value = "make";
+    now = 400;
+    fake.end.fire({ execution: exec, exitCode: undefined });
+    expect(sink.got.map(([, ev]) => ev.event)).toStrictEqual([
+      { id: "id", line: "make", cwd: ".", start_ms: 300, end_ms: 400 },
+    ]);
+  });
+
+  it("sends an end without a start that has an empty line but an exit code, starting at its end (review of T1.3.10)", () => {
+    const sink = recorder();
+    disposables.push(watchTerminal(sink, () => ["/w"], () => 9, () => "fresh"));
+    fake.end.fire({ execution: execution("", "/w"), exitCode: 2 });
+    expect(sink.got.map(([, ev]) => ev.event)).toStrictEqual([
+      { id: "fresh", line: "", cwd: ".", start_ms: 9, end_ms: 9, exit_code: 2 },
+    ]);
+  });
+
+  it("drops an empty line whose exit code is not a safe integer, as one without an exit code (review of T1.3.10)", () => {
+    const sink = recorder();
+    disposables.push(watchTerminal(sink, () => ["/w"], () => 1, () => "id"));
+    const exec = execution("", "/w");
+    fake.start.fire({ execution: exec });
+    fake.end.fire({ execution: exec, exitCode: 2 ** 53 });
+    fake.end.fire({ execution: execution("", "/w"), exitCode: 1.5 });
+    expect(sink.got).toStrictEqual([]);
+  });
+
   it("stops listening on dispose", () => {
     const d = watchTerminal(recorder(), () => ["/w"], () => 1, () => "id");
     d.dispose();
