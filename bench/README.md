@@ -20,7 +20,7 @@ Run them one at a time on an idle REF-WSL, nothing else running. Each writes one
 | 03, 04, 08 | `go run ./bench/harness run -machine REF-WSL -runs 5 -out bench/results C-CHURN` | `capture_latency_ms` p99 (and `daemon_lag_ms_p99`, `unstored_writes`); `missed_versions`; `busy_rss_mib` | about 1.5 min a run (50 s of churn), 8 min; each run writes about 2.5 GB in its temp folder and removes it |
 | 09 | `go run ./bench/harness run -machine REF-WSL -runs 5 -restore -out bench/results C-MEDIUM` | `restore_time_s` | 1.5 to 3 min a run, 8 to 15 min |
 | 11 | `go test -run '^$' -bench 'BenchmarkTimeline(List)?100k$' -count 5 ./internal/store ./internal/daemon` | first page of the Timeline of 100k actions, ms | 2 to 5 min |
-| 12 | none yet: the unit test of P0-NFR-01 mocks VS Code; a VS Code e2e test is proposed in the T1.8.3 row | | |
+| 12 | in `extension/`, 5 times: `xvfb-run -a npm run test:e2e -- activationTime` (needs `npm ci` and `go` on `PATH`; writes no JSON) | `activate_ms` on the `P1-NFR-12` output line: `ext.activate()` with the daemon running, 10 s after VS Code opened; the test fails at 200 ms | under 1 min a run |
 
 C-BINARY (4.3 GiB, generated on its first fetch) is used by no P1-NFR. About a quarter of its files, holding about two thirds of its bytes, are over the default `maxFileSizeMiB` of 32 and out of scope, so a run captures only the others.
 
