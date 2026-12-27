@@ -1,9 +1,11 @@
 import { realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
 import * as path from "node:path";
 
 import * as vscode from "vscode";
 
 import { DaemonClient } from "./daemon/client";
+import { type DemoDeps, DemoRunner, cleanPendingDemos, demoRecords, nodeDemoFs, runDemo } from "./demo";
 import { daemonPaths, locateDaemon } from "./daemon/paths";
 import { connectSocket, spawnDaemon } from "./daemon/spawn";
 import { RiskyNotifier, resolveFolders, riskyAct } from "./notify/risky";
@@ -22,6 +24,8 @@ import { type TimelineView, type TimelineWorkspace, registerTimeline } from "./t
 const DECISIONS_KEY = "rewindspace.folders";
 /** globalState key of the notifications shown once and remembered (T1.7.6). */
 const NOTIFIED_KEY = "rewindspace.notified";
+/** globalState key of the restore demo workspaces whose cleanup is not done (T1.7.7 review S1). */
+const DEMO_PENDING_KEY = "rewindspace.demoPending";
 
 /** What activate returns: the Timeline view, for the e2e tests (T1.7.2). */
 export interface ExtensionApi {
@@ -252,6 +256,23 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
     }),
   );
 
+  // The restore demo (T1.7.7): its pending cleanups are kept in globalState
+  // and done at each connection while no demo runs (review S1).
+  const demos = new DemoRunner();
+  const demoDeps: Omit<DemoDeps, "progress"> = {
+    request: (method, params, timeoutMs) => client.request(method, params, timeoutMs),
+    connected: () => client.state === "connected",
+    tempDir: () => tmpdir(),
+    fs: nodeDemoFs,
+    pending: {
+      list: () => demoRecords(context.globalState.get<unknown>(DEMO_PENDING_KEY)),
+      save: (records) => Promise.resolve(context.globalState.update(DEMO_PENDING_KEY, records)),
+    },
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    now: () => Date.now(),
+    info: (message) => void vscode.window.showInformationMessage(message),
+    error: (message) => void vscode.window.showErrorMessage(message),
+  };
   const pkg = context.extension.packageJSON as { version?: unknown };
   const client = new DaemonClient(typeof pkg.version === "string" ? pkg.version : "0.0.0", {
     connect: () => connectSocket(socket),
@@ -259,7 +280,14 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
     onState: (state) => {
       tracker.setConnection(state);
       statusNotes.connection(state);
-      if (state === "connected") syncFolders();
+      if (state === "connected") {
+        syncFolders();
+        if (!demos.running) {
+          cleanPendingDemos(demoDeps).catch((err: unknown) => {
+            void vscode.window.showErrorMessage(`Rewindspace could not remove an earlier restore demo: ${String(err)}`);
+          });
+        }
+      }
     },
     onError: (message) => {
       void vscode.window.showErrorMessage(message);
@@ -322,6 +350,23 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
     vscode.commands.registerCommand("rewindspace.resumeProtection", (row?: { type?: unknown; ws?: unknown }) =>
       resumeProtection(pauseDeps, row?.type === "paused" && typeof row.ws === "string" ? row.ws : undefined),
     ),
+  );
+  // The restore demo of the walkthrough (T1.7.7), one run at a time.
+  context.subscriptions.push(
+    vscode.commands.registerCommand("rewindspace.tryRestoreDemo", async () => {
+      const run = demos.start(async () =>
+        vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Restore demo" }, (progress) =>
+          runDemo({
+            ...demoDeps,
+            progress: (message) => {
+              progress.report({ message });
+            },
+          }),
+        ),
+      );
+      if (run === undefined) void vscode.window.showInformationMessage("The restore demo is already running.");
+      else await run;
+    }),
   );
   // Saves, terminal commands and Git HEAD changes, sent with events.ingest (T1.3.1).
   context.subscriptions.push(startEventSources((method, params) => client.request(method, params)));

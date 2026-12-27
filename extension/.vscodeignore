@@ -4,3 +4,4 @@
 !dist/extension.js
 !bin/linux-x64/**
 !media/rewindspace.svg
+!media/walkthrough/**

@@ -47,6 +47,11 @@
         "icon": "$(debug-continue)"
       },
       {
+        "command": "rewindspace.tryRestoreDemo",
+        "title": "Try the Restore Demo",
+        "category": "Rewindspace"
+      },
+      {
         "command": "rewindspace.timeline.filter",
         "title": "Filter Timeline...",
         "category": "Rewindspace",
@@ -106,6 +111,63 @@
         "view": "rewindspace.timeline",
         "contents": "No changes yet. Actions appear here as files change.",
         "when": "rewindspace.timelineEmpty"
+      }
+    ],
+    "walkthroughs": [
+      {
+        "id": "start",
+        "title": "Get Started with Rewindspace",
+        "description": "Protect a folder, read its status, and undo what a command changed.",
+        "steps": [
+          {
+            "id": "protect",
+            "title": "Protect a folder",
+            "description": "Rewindspace keeps versions of files changed by any tool, including terminal commands. When you open a folder, choose Protect in the prompt.\n[Open Folder](command:vscode.openFolder)",
+            "media": {
+              "markdown": "media/walkthrough/protect.md"
+            }
+          },
+          {
+            "id": "status",
+            "title": "Read the status bar",
+            "description": "The status bar shows whether new changes are captured, and why not when they are not. Click it for the Protection Report.\n[Show Protection Report](command:rewindspace.showReport)",
+            "media": {
+              "markdown": "media/walkthrough/status.md"
+            }
+          },
+          {
+            "id": "timeline",
+            "title": "See what changed",
+            "description": "The Timeline lists actions newest first, with how many files each one changed and how many can be restored.\n[Open the Timeline](command:workbench.view.extension.rewindspace)",
+            "media": {
+              "markdown": "media/walkthrough/timeline.md"
+            }
+          },
+          {
+            "id": "undo",
+            "title": "Undo an action",
+            "description": "When a command deletes many files, Rewindspace says how many can be restored and how many cannot. The demo saves, deletes and restores a file in a temporary folder, then removes the folder.\n[Try the Restore Demo](command:rewindspace.tryRestoreDemo)\n[Open the Timeline](command:workbench.view.extension.rewindspace)",
+            "media": {
+              "markdown": "media/walkthrough/undo.md"
+            }
+          },
+          {
+            "id": "pause",
+            "title": "Pause protection",
+            "description": "Pause Protection stops capture for the folder. New changes are not captured until you resume.\n[Pause Protection](command:rewindspace.pauseProtection)\n[Resume Protection](command:rewindspace.resumeProtection)",
+            "media": {
+              "markdown": "media/walkthrough/pause.md"
+            }
+          },
+          {
+            "id": "limits",
+            "title": "Know the limits",
+            "description": "Capture is best-effort: a version can be missed when a file changes again before it is read. Large files, excluded paths and some filesystems are not protected.\n[Open Settings](command:workbench.action.openSettings?%5B%22rewindspace%22%5D)",
+            "media": {
+              "markdown": "media/walkthrough/limits.md"
+            }
+          }
+        ]
       }
     ],
     "menus": {
