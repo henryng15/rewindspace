@@ -79,6 +79,11 @@ Honest, short, numeric. The UI states facts the daemon can prove and nothing mor
 | Resume Protection | information | `Protection resumed for app. Checking for changes made while paused.` | none |
 | Checkpoint while paused | information | `Protection is paused for app, so no checkpoint was created.` | `Resume` |
 | Restore while paused | information | `Protection is paused for app. Resume it to restore files.` | `Resume` |
+| Pause refused during a restore (T1.7.8, provisional) | error | `Rewindspace cannot pause protection for app while a restore is being applied.` (daemon `restore_applying` or `restore_in_progress`) | none |
+| Resume, folder not paused (T1.7.8, provisional) | information | `Protection is not paused for app.` | none |
+| Pause or Resume, no protected folder (T1.7.8, provisional) | information | `Rewindspace does not protect any folder of this window.` While a folder answered `Protect` has no registration yet (or its registration failed): `Rewindspace has not started protecting the folders of this window yet.` | none |
+| Pause or Resume, service not reachable (T1.7.8, provisional) | error | `Rewindspace cannot reach its background service. Try again in a moment.` | none |
+| Pause or Resume failed (T1.7.8, provisional) | error | `Rewindspace could not pause protection for app: {message}` (`resume protection` for Resume) | none |
 | Purge | modal warning | `Delete all history for app?` Detail: `1.2 GiB of versions will be deleted. This cannot be undone.` | `Delete history` |
 | Risky tool call (P2) | warning | `Claude Code (session refactor-auth, turn 14) ran rm -rf tests/ patches/ plan/ ~/: 214 workspace files deleted, all restorable. Paths outside the workspace are not protected.` | `Undo step`, `Show` |
 | Accept draft (P4) | modal warning | `Apply 12 changes from draft fix-auth?` Detail: `1 sensitive change is unchecked. 1 conflict needs a choice first. The current state is saved first, so you can undo this.` | `Apply 12 changes` |

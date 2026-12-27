@@ -10,8 +10,28 @@
 // user's own store or keychain. VS Code needs a display: run it under
 // xvfb-run where there is none. Downloads go to .vscode-test/ (ignored by
 // git).
+//
+// The test files are staged inside the extension (out/test/e2e/), so their
+// `vscode` is the extension's own API object and a test can answer the
+// extension's prompts by replacing window functions (T1.7.8). The folder is
+// opened through a .code-workspace file, so a test can add a second folder
+// without the extension host restarting. The mocha suite also gets a
+// temporary HOME and a HISTFILE in the temporary folder; the S5 probe keeps
+// the real HOME, which it needs for one bash run.
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync } from "node:fs";
+import {
+  copyFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 
@@ -76,6 +96,12 @@ async function main(): Promise<number> {
     DBUS_SESSION_BUS_ADDRESS: `unix:path=${path.join(tmp, "no-bus")}`,
     // The test checks that the daemon running is this one.
     RWS_E2E_DAEMON: path.join(tmp, "extension", "bin", "linux-x64", "rewindspaced"),
+    ...(entry === "s5Probe"
+      ? {}
+      : {
+          HOME: path.join(tmp, "home"),
+          HISTFILE: path.join(tmp, "history"),
+        }),
   };
   const socket = daemonPaths(env).socket;
   try {
@@ -83,21 +109,28 @@ async function main(): Promise<number> {
     mkdirSync(path.join(stage, "dist"), { recursive: true });
     copyFileSync(path.join(extensionRoot, "package.json"), path.join(stage, "package.json"));
     copyFileSync(path.join(extensionRoot, "dist", "extension.js"), path.join(stage, "dist", "extension.js"));
+    const tests = path.join(stage, "out", "test", "e2e");
+    cpSync(__dirname, tests, { recursive: true });
+    // mocha, which the test bundles leave external.
+    symlinkSync(path.join(extensionRoot, "node_modules"), path.join(stage, "node_modules"));
     const go = spawnSync("go", ["build", "-o", env.RWS_E2E_DAEMON, "./cmd/rewindspaced"], {
       cwd: repoRoot,
       encoding: "utf8",
     });
     if (go.status !== 0) throw new Error(`go build failed: ${go.error?.message ?? go.stderr}`);
     mkdirSync(env.XDG_RUNTIME_DIR, { mode: 0o700 });
+    if (env.HOME !== undefined) mkdirSync(env.HOME);
     const workspace = path.join(tmp, "workspace");
     mkdirSync(workspace);
+    const workspaceFile = path.join(tmp, "e2e.code-workspace");
+    writeFileSync(workspaceFile, JSON.stringify({ folders: [{ path: "workspace" }] }));
 
     await runTests({
       extensionDevelopmentPath: stage,
-      extensionTestsPath: path.join(__dirname, `${entry}.js`),
+      extensionTestsPath: path.join(tests, `${entry}.js`),
       extensionTestsEnv: env,
       launchArgs: [
-        workspace,
+        workspaceFile,
         "--user-data-dir",
         path.join(tmp, "user-data"),
         "--extensions-dir",

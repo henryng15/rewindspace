@@ -5,7 +5,15 @@
 import * as vscode from "vscode";
 
 import { badgeTooltip } from "./notify/risky";
-import { type ActionFile, type ActionGetResult, type TimelineAction, Method } from "./protocol";
+import {
+  type ActionFile,
+  type ActionGetResult,
+  type IngestProgress,
+  type TimelineAction,
+  type WorkspaceStatusResult,
+  Method,
+} from "./protocol";
+import { formatTime } from "./status/text";
 import {
   FILTER_KINDS,
   RANGES,
@@ -45,6 +53,8 @@ export interface TimelineDeps {
   request: Request;
   /** The protected folders of the window, with their workspace ids. */
   workspaces(): readonly TimelineWorkspace[];
+  /** The folder's last status (the status tracker), for the Paused and Catching up top rows. */
+  status(w: TimelineWorkspace): WorkspaceStatusResult | undefined;
   now(): number;
   /** The view was opened: the risky badge clears (P1-FR-46). */
   opened(): void;
@@ -52,6 +62,8 @@ export interface TimelineDeps {
 
 export type TimelineNode =
   | { type: "folder"; ws: TimelineWorkspace }
+  | { type: "paused"; ws: string; at: number }
+  | { type: "catchingUp"; ws: string; ingest: IngestProgress | undefined }
   | { type: "action"; ws: string; action: TimelineAction }
   | { type: "file"; ws: string; action: number; file: ActionFile }
   | { type: "more"; ws: string }
@@ -67,6 +79,8 @@ export interface TimelineView extends vscode.TreeDataProvider<TimelineNode> {
   changed(): void;
   /** The window's protected folders changed. */
   workspacesChanged(): void;
+  /** A folder's status changed: the Paused top row follows it. */
+  statusChanged(): void;
   setBadge(n: number): void;
   /** Focuses the view and reveals, selects and expands the action, when it is listed. */
   reveal(workspaceId: string, actionId?: number): Promise<void>;
@@ -118,6 +132,8 @@ class Timeline implements TimelineView, vscode.TreeDataProvider<TimelineNode> {
   private readonly details = new Map<string, Promise<ActionGetResult>>();
   private readonly moreErrors = new Map<string, string>();
   private readonly context = new Map<string, boolean>();
+  /** The top rows as last drawn, so statusChanged redraws only when one changes. */
+  private drawnTops = "";
   private poll: ReturnType<typeof setInterval> | undefined;
   private polling = false;
   private readonly disposables: { dispose(): void }[] = [];
@@ -176,6 +192,35 @@ class Timeline implements TimelineView, vscode.TreeDataProvider<TimelineNode> {
 
   getTreeItem(node: TimelineNode): vscode.TreeItem {
     switch (node.type) {
+      case "paused": {
+        // EXPERIENCE Timeline states, Paused: the inline Resume is the
+        // view/item/context menu of package.json (viewItem == paused).
+        const label = `Paused at ${formatTime(node.at, new Date(this.deps.now()))}. New changes are not captured.`;
+        const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.None);
+        item.iconPath = new vscode.ThemeIcon("debug-pause");
+        item.id = `${node.ws}/paused`;
+        item.contextValue = "paused";
+        item.accessibilityInformation = { label };
+        return item;
+      }
+      case "catchingUp": {
+        // EXPERIENCE Timeline states, Catching up; no total when the daemon gives none.
+        const i = node.ingest;
+        const n = (x: number) => x.toLocaleString("en-US");
+        const counts =
+          i === undefined
+            ? "."
+            : i.files_total > 0
+              ? `: ${n(i.files_protected)} of ${n(i.files_total)} files captured.`
+              : `: ${n(i.files_protected)} ${i.files_protected === 1 ? "file" : "files"} captured.`;
+        const label = `Catching up${counts} Files not yet captured cannot be restored.`;
+        const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.None);
+        item.iconPath = new vscode.ThemeIcon("sync~spin");
+        item.id = `${node.ws}/catchingUp`;
+        item.contextValue = "catchingUp";
+        item.accessibilityInformation = { label };
+        return item;
+      }
       case "folder": {
         const item = new vscode.TreeItem(node.ws.name, vscode.TreeItemCollapsibleState.Expanded);
         item.description = node.ws.path;
@@ -287,6 +332,13 @@ class Timeline implements TimelineView, vscode.TreeDataProvider<TimelineNode> {
     this.emitter.fire(undefined);
   }
 
+  statusChanged(): void {
+    const now = JSON.stringify(this.deps.workspaces().map((w) => this.topRow(w.id)));
+    if (now === this.drawnTops) return;
+    this.drawnTops = now; // the redraw this asks for shows it
+    this.emitter.fire(undefined);
+  }
+
   setBadge(n: number): void {
     this.view.badge = n > 0 ? { value: n, tooltip: badgeTooltip(n) } : undefined;
   }
@@ -321,11 +373,29 @@ class Timeline implements TimelineView, vscode.TreeDataProvider<TimelineNode> {
     if (!p.loaded) await this.progress(p.refresh()).catch(() => undefined);
   }
 
+  /**
+   * The top row of ws (EXPERIENCE Timeline states): Paused while its status
+   * has a paused_at, else Catching up while its state is catching_up.
+   */
+  private topRow(ws: string): TimelineNode | undefined {
+    const w = this.deps.workspaces().find((x) => x.id === ws);
+    const s = w === undefined ? undefined : this.deps.status(w);
+    if (s?.paused_at !== undefined) return { type: "paused", ws, at: s.paused_at };
+    if (s?.state === "catching_up") return { type: "catchingUp", ws, ingest: s.ingest };
+    return undefined;
+  }
+
+  private topRows(ws: string): TimelineNode[] {
+    const top = this.topRow(ws);
+    return top === undefined ? [] : [top];
+  }
+
   private async rows(ws: string): Promise<TimelineNode[]> {
     await this.ensureLoaded(ws);
+    this.drawnTops = JSON.stringify(this.deps.workspaces().map((w) => this.topRow(w.id)));
     const p = this.pager(ws);
-    if (!p.loaded) return [{ type: "error", ws, message: p.error ?? "unknown error" }];
-    const out: TimelineNode[] = p.actions.map((a) => this.actionNode(ws, a));
+    if (!p.loaded) return [...this.topRows(ws), { type: "error", ws, message: p.error ?? "unknown error" }];
+    const out: TimelineNode[] = [...this.topRows(ws), ...p.actions.map((a) => this.actionNode(ws, a))];
     // Forget the nodes of actions no longer listed (another filter, a purge).
     const shown = new Set(p.actions.map((a) => actionKey(ws, a.action_id)));
     for (const key of this.actions.keys()) {
