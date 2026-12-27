@@ -168,43 +168,13 @@ func TestWaitLinkedWhileLinking(t *testing.T) {
 // A real repository: the linked objects keep their bytes after git gc
 // --prune=now deletes or repacks the originals, and the new pack is linked.
 func TestGitObjectsSurviveGC(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git is not installed")
-	}
 	r := testRegistry(t, rootExt4)
 	root := realTemp(t)
-	git := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@example.com"}, args...)...)
-		cmd.Dir = root
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
-	}
-	objects := func() []string {
-		t.Helper()
-		var out []string
-		err := fs.WalkDir(os.DirFS(root), ".git/objects", func(p string, d fs.DirEntry, err error) error {
-			// A lock file is not an object, and Git's background
-			// maintenance may remove its own at any moment.
-			if err == nil && !d.IsDir() && p != ".git/objects/info/packs" && !strings.HasSuffix(p, ".lock") {
-				out = append(out, p)
-			}
-			return err
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return out
-	}
+	git := gitRunner(t, root)
+	objects := func() []string { return gitObjectFiles(t, root) }
 	git("init", "-q")
 	id := register(t, r, root, false)
-	for i := range 3 {
-		writeFile(t, filepath.Join(root, "a.txt"), fmt.Sprintf("version %d", i))
-		git("add", "a.txt")
-		git("commit", "-q", "-m", "c")
-	}
+	gitCommits(t, root, git)
 	loose := objects()
 	waitLinked(t, r, id, root, loose...)
 	want := map[string][]byte{}
@@ -229,6 +199,48 @@ func TestGitObjectsSurviveGC(t *testing.T) {
 	if gone == 0 {
 		t.Error("git gc deleted no object; the test proves nothing")
 	}
+}
+
+// gitRunner returns a runner of git in root (gitIn), which skips the test
+// when git is not installed.
+func gitRunner(t *testing.T, root string) func(args ...string) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	return func(args ...string) {
+		t.Helper()
+		gitIn(t, root, args...)
+	}
+}
+
+// gitCommits commits three versions of a.txt in root, which leaves loose
+// objects that git gc packs and deletes.
+func gitCommits(t *testing.T, root string, git func(args ...string)) {
+	t.Helper()
+	for i := range 3 {
+		writeFile(t, filepath.Join(root, "a.txt"), fmt.Sprintf("version %d", i))
+		git("add", "a.txt")
+		git("commit", "-q", "-m", "c")
+	}
+}
+
+// gitObjectFiles returns the Git object files under root/.git/objects.
+func gitObjectFiles(t *testing.T, root string) []string {
+	t.Helper()
+	var out []string
+	err := fs.WalkDir(os.DirFS(root), ".git/objects", func(p string, d fs.DirEntry, err error) error {
+		// A lock file is not an object, and Git's background
+		// maintenance may remove its own at any moment.
+		if err == nil && !d.IsDir() && p != ".git/objects/info/packs" && !strings.HasSuffix(p, ".lock") {
+			out = append(out, p)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 // protectGitDir = false links nothing; setting it back links what was made

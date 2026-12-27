@@ -52,6 +52,11 @@ func permStore(t *testing.T) string {
 		{ws + "gitlinks/.git/objects/ab/0123", 0o644},
 		{ws + "gitlinks/.git/objects/info", fs.ModeDir | 0o700},
 		{ws + "gitlinks/.git/objects/info/commit-graph", 0o666},
+		{ws + "gitlinks/.gone", fs.ModeDir | 0o700},
+		{ws + "gitlinks/.gone/.git", fs.ModeDir | 0o700},
+		{ws + "gitlinks/.gone/.git/objects", fs.ModeDir | 0o700},
+		{ws + "gitlinks/.gone/.git/objects/ab", fs.ModeDir | 0o700},
+		{ws + "gitlinks/.gone/.git/objects/ab/4567~42", 0o644},
 	} {
 		p := filepath.Join(data, e.rel)
 		var err error

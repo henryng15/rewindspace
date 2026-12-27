@@ -22,6 +22,7 @@ type GCReport struct {
 	Versions int   // versions rows expired
 	Objects  int   // objects rows swept
 	Bytes    int64 // record bytes no longer live, which compaction frees
+	Busy     bool  // a restore was unfinished, so the run stopped there
 }
 
 // The bounds of one GC transaction, so the write lock is never held long
@@ -103,6 +104,7 @@ func (s *ObjectStore) GC(ctx context.Context, now time.Time, retention time.Dura
 	if busy, err := restoring(ctx, s.meta.db); err != nil {
 		return rep, fmt.Errorf("gc: %w", err)
 	} else if busy {
+		rep.Busy = true
 		return rep, nil
 	}
 	r := gcRules{cutoff: now.Add(-retention).UnixMilli(), checkpointCutoff: now.Add(-checkpointRetention).UnixMilli()}
@@ -123,6 +125,7 @@ func (s *ObjectStore) GC(ctx context.Context, now time.Time, retention time.Dura
 			return rep, fmt.Errorf("gc: %w", err)
 		}
 		if busy {
+			rep.Busy = true
 			return rep, nil
 		}
 		if paths = paths[i:]; len(paths) > 0 {
@@ -150,6 +153,7 @@ func (s *ObjectStore) GC(ctx context.Context, now time.Time, retention time.Dura
 				return rep, fmt.Errorf("gc: sweep: %w", err)
 			}
 			if busy {
+				rep.Busy = true
 				return rep, nil
 			}
 			if dead = dead[len(batch):]; len(dead) > 0 {
@@ -169,6 +173,13 @@ func (s *ObjectStore) GC(ctx context.Context, now time.Time, retention time.Dura
 type rowsQueryer interface {
 	queryer
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// Restoring reports whether a restore is unfinished, so GC removes
+// nothing (the release of Git object links asks it before each removal,
+// T1.5.7).
+func (m *Meta) Restoring(ctx context.Context) (bool, error) {
+	return restoring(ctx, m.db)
 }
 
 // restoring reports whether a restore is unfinished.

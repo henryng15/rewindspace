@@ -8,15 +8,21 @@ package daemon
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/henryng15/rewindspace/internal/capture"
 )
@@ -24,6 +30,10 @@ import (
 // gitlinksDir is the folder of a workspace store that holds the hard links
 // to the Git object files (architecture section 4).
 const gitlinksDir = "gitlinks"
+
+// goneDir is the folder of gitlinks that holds the links whose object left
+// .git/, while retention keeps them (T1.5.7).
+const goneDir = ".gone"
 
 // linkRetry is how often links that failed are tried again (provisional).
 // A var so tests can shorten it.
@@ -40,8 +50,16 @@ type linker struct {
 	scope     func() *capture.Scope
 	unwatched func() []string // folders without a watch
 	hold      func(string)    // called before each link; nil outside tests
+	// releaseHold is called by release under linkMu, before it moves or
+	// removes the link of rel; nil outside tests.
+	releaseHold func(rel string)
 
 	wake chan struct{}
+
+	// linkMu is held by each link and by each check and removal of
+	// release, the only writers of dir, so release never removes a link
+	// made while it checked it.
+	linkMu sync.Mutex
 
 	mu sync.Mutex
 	// pending holds the paths below .git to look at: files to link and
@@ -283,7 +301,9 @@ func (l *linker) link(rel string) {
 	if l.hold != nil {
 		l.hold(rel)
 	}
+	l.linkMu.Lock()
 	st, err := capture.LinkGitObject(l.root, rel, l.dir)
+	l.linkMu.Unlock()
 	if err == nil && st != capture.LinkUnprotected {
 		l.done(rel)
 		return
@@ -298,6 +318,258 @@ func (l *linker) link(rel string) {
 		rel = ".git"
 	}
 	l.failed[rel] = true
+}
+
+// errReleaseBusy stops a release: a restore is unfinished.
+var errReleaseBusy = errors.New("a restore is unfinished")
+
+// release releases the links whose object left .git/ before now less
+// retention, and returns how many it removed (T1.5.7, spec 1.5). An
+// object left .git/ when no file at its path is the linked file: git gc
+// or git prune deleted it, Git replaced it, or a folder above it was
+// renamed. When the file has no name left outside gitlinks/ (its link
+// count less its names in gitlinks/, which Git's temporary names can
+// make more than one), the removal of its last other name set its change
+// time, so that time is when the object left or later, and the link is
+// judged in place: it is removed when the time is before the cutoff. A
+// folder rename changes no file below it, so a file with another name
+// left (the renamed folder holds it) has a change time that can be older
+// than the moment it left: its link moves to goneDir, under its path with
+// "~" and its inode number appended, so two files of one path never meet,
+// and that rename sets the change time. A link in goneDir whose file is
+// at its path again moves back; one that changed before the cutoff is
+// removed. So a link is kept for retention after its object left, or
+// longer. Removing one name of a file sets the change time of its other
+// names, so the verdict on a file is taken once per release, from its
+// change time when first seen. A link whose path cannot be checked is
+// kept, and folders are. busy, when not nil, is asked before each
+// removal: when a restore is unfinished, release stops there. Each
+// check, move and removal holds linkMu, as each link made by run does,
+// so a link made again for an object Git wrote back is never moved or
+// removed. It returns the first error that kept a link, after trying the
+// others. The caller does not call it while the workspace root is gone:
+// every link would look gone.
+func (l *linker) release(ctx context.Context, now time.Time, retention time.Duration, busy func() bool) (int, error) {
+	x := &releasePass{l: l, cutoff: now.Add(-retention), busy: busy,
+		names: map[uint64]uint64{}, verdict: map[uint64]bool{}}
+	gone := filepath.Join(l.dir, goneDir)
+	var first error
+	keep := func(err error) {
+		if err != nil && first == nil {
+			first = err
+		}
+	}
+	// each calls f with the path, the relative path and the entry of
+	// every regular file below dir, but those of skip.
+	each := func(dir, skip string, f func(p, rel string, d fs.DirEntry) error) error {
+		return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+			switch {
+			case ctx.Err() != nil:
+				return ctx.Err()
+			case err != nil:
+				if !errors.Is(err, fs.ErrNotExist) {
+					keep(err)
+				}
+				return nil
+			case d.IsDir() && p == skip:
+				return fs.SkipDir
+			case !d.Type().IsRegular():
+				return nil
+			}
+			rel, err := filepath.Rel(dir, p)
+			if err != nil {
+				return err
+			}
+			err = f(p, rel, d)
+			if errors.Is(err, errReleaseBusy) {
+				return err
+			}
+			keep(err)
+			return nil
+		})
+	}
+	err := each(l.dir, "", func(p, rel string, d fs.DirEntry) error {
+		fi, err := d.Info()
+		if err != nil {
+			return nil // gone meanwhile
+		}
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			x.names[st.Ino]++
+		}
+		return nil
+	})
+	if err == nil {
+		err = each(l.dir, gone, func(p, rel string, _ fs.DirEntry) error {
+			l.linkMu.Lock()
+			defer l.linkMu.Unlock()
+			return x.retire(p, rel)
+		})
+	}
+	if err == nil {
+		err = each(gone, "", func(p, rel string, _ fs.DirEntry) error {
+			l.linkMu.Lock()
+			defer l.linkMu.Unlock()
+			return x.expire(p, rel)
+		})
+	}
+	switch {
+	case errors.Is(err, errReleaseBusy):
+		return x.n, nil
+	case err != nil:
+		return x.n, err
+	}
+	return x.n, first
+}
+
+// releasePass is the state of one release.
+type releasePass struct {
+	l      *linker
+	cutoff time.Time
+	busy   func() bool
+	// names counts the names in gitlinks/ of each file, by inode.
+	names map[uint64]uint64
+	// verdict holds whether each file seen changed before cutoff, by
+	// inode, from its change time when first seen.
+	verdict map[uint64]bool
+	n       int // links removed
+}
+
+// old reports whether the file st changed before the cutoff, by its change
+// time when this release first asked.
+func (x *releasePass) old(st *unix.Stat_t) bool {
+	v, ok := x.verdict[st.Ino]
+	if !ok {
+		v = time.Unix(st.Ctim.Unix()).Before(x.cutoff)
+		x.verdict[st.Ino] = v
+	}
+	return v
+}
+
+// remove removes the link p of the file st, unless a restore is
+// unfinished (errReleaseBusy).
+func (x *releasePass) remove(p string, st *unix.Stat_t) error {
+	if x.busy != nil && x.busy() {
+		return errReleaseBusy
+	}
+	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	x.n++
+	if st.Nlink <= 1 {
+		// The file's last name went, so its inode number can be handed
+		// to a new file in this release, which must not inherit its
+		// verdict (third review of T1.5.7, should-fix 1). st was read
+		// under linkMu, and with no name left nothing adds one.
+		delete(x.verdict, st.Ino)
+		delete(x.names, st.Ino)
+		return nil
+	}
+	x.names[st.Ino]--
+	return nil
+}
+
+// retire handles the link p of the path rel when its object left .git/:
+// a file with no name left outside gitlinks/ is judged in place, and the
+// link of any other moves to goneDir.
+func (x *releasePass) retire(p, rel string) error {
+	var st unix.Stat_t
+	if err := unix.Lstat(p, &st); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		return fmt.Errorf("stat %s: %w", p, err)
+	}
+	l := x.l
+	if in, err := atPath(filepath.Join(l.root, rel), &st); in || err != nil {
+		return err
+	}
+	if l.releaseHold != nil {
+		l.releaseHold(filepath.ToSlash(rel))
+	}
+	if uint64(st.Nlink) <= x.names[st.Ino] {
+		if x.old(&st) {
+			return x.remove(p, &st)
+		}
+		return nil
+	}
+	dst := filepath.Join(l.dir, goneDir, rel) + "~" + strconv.FormatUint(st.Ino, 10)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	if err := os.Rename(p, dst); err != nil {
+		return err
+	}
+	// rename(2) does nothing when dst is already a name of the file; p
+	// then goes, which also sets the change time.
+	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// expire handles the link p in goneDir, whose name there is rel: it moves
+// back when its file is at its path again, and is removed when it changed
+// before the cutoff.
+func (x *releasePass) expire(p, rel string) error {
+	var st unix.Stat_t
+	if err := unix.Lstat(p, &st); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		return fmt.Errorf("stat %s: %w", p, err)
+	}
+	l := x.l
+	if i := strings.LastIndexByte(rel, '~'); i > 0 {
+		if _, err := strconv.ParseUint(rel[i+1:], 10, 64); err == nil {
+			orig := rel[:i]
+			in, err := atPath(filepath.Join(l.root, orig), &st)
+			if err != nil {
+				return err
+			}
+			if in {
+				return l.moveBack(p, filepath.Join(l.dir, orig), &st)
+			}
+		}
+	}
+	if x.old(&st) {
+		return x.remove(p, &st)
+	}
+	return nil
+}
+
+// moveBack moves the link p in goneDir, of the file st, back to place. A
+// link of the same file already there makes p a spare name, which goes;
+// a link of another file there is left for the next release to retire
+// first.
+func (l *linker) moveBack(p, place string, st *unix.Stat_t) error {
+	var cur unix.Stat_t
+	switch err := unix.Lstat(place, &cur); {
+	case errors.Is(err, unix.ENOENT):
+		if err := os.MkdirAll(filepath.Dir(place), 0o700); err != nil {
+			return err
+		}
+		return os.Rename(p, place)
+	case err != nil:
+		return fmt.Errorf("stat %s: %w", place, err)
+	case cur.Dev == st.Dev && cur.Ino == st.Ino:
+		return os.Remove(p)
+	}
+	return nil
+}
+
+// atPath reports whether the file at orig is the file st. A path that is
+// gone, or below a file, is not; any other error is returned, and the
+// link is kept.
+func atPath(orig string, st *unix.Stat_t) (bool, error) {
+	var cur unix.Stat_t
+	switch err := unix.Lstat(orig, &cur); {
+	case err == nil:
+		return cur.Dev == st.Dev && cur.Ino == st.Ino, nil
+	case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENOTDIR):
+		return false, nil
+	default:
+		return false, fmt.Errorf("stat %s: %w", orig, err)
+	}
 }
 
 // done forgets an earlier failure of rel.
