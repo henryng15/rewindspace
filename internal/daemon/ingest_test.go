@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/henryng15/rewindspace/internal/capture"
 	"github.com/henryng15/rewindspace/internal/proto"
@@ -147,18 +148,26 @@ func TestIngestChangeDuringIngest(t *testing.T) {
 	for _, p := range []string{"a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt", "g.txt", "h.txt"} {
 		writeFile(t, filepath.Join(root, p), p)
 	}
-	release := holdReads(t, r, func(rel string) bool { return rel == "a.txt" })
+	// Both low-priority threads (lowWorkers) are held, one at a.txt and
+	// the other at c.txt once it has read b.txt, so the ingest stops with
+	// d.txt to h.txt queued. With one thread free, it could read h.txt
+	// before the test changes it (CI flake of 2026-12-27).
+	release := holdReads(t, r, func(rel string) bool { return rel == "a.txt" || rel == "c.txt" })
 	id := register(t, r, root, false)
 	waitLatest(t, r, id, "b.txt", content("b.txt"))
-	// One worker is held; the other goes on. A queued file changes, and a
-	// new one is made.
+	// However long the test thread lags, h.txt is still queued.
+	time.Sleep(200 * time.Millisecond)
+	if vs := versionsOf(t, r, id, "h.txt"); len(vs) != 0 {
+		t.Fatalf("versions of h.txt before the change = %v, want none: it is still queued", vs)
+	}
+	// A queued file changes, and a new one is made.
 	writeFile(t, filepath.Join(root, "h.txt"), "changed during ingest")
 	writeFile(t, filepath.Join(root, "new.txt"), "made during ingest")
 	waitLatest(t, r, id, "h.txt", content("changed during ingest"))
 	waitLatest(t, r, id, "new.txt", content("made during ingest"))
 	release()
 	waitCaughtUp(t, r, id)
-	for _, p := range []string{"a.txt", "g.txt"} {
+	for _, p := range []string{"a.txt", "c.txt", "g.txt"} {
 		waitLatest(t, r, id, p, content(p))
 	}
 	for _, p := range []string{"h.txt", "new.txt"} {
