@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -394,5 +395,98 @@ func TestScrubMemoryTrend(t *testing.T) {
 		float64(g100)/mib, float64(g400)/mib, float64(g400-g100)/mib, limit/mib)
 	if g400-g100 >= limit {
 		t.Errorf("Scrub peak heap growth rose by %.1f MiB from a 100 MiB to a 400 MiB object", float64(g400-g100)/mib)
+	}
+}
+
+// T1.5.10: ScrubPaced calls pace outside the store lock with the size of
+// each sealed pack file Verify reads and then each blob it streams, and
+// stops with the error pace returns: the packs checked before keep their
+// check time.
+func TestScrubPaced(t *testing.T) {
+	smallPacks(t)
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	putBlobs(t, s, 12) // packs 1 and 2 sealed, pack 3 open
+	stop := errors.New("stop")
+	var sizes []int64
+	pace := func(ctx context.Context, n int64) error {
+		if !s.mu.TryLock() {
+			t.Error("pace called holding the store lock")
+		} else {
+			s.mu.Unlock()
+		}
+		if stamped(t, s.meta, scrubNow) == 1 {
+			return stop // the first read after pack 1
+		}
+		sizes = append(sizes, n)
+		return nil
+	}
+	r, err := s.ScrubPaced(t.Context(), scrubNow, week, pace)
+	if !errors.Is(err, stop) {
+		t.Fatalf("ScrubPaced: %v, want the pace's error", err)
+	}
+	if r.Packs != 1 {
+		t.Errorf("ScrubPaced = %+v, want 1 pack", r)
+	}
+	if n := stamped(t, s.meta, scrubNow); n != 1 {
+		t.Errorf("%d packs stamped, want 1", n)
+	}
+	fi, err := os.Stat(filepath.Join(objPacksDir(s.dir), PackFileName(1, true)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []int64{fi.Size(), 3000, 3000, 3000, 3000, 3000}
+	if !slices.Equal(sizes, want) {
+		t.Errorf("paced %v for pack 1, want %v (the file, then its 5 blobs)", sizes, want)
+	}
+}
+
+// Review of T1.5.10, blocking 1: the reads of chunked content are paced
+// too. Versions of a file that share most of their chunks stream every
+// chunk again for each manifest, wherever the chunk is stored, so the pace
+// gets at least the bytes streamed and the pack files Verify reads, and no
+// one call of it takes more than a chunk or a pack file.
+func TestScrubPacedChunks(t *testing.T) {
+	s := openObjStore(t, t.TempDir(), testKeys(1))
+	base := goldenInput(6 << 20)
+	for i := range 4 {
+		v := bytes.Clone(base)
+		v[len(v)/2+i] ^= 0xff // a small edit: the other chunks are shared
+		s.Release(mustPut(t, s, v))
+	}
+	var streamed int64
+	s.scrubSink = writerFunc(func(p []byte) (int, error) {
+		streamed += int64(len(p))
+		return len(p), nil
+	})
+	var paced, largest int64
+	pace := func(ctx context.Context, n int64) error {
+		paced += n
+		largest = max(largest, n)
+		return nil
+	}
+	if _, err := s.ScrubPaced(t.Context(), scrubNow, week, pace); err != nil {
+		t.Fatalf("ScrubPaced: %v", err)
+	}
+	var files, biggest int64
+	entries, err := os.ReadDir(objPacksDir(s.dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		fi, err := e.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		files += fi.Size()
+		biggest = max(biggest, fi.Size())
+	}
+	if streamed < 4*int64(len(base)) {
+		t.Fatalf("streamed %d bytes, want at least the 4 versions of %d", streamed, len(base))
+	}
+	if paced < streamed {
+		t.Errorf("paced %d bytes, streamed %d (and the pack files hold %d)", paced, streamed, files)
+	}
+	if limit := max(biggest, chunkMax); largest > limit {
+		t.Errorf("one pace took %d bytes, want at most %d (a chunk or a pack file)", largest, limit)
 	}
 }
