@@ -236,3 +236,9 @@ func writeJSON(dir, base string, v any) (string, error) {
 	}
 	return "", fmt.Errorf("99 files named %s already in %s", base, dir)
 }
+
+// nfr04Met reports whether a churn run meets P1-NFR-04: no missed marker
+// and no write without a version of its own.
+func nfr04Met(m Metrics) bool {
+	return *m.MissedVersions == 0 && *m.UnstoredWrites == 0
+}

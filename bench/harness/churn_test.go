@@ -281,3 +281,16 @@ func TestChurnRate(t *testing.T) {
 		}
 	}
 }
+
+// P1-NFR-04 wants no write lost: neither one behind a missed marker nor
+// one with no version of its own (T1.2.24).
+func TestNFR04Met(t *testing.T) {
+	for _, c := range []struct {
+		unstored, missed int
+		want             bool
+	}{{0, 0, true}, {1, 0, false}, {0, 1, false}} {
+		if got := nfr04Met(Metrics{UnstoredWrites: &c.unstored, MissedVersions: &c.missed}); got != c.want {
+			t.Errorf("unstored %d, missed %d: met %v, want %v", c.unstored, c.missed, got, c.want)
+		}
+	}
+}

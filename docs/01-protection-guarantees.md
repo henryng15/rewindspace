@@ -90,6 +90,8 @@ For a non-integrated change, a version can be lost if the file changes again or 
 
 When a version is known to be missed (an event arrived but the content was gone or changed before reading), the daemon MUST record a **missed version** marker, and the UI MUST say so ("a newer change at 15:41:55 was not captured").
 
+Several writes in place to a file that is still waiting for its read (its settle delay or the queue) are one change. The read captures the content after the last of them, and the earlier contents are neither versions nor missed markers, because the events of one write and of several look alike. A file deleted or renamed over while it waits is not such a write: its unread change gets a marker (owner decision of 2026-12-27, in chat, T1.2.24).
+
 ### 2.2 The barrier (L2)
 
 A barrier is a synchronous call `checkpoint.barrier(workspace, timeout)`:

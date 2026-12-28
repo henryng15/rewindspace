@@ -1329,6 +1329,13 @@ func earliest(a, b time.Time) time.Time {
 // finish ends the read of p.
 func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 	exposed := s.settle(p, f, r)
+	// A second read of a young file is for content the first read stored:
+	// a rename over its path loses nothing, unless a write may have ended
+	// with no event. A change since has its own marker (f.missed).
+	stored := f.recheck && !f.gone && !exposed && !s.exposedNow(p)
+	if stored {
+		f.lost = time.Time{}
+	}
 	if s.covered(p, f, r) {
 		// The scans that dirtied p found the file this read read: it is
 		// not read again, which would store the same content once more.
@@ -1355,6 +1362,7 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 	wait := r.Outcome == OutcomeDurable && f.gone && f.from != nil && f.over == 0 && !f.lost.IsZero() && !f.moved && !f.dirtied
 	switch {
 	case f.moved:
+	case stored && r.Outcome == OutcomeVanished && (f.over != 0 || !f.dirtied): // replaced by another file
 	case r.Outcome == OutcomeVanished || f.gone && (r.Outcome == OutcomeChanged || r.Outcome == OutcomeStoreFailed):
 		missed = append(missed, f.last)
 	case r.Outcome == OutcomeNotFile && !f.lost.IsZero():

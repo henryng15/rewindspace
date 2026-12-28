@@ -34,8 +34,9 @@ import (
 const (
 	// captureWorkers is how many goroutines of one workspace carry out its
 	// work items: reads, scans, and the writes of tombstones, renames and
-	// missed markers.
-	captureWorkers = 2
+	// missed markers. A read waits for its fsyncs in its worker, and a
+	// third one keeps up with 100 writes/s through a slow one (T1.2.24).
+	captureWorkers = 3
 	// captureQueue is how many work items wait for a worker. The
 	// scheduler keeps what does not fit and offers it again (Offer).
 	captureQueue = 64
@@ -1312,10 +1313,11 @@ func (c *wsCapture) commitRead(j job, w store.Write, st capture.Stat, young bool
 	var err error
 	c.storeLocked(j, func() {
 		p, err = c.submit(j.w.Path, w)
-		if err == nil && j.w.Ingest {
-			// At most lowWorkers ingest reads wait for a commit, so the
-			// group window, sized for many writers, would cost each file
-			// its whole length. Its error, if any, reaches p.Wait.
+		if err == nil {
+			// Few reads wait for a commit at once, so the group window,
+			// sized for many writers, would cost each file its whole
+			// length (P1-NFR-02, P1-NFR-03). Its error, if any, reaches
+			// p.Wait.
 			_ = c.commit.Flush()
 		}
 	})

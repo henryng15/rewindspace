@@ -4940,3 +4940,105 @@ func TestSchedKick(t *testing.T) {
 	h.s.Kick()
 	h.want(read("a.go"))
 }
+
+// A second read of a young file that runs just after an atomic rename
+// onto its path loses nothing: its first read stored the content it was
+// for, so it records no missed marker (T1.2.24). A change that no read
+// stored before the rename still gets one.
+func TestSchedRecheckRenamedOver(t *testing.T) {
+	recheck := Work{Kind: WorkRead, Path: "a", Recheck: true, Version: 1}
+	// out runs a up to its second read, then saves over it atomically,
+	// after change if set.
+	out := func(t *testing.T, change func(h *sched)) *sched {
+		h := newSched(t)
+		put(t, h.root, "a", "v1")
+		h.ev(OpCreate, "a")
+		h.after(settleDelay)
+		h.want(read("a"))
+		h.s.Complete(read("a"), Result{Outcome: OutcomeDurable, Stat: diskStat(t, h.root, "a"), Version: 1, Recheck: true})
+		h.after(RecheckDelay)
+		h.want(recheck)
+		if change != nil {
+			change(h)
+		}
+		put(t, h.root, "a.tmp", "v2 v2")
+		h.ev(OpCreate, "a.tmp")
+		h.ev(OpCloseWrite, "a.tmp")
+		if err := os.Rename(filepath.Join(h.root, "a.tmp"), filepath.Join(h.root, "a")); err != nil {
+			t.Fatal(err)
+		}
+		h.move(OpMovedFrom, "a.tmp", false, 1)
+		h.move(OpMovedTo, "a", false, 1)
+		return h
+	}
+	// noMarker wants only the read of the new content.
+	noMarker := func(h *sched) {
+		h.t.Helper()
+		h.after(settleDelay)
+		h.want(read("a"))
+	}
+	t.Run("reads the new file", func(t *testing.T) {
+		h := out(t, nil)
+		h.s.Complete(recheck, durableResult(diskStat(t, h.root, "a"), 2))
+		noMarker(h)
+	})
+	t.Run("finds its file replaced", func(t *testing.T) {
+		h := out(t, nil)
+		h.s.Complete(recheck, Result{Outcome: OutcomeVanished})
+		noMarker(h)
+	})
+	t.Run("replaced before the rename is handled", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "a", "v1")
+		h.ev(OpCreate, "a")
+		h.after(settleDelay)
+		h.want(read("a"))
+		h.s.Complete(read("a"), Result{Outcome: OutcomeDurable, Stat: diskStat(t, h.root, "a"), Version: 1, Recheck: true})
+		h.after(RecheckDelay)
+		h.want(recheck)
+		h.s.Complete(recheck, Result{Outcome: OutcomeVanished})
+		if slices.ContainsFunc(h.w.got, func(w Work) bool { return w.Kind == WorkMissed }) {
+			t.Errorf("offered:\n%s\nwant no missed marker", workList(h.w.got))
+		}
+		h.w.got = nil
+	})
+	// With no event to end a write, only the second read could have stored
+	// it: the marker stays and a barrier is not ok.
+	for name, expose := range map[string]func(h *sched){
+		"exposed":       func(h *sched) { h.s.Expose(".") },
+		"overflow open": func(h *sched) { h.ev(OpOverflow, "") },
+	} {
+		for end, result := range map[string]func(h *sched) Result{
+			"reads the new file":      func(h *sched) Result { return durableResult(diskStat(h.t, h.root, "a"), 2) },
+			"finds its file replaced": func(*sched) Result { return Result{Outcome: OutcomeVanished} },
+		} {
+			t.Run(name+", "+end, func(t *testing.T) {
+				var mark int64
+				h := out(t, func(h *sched) {
+					expose(h)
+					mark = h.begin()
+				})
+				h.s.Complete(recheck, result(h))
+				if !slices.ContainsFunc(h.w.got, func(w Work) bool { return w.Kind == WorkMissed && w.Path == "a" }) {
+					t.Errorf("offered:\n%s\nwant a missed marker", workList(h.w.got))
+				}
+				h.wantLost(mark, true)
+				h.w.got = nil
+			})
+		}
+	}
+	t.Run("a change before the rename", func(t *testing.T) {
+		var at time.Time
+		h := out(t, func(h *sched) {
+			put(h.t, h.root, "a", "v1 and more")
+			at = h.clock.now()
+			h.ev(OpModify, "a")
+			h.clock.add(time.Millisecond)
+		})
+		h.s.Complete(recheck, durableResult(diskStat(t, h.root, "a"), 2))
+		if !slices.ContainsFunc(h.w.got, func(w Work) bool { return w.Kind == WorkMissed && !w.LastEvent.Before(at) }) {
+			t.Errorf("offered:\n%s\nwant a missed marker of the change before the rename", workList(h.w.got))
+		}
+		h.w.got = nil
+	})
+}
