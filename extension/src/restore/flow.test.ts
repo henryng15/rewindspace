@@ -608,7 +608,7 @@ describe("restore rows", () => {
 });
 
 const DID_NOT_FINISH =
-  "The Undo did not finish: Rewindspace stopped while restoring files. When it starts again, it finishes or undoes the restore where it can. The Timeline shows the result as a Restore action once it is done.";
+  "The Undo did not finish: Rewindspace stopped while restoring files. When it starts again, it finishes or undoes the restore where it can.";
 const NOT_SENT = "The Undo did not start: Rewindspace could not reach the background service. No file was changed.";
 
 describe("a restore the daemon connection was lost on (T1.7.12)", () => {

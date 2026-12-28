@@ -169,7 +169,7 @@ export function failedText(done: number, total: number, error: string | undefine
 
 /** The daemon connection was lost during restore.apply or a running restore (T1.7.12). */
 export const DID_NOT_FINISH =
-  "The Undo did not finish: Rewindspace stopped while restoring files. When it starts again, it finishes or undoes the restore where it can, and says what it did.";
+  "The Undo did not finish: Rewindspace stopped while restoring files. When it starts again, it finishes or undoes the restore where it can.";
 
 /** The daemon started again and recorded no restore: it records one before it changes a file. */
 export const DID_NOT_START = "The Undo did not start before Rewindspace stopped. No file was changed.";
