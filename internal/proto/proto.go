@@ -819,6 +819,58 @@ type RestoreProgressParams struct {
 	Error string `json:"error,omitempty"`
 }
 
+// Restore list (T1.7.12).
+
+// MethodRestoreList lists the recent restores of a workspace, with how the
+// daemon's start recovered the interrupted ones.
+const MethodRestoreList = "restore.list"
+
+// Outcomes of RestoreRecovered.
+const (
+	RecoveredResumed    = "resumed"
+	RecoveredRolledBack = "rolled_back"
+)
+
+// RestoreListParams asks for the restores of a workspace recorded at or
+// after SinceMS.
+type RestoreListParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	SinceMS     int64  `json:"since_ms"`
+}
+
+// RestoreListResult lists restores, newest first, at most 20.
+type RestoreListResult struct {
+	// DaemonStartedAtMS is when this daemon started: a restore recorded
+	// before it was recorded by an earlier one.
+	DaemonStartedAtMS int64             `json:"daemon_started_at_ms"`
+	Restores          []RestoreListItem `json:"restores"`
+}
+
+// RestoreListItem is one restore.
+type RestoreListItem struct {
+	RestoreID   int64  `json:"restore_id"`
+	State       string `json:"state"` // one of the restore states above
+	CreatedAtMS int64  `json:"created_at_ms"`
+	// FinishedAtMS is set once the restore is committed or rolled back.
+	FinishedAtMS int64 `json:"finished_at_ms,omitempty"`
+	// Recovered is set when a start of this daemon resumed it or rolled it
+	// back. The daemon keeps it in memory only.
+	Recovered *RestoreRecovered `json:"recovered,omitempty"`
+}
+
+// RestoreRecovered says how an interrupted restore ended.
+type RestoreRecovered struct {
+	Outcome string `json:"outcome"` // "resumed" or "rolled_back"
+	// Done is Total without the items of Skipped.
+	Done  int64 `json:"done"`
+	Total int64 `json:"total"`
+	// Skipped lists the items the resume or the rollback left as they were.
+	Skipped []RestorePath `json:"skipped"`
+	// Unreported counts the items a resumed restore was done with before it
+	// was interrupted: whether one of them was skipped is not recorded.
+	Unreported int64 `json:"unreported"`
+}
+
 // ActionGetParams asks for one action of a workspace.
 type ActionGetParams struct {
 	WorkspaceID string `json:"workspace_id"`

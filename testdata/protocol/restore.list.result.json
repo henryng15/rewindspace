@@ -1,0 +1,18 @@
+{
+  "daemon_started_at_ms": 1766677260000,
+  "restores": [
+    {
+      "restore_id": 7,
+      "state": "committed",
+      "created_at_ms": 1766677201000,
+      "finished_at_ms": 1766677259000,
+      "recovered": {
+        "outcome": "resumed",
+        "done": 197,
+        "total": 198,
+        "skipped": [{ "path": "src/auth.py", "reason": "conflict" }],
+        "unreported": 100
+      }
+    }
+  ]
+}

@@ -214,6 +214,12 @@ type Recovered struct {
 	Results  []Result           // of the resume
 	Rollback []Result           // of the rollback, after a resume that failed
 	Err      error              // why the resume failed, or why nothing was done
+	// What restore.list reports (T1.7.12): when the restore was recorded,
+	// its items, how many were done with before the resume began, and, after
+	// a rollback, the items it left as they are for want of a copy.
+	CreatedAtMS int64
+	Total, From int
+	Left        []Result
 }
 
 // Recover is what daemon start runs for the restores of a workspace (spec
@@ -239,6 +245,14 @@ func (a *Applier) Recover(ctx context.Context) ([]Recovered, error) {
 		got := Recovered{ID: id, State: rec.State}
 		if rec.State == store.RestoreApplying {
 			got = a.recover(ctx, rec)
+		}
+		got.CreatedAtMS, got.Total, got.From = rec.CreatedAtMS, len(rec.Plan.Items), rec.Progress
+		if got.State == store.RestoreRolledBack {
+			for i, it := range rec.Plan.Items {
+				if why := rec.Pre[i].Reason; why != "" {
+					got.Left = append(got.Left, Result{it.Path, Skipped, why})
+				}
+			}
 		}
 		out = append(out, got)
 		if err := ctx.Err(); err != nil {

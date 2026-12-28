@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ErrorCode, Method, PROTOCOL_VERSION } from "../protocol";
 import { DaemonClient, type ClientDeps, type DaemonState } from "./client";
+import { NotSentError } from "./rpc";
 import type { SpawnedDaemon } from "./spawn";
 
 // A fake daemon end of one connection. It answers hello and status, or
@@ -120,6 +121,7 @@ describe("DaemonClient hello", () => {
     const h = start(harness(() => undefined, () => child(Promise.resolve(1))));
     await vi.advanceTimersByTimeAsync(200);
     await expect(h.client.request(Method.Status, {})).rejects.toThrow("not connected");
+    await expect(h.client.request(Method.Status, {})).rejects.toBeInstanceOf(NotSentError);
   });
 });
 

@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 
+	"github.com/henryng15/rewindspace/internal/proto"
 	"github.com/henryng15/rewindspace/internal/restore"
 	"github.com/henryng15/rewindspace/internal/store"
 )
@@ -16,7 +17,7 @@ import (
 // the resume or the rollback skipped is logged with its path and reason.
 // What a resume or a rollback wrote is the restore's write for the capture
 // that starts next (T1.4.5).
-func (c *wsCapture) recoverRestores(ctx context.Context) {
+func (c *wsCapture) recoverRestores(ctx context.Context) []restore.Recovered {
 	got, err := c.applier().Recover(ctx)
 	if err != nil {
 		c.log.Error("cannot recover the restores", "err", err)
@@ -46,6 +47,44 @@ func (c *wsCapture) recoverRestores(ctx context.Context) {
 			}
 		}
 	}
+	return got
+}
+
+// noteRecovered keeps, for restore.list (T1.7.12), how a capture start of
+// workspace id ended each restore it resumed or rolled back. In memory
+// only. r.mu must be held.
+func (r *registry) noteRecovered(id string, got []restore.Recovered) {
+	for _, g := range got {
+		rec := proto.RestoreRecovered{Total: int64(g.Total), Skipped: []proto.RestorePath{}}
+		var results []restore.Result
+		switch g.State {
+		case store.RestoreCommitted:
+			rec.Outcome, rec.Unreported = proto.RecoveredResumed, int64(g.From)
+			results = g.Results
+		case store.RestoreRolledBack:
+			rec.Outcome = proto.RecoveredRolledBack
+			results = append(g.Rollback, g.Left...)
+		default:
+			continue
+		}
+		for _, x := range results {
+			if x.Outcome == restore.Skipped {
+				rec.Skipped = append(rec.Skipped, proto.RestorePath{Path: x.Path, Reason: string(x.Reason)})
+			}
+		}
+		rec.Done = rec.Total - int64(len(rec.Skipped))
+		if r.recovered == nil {
+			r.recovered = map[recoveredKey]proto.RestoreRecovered{}
+		}
+		r.recovered[recoveredKey{id, g.ID, g.CreatedAtMS}] = rec
+	}
+}
+
+// recoveredKey names a restore. Restore ids start again after a purge, so
+// the time it was recorded is part of it.
+type recoveredKey struct {
+	ws                     string
+	restoreID, createdAtMS int64
 }
 
 // recoveredWrites tells the capture what the resume or the rollback of g

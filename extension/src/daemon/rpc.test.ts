@@ -2,7 +2,7 @@ import { Duplex } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ErrorCode, Method } from "../protocol";
-import { MAX_INCOMING_LINE_BYTES, MAX_LINE_BYTES, RpcClient, RpcError } from "./rpc";
+import { MAX_INCOMING_LINE_BYTES, MAX_LINE_BYTES, RpcClient, RpcError, NotSentError } from "./rpc";
 
 // A fake socket: what the client writes is recorded, what the test pushes is
 // what the client reads.
@@ -235,8 +235,11 @@ describe("RpcClient errors", () => {
 
     socket.destroy();
     await expect(p).rejects.toThrow("connection to the background service closed");
+    await expect(p).rejects.not.toBeInstanceOf(NotSentError);
     await rpc.closed;
     await expect(rpc.request(Method.Status, {})).rejects.toThrow("connection to the background service closed");
+    // Only the later one was never written.
+    await expect(rpc.request(Method.Status, {})).rejects.toBeInstanceOf(NotSentError);
   });
 
   it("rejects pending requests on close() and resolves closed", async () => {

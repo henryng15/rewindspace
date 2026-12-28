@@ -26,6 +26,7 @@ export const Method = {
   RestorePlan: "restore.plan",
   RestoreApply: "restore.apply",
   RestoreUndo: "restore.undo",
+  RestoreList: "restore.list",
   ActionGet: "action.get",
   FileHistory: "file.history",
   ObjectRead: "object.read",
@@ -661,6 +662,40 @@ export interface RestoreProgressParams {
   skipped?: RestorePath[];
   /** Why the restore failed. */
   error?: string;
+}
+
+/** Asks for the restores of a workspace recorded at or after since_ms (T1.7.12). */
+export interface RestoreListParams {
+  workspace_id: string;
+  since_ms: number;
+}
+
+export interface RestoreListResult {
+  /** When this daemon started: a restore recorded before it was recorded by an earlier one. */
+  daemon_started_at_ms: number;
+  /** Newest first, at most 20. */
+  restores: RestoreListItem[];
+}
+
+export interface RestoreListItem {
+  restore_id: number;
+  state: RestoreState;
+  created_at_ms: number;
+  /** Set once the restore is committed or rolled back. */
+  finished_at_ms?: number;
+  /** Set when a start of this daemon resumed it or rolled it back; kept in memory only. */
+  recovered?: RestoreRecovered;
+}
+
+export interface RestoreRecovered {
+  outcome: "resumed" | "rolled_back";
+  /** total without the items of skipped. */
+  done: number;
+  total: number;
+  /** The items the resume or the rollback left as they were. */
+  skipped: RestorePath[];
+  /** Items a resumed restore was done with before the interruption: whether one was skipped is not recorded. */
+  unreported: number;
 }
 
 export interface ActionGetParams {

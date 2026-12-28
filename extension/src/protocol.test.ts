@@ -52,6 +52,8 @@ import {
   type RestorePlanResult,
   type RestoreProgressParams,
   type RestoreUndoParams,
+  type RestoreListParams,
+  type RestoreListResult,
   type RestoreUndoResult,
   type UnsupportedFilesystemData,
   type WorkspaceProbeParams,
@@ -346,6 +348,28 @@ const samples: Record<string, unknown> = {
     workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
     restore_id: 7,
   } satisfies DeepRequired<RestoreUndoParams>,
+  [`${Method.RestoreList}.params.json`]: {
+    workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
+    since_ms: 1766677200000,
+  } satisfies DeepRequired<RestoreListParams>,
+  [`${Method.RestoreList}.result.json`]: {
+    daemon_started_at_ms: 1766677260000,
+    restores: [
+      {
+        restore_id: 7,
+        state: "committed",
+        created_at_ms: 1766677201000,
+        finished_at_ms: 1766677259000,
+        recovered: {
+          outcome: "resumed",
+          done: 197,
+          total: 198,
+          skipped: [{ path: "src/auth.py", reason: "conflict" }],
+          unreported: 100,
+        },
+      },
+    ],
+  } satisfies DeepRequired<RestoreListResult>,
   [`${Method.RestoreUndo}.result.json`]: {
     plan_id: "5e2a7c9b0d1f4e6a8c3b2d4f6a8e0c1b",
     summary: { files: 196, bytes: 40050001, deletes: 0 },
