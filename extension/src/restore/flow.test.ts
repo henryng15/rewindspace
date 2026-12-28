@@ -4,7 +4,7 @@
 // notification.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { RpcError } from "../daemon/rpc";
+import { NotSentError, RpcError } from "../daemon/rpc";
 import {
   type ActionRiskyParams,
   ErrorCode,
@@ -608,7 +608,8 @@ describe("restore rows", () => {
 });
 
 const DID_NOT_FINISH =
-  "The Undo did not finish: Rewindspace stopped while restoring files. When it starts again it finishes the restore or puts the files back as they were.";
+  "The Undo did not finish: Rewindspace stopped while restoring files. When it starts again it finishes or undoes the restore where it can, and says what it did.";
+const NOT_SENT = "The Undo did not start: Rewindspace could not reach the background service. No file was changed.";
 
 describe("a restore the daemon connection was lost on (T1.7.12)", () => {
   type Row = RestoreListResult["restores"][number];
@@ -671,7 +672,7 @@ describe("a restore the daemon connection was lost on (T1.7.12)", () => {
 
   it("does not claim a count when items were done before the interruption", async () => {
     const skipped = [{ path: "f", reason: "conflict" }];
-    const t = await interrupted(restarted(row({ recovered: recovered({ done: 299, total: 300, skipped, unreported: 100 }) })), false);
+    const t = await interrupted(restarted(row({ recovered: recovered({ done: 299, total: 300, skipped, unreported: 100 }) })));
     await t.flow.connected();
     expect(t.infos).toEqual([
       {
@@ -723,7 +724,10 @@ describe("a restore the daemon connection was lost on (T1.7.12)", () => {
       message: "The Undo did not finish. Some files may be restored and others not.",
       buttons: ["Resume", "Undo restore", "Show"],
     });
-    expect(t.flow.records(WS)[0]).toMatchObject({ state: "failed", restoreId: 7 });
+    const [r] = t.flow.records(WS);
+    expect(r).toMatchObject({ state: "failed", restoreId: 7 });
+    // The daemon gave no count and no error for it, so the row claims neither.
+    expect(r && restoreRow(r, now).label).toBe("Restore of 2 files did not finish");
   });
 
   it("asks again at the next connection when restore.list gets no answer", async () => {
@@ -737,6 +741,81 @@ describe("a restore the daemon connection was lost on (T1.7.12)", () => {
     lost = false;
     await t.flow.connected();
     expect(t.infos).toHaveLength(1);
+  });
+
+  it("says the Undo finished, without a count, when the daemon does not say how", async () => {
+    const t = await interrupted(restarted(row()));
+    await t.flow.connected();
+    expect(t.infos).toEqual([{ message: "The Undo finished. The Timeline shows it as a Restore action.", buttons: ["Show"] }]);
+    const [r] = t.flow.records(WS);
+    expect(r && restoreRow(r, now).label).toBe("Restore of 2 files finished");
+  });
+
+  for (const [who, startedAt] of [
+    ["the same daemon", now - 1000],
+    ["a restarted daemon", now + 1000],
+  ] as const) {
+    it(`does not take a later restore for one whose id it never got, from ${who}`, async () => {
+      const t = await interrupted(() => ({ daemon_started_at_ms: startedAt, restores: [row({ restore_id: 9 })] }), false);
+      await t.flow.connected();
+      await flush();
+      expect(t.infos).toEqual([]);
+      const [r] = t.flow.records(WS);
+      expect(r?.restoreId).toBeUndefined();
+      expect(r && restoreRow(r, now)).toMatchObject({ contextValue: "restore.unknown" });
+    });
+  }
+
+  /** The first restore.apply ends as first says; each later one commits. */
+  function thenCommits(first: number, fail: () => Error, list: () => RestoreListResult) {
+    const ref: { flow?: RestoreFlow } = {};
+    let applies = 0;
+    const t = setup({
+      [Method.RestorePlan]: () => plan({ plan_id: `p${String(applies)}` }),
+      [Method.RestoreApply]: (p) => {
+        const id = ++applies;
+        if (id === first) throw fail();
+        setTimeout(() => ref.flow?.progress(note({ restore_id: id, plan_id: p.plan_id as string, state: "committed", done: 2 })), 0);
+        return { restore_id: id };
+      },
+      [Method.RestoreList]: list,
+    });
+    ref.flow = t.flow;
+    const undo = () => {
+      t.answers.confirm.push("Restore 2 files");
+      return t.flow.undoAction(WS, action);
+    };
+    return { ...t, undo };
+  }
+
+  const lost = () => new Error("connection to the background service closed");
+
+  it("does not take the restore of another record", async () => {
+    const t = thenCommits(2, lost, restarted(row({ restore_id: 1 })));
+    await t.undo();
+    await t.undo();
+    await t.flow.connected();
+    const [second, first] = t.flow.records(WS);
+    expect(first).toMatchObject({ restoreId: 1 });
+    expect(second).toMatchObject({ state: "unknown" });
+    expect(second?.restoreId).toBeUndefined();
+  });
+
+  it("removes no other row when the restore that never started is no longer kept", async () => {
+    const t = thenCommits(1, lost, restarted());
+    for (let i = 0; i <= RECORDS_KEPT; i++) await t.undo();
+    await t.flow.connected();
+    expect(t.flow.records(WS)).toHaveLength(RECORDS_KEPT);
+  });
+
+  it("says at once that the Undo did not start when restore.apply was never sent", async () => {
+    const t = thenCommits(1, () => new NotSentError("connection to the background service closed"), restarted());
+    await t.undo();
+    expect(t.errors).toEqual([]);
+    expect(t.infos).toEqual([{ message: NOT_SENT, buttons: [] }]);
+    expect(t.flow.records(WS)).toEqual([]);
+    await t.flow.connected();
+    expect(t.methods()).not.toContain(Method.RestoreList);
   });
 });
 

@@ -24,6 +24,9 @@ export function requestFits(method: string, params: unknown): boolean {
 /** The error of a request the connection closed on before its answer. */
 export const CONNECTION_CLOSED = "connection to the background service closed";
 
+/** The error of a request that was never written: the daemon cannot have acted on it. */
+export class NotSentError extends Error {}
+
 function isMismatchData(data: unknown): data is ProtocolMismatchData {
   return (
     typeof data === "object" &&
