@@ -384,7 +384,12 @@ func (c *wsCapture) timelineLoop() {
 
 // writeTimeline writes the actions closed now, or with final all of them.
 func (c *wsCapture) writeTimeline(final bool) {
+	// In this order: Offer adds to owed before the scheduler forgets the
+	// note, and a mark leaves owed only once the timeline has its version.
 	unread, ok := c.sched.OldestUnread()
+	if at, owed := c.oldestOwed(); owed && (!ok || at.Before(unread)) {
+		unread, ok = at, true
+	}
 	if err := c.timeline.write(context.Background(), time.Now(), unread, ok, final); err != nil {
 		c.log.Error("writing the timeline failed", "err", err)
 	}

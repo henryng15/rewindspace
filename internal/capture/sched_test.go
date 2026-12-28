@@ -1688,6 +1688,27 @@ func TestSchedRenameEventTime(t *testing.T) {
 	if !slices.Equal(h.w.tombAt, []time.Time{at}) {
 		t.Errorf("moved-out tombstone LastEvent = %v, want %v", h.w.tombAt, at)
 	}
+
+	// The same for a file taken away while it is read: OldestUnread counts
+	// it until the read ends and its tombstone goes out.
+	for _, op := range []Op{OpDelete, OpMovedFrom} {
+		h = newSched(t)
+		h.durable("d.txt", 3)
+		h.ev(OpModify, "d.txt")
+		h.after(time.Second)
+		h.want(read("d.txt"))
+		at = h.clock.now()
+		h.move(op, "d.txt", false, 3)
+		h.after(time.Second)
+		if got, ok := h.s.OldestUnread(); !ok || !got.Equal(at) {
+			t.Errorf("%v: OldestUnread with the read out = %v %v, want %v", op, got, ok, at)
+		}
+		h.s.Complete(read("d.txt"), durableResult(Stat{Size: 1}, 4))
+		h.want(tomb("d.txt", 4))
+		if !slices.Equal(h.w.tombAt, []time.Time{at}) {
+			t.Errorf("%v: tombstone LastEvent = %v, want %v", op, h.w.tombAt, at)
+		}
+	}
 }
 
 // TestSchedAtomicSave: an editor writes a temp file and renames it over
