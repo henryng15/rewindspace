@@ -116,6 +116,7 @@ These limits apply:
 - A file whose current state cannot be saved before the restore (over the size limit, a secret file you did not opt in, the quota reached, the disk full) is not covered. Its change cannot be undone. The preview lists such files.
 - A file changed by another program between Rewindspace's last check and its write is not detected.
 - A restore never writes into a folder on a refused filesystem. It can only restore such files to a copy elsewhere.
+- After the background service restarts (a crash, a reboot or an upgrade) or rescans the folder (after a pause, a change of the excludes or a full quota), the undo of an action from before that deletes none of the files that appeared during that action: Rewindspace cannot be sure they were not there before. The preview says how many it keeps; delete them yourself if you do not want them.
 
 ## Checking stored copies
 

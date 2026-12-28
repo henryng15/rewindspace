@@ -176,7 +176,7 @@ Every restore goes through the **restore preview**, a dialog that opens before a
 
 `Restore 198 files to 15:41:58?` `38.2 MiB will be written. 2 files changed after this action and will be skipped. 16 files have no copy. The current state is saved first, so you can undo this restore.`
 
-It counts the files to write and to delete, the files that changed after the action (skipped, never overwritten), and the files with no copy. **Choose files...** lists every file so you can restore only some of them. Open it from a risky notification or from **Undo this action** on a Timeline row.
+It counts the files to write and to delete, the files that changed after the action (skipped, never overwritten), the files with no copy, and the files that appeared during the action that it keeps because Rewindspace cannot be sure they were not there before (delete them yourself if you do not want them). **Choose files...** lists every file so you can restore only some of them. Open it from a risky notification or from **Undo this action** on a Timeline row.
 
 While a restore runs, a notification shows its progress, and the Timeline shows its row at the top, for example `Restoring 120 of 198 files`. When it ends:
 

@@ -40,7 +40,13 @@ export interface PreviewText {
 export function previewText(plan: RestorePlanResult, c: PreviewContext): PreviewText {
   const words: Words = plan.paused_action ? "paused" : c.words;
   const n = itemCount(plan);
-  const { changed, noCopy, kept, other } = sortNotRestorable(plan.not_restorable);
+  const sorted = sortNotRestorable(plan.not_restorable);
+  const { changed, noCopy } = sorted;
+  // The kept line names "this action": the plan of a restore's undo keeps
+  // its absence_unknown files among the others, with their reason.
+  const ofAction = words !== "restore";
+  const kept = ofAction ? sorted.kept : [];
+  const other = ofAction ? sorted.other : [...sorted.other, ...sorted.kept];
   const out: string[] = [];
   let message: string;
   if (words === "paused") {
@@ -62,12 +68,13 @@ export function previewText(plan: RestorePlanResult, c: PreviewContext): Preview
     const pause = words === "paused" ? " from before the pause" : "";
     out.push(`${files(noCopy.length)} ${noCopy.length === 1 ? "has" : "have"} no copy${pause}.`);
   }
-  // A file the action created that the undo would have to delete: the daemon
-  // cannot prove it was not there before, so it stays (spec section 5.7.5).
+  // A file that appeared during the action, which the undo would have to
+  // delete: the daemon cannot prove it was not there before, so it stays
+  // (spec section 5.7.5).
   if (kept.length > 0) {
-    const they = kept.length === 1 ? "it" : "they";
+    const one = kept.length === 1;
     out.push(
-      `${files(kept.length)} this action created will be kept: Rewindspace cannot be sure ${they} did not exist before the action.`,
+      `${files(kept.length)} that appeared during this action will be kept: Rewindspace cannot be sure ${one ? "it was" : "they were"} not there before.`,
     );
   }
   if (other.length > 0) out.push(`${files(other.length)} cannot be restored (${distinctReasons(other, c.maxFileMiB)}).`);
