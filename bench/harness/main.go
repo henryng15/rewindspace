@@ -165,6 +165,7 @@ func printRun(n int, r Result) {
 		l := m.CaptureLatencyMS
 		fmt.Printf("churn: %d writes at %.1f/s; capture_latency_ms p50 %.0f p95 %.0f p99 %.0f max %.0f (n %d); unstored_writes %d, missed_versions %d, daemon_lag_ms_p99 %d; busy_rss_mib %.1f, busy_cpu_pct %.1f\n",
 			m.ChurnWrites, m.ChurnRate, l.P50, l.P95, l.P99, l.Max, l.N, *m.UnstoredWrites, *m.MissedVersions, *m.DaemonLagMSP99, m.BusyRSSMiB, m.BusyCPUPct)
+		fmt.Println("P1-NFR-04 (missed_versions and unstored_writes both 0) met:", nfr04Met(m))
 	}
 }
 

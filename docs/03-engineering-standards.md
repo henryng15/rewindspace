@@ -95,6 +95,7 @@ Exact file counts and sizes are measured and stored with every result.
 | `ingest_mib_s` | In-scope bytes / ingest time |
 | `capture_latency_ms` p50/p95/p99 | Time from the workload's write completion to the version being durable. The harness takes, for each write, the `captured_at_ms` of the first content version of its path at least as new as the write (its mtime not older): its own version, or for a write written over before it was read, the version of a later write, so every write counts and a lagging capture shows. `captured_at_ms` is set just before the group commit, so up to about 40 ms early (T1.8.3); the daemon's `lag_ms_p99` is recorded next to it. A run with a write no version covers, or with no latency, fails |
 | `missed_versions` | Count of missed-version markers under a given churn |
+| `unstored_writes` | Count of the workload's writes with no version of their own: no content version of their path has the size and mtime the write left |
 | `barrier_latency_ms` p50/p95/p99 | Barrier call to return |
 | `restore_time_s` | 1 file, 1k files, all files of C-MEDIUM, after `rm -rf`. Phase 1 measures only all files, the case of P1-NFR-09 (T1.8.3) |
 | `idle_cpu_pct`, `idle_rss_mib` | 10 min idle after ingest |
