@@ -484,7 +484,6 @@ class Timeline implements TimelineView, vscode.TreeDataProvider<TimelineNode> {
     for (const key of this.actions.keys()) {
       if (key.startsWith(`${ws}/`) && !shown.has(key)) this.actions.delete(key);
     }
-    if (p.moreGaps) out.push({ type: "olderGaps", ws });
     if (p.hasMore) out.push({ type: "more", ws });
     return out;
   }
@@ -509,6 +508,7 @@ class Timeline implements TimelineView, vscode.TreeDataProvider<TimelineNode> {
       out.push(this.actionNode(ws, a));
     }
     out.push(...p.gaps.slice(i).map(gap));
+    if (p.moreGaps) out.push({ type: "olderGaps", ws });
     return out;
   }
 

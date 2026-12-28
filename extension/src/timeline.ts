@@ -207,9 +207,11 @@ export interface GapRow {
 /** What a gap row and a labelled action say (provisional, 2026-12-28). */
 const NOT_RUNNING = "Rewindspace was not running";
 const CHANGED_NOT_RUNNING = `Changed while ${NOT_RUNNING}`;
-const FOUND_AT_START =
-  "Changes made then were found when it started again: only the state of each file at that time was saved, " +
-  "not the edits in between, and a file created and deleted meanwhile is not in the history.";
+// Holds for every downtime: a paused or disabled folder is not scanned, and the start scan may still run.
+const DOWNTIME_LIMITS =
+  "Rewindspace did not see changes made then as they happened. When it starts again with protection on, " +
+  "it saves the state of each protected file at that time, not the edits in between; a file created and deleted " +
+  "meanwhile is not in the history.";
 
 /** The causes whose status sentence needs no count or size, so it can name a gap. */
 const PLAIN_CAUSES: readonly StatusCause[] = [
@@ -244,7 +246,7 @@ export function gapRow(g: ReportGap, now: number): GapRow {
   return {
     label: period,
     description: why,
-    tooltip: down ? [FOUND_AT_START] : [range, why],
+    tooltip: down ? [DOWNTIME_LIMITS] : [range, why],
     accessibility: `${period}, ${why}`,
   };
 }
@@ -481,6 +483,8 @@ export class TimelinePager {
   /**
    * Asks for the gaps of the time the loaded actions cover: since the
    * oldest one while older pages exist, else since the filter's range.
+   * A failure keeps the gaps had before (none on the first load): the
+   * actions loaded, and the next refresh asks again.
    */
   private async fetchGaps(): Promise<void> {
     const oldest = this.list.reduce((min, a) => Math.min(min, a.started_at_ms), Infinity);
@@ -490,9 +494,8 @@ export class TimelinePager {
       const res = await this.request<TimelineGapsResult>(Method.TimelineGaps, params);
       this.gaps = res.gaps;
       this.moreGaps = res.more;
-    } catch (err) {
-      this.error = err instanceof Error ? err.message : String(err);
-      throw err;
+    } catch {
+      // Not the Timeline's error: see above.
     }
   }
 

@@ -105,7 +105,7 @@ The Timeline groups changes into actions by their source and time. The grouping 
 
 - A command or a save that reaches the background service late (for example while it was restarting) can leave its changes in an `External` row.
 - After a crash, the changes of its last seconds that a Git operation made can be grouped by another source.
-- Gap rows show the periods that were not fully protected, such as the time Rewindspace was not running. Actions found when it started again read `Changed while Rewindspace was not running`. Only the state of each file at that time was saved, not the edits in between, and a file created and deleted meanwhile is not in the history.
+- Gap rows show the periods that were not fully protected, such as the time Rewindspace was not running. Rewindspace does not see changes made while it is not running as they happen. When it starts again with protection on, it saves the state of each protected file at that time, not the edits in between, and a file created and deleted meanwhile is not in the history. Actions found by that scan read `Changed while Rewindspace was not running`.
 - That label can also appear on a file first captured then (an initial scan that had not finished), and it is left out when protection was also paused or turned off, or Rewindspace stopped again before its first scan.
 - The Timeline shows at most the 200 newest gaps of the time it lists.
 
