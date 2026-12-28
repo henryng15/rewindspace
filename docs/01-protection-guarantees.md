@@ -86,7 +86,7 @@ For a non-integrated change, a version can be lost if the file changes again or 
 - `queue_wait`: time waiting behind other work. Bounded by backpressure (section 5).
 - `read_time`: time to read and hash the file, plus a retry after the settle delay when the read was racy (section 8).
 
-**Target (to be validated in Phase 1 benchmarks):** p99 time from last write to durable version ≤ 1 s at 100 file changes per second on the reference machine.
+**Target (met in the Phase 1 benchmark, p99 228 ms, `bench/results/T1.8.3-report.md`):** p99 time from last write to durable version ≤ 1 s at 100 file changes per second on the reference machine.
 
 When a version is known to be missed (an event arrived but the content was gone or changed before reading), the daemon MUST record a **missed version** marker, and the UI MUST say so ("a newer change at 15:41:55 was not captured").
 

@@ -26,4 +26,13 @@ The first pre-release: Phase 1, workspace protection, for Linux x86_64 and WSL2.
 
 - Capture is best-effort: a version that changes again before it is read can be missed. See the limitations page.
 - Restore of a whole folder to a checkpoint, and recovery from the command line, are not in this version.
-- Benchmark summary: to be added from the REF-WSL run (T1.8.3) before the release.
+
+#### Performance
+
+Measured on the reference machine (WSL2, 16 CPUs), median of five runs, on an otherwise idle machine; a loaded machine can be slower ([report](https://github.com/henryng15/rewindspace/blob/HEAD/bench/results/T1.8.3-report.md)):
+
+- First protection of a 7,089-file project in 15 s, and of a 97,400-file one in 6.5 minutes.
+- At 100 file writes per second (5,000 writes, each file written at most every 500 ms): 99 % of writes captured within 228 ms, the slowest within 370 ms, and no write missed in those runs.
+- Idle: 0.84 % of one CPU and about 150 MiB of memory after the 97,400-file project; about 70 MiB while capturing 100 writes per second.
+- Undo of `rm -rf` on the 7,089-file project in 1.7 s.
+- Right after the first protection, the history took 39 % of the size of a 7,089-file source-code project and 22 % of a 97,400-file one.
