@@ -34,7 +34,7 @@ function action(over: Partial<TimelineAction>): TimelineAction {
     modified: 0,
     deleted: 0,
     bytes_changed: 10,
-    risky: false,
+    risky: false, while_not_running: false,
     paused: false,
     ...over,
   };

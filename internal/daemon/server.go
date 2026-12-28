@@ -562,6 +562,17 @@ func (s *server) dispatch(method string, params json.RawMessage) (any, *rpcError
 		}
 		return res, nil
 
+	case proto.MethodTimelineGaps:
+		var p proto.TimelineGapsParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.timelineGaps(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return res, nil
+
 	case proto.MethodRestorePlan:
 		var p proto.RestorePlanParams
 		if err := decodeParams(params, &p); err != nil {

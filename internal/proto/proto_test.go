@@ -22,6 +22,7 @@ const goldenDir = "../../testdata/protocol"
 // kind that never sets it, so a sample shows the real shape of each kind.
 // Another golden file holds each of them (T1.4.7 review).
 var goldenAbsent = map[string][]string{
+	MethodTimelineGaps + ".result.json": {"$.gaps[1].to_ms", "$.gaps[0].scope"},
 	MethodTimelineList + ".result.json": {"$.actions[0].ended_seq", "$.actions[0].ended_at_ms", "$.actions[0].path", "$.actions[1].barrier_ok"},
 	MethodActionGet + ".result.json":    {"$.action.barrier_ok"},
 }
@@ -59,6 +60,8 @@ var goldens = []struct {
 	{MethodHistoryPurge + ".result.json", func() any { return new(HistoryPurgeResult) }},
 	{MethodTimelineList + ".params.json", func() any { return new(TimelineListParams) }},
 	{MethodTimelineList + ".result.json", func() any { return new(TimelineListResult) }},
+	{MethodTimelineGaps + ".params.json", func() any { return new(TimelineGapsParams) }},
+	{MethodTimelineGaps + ".result.json", func() any { return new(TimelineGapsResult) }},
 	{MethodEventsIngest + ".params.json", func() any { return new(EventsIngestParams) }},
 	{MethodEventsIngest + ".result.json", func() any { return new(EventsIngestResult) }},
 	{MethodRestorePlan + ".params.json", func() any { return new(RestorePlanParams) }},

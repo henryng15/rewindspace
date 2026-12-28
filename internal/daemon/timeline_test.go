@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -181,5 +182,130 @@ func TestTimelineListInvalidParams(t *testing.T) {
 	}
 	if _, rerr := r.timeline(context.Background(), proto.TimelineListParams{WorkspaceID: id, Limit: 1}); rerr == nil || rerr.Code != proto.CodeInvalidParams {
 		t.Errorf("database gone: %+v, want invalid params", rerr)
+	}
+}
+
+// execMeta runs the statements on the database of workspace id.
+func execMeta(t *testing.T, r *registry, id string, queries ...string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(r.dataDir, workspacesDir, id, store.MetaFileName)+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, q := range queries {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+}
+
+// timeline.gaps (P1-FR-42) lists the gaps open or ended at or after
+// since_ms, newest start first, and says when the limit cuts them.
+func TestTimelineGaps(t *testing.T) {
+	r, id, _ := idle(t)
+	execMeta(t, r, id, `DELETE FROM gaps`,
+		`INSERT INTO gaps(from_ms, to_ms, reason) VALUES (100, 200, 'daemon_stopped'), (300, 400, 'daemon_down')`,
+		`INSERT INTO gaps(from_ms, to_ms, scope, reason) VALUES (500, 600, 'dist', 'backpressure')`,
+		`INSERT INTO gaps(from_ms, reason) VALUES (700, 'quota_reached')`)
+	s := newServer("test", r.log, r)
+	call := func(params string) (proto.TimelineGapsResult, *rpcError) {
+		t.Helper()
+		var resp struct {
+			Result proto.TimelineGapsResult `json:"result"`
+			Error  *rpcError                `json:"error"`
+		}
+		reply := s.handle([]byte(`{"jsonrpc":"2.0","id":1,"method":"timeline.gaps","params":` + params + `}`))
+		if err := json.Unmarshal(reply, &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp.Result, resp.Error
+	}
+
+	res, rerr := call(`{"workspace_id":"` + id + `","since_ms":400,"limit":200}`)
+	want := proto.TimelineGapsResult{Gaps: []proto.ReportGap{
+		{FromMS: 700, Reason: "quota_reached"},
+		{FromMS: 500, ToMS: 600, Scope: "dist", Reason: "backpressure"},
+		{FromMS: 300, ToMS: 400, Reason: "daemon_down"},
+	}}
+	if rerr != nil || !reflect.DeepEqual(res, want) {
+		t.Errorf("since 400: %+v %+v, want %+v", res, rerr, want)
+	}
+	res, rerr = call(`{"workspace_id":"` + id + `","since_ms":0,"limit":2}`)
+	if rerr != nil || len(res.Gaps) != 2 || res.Gaps[1].FromMS != 500 || !res.More {
+		t.Errorf("limit 2: %+v %+v, want the 2 newest and more", res, rerr)
+	}
+	for _, p := range []string{
+		`{"workspace_id":"x","since_ms":0,"limit":1}`,
+		`{"workspace_id":"` + id + `","since_ms":0,"limit":0}`,
+		`{"workspace_id":"` + id + `","since_ms":0,"limit":201}`,
+	} {
+		if _, rerr := call(p); rerr == nil || rerr.Code != proto.CodeInvalidParams {
+			t.Errorf("%s: %+v, want invalid params", p, rerr)
+		}
+	}
+}
+
+// while_not_running (S-19) marks the actions of the start reconcile only:
+// never a change an event reported, never a time that another state, a
+// pause among them, may explain.
+func TestTimelineWhileNotRunning(t *testing.T) {
+	r, id, _ := idle(t)
+	execMeta(t, r, id, `DELETE FROM gaps`, `DELETE FROM actions`,
+		`INSERT INTO paths(id, rel_path, first_seen_seq) VALUES (9001, 'a', 100001), (9002, 'b', 100001)`,
+		// A stop, the start reconcile; a crash, its reconcile still open.
+		`INSERT INTO gaps(from_ms, to_ms, reason) VALUES (1000, 2000, 'daemon_stopped'), (2001, 3000, 'reconcile')`,
+		// A later reconcile of the same session.
+		`INSERT INTO gaps(from_ms, to_ms, reason) VALUES (4000, 5000, 'reconcile')`,
+		// A stop while paused: the first reconcile after it is the resume's.
+		`INSERT INTO gaps(from_ms, to_ms, reason) VALUES (6000, 9000, 'paused'), (6500, 7000, 'daemon_stopped'), (9000, 9500, 'reconcile')`,
+		// A crash whose start reconcile left no gap before the next stop.
+		`INSERT INTO gaps(from_ms, to_ms, reason) VALUES (10000, 11000, 'daemon_down'), (12000, 13000, 'daemon_stopped'), (14000, 14500, 'reconcile')`,
+		`INSERT INTO gaps(from_ms, to_ms, reason) VALUES (20000, 21000, 'daemon_down')`,
+		`INSERT INTO gaps(from_ms, reason) VALUES (21000, 'reconcile')`,
+	)
+	// Each action has one version, or two: id, kind, start and no_event.
+	n := 0
+	action := func(aid, kind, at int, noEvent ...int) {
+		t.Helper()
+		execMeta(t, r, id, fmt.Sprintf(`INSERT INTO actions(id, kind, started_seq, ended_seq, started_at_ms, ended_at_ms)
+			VALUES (%d, %d, %d, %d, %d, %d)`, aid, kind, 100000+aid, 100000+aid, at, at))
+		for _, ne := range noEvent {
+			n++
+			execMeta(t, r, id, fmt.Sprintf(`INSERT INTO versions(path_id, seq, kind, captured_at_ms, action_id, no_event)
+				VALUES (%d, %d, 0, %d, %d, %d)`, 9001+n%2, 100000+n, at, aid, ne))
+		}
+	}
+	const burst, restored = 3, 4
+	want := map[int64]bool{}
+	for _, tc := range []struct {
+		aid, kind, at int
+		noEvent       []int
+		want          bool
+	}{
+		{1, burst, 1500, []int{1}, false},     // before the start
+		{2, burst, 2000, []int{1, 1}, true},   // found by the start reconcile
+		{3, burst, 2500, []int{0}, false},     // an event reported it during the reconcile
+		{4, burst, 2600, []int{1, 0}, false},  // one of its files has an event
+		{5, burst, 3000, []int{1}, true},      // the end of the reconcile
+		{6, burst, 4500, []int{1}, false},     // a later reconcile
+		{7, burst, 9200, []int{1}, false},     // paused meanwhile
+		{8, burst, 11500, []int{1}, false},    // no reconcile gap for this start
+		{9, burst, 14200, []int{1}, true},     // the next start's
+		{10, restored, 2100, []int{1}, false}, // a restore recovered at the start
+		{11, burst, 25000, []int{1}, true},    // the reconcile is still open
+		{12, burst, 2700, nil, false},         // no version
+	} {
+		action(tc.aid, tc.kind, tc.at, tc.noEvent...)
+		want[int64(tc.aid)] = tc.want
+	}
+	res, rerr := r.timeline(context.Background(), proto.TimelineListParams{WorkspaceID: id, Limit: 100})
+	if rerr != nil || len(res.Actions) != len(want) {
+		t.Fatalf("timeline.list: %+v %+v", res, rerr)
+	}
+	for _, a := range res.Actions {
+		if a.WhileNotRunning != want[a.ActionID] {
+			t.Errorf("action %d at %d: while_not_running %v", a.ActionID, a.StartedAtMS, a.WhileNotRunning)
+		}
 	}
 }

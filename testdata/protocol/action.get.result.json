@@ -15,6 +15,7 @@
     "bytes_changed": 40055,
     "paused": false,
     "risky": false,
+    "while_not_running": false,
     "restorable": 1
   },
   "files": [

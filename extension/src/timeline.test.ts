@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { type ActionFile, type TimelineAction, type TimelineListParams, type TimelineListResult } from "./protocol";
+import { type ActionFile, Method, type TimelineAction, type TimelineListParams, type TimelineListResult } from "./protocol";
 import {
   LEVEL_WORDS,
   PAGE_SIZE,
@@ -35,7 +35,7 @@ const action: TimelineAction = {
   deleted: 214,
   bytes_changed: 40_055_603,
   paused: false,
-  risky: true,
+  risky: true, while_not_running: false,
   restorable: 198,
 };
 
@@ -53,7 +53,7 @@ const checkpoint: TimelineAction = {
   deleted: 0,
   bytes_changed: 0,
   paused: false,
-  risky: false,
+  risky: false, while_not_running: false,
   restorable: 0,
 };
 
@@ -77,7 +77,7 @@ describe("levels in words (EXPERIENCE voice, DESIGN timeline row)", () => {
     expect(actionLevel(checkpoint)).toBe(1);
     expect(actionLevel(action)).toBe(1);
     for (const kind of ["git_op", "editor_session", "external_burst", "restore"] as const) {
-      expect(actionLevel({ ...action, kind, risky: false })).toBe(1);
+      expect(actionLevel({ ...action, kind, risky: false, while_not_running: false })).toBe(1);
     }
     // Paused wins over the kind.
     expect(actionLevel({ ...paused, kind: "git_op" })).toBe(0);
@@ -139,7 +139,7 @@ describe("action rows (DESIGN timeline row)", () => {
   });
 
   it("shows a `· not copied` row for an action taken while paused", () => {
-    const row = actionRow({ ...paused, risky: false }, now);
+    const row = actionRow({ ...paused, risky: false, while_not_running: false }, now);
     expect(row.description).toBe("-214 · 38.2 MiB · 150 of 214 have a pre-pause copy · not copied");
     expect(row.tooltip).toContain("Protection was paused: changes made while paused were not saved.");
     expect(row.tooltip).toContain("Level L0: not copied.");
@@ -176,7 +176,7 @@ describe("action rows (DESIGN timeline row)", () => {
       modified: 1,
       deleted: 0,
       bytes_changed: 2048,
-      risky: false,
+      risky: false, while_not_running: false,
       restorable: 1,
     };
     expect(actionRow(edit, now).label).toBe("15:42  Editor  auth.py");
@@ -269,7 +269,8 @@ describe("filters (P1-FR-43)", () => {
 
 /** A fake timeline.list over actions sorted newest first, with the daemon's paging rule (ties never split). */
 function fakeList(all: () => TimelineAction[], calls: TimelineListParams[]) {
-  return <R>(_method: string, params: unknown): Promise<R> => {
+  return <R>(method: string, params: unknown): Promise<R> => {
+    if (method === Method.TimelineGaps) return Promise.resolve({ gaps: [], more: false } as R);
     const p = params as TimelineListParams;
     calls.push(p);
     const rows = all().filter((a) => p.before_seq === undefined || a.started_seq < p.before_seq);

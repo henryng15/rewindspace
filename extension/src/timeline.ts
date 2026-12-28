@@ -6,12 +6,19 @@ import {
   type ActionFile,
   type ActionKind,
   Method,
+  type ReportGap,
+  type StatusCause,
   type TimelineAction,
   type TimelineFilter,
+  type TimelineGapsParams,
+  type TimelineGapsResult,
+  TIMELINE_MAX_GAPS,
   type TimelineListParams,
   type TimelineListResult,
+  type WorkspaceStatusResult,
 } from "./protocol";
 import { formatBytes } from "./purge";
+import { reasonText as statusReason, stateWord } from "./status/text";
 
 /** Protection levels of docs/01-protection-guarantees.md section 2. */
 export type Level = 0 | 1 | 2 | 3;
@@ -144,14 +151,20 @@ export function actionRow(a: TimelineAction, now: number): ActionRow {
   const summary = a.files > 0 ? protectionSummary(a) : "";
   const description = [counts, bytes, summary, words].filter((s) => s !== "").join(" · ");
 
-  const tooltip = [`${capitalize(kind.long)} at ${fullTime(a.started_at_ms)}.`];
+  const tooltip = [
+    a.while_not_running
+      ? `${CHANGED_NOT_RUNNING}, found at ${fullTime(a.started_at_ms)}.`
+      : `${capitalize(kind.long)} at ${fullTime(a.started_at_ms)}.`,
+  ];
   if (a.label !== "") tooltip.push(a.label);
   if (bytes !== "") tooltip.push(`Changed ${bytes}.`);
   tooltip.push(`Level L${String(level)}: ${words}.`);
   if (a.paused) tooltip.push("Protection was paused: changes made while paused were not saved.");
   if (a.risky) tooltip.push("Risky action.");
 
-  const spoken = [time, what === "" ? kind.long : `${kind.long} ${what}`];
+  const spoken = a.while_not_running
+    ? [time, CHANGED_NOT_RUNNING.charAt(0).toLowerCase() + CHANGED_NOT_RUNNING.slice(1), what].filter((s) => s !== "")
+    : [time, what === "" ? kind.long : `${kind.long} ${what}`];
   const did: [number, string][] = [
     [a.created, "created"],
     [a.modified, "modified"],
@@ -174,13 +187,67 @@ export function actionRow(a: TimelineAction, now: number): ActionRow {
   if (a.risky) spoken.push("risky");
 
   return {
-    label: [time, kind.short, what].filter((s) => s !== "").join("  "),
+    label: [time, a.while_not_running ? CHANGED_NOT_RUNNING : kind.short, what].filter((s) => s !== "").join("  "),
     description,
     tooltip,
     accessibility: spoken.join(", "),
     icon: kind.icon,
     risky: a.risky,
     expandable: a.files > 0,
+  };
+}
+
+export interface GapRow {
+  label: string;
+  description: string;
+  tooltip: string[];
+  accessibility: string;
+}
+
+/** What a gap row and a labelled action say (provisional, 2026-12-28). */
+const NOT_RUNNING = "Rewindspace was not running";
+const CHANGED_NOT_RUNNING = `Changed while ${NOT_RUNNING}`;
+// Holds for every downtime: a paused or disabled folder is not scanned, and the start scan may still run.
+const DOWNTIME_LIMITS =
+  "Rewindspace did not see changes made then as they happened. When it starts again with protection on, " +
+  "it saves the state of each protected file at that time, not the edits in between; a file created and deleted " +
+  "meanwhile is not in the history.";
+
+/** The causes whose status sentence needs no count or size, so it can name a gap. */
+const PLAIN_CAUSES: readonly StatusCause[] = [
+  "capture_slow",
+  "memory_ceiling",
+  "store_permissions",
+  "store_disk_full",
+  "store_deleted",
+  "store_damaged",
+  "unsupported_fs",
+  "unregistered",
+  "disabled",
+];
+
+/** A gap's reason: the status words when they need no numbers, else the reason id in words. */
+function gapReason(reason: string): string {
+  if (reason === "daemon_stopped" || reason === "daemon_down") return NOT_RUNNING;
+  if (reason === "paused") return stateWord("paused");
+  if (reason === "reconcile") return stateWord("catching_up");
+  const cause = PLAIN_CAUSES.find((c) => c === reason);
+  // These sentences read nothing of the status.
+  const words = cause === undefined ? undefined : statusReason({ cause }, {} as WorkspaceStatusResult);
+  return words ?? reasonText(reason);
+}
+
+/** A gap row of the Timeline (P1-FR-42, DESIGN.md "Gap rows"). */
+export function gapRow(g: ReportGap, now: number): GapRow {
+  const period = `Gap ${formatTime(g.from_ms, now)} - ${g.to_ms === undefined ? "now" : formatTime(g.to_ms, now)}`;
+  const why = [gapReason(g.reason), g.scope ?? ""].filter((s) => s !== "").join(" · ");
+  const down = g.reason === "daemon_stopped" || g.reason === "daemon_down";
+  const range = `From ${fullTime(g.from_ms)} ${g.to_ms === undefined ? "until now" : `to ${fullTime(g.to_ms)}`}.`;
+  return {
+    label: period,
+    description: why,
+    tooltip: down ? [DOWNTIME_LIMITS] : [range, why],
+    accessibility: `${period}, ${why}`,
   };
 }
 
@@ -309,6 +376,10 @@ const newestFirst = (x: TimelineAction, y: TimelineAction) => y.started_seq - x.
  */
 export class TimelinePager {
   error: string | undefined;
+  /** The gaps of the loaded time range, newest start first (T1.7.11). */
+  gaps: readonly ReportGap[] = [];
+  /** Older gaps than these exist in that range. */
+  moreGaps = false;
   private list: TimelineAction[] = [];
   /** The before_seq of the next older page; undefined once everything is loaded. */
   private next: number | undefined;
@@ -357,6 +428,7 @@ export class TimelinePager {
         this.merge(page, undefined);
         if (low === undefined) this.next = undefined;
       }
+      await this.fetchGaps();
       this.isLoaded = true;
     });
   }
@@ -369,6 +441,7 @@ export class TimelinePager {
       const page = await this.fetch(before);
       this.merge(page, before);
       this.next = page.next_before_seq;
+      await this.fetchGaps();
     });
   }
 
@@ -404,6 +477,25 @@ export class TimelinePager {
     } catch (err) {
       this.error = err instanceof Error ? err.message : String(err);
       throw err;
+    }
+  }
+
+  /**
+   * Asks for the gaps of the time the loaded actions cover: since the
+   * oldest one while older pages exist, else since the filter's range.
+   * A failure keeps the gaps had before (none on the first load): the
+   * actions loaded, and the next refresh asks again.
+   */
+  private async fetchGaps(): Promise<void> {
+    const oldest = this.list.reduce((min, a) => Math.min(min, a.started_at_ms), Infinity);
+    const since = this.next !== undefined && oldest !== Infinity ? oldest : (this.filter()?.since_ms ?? 0);
+    const params: TimelineGapsParams = { workspace_id: this.workspaceId, since_ms: since, limit: TIMELINE_MAX_GAPS };
+    try {
+      const res = await this.request<TimelineGapsResult>(Method.TimelineGaps, params);
+      this.gaps = res.gaps;
+      this.moreGaps = res.more;
+    } catch {
+      // Not the Timeline's error: see above.
     }
   }
 

@@ -15,7 +15,10 @@ import {
   type ActionGetParams,
   type ActionGetResult,
   Method,
+  type ReportGap,
   type TimelineAction,
+  type TimelineGapsParams,
+  type TimelineGapsResult,
   type TimelineListParams,
   type TimelineListResult,
   type WorkspaceStatusResult,
@@ -174,7 +177,7 @@ const risky: TimelineAction = {
   deleted: 214,
   bytes_changed: 40_055_603,
   paused: false,
-  risky: true,
+  risky: true, while_not_running: false,
   restorable: 198,
 };
 const paused: TimelineAction = {
@@ -188,7 +191,7 @@ const paused: TimelineAction = {
   deleted: 20,
   bytes_changed: 0,
   paused: true,
-  risky: false,
+  risky: false, while_not_running: false,
   restorable: 8,
 };
 const checkpoint: TimelineAction = {
@@ -203,7 +206,7 @@ const checkpoint: TimelineAction = {
   deleted: 0,
   bytes_changed: 0,
   paused: false,
-  risky: false,
+  risky: false, while_not_running: false,
   restorable: 0,
 };
 
@@ -215,13 +218,18 @@ const files: ActionFile[] = [
 ];
 
 /** A stand-in daemon: timeline.list pages over actions (newest first), action.get from files. */
-function fakeDaemon(byWs: Record<string, TimelineAction[]>) {
+function fakeDaemon(byWs: Record<string, TimelineAction[]>, gaps: ReportGap[] = [], moreGaps = false) {
   const calls: { method: string; params: unknown }[] = [];
   let failure: Error | undefined;
   const request: Request = <R>(method: string, params: unknown): Promise<R> => {
     calls.push({ method, params });
     if (failure !== undefined) return Promise.reject(failure);
     if (method === Method.TimelineList) return Promise.resolve(listPage(byWs, params as TimelineListParams) as R);
+    if (method === Method.TimelineGaps) {
+      const p = params as TimelineGapsParams;
+      const hit = gaps.filter((g) => g.to_ms === undefined || g.to_ms >= p.since_ms);
+      return Promise.resolve({ gaps: hit, more: moreGaps } satisfies TimelineGapsResult as R);
+    }
     if (method === Method.ActionGet) {
       const p = params as ActionGetParams;
       const a = (byWs[p.workspace_id] ?? []).find((x) => x.action_id === p.action_id);
@@ -327,6 +335,124 @@ afterEach(() => {
   for (const v of views) v.dispose();
   views = [];
   vi.useRealTimers();
+});
+
+describe("Timeline gap rows (P1-FR-42, S-19)", () => {
+  const LIMITS =
+    "Rewindspace did not see changes made then as they happened. When it starts again with protection on, " +
+    "it saves the state of each protected file at that time, not the edits in between; a file created and deleted " +
+    "meanwhile is not in the history.";
+  const gaps: ReportGap[] = [
+    { from_ms: at(17, 0), reason: "paused" },
+    { from_ms: at(15, 20), to_ms: at(15, 30), reason: "daemon_stopped" },
+    { from_ms: at(15, 0), to_ms: at(15, 5), scope: "dist", reason: "backpressure" },
+    { from_ms: at(14, 30), to_ms: at(14, 40), reason: "store_disk_full" },
+    { from_ms: at(13, 0), to_ms: at(13, 30), reason: "daemon_down" },
+  ];
+
+  it("sits each gap inline by time, newest first, with its words and no children", async () => {
+    const d = fakeDaemon({ [WS]: [risky, paused, checkpoint] }, gaps);
+    const { provider } = open(d.request);
+
+    const rows = await items(provider);
+    expect(rows.map((r) => r.label)).toEqual([
+      "Gap 17:00 - now",
+      "15:42  Terminal  rm -rf dist/ data/",
+      "Gap 15:20 - 15:30",
+      "15:10  External  20 files",
+      "Gap 15:00 - 15:05",
+      "Gap 14:30 - 14:40",
+      "14:00  Checkpoint  before refactor",
+      "Gap 13:00 - 13:30",
+    ]);
+    const gapRows = rows.filter((r) => (r.label as string).startsWith("Gap"));
+    expect(gapRows.map((r) => r.description)).toEqual([
+      "Paused",
+      "Rewindspace was not running",
+      "backpressure · dist",
+      "The disk holding the history is full",
+      "Rewindspace was not running",
+    ]);
+    const stopped = gapRows[1];
+    expect(stopped?.tooltip).toBe(LIMITS);
+    expect(gapRows[4]?.tooltip).toBe(LIMITS);
+    expect(gapRows[0]?.tooltip).not.toContain(LIMITS);
+    expect(stopped?.iconPath).toMatchObject({ id: "debug-disconnect" });
+    expect(stopped?.collapsibleState).toBe(0);
+    expect(stopped?.accessibilityInformation?.label).toBe("Gap 15:20 - 15:30, Rewindspace was not running");
+    expect(new Set(rows.map((r) => r.id)).size).toBe(rows.length);
+  });
+
+  it("does not claim that changes of a stop gap were found or saved (paused, disabled or still scanning)", async () => {
+    const stop: ReportGap = { from_ms: at(15, 20), to_ms: at(15, 30), reason: "daemon_stopped" };
+    const stillPaused: ReportGap = { from_ms: at(15, 25), reason: "paused" };
+    const d = fakeDaemon({ [WS]: [checkpoint] }, [stillPaused, stop]);
+    const rows = await items(open(d.request).provider);
+    const row = rows.find((r) => r.label === "Gap 15:20 - 15:30");
+    expect(row?.tooltip).not.toMatch(/were found|was saved/);
+  });
+
+  it("keeps the welcome when there is no action, also when older gaps are cut", async () => {
+    const scan: ReportGap = { from_ms: at(15, 0), to_ms: at(15, 0), reason: "reconcile" };
+    expect(await items(open(fakeDaemon({ [WS]: [] }, [scan], true).request).provider)).toEqual([]);
+  });
+
+  it("shows the actions without gap rows when timeline.gaps fails, and asks again on the next refresh", async () => {
+    const stop: ReportGap = { from_ms: at(15, 20), to_ms: at(15, 30), reason: "daemon_stopped" };
+    const d = fakeDaemon({ [WS]: [checkpoint] }, [stop]);
+    let failGaps = true;
+    const request: Request = <R>(method: string, params: unknown): Promise<R> =>
+      failGaps && method === Method.TimelineGaps ? Promise.reject(new Error("gaps down")) : d.request<R>(method, params);
+    const { provider } = open(request);
+
+    expect((await items(provider)).map((r) => r.label)).toEqual(["14:00  Checkpoint  before refactor"]);
+    failGaps = false;
+    await mock.commands.get("rewindspace.timeline.refresh")?.();
+    expect((await items(provider)).map((r) => r.label)).toContain("Gap 15:20 - 15:30");
+  });
+
+  it("asks for the gaps of the loaded time range, and says when older ones are cut", async () => {
+    const many = Array.from({ length: 201 }, (_, i) => ({
+      ...checkpoint,
+      action_id: 1000 - i,
+      started_seq: 1000 - i,
+      started_at_ms: at(14, 0) - i * 1000,
+    }));
+    const d = fakeDaemon({ [WS]: many }, gaps, true);
+    const { provider } = open(d.request);
+    const since = () => d.calls.filter((c) => c.method === Method.TimelineGaps).map((c) => c.params);
+
+    let rows = await items(provider);
+    // More pages: the gaps since the oldest action loaded.
+    expect(since()).toEqual([{ workspace_id: WS, since_ms: at(14, 0) - 199_000, limit: 200 }]);
+    expect(rows.slice(-2).map((r) => r.label)).toEqual(["Older gaps are not shown", "Load older actions"]);
+
+    await mock.commands.get("rewindspace.timeline.loadMore")?.(WS);
+    rows = await items(provider);
+    expect(since().at(-1)).toEqual({ workspace_id: WS, since_ms: 0, limit: 200 });
+    expect(rows.map((r) => r.label)).toContain("Gap 13:00 - 13:30");
+  });
+
+  it("keeps the empty view for its welcome when there is no action, and shows a scan gap as Catching up", async () => {
+    const scan: ReportGap = { from_ms: at(15, 0), to_ms: at(15, 0), reason: "reconcile" };
+    expect(await items(open(fakeDaemon({ [WS]: [] }, [scan]).request).provider)).toEqual([]);
+    expect(mock.context.get("rewindspace.timelineEmpty")).toBe(true);
+
+    const rows = await items(open(fakeDaemon({ [WS]: [checkpoint] }, [scan]).request).provider);
+    expect(rows.map((r) => r.description)).toContain("Catching up");
+  });
+
+  it("labels an action found when the daemon started as changed while it was not running", async () => {
+    const found: TimelineAction = { ...risky, kind: "external_burst", label: "", risky: false, while_not_running: true };
+    const d = fakeDaemon({ [WS]: [found] });
+    const { provider } = open(d.request);
+
+    const [row] = await items(provider);
+    expect(row?.label).toBe("15:42  Changed while Rewindspace was not running  214 files");
+    expect(row?.description).toBe("-214 · 38.2 MiB · 198 of 214 restorable · best-effort");
+    expect(row?.tooltip).toContain("Changed while Rewindspace was not running, found at ");
+    expect(row?.accessibilityInformation?.label).toContain("15:42, changed while Rewindspace was not running, 214 files");
+  });
 });
 
 describe("Timeline view rows (P1-FR-41)", () => {
@@ -849,8 +975,12 @@ describe("P1-NFR-11: first Timeline page of 100k actions", () => {
         for (let nl = buf.indexOf("\n"); nl !== -1; nl = buf.indexOf("\n")) {
           const req = JSON.parse(buf.slice(0, nl)) as { id: number; method: string; params: TimelineListParams };
           buf = buf.slice(nl + 1);
-          lists.push(req.params);
-          c.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: listPage({ [WS]: all }, req.params) }) + "\n");
+          let result: unknown = { gaps: [], more: false };
+          if (req.method === Method.TimelineList) {
+            lists.push(req.params);
+            result = listPage({ [WS]: all }, req.params);
+          }
+          c.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }) + "\n");
         }
       });
     });

@@ -63,11 +63,11 @@ const (
 
 // Gap reasons that are not cause ids.
 const (
-	gapReconcile  = "reconcile"      // a reconcile scan was in progress
-	gapOverflow   = "overflow"       // inotify queue overflow (P1-FR-18)
-	gapStopped    = "daemon_stopped" // from a clean stop to the next start
-	gapDown       = "daemon_down"    // from the last capture to the start after a crash
-	gapUnrecorded = "unrecorded"     // a delete, rename or loss that could not be stored
+	gapReconcile  = store.GapReconcile     // a reconcile scan was in progress
+	gapOverflow   = "overflow"             // inotify queue overflow (P1-FR-18)
+	gapStopped    = store.GapDaemonStopped // from a clean stop to the next start
+	gapDown       = store.GapDaemonDown    // from the last capture to the start after a crash
+	gapUnrecorded = "unrecorded"           // a delete, rename or loss that could not be stored
 	gapRootGone   = "root_gone"
 	gapWatcher    = "watcher_failed" // the watcher stopped reporting changes
 	gapReadDenied = "read_denied"    // a file in scope cannot be read

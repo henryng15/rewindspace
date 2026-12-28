@@ -421,4 +421,23 @@ func TestS19DaemonDown(t *testing.T) {
 	if noEvent != 3 {
 		t.Errorf("%d of the 3 versions found at start have no event, want 3", noEvent)
 	}
+
+	// The Timeline shows the gap, and labels the actions that hold what
+	// changed meanwhile (T1.7.11).
+	var gaps proto.TimelineGapsResult
+	e.call(proto.MethodTimelineGaps, proto.TimelineGapsParams{WorkspaceID: e.id, Limit: proto.TimelineMaxGaps}, &gaps)
+	if !slices.Contains(gaps.Gaps, *gap) {
+		t.Errorf("timeline.gaps %+v has no %+v", gaps.Gaps, *gap)
+	}
+	until(t, "a, b and c in actions labelled while not running", func() bool {
+		found := map[string]bool{}
+		for _, a := range e.timeline() {
+			if a.WhileNotRunning {
+				for _, f := range e.action(a.ActionID).Files {
+					found[f.Path] = true
+				}
+			}
+		}
+		return found["a.txt"] && found["b.txt"] && found["c.txt"]
+	}, func() string { return fmt.Sprintf("%+v", e.timeline()) })
 }

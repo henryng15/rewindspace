@@ -78,6 +78,9 @@ type TimelineAction struct {
 	// BarrierOK is the barrier_ok of a manual_checkpoint's checkpoint,
 	// nil for any other kind (T1.4.7).
 	BarrierOK *bool
+	// WhileNotRunning: the reconcile scan at a start of the daemon found
+	// its changes (markNotRunning, T1.7.11).
+	WhileNotRunning bool
 	// LabelErr says the stored label could not be decrypted
 	// (ErrLabelMalformed or ErrLabelAuth); Label is then empty.
 	LabelErr error
@@ -218,6 +221,10 @@ func (m *Meta) timelinePage(ctx context.Context, labels *LabelCipher, where stri
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("read timeline: %w", err)
+	}
+	rows.Close()
+	if err := m.markNotRunning(ctx, page); err != nil {
+		return nil, err
 	}
 	return page, nil
 }
