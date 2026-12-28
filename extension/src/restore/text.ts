@@ -40,7 +40,7 @@ export interface PreviewText {
 export function previewText(plan: RestorePlanResult, c: PreviewContext): PreviewText {
   const words: Words = plan.paused_action ? "paused" : c.words;
   const n = itemCount(plan);
-  const { changed, noCopy, other } = sortNotRestorable(plan.not_restorable);
+  const { changed, noCopy, kept, other } = sortNotRestorable(plan.not_restorable);
   const out: string[] = [];
   let message: string;
   if (words === "paused") {
@@ -61,6 +61,14 @@ export function previewText(plan: RestorePlanResult, c: PreviewContext): Preview
   if (noCopy.length > 0) {
     const pause = words === "paused" ? " from before the pause" : "";
     out.push(`${files(noCopy.length)} ${noCopy.length === 1 ? "has" : "have"} no copy${pause}.`);
+  }
+  // A file the action created that the undo would have to delete: the daemon
+  // cannot prove it was not there before, so it stays (spec section 5.7.5).
+  if (kept.length > 0) {
+    const they = kept.length === 1 ? "it" : "they";
+    out.push(
+      `${files(kept.length)} this action created will be kept: Rewindspace cannot be sure ${they} did not exist before the action.`,
+    );
   }
   if (other.length > 0) out.push(`${files(other.length)} cannot be restored (${distinctReasons(other, c.maxFileMiB)}).`);
   if (words === "paused" && changedLine !== undefined) out.push(changedLine);
@@ -297,13 +305,15 @@ const NOT_SAVED = new Set(["quota_reached", "store_disk_full", "unstable", "over
 function sortNotRestorable(paths: readonly RestorePath[]) {
   const changed: RestorePath[] = [];
   const noCopy: RestorePath[] = [];
+  const kept: RestorePath[] = [];
   const other: RestorePath[] = [];
   for (const p of paths) {
     if (CHANGED.has(p.reason)) changed.push(p);
     else if (NO_COPY.has(p.reason)) noCopy.push(p);
+    else if (p.reason === "absence_unknown") kept.push(p);
     else other.push(p);
   }
-  return { changed, noCopy, other };
+  return { changed, noCopy, kept, other };
 }
 
 /** "changed after this action", by wording; one file reads "its last capture". */
