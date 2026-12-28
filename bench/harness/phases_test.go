@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -45,6 +46,16 @@ func TestRunPhases(t *testing.T) {
 		for i := range 30 {
 			writeFile(t, filepath.Join(dir, fmt.Sprintf("d%d", i%3), fmt.Sprintf("f%02d.txt", i)), strings.Repeat(fmt.Sprintf("line %d\n", i), 100+i))
 		}
+		// A link is captured and restored but not in the probe's count
+		// (C-MEDIUM holds 4): the restore check counts it.
+		if err := os.Symlink("f00.txt", filepath.Join(dir, "d0", "link.txt")); err != nil {
+			t.Fatal(err)
+		}
+		// A link in an excluded folder is neither captured nor counted.
+		writeFile(t, filepath.Join(dir, "node_modules", "pkg", "index.js"), "x\n")
+		if err := os.Symlink("index.js", filepath.Join(dir, "node_modules", "pkg", "link.js")); err != nil {
+			t.Fatal(err)
+		}
 		r := run(t, dir, runOptions{barriers: 3, idle: time.Second, restore: true})
 		m := r.Metrics
 		b, _ := json.Marshal(m)
@@ -55,7 +66,7 @@ func TestRunPhases(t *testing.T) {
 		if m.IdleS < 1 || m.IdleCPUPct == nil || m.IdleRSSMiB <= 0 || m.IdleRSSEndMiB <= 0 || m.IdleRSSEndMiB > m.IdleRSSMiB {
 			t.Errorf("idle: %v s, rss peak %v MiB, end %v MiB", m.IdleS, m.IdleRSSMiB, m.IdleRSSEndMiB)
 		}
-		if m.RestoreFiles != 30 || m.RestoreBytes == 0 || m.RestoreTimeS <= 0 {
+		if m.RestoreFiles != 31 || m.RestoreBytes == 0 || m.RestoreTimeS <= 0 {
 			t.Errorf("restore: %d files, %d bytes, %v s", m.RestoreFiles, m.RestoreBytes, m.RestoreTimeS)
 		}
 		if m.StoreBytes != 0 || m.StoreRatio != 0 {
