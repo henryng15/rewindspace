@@ -404,6 +404,15 @@ describe("Timeline gap rows (P1-FR-42, S-19)", () => {
     expect(rows.map((r) => r.label)).toContain("Gap 13:00 - 13:30");
   });
 
+  it("keeps the empty view for its welcome when there is no action, and shows a scan gap as Catching up", async () => {
+    const scan: ReportGap = { from_ms: at(15, 0), to_ms: at(15, 0), reason: "reconcile" };
+    expect(await items(open(fakeDaemon({ [WS]: [] }, [scan]).request).provider)).toEqual([]);
+    expect(mock.context.get("rewindspace.timelineEmpty")).toBe(true);
+
+    const rows = await items(open(fakeDaemon({ [WS]: [checkpoint] }, [scan]).request).provider);
+    expect(rows.map((r) => r.description)).toContain("Catching up");
+  });
+
   it("labels an action found when the daemon started as changed while it was not running", async () => {
     const found: TimelineAction = { ...risky, kind: "external_burst", label: "", risky: false, while_not_running: true };
     const d = fakeDaemon({ [WS]: [found] });
@@ -937,8 +946,12 @@ describe("P1-NFR-11: first Timeline page of 100k actions", () => {
         for (let nl = buf.indexOf("\n"); nl !== -1; nl = buf.indexOf("\n")) {
           const req = JSON.parse(buf.slice(0, nl)) as { id: number; method: string; params: TimelineListParams };
           buf = buf.slice(nl + 1);
-          lists.push(req.params);
-          c.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: listPage({ [WS]: all }, req.params) }) + "\n");
+          let result: unknown = { gaps: [], more: false };
+          if (req.method === Method.TimelineList) {
+            lists.push(req.params);
+            result = listPage({ [WS]: all }, req.params);
+          }
+          c.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }) + "\n");
         }
       });
     });

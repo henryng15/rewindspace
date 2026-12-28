@@ -91,9 +91,30 @@ func (r *registry) timeline(ctx context.Context, p proto.TimelineListParams) (pr
 	return res, nil
 }
 
-// timelineGaps is timeline.gaps.
+// timelineGaps is timeline.gaps: the gaps of the Timeline's time range
+// (P1-FR-42). It only reads, as timeline.list.
 func (r *registry) timelineGaps(ctx context.Context, p proto.TimelineGapsParams) (proto.TimelineGapsResult, *rpcError) {
-	return proto.TimelineGapsResult{Gaps: []proto.ReportGap{}}, nil
+	var none proto.TimelineGapsResult
+	if p.Limit < 1 || p.Limit > proto.TimelineMaxGaps {
+		return none, invalidParams(fmt.Errorf("limit %d is not between 1 and %d", p.Limit, proto.TimelineMaxGaps))
+	}
+	r.mu.Lock()
+	meta, rerr := r.openReadable(ctx, p.WorkspaceID)
+	r.mu.Unlock()
+	if rerr != nil {
+		return none, rerr
+	}
+	defer meta.Close()
+	gaps, total, err := meta.GapsSince(ctx, p.SinceMS, p.Limit)
+	if err != nil {
+		r.log.Error("timeline.gaps failed", "workspace_id", p.WorkspaceID, "err", err)
+		return none, internalError(err)
+	}
+	res := proto.TimelineGapsResult{Gaps: make([]proto.ReportGap, 0, len(gaps)), More: total > int64(len(gaps))}
+	for _, g := range gaps {
+		res.Gaps = append(res.Gaps, proto.ReportGap{FromMS: g.FromMS, ToMS: g.ToMS, Scope: g.Scope, Reason: g.Reason})
+	}
+	return res, nil
 }
 
 // timelineAction is the protocol form of a, its label masked, without its
@@ -104,6 +125,7 @@ func timelineAction(a store.TimelineAction) proto.TimelineAction {
 		StartedSeq: a.StartedSeq, EndedSeq: a.EndedSeq, StartedAtMS: a.StartedAtMS, EndedAtMS: a.EndedAtMS,
 		Files: a.Files, Path: a.Path, Created: a.Created, Modified: a.Modified, Deleted: a.Deleted,
 		BytesChanged: a.BytesChanged, Paused: a.Paused, Risky: a.Risky, BarrierOK: a.BarrierOK,
+		WhileNotRunning: a.WhileNotRunning,
 	}
 	return ta
 }

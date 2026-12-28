@@ -9,6 +9,7 @@ import {
   type ActionFile,
   type ActionGetResult,
   type IngestProgress,
+  type ReportGap,
   type RestorePath,
   type TimelineAction,
   type WorkspaceStatusResult,
@@ -26,6 +27,7 @@ import {
   actionRow,
   emptyFilterMessage,
   fileRow,
+  gapRow,
   reasonLines,
   toTimelineFilter,
 } from "./timeline";
@@ -72,6 +74,8 @@ export type TimelineNode =
   | { type: "file"; ws: string; action: number; file: ActionFile }
   | { type: "restore"; ws: string; record: RestoreRecord }
   | { type: "skipped"; ws: string; record: RestoreRecord; file: RestorePath }
+  | { type: "gap"; ws: string; gap: ReportGap; id: string }
+  | { type: "olderGaps"; ws: string }
   | { type: "more"; ws: string }
   | { type: "error"; ws: string; message: string };
 
@@ -270,6 +274,23 @@ class Timeline implements TimelineView, vscode.TreeDataProvider<TimelineNode> {
         item.contextValue = undoable(node.action) ? "action.undoable" : "action";
         return item;
       }
+      case "gap": {
+        const row = gapRow(node.gap, this.deps.now());
+        const item = new vscode.TreeItem(row.label, vscode.TreeItemCollapsibleState.None);
+        item.description = row.description;
+        item.tooltip = row.tooltip.join("\n");
+        item.iconPath = new vscode.ThemeIcon("debug-disconnect");
+        item.id = node.id;
+        item.accessibilityInformation = { label: row.accessibility };
+        item.contextValue = "gap";
+        return item;
+      }
+      case "olderGaps": {
+        const item = new vscode.TreeItem("Older gaps are not shown", vscode.TreeItemCollapsibleState.None);
+        item.iconPath = new vscode.ThemeIcon("debug-disconnect");
+        item.id = `${node.ws}/olderGaps`;
+        return item;
+      }
       case "file": {
         const row = fileRow(node.file);
         const item = new vscode.TreeItem(row.label, vscode.TreeItemCollapsibleState.None);
@@ -456,14 +477,38 @@ class Timeline implements TimelineView, vscode.TreeDataProvider<TimelineNode> {
     const out: TimelineNode[] = [
       ...this.topRows(ws),
       ...(this.deps.restores?.(ws) ?? []).map((r) => this.restoreNode(r)),
-      ...p.actions.map((a) => this.actionNode(ws, a)),
+      ...this.withGaps(ws, p),
     ];
     // Forget the nodes of actions no longer listed (another filter, a purge).
     const shown = new Set(p.actions.map((a) => actionKey(ws, a.action_id)));
     for (const key of this.actions.keys()) {
       if (key.startsWith(`${ws}/`) && !shown.has(key)) this.actions.delete(key);
     }
+    if (p.moreGaps) out.push({ type: "olderGaps", ws });
     if (p.hasMore) out.push({ type: "more", ws });
+    return out;
+  }
+
+  /** The action rows with each gap inline: above the first action that started before the gap did. */
+  private withGaps(ws: string, p: TimelinePager): TimelineNode[] {
+    // An unfiltered Timeline without any action keeps its welcome: a folder
+    // just protected has a gap of its first scan.
+    if (p.actions.length === 0 && toTimelineFilter(this.filter, 0) === undefined) return [];
+    const out: TimelineNode[] = [];
+    const seen = new Map<string, number>();
+    const gap = (g: ReportGap): TimelineNode => {
+      // The daemon gives a gap no id, and two can be alike.
+      const key = `${ws}/gap/${String(g.from_ms)}/${g.reason}/${g.scope ?? ""}`;
+      const n = seen.get(key) ?? 0;
+      seen.set(key, n + 1);
+      return { type: "gap", ws, gap: g, id: `${key}/${String(n)}` };
+    };
+    let i = 0;
+    for (const a of p.actions) {
+      for (let g = p.gaps[i]; g !== undefined && g.from_ms > a.started_at_ms; g = p.gaps[++i]) out.push(gap(g));
+      out.push(this.actionNode(ws, a));
+    }
+    out.push(...p.gaps.slice(i).map(gap));
     return out;
   }
 

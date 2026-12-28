@@ -889,9 +889,12 @@ describe.skipIf(!hasGo)("Timeline view against the real daemon (T1.7.2)", () => 
       expect(row?.description).toMatch(/^\+2 · 8 bytes · (all 2 restorable|restorable not known yet) · best-effort$/);
       expect(row?.label).toMatch(/^\d\d:\d\d {2}External {2}2 files$/);
 
-      // A stop and a start (the extension starts the daemon again) show a
-      // gap row (P1-FR-42, T1.7.11).
+      // A stop and a start show a gap row (P1-FR-42, T1.7.11). The
+      // extension only reconnects after a stop, so the test starts it.
       await shutdown(socket);
+      // Gone, so it holds the lock no longer.
+      await waitUntil("the daemon stopped", () => !alive(status.pid), 10_000);
+      track(spawnDaemon(bin, env));
       let gap: Item | undefined;
       await waitUntil(
         "a gap row for the time the daemon did not run",
@@ -905,7 +908,8 @@ describe.skipIf(!hasGo)("Timeline view against the real daemon (T1.7.2)", () => 
       );
       expect(gap?.label).toMatch(/^Gap \d\d:\d\d - \d\d:\d\d$/);
       expect(gap?.iconPath?.id).toBe("debug-disconnect");
-      pids.add((await helloAndStatus(socket)).status.pid);
+      // The stop was told to the user (T1.7.6).
+      expect(fake.errors.splice(0)).toEqual(["Rewindspace is not capturing changes: the background service stopped."]);
     } finally {
       for (const d of context.subscriptions) d.dispose();
     }
