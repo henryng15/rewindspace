@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -908,5 +909,136 @@ func TestTimelineWriterLateSaveRow(t *testing.T) {
 	h.want("after the late row", "editor_session[1]")
 	if len(h.w.pending) != 0 {
 		t.Errorf("pending = %+v, want both versions written", h.w.pending)
+	}
+}
+
+// TestTimelineWriterLateTombstone (issue #167): a delete that the capture
+// takes late, past the 500 ms tail of the terminal command that made it
+// and past the time the writer would write that command, still joins the
+// command with the deletes taken in time. Its tombstone has the time the
+// delete was received, not the time a worker took it, and the writer waits
+// for it: rm -rf dist/ data/ under load was split into a terminal_command
+// and an external_burst, which one undo could not restore together.
+func TestTimelineWriterLateTombstone(t *testing.T) {
+	fastStatus(t)
+	r := testRegistry(t, rootExt4)
+	held, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	r.holdWork = func(ctx context.Context, w capture.Work) {
+		if w.Kind != capture.WorkTombstone || w.Path != "b.txt" {
+			return
+		}
+		once.Do(func() { close(held) })
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}
+	root := realTemp(t)
+	writeFile(t, filepath.Join(root, "a.txt"), "a")
+	writeFile(t, filepath.Join(root, "b.txt"), "b")
+	id := register(t, r, root, false)
+	waitStatus(t, r, id, inState(proto.StateProtected))
+	db := openDB(t, r, id)
+	waitAction(t, db, 0, "b.txt") // the initial ingest
+
+	base := lastActionID(t, db)
+	cmd := proto.TerminalCommandEvent{ID: "w1.1", Line: "rm a.txt b.txt", Cwd: ".", StartMS: time.Now().UnixMilli()}
+	ingest(t, r, root, proto.EventsIngestParams{Commands: []proto.TerminalCommandEvent{cmd}})
+	for _, n := range []string{"a.txt", "b.txt"} {
+		if err := os.Remove(filepath.Join(root, n)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case <-held: // the delete of b.txt was received
+	case <-time.After(captureTimeout):
+		t.Fatal("the tombstone of b.txt was never taken")
+	}
+	cmd.EndMS = time.Now().UnixMilli()
+	ingest(t, r, root, proto.EventsIngestParams{Commands: []proto.TerminalCommandEvent{cmd}})
+
+	// Hold b.txt until the writer has written the command with a.txt alone,
+	// or would have: its window closes 501 ms after its end, and the writer
+	// writes it once now less timelineSettle passes that, at its next tick.
+	written := time.UnixMilli(cmd.EndMS + 501).Add(timelineSettle + 2*timelineTick)
+	for time.Now().Before(written) {
+		if actions, _ := actionsAfter(t, db, base); slices.ContainsFunc(actions, func(a storedAction) bool {
+			return slices.Contains(a.paths, "a.txt")
+		}) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	close(release)
+
+	actions := waitAction(t, db, base, "b.txt")
+	if len(actions) != 1 || actions[0].kind != store.ActionTerminalCommand ||
+		!slices.Equal(actions[0].paths, []string{"a.txt", "b.txt"}) {
+		t.Errorf("actions = %+v, want one terminal_command with a.txt and b.txt", actions)
+	}
+}
+
+// TestTimelineWriterLateRename (issue #167): the same for a rename that
+// capture takes late. Its version has the time the rename was received,
+// and the writer waits for it, so mv of many files under load is one
+// action.
+func TestTimelineWriterLateRename(t *testing.T) {
+	fastStatus(t)
+	r := testRegistry(t, rootExt4)
+	held, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	r.holdWork = func(ctx context.Context, w capture.Work) {
+		if w.Kind != capture.WorkRename || w.Path != "b2.txt" {
+			return
+		}
+		once.Do(func() { close(held) })
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}
+	root := realTemp(t)
+	writeFile(t, filepath.Join(root, "a.txt"), "a")
+	writeFile(t, filepath.Join(root, "b.txt"), "b")
+	id := register(t, r, root, false)
+	waitStatus(t, r, id, inState(proto.StateProtected))
+	db := openDB(t, r, id)
+	waitAction(t, db, 0, "b.txt") // the initial ingest
+
+	base := lastActionID(t, db)
+	cmd := proto.TerminalCommandEvent{ID: "w1.1", Line: "mv a.txt a2.txt; mv b.txt b2.txt", Cwd: ".", StartMS: time.Now().UnixMilli()}
+	ingest(t, r, root, proto.EventsIngestParams{Commands: []proto.TerminalCommandEvent{cmd}})
+	for _, n := range []string{"a", "b"} {
+		if err := os.Rename(filepath.Join(root, n+".txt"), filepath.Join(root, n+"2.txt")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case <-held: // the rename of b.txt was received
+	case <-time.After(captureTimeout):
+		t.Fatal("the rename of b.txt was never taken")
+	}
+	cmd.EndMS = time.Now().UnixMilli()
+	ingest(t, r, root, proto.EventsIngestParams{Commands: []proto.TerminalCommandEvent{cmd}})
+
+	// Held until the writer has written the command with a.txt alone, or
+	// would have (TestTimelineWriterLateTombstone).
+	written := time.UnixMilli(cmd.EndMS + 501).Add(timelineSettle + 2*timelineTick)
+	for time.Now().Before(written) {
+		if actions, _ := actionsAfter(t, db, base); slices.ContainsFunc(actions, func(a storedAction) bool {
+			return slices.Contains(a.paths, "a2.txt")
+		}) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	close(release)
+
+	actions := waitAction(t, db, base, "b.txt")
+	want := []string{"a.txt", "a2.txt", "b.txt", "b2.txt"}
+	if len(actions) != 1 || actions[0].kind != store.ActionTerminalCommand ||
+		!slices.Equal(actions[0].paths, want) {
+		t.Errorf("actions = %+v, want one terminal_command with %v", actions, want)
 	}
 }
