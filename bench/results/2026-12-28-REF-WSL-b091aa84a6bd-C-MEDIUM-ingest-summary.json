@@ -1,0 +1,113 @@
+{
+  "schema": 1,
+  "benchmark": "ingest",
+  "date": "2026-12-28T00:01:46.350765218-05:00",
+  "git": {
+    "commit": "b091aa84a6bdbe186f62ffed8717bc39200b48c0",
+    "dirty": false
+  },
+  "machine": {
+    "name": "REF-WSL",
+    "cpu": "Intel(R) Core(TM) Ultra 7 255H",
+    "cpus": 16,
+    "mem_total_mib": 20001,
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "go": "go1.27.5",
+    "gomaxprocs": 16,
+    "load_avg_before": "1.12 1.68 3.17",
+    "load_avg_after": "1.54 1.75 3.16"
+  },
+  "corpus": {
+    "id": "C-MEDIUM",
+    "source": "https://github.com/django/django.git@839abf0081a919cce3b73c11830df1a3482f2443",
+    "files": 7089,
+    "bytes": 46932591
+  },
+  "runs": [
+    "2026-12-28-REF-WSL-b091aa84a6bd-6.json",
+    "2026-12-28-REF-WSL-b091aa84a6bd-7.json",
+    "2026-12-28-REF-WSL-b091aa84a6bd-8.json",
+    "2026-12-28-REF-WSL-b091aa84a6bd-9.json",
+    "2026-12-28-REF-WSL-b091aa84a6bd-10.json"
+  ],
+  "metrics": {
+    "barrier_latency_ms.max": {
+      "n": 5,
+      "median": 2.751,
+      "min": 2.625,
+      "max": 8.171
+    },
+    "barrier_latency_ms.n": {
+      "n": 5,
+      "median": 20,
+      "min": 20,
+      "max": 20
+    },
+    "barrier_latency_ms.p50": {
+      "n": 5,
+      "median": 1.954,
+      "min": 1.872,
+      "max": 2.344
+    },
+    "barrier_latency_ms.p95": {
+      "n": 5,
+      "median": 2.546,
+      "min": 2.343,
+      "max": 3.048
+    },
+    "barrier_latency_ms.p99": {
+      "n": 5,
+      "median": 2.751,
+      "min": 2.625,
+      "max": 8.171
+    },
+    "ingest_files": {
+      "n": 5,
+      "median": 7088,
+      "min": 7088,
+      "max": 7088
+    },
+    "ingest_mib_s": {
+      "n": 5,
+      "median": 2.9094017432062125,
+      "min": 2.465042093423205,
+      "max": 3.0001002870477547
+    },
+    "ingest_time_s": {
+      "n": 5,
+      "median": 15.383990327,
+      "min": 14.918904034,
+      "max": 18.157178084
+    },
+    "peak_rss_mib": {
+      "n": 5,
+      "median": 77.5546875,
+      "min": 72.21484375,
+      "max": 78.9765625
+    },
+    "rss_samples": {
+      "n": 5,
+      "median": 185,
+      "min": 180,
+      "max": 213
+    },
+    "store_bytes": {
+      "n": 5,
+      "median": 18297383,
+      "min": 18293287,
+      "max": 18309671
+    },
+    "store_ratio": {
+      "n": 5,
+      "median": 0.38986690703517013,
+      "min": 0.3897796325407129,
+      "max": 0.39012873051854197
+    },
+    "vm_hwm_mib": {
+      "n": 5,
+      "median": 77.5546875,
+      "min": 72.21484375,
+      "max": 78.9765625
+    }
+  }
+}

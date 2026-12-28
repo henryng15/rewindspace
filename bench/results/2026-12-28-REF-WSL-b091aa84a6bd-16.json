@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "benchmark": "ingest",
+  "date": "2026-12-28T00:06:31.238750791-05:00",
+  "git": {
+    "commit": "b091aa84a6bdbe186f62ffed8717bc39200b48c0",
+    "dirty": false
+  },
+  "machine": {
+    "name": "REF-WSL",
+    "cpu": "Intel(R) Core(TM) Ultra 7 255H",
+    "cpus": 16,
+    "mem_total_mib": 20001,
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "go": "go1.27.5",
+    "gomaxprocs": 16,
+    "load_avg_before": "2.27 2.28 3.03",
+    "load_avg_after": "0.15 0.51 1.57"
+  },
+  "corpus": {
+    "id": "C-LARGE",
+    "source": "https://github.com/torvalds/linux.git@87b69755cfd30f028f8f8822a7f1ea88036f7d88",
+    "files": 97400,
+    "bytes": 1678107092
+  },
+  "scope": {
+    "files": 97292,
+    "bytes": 1678100986
+  },
+  "metrics": {
+    "ingest_time_s": 387.409699036,
+    "ingest_mib_s": 4.130928612955275,
+    "ingest_files": 97398,
+    "store_bytes": 367173642,
+    "store_ratio": 0.2188030667184174,
+    "idle_s": 600.000526821,
+    "idle_cpu_pct": 0.8583325796872867,
+    "idle_rss_mib": 145.0234375,
+    "idle_rss_end_mib": 105.5859375,
+    "barrier_latency_ms": {
+      "n": 100,
+      "p50": 2.722,
+      "p95": 3.803,
+      "p99": 5.035,
+      "max": 6.152
+    },
+    "peak_rss_mib": 170.87109375,
+    "vm_hwm_mib": 171.40234375,
+    "rss_samples": 9906
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "schema": 1,
+  "benchmark": "ingest",
+  "date": "2026-12-28T00:02:27.011029538-05:00",
+  "git": {
+    "commit": "b091aa84a6bdbe186f62ffed8717bc39200b48c0",
+    "dirty": false
+  },
+  "machine": {
+    "name": "REF-WSL",
+    "cpu": "Intel(R) Core(TM) Ultra 7 255H",
+    "cpus": 16,
+    "mem_total_mib": 20001,
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "go": "go1.27.5",
+    "gomaxprocs": 16,
+    "load_avg_before": "1.49 1.72 3.12",
+    "load_avg_after": "1.86 1.78 3.11"
+  },
+  "corpus": {
+    "id": "C-MEDIUM",
+    "source": "https://github.com/django/django.git@839abf0081a919cce3b73c11830df1a3482f2443",
+    "files": 7089,
+    "bytes": 46932591
+  },
+  "scope": {
+    "files": 7084,
+    "bytes": 46932383
+  },
+  "metrics": {
+    "ingest_time_s": 14.963183389,
+    "ingest_mib_s": 2.9912223295842755,
+    "ingest_files": 7088,
+    "store_bytes": 18297383,
+    "store_ratio": 0.38986690703517013,
+    "barrier_latency_ms": {
+      "n": 20,
+      "p50": 1.933,
+      "p95": 2.343,
+      "p99": 2.626,
+      "max": 2.626
+    },
+    "peak_rss_mib": 78.9765625,
+    "vm_hwm_mib": 78.9765625,
+    "rss_samples": 181
+  }
+}

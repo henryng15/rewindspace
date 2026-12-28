@@ -1,0 +1,59 @@
+{
+  "schema": 1,
+  "benchmark": "churn",
+  "date": "2026-12-27T23:58:06.561891758-05:00",
+  "git": {
+    "commit": "b091aa84a6bdbe186f62ffed8717bc39200b48c0",
+    "dirty": false
+  },
+  "machine": {
+    "name": "REF-WSL",
+    "cpu": "Intel(R) Core(TM) Ultra 7 255H",
+    "cpus": 16,
+    "mem_total_mib": 20001,
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "go": "go1.27.5",
+    "gomaxprocs": 16,
+    "load_avg_before": "0.89 2.28 3.73",
+    "load_avg_after": "0.71 1.98 3.54"
+  },
+  "corpus": {
+    "id": "C-CHURN",
+    "source": "@",
+    "files": 100,
+    "bytes": 46667977
+  },
+  "scope": {
+    "files": 100,
+    "bytes": 46667977
+  },
+  "metrics": {
+    "ingest_time_s": 0.906207354,
+    "ingest_mib_s": 49.11243642758785,
+    "ingest_files": 100,
+    "barrier_latency_ms": {
+      "n": 20,
+      "p50": 0.656,
+      "p95": 1.068,
+      "p99": 1.407,
+      "max": 1.407
+    },
+    "churn_writes": 5000,
+    "churn_rate": 100.02000400080016,
+    "capture_latency_ms": {
+      "n": 5000,
+      "p50": 152,
+      "p95": 161,
+      "p99": 210,
+      "max": 304
+    },
+    "unstored_writes": 0,
+    "missed_versions": 0,
+    "daemon_lag_ms_p99": 213,
+    "busy_rss_mib": 67.09375,
+    "busy_cpu_pct": 37.2882193930523,
+    "peak_rss_mib": 68.30859375,
+    "vm_hwm_mib": 72.84375,
+    "rss_samples": 542
+  }
+}

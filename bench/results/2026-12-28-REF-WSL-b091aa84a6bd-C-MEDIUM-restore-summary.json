@@ -1,0 +1,119 @@
+{
+  "schema": 1,
+  "benchmark": "restore",
+  "date": "2026-12-28T00:03:23.331317535-05:00",
+  "git": {
+    "commit": "b091aa84a6bdbe186f62ffed8717bc39200b48c0",
+    "dirty": false
+  },
+  "machine": {
+    "name": "REF-WSL",
+    "cpu": "Intel(R) Core(TM) Ultra 7 255H",
+    "cpus": 16,
+    "mem_total_mib": 20001,
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "go": "go1.27.5",
+    "gomaxprocs": 16,
+    "load_avg_before": "1.95 1.82 3.08",
+    "load_avg_after": "1.73 1.78 3.02"
+  },
+  "corpus": {
+    "id": "C-MEDIUM",
+    "source": "https://github.com/django/django.git@839abf0081a919cce3b73c11830df1a3482f2443",
+    "files": 7089,
+    "bytes": 46932591
+  },
+  "runs": [
+    "2026-12-28-REF-WSL-b091aa84a6bd-11.json",
+    "2026-12-28-REF-WSL-b091aa84a6bd-12.json",
+    "2026-12-28-REF-WSL-b091aa84a6bd-13.json",
+    "2026-12-28-REF-WSL-b091aa84a6bd-14.json",
+    "2026-12-28-REF-WSL-b091aa84a6bd-15.json"
+  ],
+  "metrics": {
+    "barrier_latency_ms.max": {
+      "n": 5,
+      "median": 3.491,
+      "min": 2.598,
+      "max": 5.024
+    },
+    "barrier_latency_ms.n": {
+      "n": 5,
+      "median": 20,
+      "min": 20,
+      "max": 20
+    },
+    "barrier_latency_ms.p50": {
+      "n": 5,
+      "median": 2.137,
+      "min": 1.906,
+      "max": 2.45
+    },
+    "barrier_latency_ms.p95": {
+      "n": 5,
+      "median": 2.865,
+      "min": 2.381,
+      "max": 4.155
+    },
+    "barrier_latency_ms.p99": {
+      "n": 5,
+      "median": 3.491,
+      "min": 2.598,
+      "max": 5.024
+    },
+    "ingest_files": {
+      "n": 5,
+      "median": 7088,
+      "min": 7088,
+      "max": 7088
+    },
+    "ingest_mib_s": {
+      "n": 5,
+      "median": 2.2419757202716712,
+      "min": 1.7913399595680783,
+      "max": 3.0378233093693097
+    },
+    "ingest_time_s": {
+      "n": 5,
+      "median": 19.963734607,
+      "min": 14.733644362,
+      "max": 24.985881678
+    },
+    "peak_rss_mib": {
+      "n": 5,
+      "median": 105.73828125,
+      "min": 102.98046875,
+      "max": 112.34375
+    },
+    "restore_bytes": {
+      "n": 5,
+      "median": 46932564,
+      "min": 46932564,
+      "max": 46932564
+    },
+    "restore_files": {
+      "n": 5,
+      "median": 7088,
+      "min": 7088,
+      "max": 7088
+    },
+    "restore_time_s": {
+      "n": 5,
+      "median": 1.687907193,
+      "min": 1.630367363,
+      "max": 2.083389901
+    },
+    "rss_samples": {
+      "n": 5,
+      "median": 315,
+      "min": 261,
+      "max": 369
+    },
+    "vm_hwm_mib": {
+      "n": 5,
+      "median": 108.8203125,
+      "min": 107.29296875,
+      "max": 112.375
+    }
+  }
+}
