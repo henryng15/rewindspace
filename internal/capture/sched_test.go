@@ -284,6 +284,86 @@ func TestSchedOldestUnread(t *testing.T) {
 	if at, ok := h.s.OldestUnread(); ok {
 		t.Errorf("OldestUnread = %v after the tombstone was handed over", at)
 	}
+
+	// So does a missed marker not handed over yet.
+	h = newSched(t)
+	h.w.room = 0
+	missedAt := h.clock.now()
+	h.s.note(Work{Kind: WorkMissed, Path: "d.txt", LastEvent: missedAt})
+	h.after(time.Second)
+	if at, ok := h.s.OldestUnread(); !ok || !at.Equal(missedAt) {
+		t.Errorf("OldestUnread with a missed marker queued = %v %v, want %v", at, ok, missedAt)
+	}
+	h.w.room = -1
+	h.after(0)
+	h.want(missed("d.txt", missedAt))
+	if at, ok := h.s.OldestUnread(); ok {
+		t.Errorf("OldestUnread = %v after the missed marker was handed over", at)
+	}
+}
+
+// TestSchedRenameLostKeepsEventTime: when storing a rename fails, the
+// destination's re-read carries the rename's event time, as the source's
+// tombstone does, so the two halves fall in one action; the read still
+// waits from the failure (review of T1.3.11).
+func TestSchedRenameLostKeepsEventTime(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		outcome  Outcome
+		scanMode bool // the destination's folder, when the store fails
+		wait     time.Duration
+	}{
+		{"store failed", OutcomeStoreFailed, false, settleDelay},
+		{"changed", OutcomeChanged, false, settleDelay},
+		{"store failed in scan mode", OutcomeStoreFailed, true, storeRetry},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSched(t)
+			if err := os.Mkdir(filepath.Join(h.root, "hot"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			put(t, h.root, "a.txt", "a")
+			h.durable("a.txt", 7)
+			// The file keeps its stat, so hot/b is read only if the
+			// rename is lost.
+			at := h.clock.now()
+			h.mv("a.txt", "hot/b", 1)
+			h.want(renamed("a.txt", "hot/b", 7))
+			if tc.scanMode {
+				h.s.lowPaths, h.s.highPaths = 2, 4
+				h.w.room = 0
+				for i := range 5 {
+					h.ev(OpModify, fmt.Sprintf("hot/f%d", i))
+				}
+				h.wantModeDirs("hot")
+				h.w.room = -1
+			}
+			h.clock.add(time.Second)
+			w := renamed("a.txt", "hot/b", 7)
+			w.LastEvent = at
+			h.s.Complete(w, Result{Outcome: tc.outcome})
+			h.after(tc.wait - time.Millisecond)
+			if slices.Contains(h.w.got, read("hot/b")) {
+				t.Errorf("hot/b read before %v from the failure", tc.wait)
+			}
+			h.w.got, h.w.readAt = nil, nil
+			h.after(time.Millisecond)
+			i := slices.Index(h.w.got, read("hot/b"))
+			if i < 0 {
+				t.Fatalf("offered:\n%s\nwant the read of hot/b", workList(h.w.got))
+			}
+			// Only reads fill readAt, in the order of got.
+			n := 0
+			for _, x := range h.w.got[:i] {
+				if x.Kind == WorkRead {
+					n++
+				}
+			}
+			if got := h.w.readAt[n]; !got.Equal(at) {
+				t.Errorf("LastEvent of the re-read = %v, want %v", got, at)
+			}
+		})
+	}
 }
 
 // TestSchedCloseWrite: IN_CLOSE_WRITE shortens the settle delay to 50 ms
