@@ -71,7 +71,7 @@ func TestBenchResources(t *testing.T) {
 		runtime.Version(), runtime.GOMAXPROCS(0), os.Getenv("GOMAXPROCS") == "")
 	fmt.Fprintf(&out, "Date: %s\n\n", time.Now().Format(time.RFC3339))
 
-	codecs := []struct{ name, bin string }{{"one encoder per CPU", bin}, {"concurrency 1", bin1}}
+	codecs := []struct{ name, bin string }{{"concurrency 2", bin}, {"concurrency 1", bin1}}
 	scenarios := []struct {
 		name  string
 		sizes []int // MiB
@@ -184,6 +184,9 @@ func benchDaemon(t *testing.T, bin, ws string) (*proc, env, *client, string, str
 // first move to the last version.
 func liveRun(t *testing.T, bin string, sizes []int) liveResult {
 	p, e, c, ws, id := benchDaemon(t, bin, "")
+	// The files are larger than the default per-file limit of 32 MiB
+	// (T1.2.23).
+	mustCall(t, c, proto.MethodSettingsSet, proto.SettingsSetParams{WorkspaceID: id, Key: "maxFileSizeMiB", Value: json.RawMessage("1024")})
 	waitProtected(t, c, id)
 	stage, err := os.MkdirTemp(filepath.Dir(ws), "rwsstage")
 	if err != nil {
@@ -212,15 +215,16 @@ func liveRun(t *testing.T, bin string, sizes []int) liveResult {
 	return r
 }
 
-// ingestRun measures the initial ingest of four 100 MiB files (P1-FR-72):
+// ingestRun measures the initial ingest of 16 files of 25 MiB, under the
+// default per-file limit (P1-FR-72):
 // its rate, and the threads that read at nice 10 and the idle IO class.
 func ingestRun(t *testing.T, out *strings.Builder) {
 	ws := workspace(t)
 	want := map[string]int64{}
-	for i := range 4 {
+	for i := range 16 {
 		name := fmt.Sprintf("f%d.bin", i)
-		writeRandom(t, filepath.Join(ws, name), 100*benchMiB, uint64(100+i))
-		want[name] = 100 * benchMiB
+		writeRandom(t, filepath.Join(ws, name), 25*benchMiB, uint64(100+i))
+		want[name] = 25 * benchMiB
 	}
 	// Older than the young-file age (2 s), so no second read is asked for.
 	time.Sleep(3 * time.Second)
@@ -260,7 +264,7 @@ func ingestRun(t *testing.T, out *strings.Builder) {
 	}
 	cpu := pidstatCPU(psOut.String())
 
-	fmt.Fprintf(out, "Initial ingest of 4 x 100 MiB (random content, page cache warm), one run: %.2f s from registration to the last version, %.1f MiB/s (limit %d MiB/s). Load average before / after: %s / %s.\n\n",
+	fmt.Fprintf(out, "Initial ingest of 16 x 25 MiB (random content, page cache warm), one run: %.2f s from registration to the last version, %.1f MiB/s (limit %d MiB/s). Load average before / after: %s / %s.\n\n",
 		dur.Seconds(), 400/dur.Seconds(), 50, loadBefore, loadAvg())
 	fmt.Fprintln(out, "| Threads | Count | Bytes read (rchar), MiB | Mean %CPU per thread (pidstat, while active) |")
 	fmt.Fprintln(out, "|---|---|---|---|")
