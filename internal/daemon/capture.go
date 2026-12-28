@@ -230,9 +230,9 @@ type wsCapture struct {
 	// denied holds the files that cannot be read, with the time each was
 	// first refused.
 	denied map[string]int64
-	// owed holds, by seq, the path of each tombstone and missed marker
-	// handed over and not stored yet.
-	owed map[int64]string
+	// owed holds, by seq, each tombstone and missed marker handed over
+	// and not given to the timeline yet.
+	owed map[int64]owedMark
 	// scope is the scope in force: the scheduler has it and the scans
 	// use it. It has the mount points of fence.
 	scope *capture.Scope
@@ -307,7 +307,7 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		rescan: make(chan struct{}, 1),
 		marks:  make(chan struct{}, marksInFlight),
 		scope:  st.scope, watched: st.scope, protectSecrets: st.protectSecrets,
-		paths: map[string]int64{}, owed: map[int64]string{}, denied: map[string]int64{},
+		paths: map[string]int64{}, owed: map[int64]owedMark{}, denied: map[string]int64{},
 		syncs: map[uint32]chan struct{}{}, hurryCh: make(chan struct{}),
 		reg: r, dir: dir, keyInFile: keySrc == store.KeyInFile, defaultQuota: quotaFor(dir),
 		quotaGiB: st.settings.QuotaGiB, protectGitDir: st.settings.ProtectGitDir,
@@ -887,7 +887,7 @@ func (c *wsCapture) Offer(w capture.Work) bool {
 	owed := w.Kind == capture.WorkTombstone || w.Kind == capture.WorkMissed
 	if owed {
 		c.mu.Lock()
-		c.owed[j.seq] = w.Path
+		c.owed[j.seq] = owedMark{path: w.Path, at: w.LastEvent}
 		c.mu.Unlock()
 	}
 	select {
@@ -901,6 +901,28 @@ func (c *wsCapture) Offer(w capture.Work) bool {
 		}
 		return false
 	}
+}
+
+// owedMark is a tombstone or missed marker handed over: its path, and the
+// time of its change (capture.Work.LastEvent, zero when it gets the time
+// it is stored).
+type owedMark struct {
+	path string
+	at   time.Time
+}
+
+// oldestOwed returns the oldest change time of the tombstones and missed
+// markers handed over and not given to the timeline yet; ok is false when
+// there is none. The timeline writer waits for them (issue #167).
+func (c *wsCapture) oldestOwed() (at time.Time, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, m := range c.owed {
+		if !m.at.IsZero() && (at.IsZero() || m.at.Before(at)) {
+			at = m.at
+		}
+	}
+	return at, !at.IsZero()
 }
 
 // offerIngest hands an initial ingest read to a free low-priority thread,
@@ -1081,8 +1103,9 @@ func (c *wsCapture) do(j job) {
 	case capture.WorkRename:
 		c.sched.Complete(w, c.rename(j))
 	case capture.WorkTombstone:
-		// A folder scan found it gone then, or it is the source of a
-		// rename stored then: both rows of the rename get one time.
+		// Its delete or move away was received then, a folder scan found
+		// it gone then, or it is the source of a rename with that time:
+		// both rows of the rename get one time.
 		at := time.Now()
 		if !w.LastEvent.IsZero() {
 			at = w.LastEvent
@@ -1354,9 +1377,11 @@ func (c *wsCapture) rename(j job) capture.Result {
 		return changed
 	}
 	c.setDenied(w.From, false)
-	now := time.Now().UnixMilli()
+	// The time the rename was received, however late it is handled (issue
+	// #167).
+	at := changedAt(w, time.Now())
 	toW := store.Write{Object: &src.Object, Version: &store.Version{
-		Seq: j.seq, Kind: src.Kind, Size: src.Size, Mode: src.Mode, MtimeNS: src.MtimeNS, CapturedAtMS: now}}
+		Seq: j.seq, Kind: src.Kind, Size: src.Size, Mode: src.Mode, MtimeNS: src.MtimeNS, CapturedAtMS: at}}
 	toRestore := c.restoreOf(w.Path, j.seq, &toW)
 	to, err := c.submit(w.Path, toW)
 	var done store.Committed
@@ -1369,8 +1394,8 @@ func (c *wsCapture) rename(j job) capture.Result {
 		c.log.Error("rename: storing the new path failed", "from", w.From, "to", w.Path, "err", err)
 		return storeFailed(err)
 	}
-	c.timeline.add(store.Change{VersionID: done.VersionID, Seq: j.seq, Path: w.Path, AtMS: now, RestoreID: toRestore})
-	return capture.Result{Outcome: capture.OutcomeDurable, Version: done.VersionID, At: time.UnixMilli(now)}
+	c.timeline.add(store.Change{VersionID: done.VersionID, Seq: j.seq, Path: w.Path, AtMS: at, RestoreID: toRestore})
+	return capture.Result{Outcome: capture.OutcomeDurable, Version: done.VersionID, At: time.UnixMilli(at)}
 }
 
 // mark stores a tombstone or a missed marker. It returns once the row is

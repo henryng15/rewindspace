@@ -86,9 +86,12 @@ type Work struct {
 	// asked for found (a folder created, deleted, moved or chmodded, or in
 	// scan mode), when the scan found it; it is zero for the read of a
 	// change any other scan or the ingest found, and for a second read
-	// (Recheck). For a WorkTombstone it is when such a folder scan found
-	// the file gone, or the time of the stored rename that took the file
-	// away (Result.At), else zero.
+	// (Recheck). For a WorkRename it is when the event that completed the
+	// rename was received. For a WorkTombstone it is when the event that
+	// took the file away was received (a delete, or a rename out of the
+	// workspace or of the scope), when such a folder scan found the file
+	// gone, or the time of the stored rename that took the file away
+	// (Result.At), else zero (issue #167).
 	LastEvent time.Time
 	// Reconcile says that a scan found the change, not an event: the
 	// version's source is reconcile (P1-FR-19).
@@ -379,7 +382,8 @@ type flight struct {
 	scanned bool
 	seen    Stat
 	// subtree is item.subtree when the read started; a read tried again
-	// keeps it. goneFound is the found time of deleted.
+	// keeps it. goneFound is the found time of deleted, or when the file
+	// was moved away: the LastEvent of its tombstone.
 	subtree   bool
 	goneFound time.Time
 	// recheck marks the second read of a young file, and young is the
@@ -692,6 +696,14 @@ type note struct {
 // committingRename is what the scheduler keeps of an offered rename.
 type committingRename struct {
 	placeholder, gen int64
+	// at is its Work.LastEvent, which the key of committing leaves out.
+	at time.Time
+}
+
+// commitKey is the key of the rename w in committing.
+func commitKey(w Work) Work {
+	w.LastEvent = time.Time{}
+	return w
 }
 
 // NewScheduler returns the scheduler of the workspace at root (an
@@ -783,7 +795,7 @@ func (s *Scheduler) Event(e Event) {
 			s.dirty(e.Path, now, settleDelay)
 		case OpDelete:
 			s.movedInEnds(e.Path, 0)
-			s.deleted(e.Path, false, time.Time{})
+			s.deleted(e.Path, false, now)
 		case OpAttrib:
 			st, err := s.lstat(e.Path)
 			if err != nil {
@@ -1127,13 +1139,13 @@ func (s *Scheduler) Complete(w Work, r Result) {
 	now := s.now()
 	switch w.Kind {
 	case WorkRename:
-		cr, ok := s.committing[w]
+		cr, ok := s.committing[commitKey(w)]
 		if !ok {
 			break
 		}
 		ph := cr.placeholder
 		s.stamp = cr.gen
-		delete(s.committing, w)
+		delete(s.committing, commitKey(w))
 		for _, p := range []string{w.From, w.Path} {
 			if s.busy[p]--; s.busy[p] == 0 {
 				delete(s.busy, p)
@@ -1204,11 +1216,17 @@ func (s *Scheduler) renameLost(w Work, ph int64, now time.Time, r Result) {
 		return n.w.Kind == WorkTombstone && n.w.Path == w.Path
 	})
 	s.resolve(w.Path, ph, 0)
+	// The re-read of the target takes the time of the rename, as the
+	// tombstone of the source does (phase 1 section 5.6).
+	at := w.LastEvent
+	if at.IsZero() {
+		at = now
+	}
 	if _, known := s.table.Lookup(w.Path); !known {
 		s.lose(s.cur(), s.gen) // gone before its content was stored
 	}
 	if w.Version != 0 {
-		s.notes = slices.Insert(s.notes, 0, note{w: Work{Kind: WorkTombstone, Path: w.From, Version: w.Version}, gen: s.cur()})
+		s.notes = slices.Insert(s.notes, 0, note{w: Work{Kind: WorkTombstone, Path: w.From, Version: w.Version, LastEvent: w.LastEvent}, gen: s.cur()})
 	}
 	if _, known := s.table.Lookup(w.Path); known {
 		if s.leftToScan(w.Path) {
@@ -1216,11 +1234,16 @@ func (s *Scheduler) renameLost(w Work, ph int64, now time.Time, r Result) {
 			// stat on disk: the folder's scan finds an unknown path new.
 			s.table.Delete(w.Path)
 		} else {
-			s.dirty(w.Path, now, settleDelay)
+			s.dirtyFrom(w.Path, at, now, settleDelay)
 		}
 		if r.Outcome == OutcomeStoreFailed {
 			// Also in scan mode: a scan may not find it.
-			s.keepUnstored(w.Path, failOf(r), now)
+			s.keepUnstored(w.Path, failOf(r), at, now)
+			// In scan mode no event queued the read, and only a read of
+			// an event carries its time.
+			if it := s.pending[w.Path]; it != nil && it.since.IsZero() {
+				it.since = w.LastEvent
+			}
 		}
 	}
 	for _, n := range chained {
@@ -1233,22 +1256,22 @@ func (s *Scheduler) renameLost(w Work, ph int64, now time.Time, r Result) {
 }
 
 // keepUnstored counts p as unstored for why and sees that it is read
-// again.
-func (s *Scheduler) keepUnstored(p string, why storeFail, now time.Time) {
+// again, for a change at the wall time at.
+func (s *Scheduler) keepUnstored(p string, why storeFail, at, now time.Time) {
 	s.unstored[p] = why
-	s.requeue(p, s.clock(now)+storeRetry, now)
+	s.requeue(p, s.clock(now)+storeRetry, at)
 }
 
 // requeue sees that p, which is not stored, is read again: after the read
-// out, or at due.
-func (s *Scheduler) requeue(p string, due time.Duration, now time.Time) {
+// out, or at due. at is the time of the change.
+func (s *Scheduler) requeue(p string, due time.Duration, at time.Time) {
 	if f := s.flights[p]; f != nil {
-		f.dirtied, f.last, f.scanned = true, now, false
+		f.dirtied, f.last, f.scanned = true, later(f.last, at), false
 		s.owe(p)
 		return
 	}
 	if s.pending[p] == nil {
-		s.enqueue(p, prioLive, PathDirty, due, now, -1, false, 0)
+		s.enqueue(p, prioLive, PathDirty, due, at, -1, false, 0)
 	}
 }
 
@@ -1305,7 +1328,7 @@ func (s *Scheduler) redirty(p string, f *flight, since time.Time) {
 	if s.leftToScan(p) {
 		return
 	}
-	s.queueRead(p, f.last, settleDelay)
+	s.queueRead(p, f.last, f.last, settleDelay)
 	it := s.pending[p]
 	if it == nil {
 		return
@@ -1787,6 +1810,12 @@ func (s *Scheduler) Unread() bool {
 // settle deadline is at+delay, or the quiet period starts again when it
 // is unstable.
 func (s *Scheduler) dirty(p string, at time.Time, delay time.Duration) {
+	s.dirtyFrom(p, at, at, delay)
+}
+
+// dirtyFrom is dirty with the settle delay, or the quiet period, counted
+// from the wall time from instead of at.
+func (s *Scheduler) dirtyFrom(p string, at, from time.Time, delay time.Duration) {
 	// A read in progress hears of the change even in scan mode: the
 	// folder's scan does not find a change that the read's stat missed.
 	if f := s.flights[p]; f != nil {
@@ -1806,13 +1835,13 @@ func (s *Scheduler) dirty(p string, at time.Time, delay time.Duration) {
 		return
 	}
 	s.owe(p)
-	s.queueRead(p, at, delay)
+	s.queueRead(p, at, from, delay)
 }
 
 // queueRead queues the read of p, which has no read out, for a change at
-// the wall time at.
-func (s *Scheduler) queueRead(p string, at time.Time, delay time.Duration) {
-	due := s.clock(at) + delay
+// the wall time at, due delay after from.
+func (s *Scheduler) queueRead(p string, at, from time.Time, delay time.Duration) {
+	due := s.clock(from) + delay
 	it := s.pending[p]
 	if it == nil {
 		s.enqueue(p, prioLive, PathDirty, due, at, -1, false, 0)
@@ -1823,7 +1852,7 @@ func (s *Scheduler) queueRead(p string, at time.Time, delay time.Duration) {
 	}
 	it.since = earliest(it.since, at)
 	if it.state == PathUnstable {
-		due = s.clock(at) + quietDelay
+		due = s.clock(from) + quietDelay
 	}
 	pr := prioLive
 	if s.owedRead(s.debts[p]) {
@@ -1970,9 +1999,10 @@ func (s *Scheduler) scan(dir string, due time.Duration, event bool) {
 
 // deleted handles the deletion of the file p (IN_DELETE, or a scan that
 // no longer finds it): a missed marker if it had a change not read yet,
-// and a tombstone if it had a durable version. found is when the scan of a
-// folder below the root found it gone (outScan.event), zero otherwise: the
-// tombstone's Work.LastEvent.
+// and a tombstone if it had a durable version. found is when its
+// IN_DELETE was received, or when the scan of a folder below the root
+// found it gone (outScan.event), zero otherwise: the tombstone's
+// Work.LastEvent.
 func (s *Scheduler) deleted(p string, reconcile bool, found time.Time) {
 	delete(s.unstored, p)
 	delete(s.denied, p)
@@ -2178,7 +2208,7 @@ func (s *Scheduler) detachMoved(h *half) {
 	if !h.dir {
 		if f := s.flights[h.path]; f != nil {
 			if !f.gone {
-				f.from = h
+				f.from, f.goneFound = h, s.now()
 			}
 			f.gone = true
 			f.goneGen = older(f.goneGen, s.gen)
@@ -2198,7 +2228,7 @@ func (s *Scheduler) detachMoved(h *half) {
 	for p, f := range s.flights {
 		if inSubtree(p, h.path) {
 			if !f.gone {
-				f.from = h
+				f.from, f.goneFound = h, s.now()
 			}
 			f.gone = true
 			f.goneGen = older(f.goneGen, s.gen)
@@ -2284,7 +2314,7 @@ func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
 			s.loseMoved(p, d)
 		}
 		for _, h := range from.held {
-			s.gone(h, false, time.Time{})
+			s.gone(h, false, now)
 		}
 		s.ingestGone += len(from.ingest)
 		return
@@ -2310,7 +2340,7 @@ func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
 	defer func() {
 		for p, why := range from.unstored {
 			if q := to + p[len(from.path):]; s.inScope(q, false) {
-				s.keepUnstored(q, why, now)
+				s.keepUnstored(q, why, now, now)
 			}
 		}
 		for p, at := range from.quotaRefused {
@@ -2356,7 +2386,7 @@ func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
 				s.loseMoved(h.path, d)
 				delete(from.recs, h.path)
 			}
-			s.gone(h, false, time.Time{})
+			s.gone(h, false, now)
 			continue
 		}
 		s.landFile(from, h, q, now, false)
@@ -2396,7 +2426,7 @@ func (s *Scheduler) landFile(from *half, h held, q string, now time.Time, checkS
 		s.owe(q)
 		f.next = now // replaced cleared the clocks; carry may move it back
 		if h.entry.Version != 0 {
-			s.note(Work{Kind: WorkTombstone, Path: h.path, Version: h.entry.Version})
+			s.note(Work{Kind: WorkTombstone, Path: h.path, Version: h.entry.Version, LastEvent: now})
 		}
 		return
 	}
@@ -2405,7 +2435,7 @@ func (s *Scheduler) landFile(from *half, h held, q string, now time.Time, checkS
 		// (racedRead), or of the file there before (Earlier), not of the
 		// file moved to q: q gets no version of it, and is read for the
 		// change h owes (T1.2.22).
-		s.note(Work{Kind: WorkTombstone, Path: h.path, Version: h.entry.Version})
+		s.note(Work{Kind: WorkTombstone, Path: h.path, Version: h.entry.Version, LastEvent: now})
 		s.dirty(q, now, settleDelay)
 		return
 	}
@@ -2427,7 +2457,7 @@ func (s *Scheduler) landFile(from *half, h held, q string, now time.Time, checkS
 	if err := s.table.Upsert(q, func(e *Entry) { *e = Entry{Stat: st, Version: ph, State: PathClean} }); err != nil {
 		return
 	}
-	s.notes = append(s.notes, note{w: Work{Kind: WorkRename, Path: q, From: h.path, Version: h.entry.Version}, placeholder: ph, gen: s.cur()})
+	s.notes = append(s.notes, note{w: Work{Kind: WorkRename, Path: q, From: h.path, Version: h.entry.Version, LastEvent: now}, placeholder: ph, gen: s.cur()})
 	if changed {
 		s.dirty(q, now, settleDelay)
 	}
@@ -2652,7 +2682,7 @@ func (s *Scheduler) unpaired(h *half) {
 			s.loseMoved(p, d)
 		}
 		for _, x := range h.held {
-			s.gone(x, false, time.Time{})
+			s.gone(x, false, h.at)
 		}
 		for p, at := range h.quotaRefused {
 			if !at.IsZero() {
@@ -2953,7 +2983,7 @@ func (s *Scheduler) pump(now time.Time) {
 				return
 			}
 			if n.w.Kind == WorkRename {
-				s.committing[n.w] = committingRename{n.placeholder, n.gen}
+				s.committing[commitKey(n.w)] = committingRename{n.placeholder, n.gen, n.w.LastEvent}
 				s.busy[n.w.From]++
 				s.busy[n.w.Path]++
 			}
@@ -3258,7 +3288,10 @@ func release[V any](m *map[string]V) {
 // OldestUnread returns the time of the oldest event that no durable
 // version covers yet, over the files waiting to be read or being read,
 // leaving out those whose last read was refused, as the waiting samples of
-// the lag warning do (slow). ok is false when there is none.
+// the lag warning do (slow); over the files taken away while being read,
+// by the time they were; and over the notes not handed over yet and the
+// renames not reported with Complete, by their Work.LastEvent (issue
+// #167). ok is false when there is none.
 func (s *Scheduler) OldestUnread() (at time.Time, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -3271,6 +3304,15 @@ func (s *Scheduler) OldestUnread() (at time.Time, ok bool) {
 		if !f.denied {
 			at = earliest(at, earliest(f.since, f.next))
 		}
+		if f.gone {
+			at = earliest(at, f.goneFound) // its tombstone is to come
+		}
+	}
+	for _, n := range s.notes {
+		at = earliest(at, n.w.LastEvent)
+	}
+	for _, r := range s.committing {
+		at = earliest(at, r.at)
 	}
 	return at, !at.IsZero()
 }

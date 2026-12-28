@@ -45,6 +45,12 @@ type fakeWorker struct {
 	// readAt holds the LastEvent of each read taken, which got leaves
 	// out (TestSchedReadLastEvent checks it).
 	readAt []time.Time
+	// tombAt holds the LastEvent of each tombstone taken that no scan
+	// found, which got leaves out (TestSchedDelete checks it).
+	tombAt []time.Time
+	// renameAt holds the LastEvent of each rename taken, which got leaves
+	// out (TestSchedRenameEventTime checks it).
+	renameAt []time.Time
 	// scans holds each scan taken with its token, which got leaves out.
 	scans []Work
 }
@@ -63,6 +69,14 @@ func (w *fakeWorker) Offer(x Work) bool {
 	x.Scan = 0 // the scheduler's own token
 	if x.Kind == WorkRead {
 		w.readAt = append(w.readAt, x.LastEvent)
+		x.LastEvent = time.Time{}
+	}
+	if x.Kind == WorkTombstone && !x.Reconcile {
+		w.tombAt = append(w.tombAt, x.LastEvent)
+		x.LastEvent = time.Time{}
+	}
+	if x.Kind == WorkRename {
+		w.renameAt = append(w.renameAt, x.LastEvent)
 		x.LastEvent = time.Time{}
 	}
 	w.got = append(w.got, x)
@@ -252,6 +266,104 @@ func TestSchedOldestUnread(t *testing.T) {
 	if at, ok := h.s.OldestUnread(); ok {
 		t.Errorf("OldestUnread = %v after a refused and a durable read", at)
 	}
+
+	// A tombstone not handed over yet (the worker's queue is full) counts
+	// by the time of its event until it is handed over (issue #167).
+	h = newSched(t)
+	h.durable("c.txt", 3)
+	h.w.room = 0
+	deleted := h.clock.now()
+	h.ev(OpDelete, "c.txt")
+	h.after(time.Second)
+	if at, ok := h.s.OldestUnread(); !ok || !at.Equal(deleted) {
+		t.Errorf("OldestUnread with a tombstone queued = %v %v, want %v", at, ok, deleted)
+	}
+	h.w.room = -1
+	h.after(0)
+	h.want(tomb("c.txt", 3))
+	if at, ok := h.s.OldestUnread(); ok {
+		t.Errorf("OldestUnread = %v after the tombstone was handed over", at)
+	}
+
+	// So does a missed marker not handed over yet.
+	h = newSched(t)
+	h.w.room = 0
+	missedAt := h.clock.now()
+	h.s.note(Work{Kind: WorkMissed, Path: "d.txt", LastEvent: missedAt})
+	h.after(time.Second)
+	if at, ok := h.s.OldestUnread(); !ok || !at.Equal(missedAt) {
+		t.Errorf("OldestUnread with a missed marker queued = %v %v, want %v", at, ok, missedAt)
+	}
+	h.w.room = -1
+	h.after(0)
+	h.want(missed("d.txt", missedAt))
+	if at, ok := h.s.OldestUnread(); ok {
+		t.Errorf("OldestUnread = %v after the missed marker was handed over", at)
+	}
+}
+
+// TestSchedRenameLostKeepsEventTime: when storing a rename fails, the
+// destination's re-read carries the rename's event time, as the source's
+// tombstone does, so the two halves fall in one action; the read still
+// waits from the failure (review of T1.3.11).
+func TestSchedRenameLostKeepsEventTime(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		outcome  Outcome
+		scanMode bool // the destination's folder, when the store fails
+		wait     time.Duration
+	}{
+		{"store failed", OutcomeStoreFailed, false, settleDelay},
+		{"changed", OutcomeChanged, false, settleDelay},
+		{"store failed in scan mode", OutcomeStoreFailed, true, storeRetry},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSched(t)
+			if err := os.Mkdir(filepath.Join(h.root, "hot"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			put(t, h.root, "a.txt", "a")
+			h.durable("a.txt", 7)
+			// The file keeps its stat, so hot/b is read only if the
+			// rename is lost.
+			at := h.clock.now()
+			h.mv("a.txt", "hot/b", 1)
+			h.want(renamed("a.txt", "hot/b", 7))
+			if tc.scanMode {
+				h.s.lowPaths, h.s.highPaths = 2, 4
+				h.w.room = 0
+				for i := range 5 {
+					h.ev(OpModify, fmt.Sprintf("hot/f%d", i))
+				}
+				h.wantModeDirs("hot")
+				h.w.room = -1
+			}
+			h.clock.add(time.Second)
+			w := renamed("a.txt", "hot/b", 7)
+			w.LastEvent = at
+			h.s.Complete(w, Result{Outcome: tc.outcome})
+			h.after(tc.wait - time.Millisecond)
+			if slices.Contains(h.w.got, read("hot/b")) {
+				t.Errorf("hot/b read before %v from the failure", tc.wait)
+			}
+			h.w.got, h.w.readAt = nil, nil
+			h.after(time.Millisecond)
+			i := slices.Index(h.w.got, read("hot/b"))
+			if i < 0 {
+				t.Fatalf("offered:\n%s\nwant the read of hot/b", workList(h.w.got))
+			}
+			// Only reads fill readAt, in the order of got.
+			n := 0
+			for _, x := range h.w.got[:i] {
+				if x.Kind == WorkRead {
+					n++
+				}
+			}
+			if got := h.w.readAt[n]; !got.Equal(at) {
+				t.Errorf("LastEvent of the re-read = %v, want %v", got, at)
+			}
+		})
+	}
 }
 
 // TestSchedCloseWrite: IN_CLOSE_WRITE shortens the settle delay to 50 ms
@@ -354,10 +466,17 @@ func TestSchedDelete(t *testing.T) {
 	t.Run("durable", func(t *testing.T) {
 		h := newSched(t)
 		h.durable("a.txt", 4)
+		h.after(10 * time.Millisecond)
+		at := h.clock.now()
 		h.ev(OpDelete, "a.txt")
 		h.want(tomb("a.txt", 4))
 		if _, ok := h.tab.Lookup("a.txt"); ok {
 			t.Error("deleted path still in the table")
+		}
+		// The tombstone has the time its event was received, not when a
+		// worker takes it (issue #167).
+		if !slices.Equal(h.w.tombAt, []time.Time{at}) {
+			t.Errorf("tombstone LastEvent = %v, want %v", h.w.tombAt, at)
 		}
 	})
 	t.Run("dirty, never durable", func(t *testing.T) {
@@ -1609,6 +1728,67 @@ func TestSchedMoveInReadOut(t *testing.T) {
 		h.s.Complete(read("c"), durableResult(st, 9))
 		h.want(missed("c", at), tomb("c", 9))
 	})
+}
+
+// TestSchedRenameEventTime (issue #167): a rename and the tombstone of a
+// file moved out of the workspace have the time their event was received,
+// not the time a worker takes them, and until the rename's version is
+// stored OldestUnread counts it by that time.
+func TestSchedRenameEventTime(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "a.txt", "a")
+	h.durable("a.txt", 7)
+	// The file keeps its stat, so b.txt is not read and only the rename
+	// itself can hold OldestUnread.
+	if err := os.Rename(filepath.Join(h.root, "a.txt"), filepath.Join(h.root, "b.txt")); err != nil {
+		t.Fatal(err)
+	}
+	h.after(10 * time.Millisecond)
+	at := h.clock.now()
+	h.move(OpMovedFrom, "a.txt", false, 1)
+	h.move(OpMovedTo, "b.txt", false, 1)
+	if !slices.Equal(h.w.renameAt, []time.Time{at}) {
+		t.Errorf("rename LastEvent = %v, want %v", h.w.renameAt, at)
+	}
+	h.after(time.Second)
+	if got, ok := h.s.OldestUnread(); !ok || !got.Equal(at) {
+		t.Errorf("OldestUnread with a rename out = %v %v, want %v", got, ok, at)
+	}
+	h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
+	if got, ok := h.s.OldestUnread(); ok {
+		t.Errorf("OldestUnread = %v after the rename was stored", got)
+	}
+
+	h = newSched(t)
+	h.durable("c.txt", 3)
+	at = h.clock.now()
+	h.move(OpMovedFrom, "c.txt", false, 2) // no moved-to: moved out
+	h.after(150 * time.Millisecond)
+	h.want(tomb("c.txt", 3))
+	if !slices.Equal(h.w.tombAt, []time.Time{at}) {
+		t.Errorf("moved-out tombstone LastEvent = %v, want %v", h.w.tombAt, at)
+	}
+
+	// The same for a file taken away while it is read: OldestUnread counts
+	// it until the read ends and its tombstone goes out.
+	for _, op := range []Op{OpDelete, OpMovedFrom} {
+		h = newSched(t)
+		h.durable("d.txt", 3)
+		h.ev(OpModify, "d.txt")
+		h.after(time.Second)
+		h.want(read("d.txt"))
+		at = h.clock.now()
+		h.move(op, "d.txt", false, 3)
+		h.after(time.Second)
+		if got, ok := h.s.OldestUnread(); !ok || !got.Equal(at) {
+			t.Errorf("%v: OldestUnread with the read out = %v %v, want %v", op, got, ok, at)
+		}
+		h.s.Complete(read("d.txt"), durableResult(Stat{Size: 1}, 4))
+		h.want(tomb("d.txt", 4))
+		if !slices.Equal(h.w.tombAt, []time.Time{at}) {
+			t.Errorf("%v: tombstone LastEvent = %v, want %v", op, h.w.tombAt, at)
+		}
+	}
 }
 
 // TestSchedAtomicSave: an editor writes a temp file and renames it over

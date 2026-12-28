@@ -601,7 +601,9 @@ func (c *wsCapture) drainOwed(deadline time.Time) []string {
 		// the note.
 		left := c.sched.Unfinished()
 		c.mu.Lock()
-		left = append(left, slices.Collect(maps.Values(c.owed))...)
+		for _, m := range c.owed {
+			left = append(left, m.path)
+		}
 		c.mu.Unlock()
 		slices.Sort(left)
 		left = slices.Compact(left)
