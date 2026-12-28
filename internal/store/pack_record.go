@@ -278,31 +278,35 @@ func worthCompressing(plainLen, compLen int) bool {
 }
 
 // codecConcurrency is the encoder and decoder concurrency of the zstd
-// codec; 0 is the library's default (one encoder per CPU). The benchmark
+// codec (T1.5.11: each encoder in use keeps its history). The benchmark
 // of T1.5.4 builds with the rws_codec1 tag to measure 1 (codec1.go); the
 // setting changes only with the owner's approval.
-var codecConcurrency int
+var codecConcurrency = 2
+
+// zstdWindow is the encoder's window: content is cut into chunks of at
+// most chunkMax, so a larger one finds nothing more.
+const zstdWindow = chunkMax
+
+// newZstdEncoder builds the codec's encoder.
+func newZstdEncoder() (*zstd.Encoder, error) {
+	enc, err := zstd.NewWriter(nil,
+		zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(3)),
+		zstd.WithWindowSize(zstdWindow),
+		zstd.WithLowerEncoderMem(true),
+		zstd.WithEncoderConcurrency(codecConcurrency))
+	if err != nil {
+		return nil, fmt.Errorf("pack record: zstd encoder: %w", err)
+	}
+	return enc, nil
+}
 
 // One zstd encoder and decoder for the process; EncodeAll and DecodeAll
 // are safe for concurrent use.
 var (
-	zstdEncoder = sync.OnceValues(func() (*zstd.Encoder, error) {
-		opts := []zstd.EOption{zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(3))}
-		if codecConcurrency > 0 {
-			opts = append(opts, zstd.WithEncoderConcurrency(codecConcurrency))
-		}
-		enc, err := zstd.NewWriter(nil, opts...)
-		if err != nil {
-			return nil, fmt.Errorf("pack record: zstd encoder: %w", err)
-		}
-		return enc, nil
-	})
+	zstdEncoder = sync.OnceValues(newZstdEncoder)
 	zstdDecoder = sync.OnceValues(func() (*zstd.Decoder, error) {
-		opts := []zstd.DOption{zstd.WithDecodeAllCapLimit(true)}
-		if codecConcurrency > 0 {
-			opts = append(opts, zstd.WithDecoderConcurrency(codecConcurrency))
-		}
-		dec, err := zstd.NewReader(nil, opts...)
+		dec, err := zstd.NewReader(nil, zstd.WithDecodeAllCapLimit(true),
+			zstd.WithDecoderConcurrency(codecConcurrency))
 		if err != nil {
 			return nil, fmt.Errorf("pack record: zstd decoder: %w", err)
 		}

@@ -182,7 +182,7 @@ Byte layout (codec: `internal/store/pack_record.go`, golden records: `internal/s
 
 - **Associated data** is bytes 0-50 (every header field before the nonce), so a change to any header byte, including both lengths and the flags, fails authentication.
 - **Every record is encrypted** (P1-FR-34): a record with the `encrypted` bit clear is rejected, never read as plaintext.
-- **Compression:** zstd level 3, exactly one frame, used only when it saves at least 5% (P1-FR-33). Decode rejects a payload that is not exactly one frame (a second frame, a skippable frame or trailing bytes) as malformed. Without `zstd`, `plain_len` MUST equal `stored_len`.
+- **Compression:** zstd level 3 with a window of at most 4 MiB (frames with an 8 MiB window, written before T1.5.11, still decode), exactly one frame, used only when it saves at least 5% (P1-FR-33). Decode rejects a payload that is not exactly one frame (a second frame, a skippable frame or trailing bytes) as malformed. Without `zstd`, `plain_len` MUST equal `stored_len`.
 - **Decode order:** structural header checks, exact record length, AEAD open, then zstd. Decompression runs only on authenticated bytes and stops at `plain_len` bytes; output of another length is rejected.
 - **Errors:** truncated, bad magic, unsupported version, malformed (kind, flags, lengths, zstd) and authentication failed (tampering or wrong key).
 - Record `kind` values are not `objects.kind` values (section 4.2); the object store maps one to the other: record kind `0` blob is `objects.kind` `0`, record kind `2` manifest is `objects.kind` `1` and record kind `1` chunk is `objects.kind` `2`.

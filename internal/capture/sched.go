@@ -3235,7 +3235,24 @@ func (s *Scheduler) Stats() Stats {
 	st.LagP99 = p99(lags)
 	st.Slow = s.slow(now, lags)
 	s.ingestStats(&st)
+	s.releaseMaps()
 	return st
+}
+
+// releaseMaps replaces the maps that hold the ingest and its debts once
+// they are empty: a map keeps the size of its peak (T1.5.11). The status
+// refresh calls it through Stats.
+func (s *Scheduler) releaseMaps() {
+	release(&s.pending)
+	release(&s.ingest)
+	release(&s.debts)
+}
+
+// release gives back the memory of an empty map.
+func release[V any](m *map[string]V) {
+	if len(*m) == 0 {
+		*m = map[string]V{}
+	}
 }
 
 // OldestUnread returns the time of the oldest event that no durable
