@@ -151,6 +151,26 @@ describe("previewText (EXPERIENCE Restore preview)", () => {
   it("names the day of a time before today", () => {
     expect(previewText(plan(), { ...ctx, to: at(15, 41, 58, 26) }).message).toBe("Restore 1 file to Sat 15:41:58?");
   });
+
+  it("says the created files it keeps, apart from those that cannot be restored (T1.7.13)", () => {
+    const promise = "The current state is saved first, so you can undo this restore.";
+    const one = plan({ not_restorable: paths(1, "absence_unknown") });
+    expect(previewText(one, ctx).detail).toBe(
+      `2 bytes will be written. 1 file that appeared during this action will be kept: Rewindspace cannot be sure it was not there before. ${promise}`,
+    );
+    const three = plan({ not_restorable: [...paths(3, "absence_unknown"), ...paths(1, "is_directory")] });
+    expect(previewText(three, ctx).detail).toBe(
+      `2 bytes will be written. 3 files that appeared during this action will be kept: Rewindspace cannot be sure they were not there before. 1 file cannot be restored (now a folder). ${promise}`,
+    );
+    expect(previewText(plan({ not_restorable: paths(1, "is_directory") }), ctx).detail).not.toContain("kept");
+  });
+
+  it("says the kept line only for an action (T1.7.13 review)", () => {
+    const one = plan({ not_restorable: paths(1, "absence_unknown") });
+    const detail = previewText(one, { ...ctx, words: "restore" }).detail;
+    expect(detail).not.toContain("kept");
+    expect(detail).toContain("1 file cannot be restored (not known to be new).");
+  });
 });
 
 describe("nothingText", () => {
