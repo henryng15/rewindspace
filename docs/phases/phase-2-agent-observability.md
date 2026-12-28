@@ -302,7 +302,7 @@ A **scenario** is a script that replays hook payloads with precise timing while 
 | A-05 | Subagent edits inside a parent turn | `agent_id` scoping |
 | A-06 | Parallel tool calls in one batch | PostToolBatch closing |
 | A-07 | `npm run build` writing 500 files | Bulk attribution, performance |
-| A-08 | Agent runs `git checkout .` | Interaction with `git_op` actions |
+| A-08 | Agent runs `git checkout .` | Git runs that move no ref (no `git_op`, Phase 1 section 5.6) |
 | A-09 | Hook daemon down mid-session, spool replay | `late` events |
 | A-10 | Background Bash (`run_in_background: true`) writing for 60 s after PostToolUse | Effects after the window → `possible` |
 

@@ -902,7 +902,7 @@ See [engineering standards](../03-engineering-standards.md#2-testing-strategy). 
 |---|---|---|
 | S-01 | Untracked `data/` (300 files) deleted by `rm -rf dist/ data/` in a VS Code terminal | Risky notification within 3 s; undo restores all 300 byte-exact |
 | S-02 | Uncommitted edits to 12 tracked files, then `git reset --hard` | `git_op` action; undo restores the 12 edits |
-| S-03 | `git checkout .` with 5 modified files | `external_burst` action (a Git run that moves no ref is no `git_op`, section 5.6); undo restores the 5 edits |
+| S-03 | `git checkout .` with 5 modified files | From an external terminal (not VS Code): `external_burst` action (a Git run that moves no ref is no `git_op`, section 5.6; in a VS Code terminal it is that `terminal_command`); undo restores the 5 edits |
 | S-04 | `sed -i 's/foo/bar/g'` across 50 files from an external terminal (not VS Code) | `external_burst` action of 50 files; undo restores |
 | S-05 | Rename a directory of 1k files, then delete it | Rename recorded without new objects; undo of delete restores under the new name |
 | S-06 | Editor edits and terminal command touching different files at the same time | Correct action split |
