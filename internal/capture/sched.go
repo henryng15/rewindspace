@@ -1216,6 +1216,12 @@ func (s *Scheduler) renameLost(w Work, ph int64, now time.Time, r Result) {
 		return n.w.Kind == WorkTombstone && n.w.Path == w.Path
 	})
 	s.resolve(w.Path, ph, 0)
+	// The re-read of the target takes the time of the rename, as the
+	// tombstone of the source does (phase 1 section 5.6).
+	at := w.LastEvent
+	if at.IsZero() {
+		at = now
+	}
 	if _, known := s.table.Lookup(w.Path); !known {
 		s.lose(s.cur(), s.gen) // gone before its content was stored
 	}
@@ -1228,11 +1234,16 @@ func (s *Scheduler) renameLost(w Work, ph int64, now time.Time, r Result) {
 			// stat on disk: the folder's scan finds an unknown path new.
 			s.table.Delete(w.Path)
 		} else {
-			s.dirty(w.Path, now, settleDelay)
+			s.dirtyFrom(w.Path, at, now, settleDelay)
 		}
 		if r.Outcome == OutcomeStoreFailed {
 			// Also in scan mode: a scan may not find it.
-			s.keepUnstored(w.Path, failOf(r), now)
+			s.keepUnstored(w.Path, failOf(r), at, now)
+			// In scan mode no event queued the read, and only a read of
+			// an event carries its time.
+			if it := s.pending[w.Path]; it != nil && it.since.IsZero() {
+				it.since = w.LastEvent
+			}
 		}
 	}
 	for _, n := range chained {
@@ -1245,22 +1256,22 @@ func (s *Scheduler) renameLost(w Work, ph int64, now time.Time, r Result) {
 }
 
 // keepUnstored counts p as unstored for why and sees that it is read
-// again.
-func (s *Scheduler) keepUnstored(p string, why storeFail, now time.Time) {
+// again, for a change at the wall time at.
+func (s *Scheduler) keepUnstored(p string, why storeFail, at, now time.Time) {
 	s.unstored[p] = why
-	s.requeue(p, s.clock(now)+storeRetry, now)
+	s.requeue(p, s.clock(now)+storeRetry, at)
 }
 
 // requeue sees that p, which is not stored, is read again: after the read
-// out, or at due.
-func (s *Scheduler) requeue(p string, due time.Duration, now time.Time) {
+// out, or at due. at is the time of the change.
+func (s *Scheduler) requeue(p string, due time.Duration, at time.Time) {
 	if f := s.flights[p]; f != nil {
-		f.dirtied, f.last, f.scanned = true, now, false
+		f.dirtied, f.last, f.scanned = true, later(f.last, at), false
 		s.owe(p)
 		return
 	}
 	if s.pending[p] == nil {
-		s.enqueue(p, prioLive, PathDirty, due, now, -1, false, 0)
+		s.enqueue(p, prioLive, PathDirty, due, at, -1, false, 0)
 	}
 }
 
@@ -1317,7 +1328,7 @@ func (s *Scheduler) redirty(p string, f *flight, since time.Time) {
 	if s.leftToScan(p) {
 		return
 	}
-	s.queueRead(p, f.last, settleDelay)
+	s.queueRead(p, f.last, f.last, settleDelay)
 	it := s.pending[p]
 	if it == nil {
 		return
@@ -1799,6 +1810,12 @@ func (s *Scheduler) Unread() bool {
 // settle deadline is at+delay, or the quiet period starts again when it
 // is unstable.
 func (s *Scheduler) dirty(p string, at time.Time, delay time.Duration) {
+	s.dirtyFrom(p, at, at, delay)
+}
+
+// dirtyFrom is dirty with the settle delay, or the quiet period, counted
+// from the wall time from instead of at.
+func (s *Scheduler) dirtyFrom(p string, at, from time.Time, delay time.Duration) {
 	// A read in progress hears of the change even in scan mode: the
 	// folder's scan does not find a change that the read's stat missed.
 	if f := s.flights[p]; f != nil {
@@ -1818,13 +1835,13 @@ func (s *Scheduler) dirty(p string, at time.Time, delay time.Duration) {
 		return
 	}
 	s.owe(p)
-	s.queueRead(p, at, delay)
+	s.queueRead(p, at, from, delay)
 }
 
 // queueRead queues the read of p, which has no read out, for a change at
-// the wall time at.
-func (s *Scheduler) queueRead(p string, at time.Time, delay time.Duration) {
-	due := s.clock(at) + delay
+// the wall time at, due delay after from.
+func (s *Scheduler) queueRead(p string, at, from time.Time, delay time.Duration) {
+	due := s.clock(from) + delay
 	it := s.pending[p]
 	if it == nil {
 		s.enqueue(p, prioLive, PathDirty, due, at, -1, false, 0)
@@ -1835,7 +1852,7 @@ func (s *Scheduler) queueRead(p string, at time.Time, delay time.Duration) {
 	}
 	it.since = earliest(it.since, at)
 	if it.state == PathUnstable {
-		due = s.clock(at) + quietDelay
+		due = s.clock(from) + quietDelay
 	}
 	pr := prioLive
 	if s.owedRead(s.debts[p]) {
@@ -2323,7 +2340,7 @@ func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
 	defer func() {
 		for p, why := range from.unstored {
 			if q := to + p[len(from.path):]; s.inScope(q, false) {
-				s.keepUnstored(q, why, now)
+				s.keepUnstored(q, why, now, now)
 			}
 		}
 		for p, at := range from.quotaRefused {
