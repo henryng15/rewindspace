@@ -115,6 +115,7 @@ Recovery from the command line (`rws timeline`, `rws history`, `rws restore`) is
 
 These limits apply:
 
+- How an interrupted restore ended after the background service started again is kept in its memory only: if the service stops again before VS Code asks, you are not told whether it was resumed or rolled back. Only the VS Code window that started the restore is told, and only while it stays open.
 - A file whose current state cannot be saved before the restore (over the size limit, a secret file you did not opt in, the quota reached, the disk full) is not covered. Its change cannot be undone. The preview lists such files.
 - A file changed by another program between Rewindspace's last check and its write is not detected.
 - A restore never writes into a folder on a refused filesystem. It can only restore such files to a copy elsewhere.

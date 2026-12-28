@@ -368,7 +368,7 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		}
 	}
 	if r.starting || !c.idle {
-		c.recoverRestores(ctx)
+		r.noteRecovered(id, c.recoverRestores(ctx))
 	}
 	if !c.idle {
 		if c.young, err = rebuildTable(ctx, meta, c.table, c.log); err != nil {

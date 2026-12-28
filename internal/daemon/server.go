@@ -606,6 +606,18 @@ func (s *server) dispatch(method string, params json.RawMessage) (any, *rpcError
 		}
 		return res, nil
 
+	case proto.MethodRestoreList:
+		var p proto.RestoreListParams
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		res, rerr := s.reg.restoreList(context.Background(), p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		res.DaemonStartedAtMS = s.started.UnixMilli()
+		return res, nil
+
 	case proto.MethodActionGet:
 		var p proto.ActionGetParams
 		if err := decodeParams(params, &p); err != nil {

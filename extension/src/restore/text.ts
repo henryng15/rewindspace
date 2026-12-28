@@ -3,7 +3,7 @@
 // copy of docs/design/EXPERIENCE.md and DESIGN.md. Every count is one the
 // daemon's plan or restore.progress gave (spec section 9). Free of `vscode`.
 
-import type { RestorePath, RestorePlanResult, RestoreState } from "../protocol";
+import type { RestorePath, RestorePlanResult, RestoreRecovered, RestoreState } from "../protocol";
 import { formatBytes } from "../purge";
 import { formatTime, reasonText } from "../timeline";
 
@@ -167,6 +167,36 @@ export function failedText(done: number, total: number, error: string | undefine
   return `Restore stopped at ${count(done)} of ${files(total)}: ${failureReason(error)}. Restored files stay restored; the rest are unchanged.`;
 }
 
+/** The daemon connection was lost during restore.apply or a running restore (T1.7.12). */
+export const DID_NOT_FINISH =
+  "The Undo did not finish: Rewindspace stopped while restoring files. When it starts again it finishes the restore or puts the files back as they were.";
+
+/** The daemon started again and recorded no restore: it records one before it changes a file. */
+export const DID_NOT_START = "The Undo did not start before Rewindspace stopped. No file was changed.";
+
+/** A restore found failed after the connection was lost. */
+export const LEFT_FAILED = "The Undo did not finish. Some files may be restored and others not.";
+
+/** A restore that ended, with no word from the daemon on how: the answer was lost. */
+export const FINISHED_UNSEEN = "The Undo finished. The Timeline shows it as a Restore action.";
+
+/** A restore the daemon's start resumed or rolled back (EXPERIENCE "Interrupted restore found at start"). */
+export function interruptedText(rec: RestoreRecovered): string {
+  const k = rec.skipped.length;
+  const head = "A restore was interrupted. It was resumed";
+  const skipped = k === 0 ? "" : ` ${files(k)} ${k === 1 ? "was" : "were"} skipped.`;
+  if (rec.unreported === 0) {
+    return `${head}: ${count(rec.done)} of ${files(rec.total)} restored.${skipped}`;
+  }
+  return `${head} to the end of its ${files(rec.total)}.${skipped} Whether files were skipped before the interruption is not recorded.`;
+}
+
+/** The same, rolled back to `to`, the time the restore was recorded; `left` items stayed as they were. */
+export function rolledBackText(to: number, now: number, left: number): string {
+  const kept = left === 0 ? "" : ` ${files(left)} ${left === 1 ? "was left as it is" : "were left as they are"}.`;
+  return `A restore was interrupted. It was rolled back to ${clock(to, now)}.${kept}`;
+}
+
 /** A restore started from this window, as its Timeline row shows it. */
 export interface RestoreRecord {
   ws: string;
@@ -184,6 +214,8 @@ export interface RestoreRecord {
   startedAt: number;
   /** An Undo restore of it started. */
   undone: boolean;
+  /** Resumed after an interruption that lost which of its first items were skipped. */
+  countUnknown?: boolean;
 }
 
 export interface RestoreRow {
@@ -212,7 +244,7 @@ export function restoreRow(r: RestoreRecord, now: number): RestoreRow {
       icon = "sync~spin";
       break;
     case "committed":
-      label = `Restored ${files(restored)}`;
+      label = r.countUnknown ? `Restore of ${files(r.total)} finished` : `Restored ${files(restored)}`;
       if (!r.undone && restored > 0) contextValue = "restore.committed";
       break;
     case "failed":

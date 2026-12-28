@@ -322,6 +322,7 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi | undef
       statusNotes.connection(state);
       if (state === "connected") {
         syncFolders();
+        void restore.flow.connected();
         if (!demos.running) {
           cleanPendingDemos(demoDeps).catch((err: unknown) => {
             void vscode.window.showErrorMessage(`Rewindspace could not remove an earlier restore demo: ${String(err)}`);

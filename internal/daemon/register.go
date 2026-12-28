@@ -47,6 +47,10 @@ var (
 // registry registers workspaces in the store at dataDir (T1.2.13,
 // docs/02-architecture.md section 4 "Identifiers and initialisation").
 type registry struct {
+	// recovered is how the capture starts of this daemon ended the
+	// interrupted restores, for restore.list; guarded by mu (T1.7.12).
+	recovered map[recoveredKey]proto.RestoreRecovered
+
 	dataDir string // $DATA_DIR; empty when it cannot be found
 	kc      store.Keychain
 	log     *slog.Logger

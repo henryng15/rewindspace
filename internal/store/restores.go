@@ -36,6 +36,9 @@ type RestoreRow struct {
 	// the restore ends. -1 when there is none.
 	RedoBatch   int
 	CreatedAtMS int64
+	// FinishedAtMS is when it was committed or rolled back, 0 before;
+	// only RecentRestores sets it.
+	FinishedAtMS int64
 }
 
 // ErrNoRestore is a restore id with no restores row.
@@ -202,6 +205,31 @@ func (m *Meta) Restore(ctx context.Context, id int64) (RestoreRow, error) {
 		r.RedoBatch = int(redo.Int64)
 	}
 	return r, nil
+}
+
+// RecentRestores returns the restores recorded at or after sinceMS,
+// newest first, at most limit of them, without their plan.
+func (m *Meta) RecentRestores(ctx context.Context, sinceMS int64, limit int) ([]RestoreRow, error) {
+	rows, err := m.db.QueryContext(ctx, `SELECT id, state, created_at_ms, finished_at_ms FROM restores
+		WHERE created_at_ms >= ? ORDER BY id DESC LIMIT ?`, sinceMS, limit)
+	if err != nil {
+		return nil, fmt.Errorf("read restores: %w", err)
+	}
+	defer rows.Close()
+	var out []RestoreRow
+	for rows.Next() {
+		var r RestoreRow
+		var finished sql.NullInt64
+		if err := rows.Scan(&r.ID, &r.State, &r.CreatedAtMS, &finished); err != nil {
+			return nil, fmt.Errorf("read restores: %w", err)
+		}
+		r.FinishedAtMS = finished.Int64
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read restores: %w", err)
+	}
+	return out, nil
 }
 
 // UnfinishedRestores returns the ids of the restores that are applying or

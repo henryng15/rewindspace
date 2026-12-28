@@ -3,7 +3,7 @@
 // failed restore, Resume. It keeps the restores this window started for
 // their Timeline rows. Free of `vscode`; ui.ts passes the UI callbacks.
 
-import { RpcError, requestFits } from "../daemon/rpc";
+import { CONNECTION_CLOSED, RpcError, requestFits } from "../daemon/rpc";
 import { type ResumeDeps, showPausedRefusal } from "../pause";
 import {
   type ActionKind,
@@ -13,6 +13,8 @@ import {
   Method,
   type RestoreApplyParams,
   type RestoreApplyResult,
+  type RestoreListParams,
+  type RestoreListResult,
   type RestorePlanParams,
   type RestorePlanResult,
   type RestoreProgressParams,
@@ -24,6 +26,10 @@ import {
 } from "../protocol";
 import type { Request } from "../timeline";
 import {
+  DID_NOT_FINISH,
+  DID_NOT_START,
+  FINISHED_UNSEEN,
+  LEFT_FAILED,
   type ChooseItem,
   type PreviewContext,
   type RestoreRecord,
@@ -31,11 +37,13 @@ import {
   clock,
   copyPath,
   failedText,
+  interruptedText,
   nothingText,
   previewText,
   progressMessage,
   progressTitle,
   resultText,
+  rolledBackText,
 } from "./text";
 
 /** restore.plan hashes the disk and restore.apply takes the pre-restore checkpoint: both can take long. */
@@ -104,6 +112,9 @@ export class RestoreFlow {
   /** Newest last. */
   private readonly list: RestoreRecord[] = [];
   private readonly running = new Map<RestoreRecord, Running>();
+
+  /** The restores the daemon connection was lost on, until how they ended is said. */
+  private readonly interrupted = new Set<RestoreRecord>();
 
   constructor(readonly deps: RestoreDeps) {}
 
@@ -298,6 +309,8 @@ export class RestoreFlow {
     }
     // A batch redraws the rows; the end lists the Timeline again for the restore's action (review nit 6).
     this.deps.changed(p.state !== "applying");
+    // Its run ended when the connection was lost, so say the result here.
+    if (p.state !== "applying" && this.interrupted.delete(r)) this.finished(r);
   }
 
   /** The history of a workspace was purged: its restore ids start again, so its rows go (review S2). */
@@ -306,6 +319,7 @@ export class RestoreFlow {
       const r = this.list[i];
       if (r?.ws !== ws) continue;
       this.list.splice(i, 1);
+      this.interrupted.delete(r);
       this.running.get(r)?.ended();
       this.running.delete(r);
     }
@@ -314,18 +328,79 @@ export class RestoreFlow {
 
   disconnected(): void {
     for (const [r, run] of this.running) {
-      r.state = "unknown";
+      if (r.state === "applying" || r.state === "unknown") this.interrupt(r);
       run.ended();
     }
-    if (this.running.size > 0) this.deps.changed(false);
   }
 
   /** Asks the daemon how the restores a lost connection interrupted ended (T1.7.12). */
-  connected(): Promise<void> {
-    throw new Error("not implemented");
+  async connected(): Promise<void> {
+    for (const r of [...this.interrupted]) await this.settle(r);
   }
 
   // Internals
+
+  /** Says, once, that the connection was lost on the restore of r. */
+  private interrupt(r: RestoreRecord): void {
+    r.state = "unknown";
+    if (this.interrupted.has(r)) return;
+    this.interrupted.add(r);
+    this.deps.changed(false);
+    void this.deps.error(DID_NOT_FINISH, []);
+  }
+
+  /** Says how the interrupted restore of r ended, when restore.list can tell. */
+  private async settle(r: RestoreRecord): Promise<void> {
+    let list: RestoreListResult;
+    try {
+      list = await this.deps.request<RestoreListResult>(Method.RestoreList, {
+        workspace_id: r.ws,
+        since_ms: r.startedAt,
+      } satisfies RestoreListParams);
+    } catch {
+      return; // the next connection asks again
+    }
+    // A restore.progress or another call settled it meanwhile.
+    if (!this.interrupted.has(r)) return;
+    const restarted = list.daemon_started_at_ms > r.startedAt;
+    // With no restore_id, ours is the first recorded since it was asked; after
+    // a restart, one the earlier daemon recorded.
+    const row =
+      r.restoreId !== undefined
+        ? list.restores.find((x) => x.restore_id === r.restoreId)
+        : list.restores.filter((x) => !restarted || x.created_at_ms < list.daemon_started_at_ms).at(-1);
+    if (row === undefined) {
+      // The same daemon may still be taking the pre-restore checkpoint. An
+      // earlier one records a restore before it changes any file.
+      if (!restarted || r.restoreId !== undefined) return;
+      this.interrupted.delete(r);
+      this.list.splice(this.list.indexOf(r), 1);
+      this.deps.changed(false);
+      void this.deps.info(DID_NOT_START, []);
+      return;
+    }
+    r.restoreId = row.restore_id;
+    // Still applying: its restore.progress, or the next connection, settles it.
+    if (row.state === "applying") return;
+    this.interrupted.delete(r);
+    r.state = row.state;
+    const rec = row.recovered;
+    if (rec !== undefined) {
+      r.total = rec.total;
+      r.skipped = rec.skipped;
+      if (rec.unreported > 0) r.countUnknown = true;
+    }
+    if (row.state === "committed") r.done = r.total;
+    this.deps.changed(true);
+    if (row.state === "failed") {
+      this.offer(r, this.deps.error(LEFT_FAILED, ["Resume", "Undo restore", "Show"]));
+      return;
+    }
+    let text = FINISHED_UNSEEN;
+    if (row.state === "rolled_back") text = rolledBackText(row.created_at_ms, this.deps.now(), rec?.skipped.length ?? 0);
+    else if (rec !== undefined) text = interruptedText(rec);
+    this.offer(r, this.deps.info(text, ["Show"]));
+  }
 
   /** Shows the preview of plan; resolves the button pressed, or undefined. */
   private async preview(plan: RestorePlanResult, ctx: PreviewContext, choose: boolean): Promise<string | undefined> {
@@ -401,6 +476,7 @@ export class RestoreFlow {
         r.restoreId = res.restore_id;
       } catch (err) {
         this.running.delete(r);
+        const closed = err instanceof Error && err.message === CONNECTION_CLOSED;
         if (err instanceof RpcError) {
           out.outcome = "refused";
           if (failedBefore) r.state = "failed";
@@ -410,6 +486,11 @@ export class RestoreFlow {
         // Its last restore.progress came before the error: it ended.
         if (r.state !== "applying" && r.state !== "unknown") return;
         out.outcome = "lost";
+        // Said here when the call fails before disconnected() is called.
+        if (closed || this.interrupted.has(r)) {
+          this.interrupt(r);
+          return;
+        }
         // A late restore.progress still settles it.
         r.state = "unknown";
         this.deps.changed(false);
@@ -428,12 +509,6 @@ export class RestoreFlow {
 
   /** The notification of a restore that ended (EXPERIENCE Restore done, with conflicts, failed). */
   private finished(r: RestoreRecord): void {
-    const act = (answer: string | undefined) => {
-      if (answer === "Undo restore") return this.undoRestore(r);
-      if (answer === "Resume") return this.resume(r);
-      if (answer === "Show skipped" || answer === "Show") this.deps.reveal(r);
-      return undefined;
-    };
     let shown: Promise<string | undefined> | undefined;
     if (r.state === "committed") {
       const restored = r.total - r.skipped.length;
@@ -442,7 +517,18 @@ export class RestoreFlow {
     } else if (r.state === "failed") {
       shown = this.deps.error(failedText(r.done, r.total, r.error), ["Resume", "Undo restore", "Show"]);
     }
-    void shown?.then(act).catch((err: unknown) => {
+    if (shown !== undefined) this.offer(r, shown);
+  }
+
+  /** Does what the button pressed on a notification about r says. */
+  private offer(r: RestoreRecord, shown: Promise<string | undefined>): void {
+    const act = (answer: string | undefined) => {
+      if (answer === "Undo restore") return this.undoRestore(r);
+      if (answer === "Resume") return this.resume(r);
+      if (answer === "Show skipped" || answer === "Show") this.deps.reveal(r);
+      return undefined;
+    };
+    void shown.then(act).catch((err: unknown) => {
       void this.deps.error(`Rewindspace could not restore: ${errorText(err)}`, []);
     });
   }

@@ -2,7 +2,7 @@ package daemon
 
 // This file is the restore IPC methods (T1.4.6, docs/phases/
 // phase-1-workspace-protection.md section 6): restore.plan, restore.apply,
-// restore.undo and action.get, on the plan builders, apply engine, journal
+// restore.undo and action.get (and restore.list of T1.7.12), on the plan builders, apply engine, journal
 // and undo of T1.4.1 to T1.4.4.
 //
 // Plans live in the daemon's memory under their plan_id, at most
@@ -635,6 +635,41 @@ func stateName(s store.RestoreState) string {
 		return proto.RestoreFailed
 	}
 	return fmt.Sprintf("state_%d", int64(s))
+}
+
+// restoreListLimit is how many restores restore.list returns.
+const restoreListLimit = 20
+
+// restoreList is restore.list. It only reads, so it also works while paused
+// and on a workspace unregistered with its history kept.
+func (r *registry) restoreList(ctx context.Context, p proto.RestoreListParams) (proto.RestoreListResult, *rpcError) {
+	var none proto.RestoreListResult
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	meta, rerr := r.openReadable(ctx, p.WorkspaceID)
+	if rerr != nil {
+		return none, rerr
+	}
+	defer meta.Close()
+	rows, err := meta.RecentRestores(ctx, p.SinceMS, restoreListLimit)
+	if err != nil {
+		r.log.Error("restore.list failed", "workspace_id", p.WorkspaceID, "err", err)
+		return none, internalError(err)
+	}
+	res := proto.RestoreListResult{Restores: make([]proto.RestoreListItem, 0, len(rows))}
+	for _, row := range rows {
+		item := proto.RestoreListItem{RestoreID: row.ID, State: stateName(row.State),
+			CreatedAtMS: row.CreatedAtMS, FinishedAtMS: row.FinishedAtMS}
+		// A restore rolled back at start can be reopened, or resumed again:
+		// recovered is given only while its state is the one it ended in.
+		if rec, ok := r.recovered[recoveredKey{p.WorkspaceID, row.ID, row.CreatedAtMS}]; ok &&
+			(rec.Outcome == proto.RecoveredResumed && row.State == store.RestoreCommitted ||
+				rec.Outcome == proto.RecoveredRolledBack && row.State == store.RestoreRolledBack) {
+			item.Recovered = &rec
+		}
+		res.Restores = append(res.Restores, item)
+	}
+	return res, nil
 }
 
 // actionGet is action.get. It only reads, so it also works while paused

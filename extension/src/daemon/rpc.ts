@@ -21,8 +21,8 @@ export function requestFits(method: string, params: unknown): boolean {
   return Buffer.byteLength(requestLine(Number.MAX_SAFE_INTEGER, method, params)) + 1 <= MAX_LINE_BYTES;
 }
 
-
-const CLOSED = "connection to the background service closed";
+/** The error of a request the connection closed on before its answer. */
+export const CONNECTION_CLOSED = "connection to the background service closed";
 
 function isMismatchData(data: unknown): data is ProtocolMismatchData {
   return (
@@ -84,7 +84,7 @@ export class RpcClient {
     this.closed = new Promise((resolve) => {
       socket.once("close", () => {
         this.isClosed = true;
-        this.rejectAll(new Error(CLOSED));
+        this.rejectAll(new Error(CONNECTION_CLOSED));
         resolve();
       });
     });
@@ -100,7 +100,7 @@ export class RpcClient {
   }
 
   request<R>(method: string, params: unknown, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<R> {
-    if (this.isClosed || this.socket.destroyed) return Promise.reject(new Error(CLOSED));
+    if (this.isClosed || this.socket.destroyed) return Promise.reject(new Error(CONNECTION_CLOSED));
     const id = this.nextId++;
     const line = requestLine(id, method, params);
     if (Buffer.byteLength(line) + 1 > MAX_LINE_BYTES) {
