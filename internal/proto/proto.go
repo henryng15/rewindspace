@@ -858,12 +858,21 @@ type FileHistoryParams struct {
 type FileHistoryResult struct {
 	// Secret says the path matches a secret pattern (spec 1.4): the view
 	// shows its content only after an explicit Reveal (P1-FR-53).
-	Secret   bool          `json:"secret"`
-	Versions []FileVersion `json:"versions"` // empty, not null, when none
+	Secret bool `json:"secret"`
+	// NotProtected says why the workspace's current capture scope does not
+	// keep the path, so the listed versions are not current protection. It
+	// is absent when the scope keeps the path, when another rule excludes
+	// it, and when no capture runs for the workspace.
+	NotProtected string        `json:"not_protected,omitempty"`
+	Versions     []FileVersion `json:"versions"` // empty, not null, when none
 	// NextBeforeSeq is the BeforeSeq of the next page, absent on the last
 	// page.
 	NextBeforeSeq *int64 `json:"next_before_seq,omitempty"`
 }
+
+// NotProtectedSecretFile is the FileHistoryResult.NotProtected of a secret
+// file that is not opted in (spec 1.4).
+const NotProtectedSecretFile = "secret_file"
 
 // Kinds of FileVersion.Kind.
 const (

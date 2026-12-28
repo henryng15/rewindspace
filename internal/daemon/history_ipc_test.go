@@ -256,6 +256,35 @@ func TestFileHistory(t *testing.T) {
 	if vs, secret, _ := cl.fileHistory(id, "never/there", 10); secret || len(vs) != 0 {
 		t.Errorf("file.history of a path with no version: secret %v, versions %+v; want none", secret, vs)
 	}
+
+	// T1.7.10: not_protected follows the current scope of the capture.
+	t.Run("not protected secret", func(t *testing.T) {
+		r, id, root := idle(t)
+		readable(t, r)
+		cl := newIPCClient(t, r)
+		writeFile(t, filepath.Join(root, ".env"), "TOKEN=x")
+		writeFile(t, filepath.Join(root, "a"), "a")
+		step(t, r, id)
+		check := func(when, rel, want string, versions int) {
+			t.Helper()
+			var res proto.FileHistoryResult
+			cl.must(proto.MethodFileHistory, proto.FileHistoryParams{WorkspaceID: id, Path: rel, Limit: 10}, &res)
+			if res.NotProtected != want || len(res.Versions) != versions {
+				t.Errorf("%s: %s not_protected %q with %d versions, want %q with %d", when, rel, res.NotProtected, len(res.Versions), want, versions)
+			}
+		}
+		check("not opted in", ".env", proto.NotProtectedSecretFile, 0)
+		check("not opted in", "a", "", 1)
+		mustSet(t, r, id, "protectSecrets", "true")
+		step(t, r, id)
+		check("opted in", ".env", "", 1)
+		mustSet(t, r, id, "protectSecrets", "false")
+		step(t, r, id)
+		check("opted out again", ".env", proto.NotProtectedSecretFile, 1)
+		keep := true
+		cl.must(proto.MethodWorkspaceUnregister, proto.WorkspaceUnregisterParams{WorkspaceID: id, KeepHistory: &keep}, nil)
+		check("no capture", ".env", "", 1)
+	})
 }
 
 // T1.4.7: file.history refuses a malformed or unknown workspace_id, a path

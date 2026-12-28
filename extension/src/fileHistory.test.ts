@@ -24,6 +24,7 @@ import {
   versionRow,
   versionTime,
   versionUri,
+  secretNotProtected,
 } from "./fileHistory";
 import {
   OBJECT_READ_INLINE_MAX,
@@ -178,7 +179,7 @@ describe("version URIs", () => {
 
 describe("FileHistoryPager", () => {
   /** A daemon of n versions of one path, seqs 10, 20, ...; versions in action 7 every third. */
-  function daemon(n: number, extra: { secret?: boolean; timelineFails?: boolean } = {}) {
+  function daemon(n: number, extra: { secret?: boolean; timelineFails?: boolean; notProtected?: boolean } = {}) {
     const all = Array.from({ length: n }, (_, i) =>
       version({ version_id: i + 1, seq: (i + 1) * 10, ...(i % 3 === 0 ? { action_id: 7 } : {}) }),
     ).reverse();
@@ -196,6 +197,7 @@ describe("FileHistoryPager", () => {
       const more = last !== undefined && all.some((v) => v.seq < last.seq);
       const res: FileHistoryResult = { secret: extra.secret ?? false, versions: page };
       if (more) res.next_before_seq = last.seq;
+      if (extra.notProtected === true) res.not_protected = "secret_file";
       return Promise.resolve(res);
     }) as Request;
     return { all, calls, request };
@@ -250,6 +252,14 @@ describe("FileHistoryPager", () => {
     // Known labels are not asked again.
     await p.refresh();
     expect(d.calls.filter((c) => c.method === Method.TimelineList)).toHaveLength(1);
+  });
+
+  it("records not_protected and words it as EXPERIENCE File not protected", async () => {
+    const d = daemon(2, { secret: true, notProtected: true });
+    const p = new FileHistoryPager(d.request, WS, "conf/.env");
+    await p.refresh();
+    expect(p.notProtected).toBe("secret_file");
+    expect(secretNotProtected(p.path)).toBe(".env is not protected: secret file.");
   });
 
   it("keeps the versions when timeline.list fails, and records the secret flag", async () => {
