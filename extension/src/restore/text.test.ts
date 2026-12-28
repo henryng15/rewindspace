@@ -151,6 +151,19 @@ describe("previewText (EXPERIENCE Restore preview)", () => {
   it("names the day of a time before today", () => {
     expect(previewText(plan(), { ...ctx, to: at(15, 41, 58, 26) }).message).toBe("Restore 1 file to Sat 15:41:58?");
   });
+
+  it("says the created files it keeps, apart from those that cannot be restored (T1.7.13)", () => {
+    const promise = "The current state is saved first, so you can undo this restore.";
+    const one = plan({ not_restorable: paths(1, "absence_unknown") });
+    expect(previewText(one, ctx).detail).toBe(
+      `2 bytes will be written. 1 file this action created will be kept: Rewindspace cannot be sure it did not exist before the action. ${promise}`,
+    );
+    const three = plan({ not_restorable: [...paths(3, "absence_unknown"), ...paths(1, "is_directory")] });
+    expect(previewText(three, ctx).detail).toBe(
+      `2 bytes will be written. 3 files this action created will be kept: Rewindspace cannot be sure they did not exist before the action. 1 file cannot be restored (now a folder). ${promise}`,
+    );
+    expect(previewText(plan({ not_restorable: paths(1, "is_directory") }), ctx).detail).not.toContain("kept");
+  });
 });
 
 describe("nothingText", () => {

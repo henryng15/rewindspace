@@ -16,9 +16,11 @@ import (
 	"database/sql"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -44,12 +46,47 @@ func TestS11KillAtRestoreFailpoints(t *testing.T) {
 }
 
 func killAtRestore(t *testing.T, failpoint string, single bool) {
-	e := newEnv(t, opts{tags: "failpoint", env: []string{"RWS_FAILPOINT=" + failpoint + ":crash:1"}})
 	before := map[string]string{"a.txt": "a1", "b.txt": "b1", "c.txt": "c1", "gone.txt": "g1"}
 	after := map[string]string{"a.txt": "a2", "b.txt": "b2", "c.txt": "c2", "sub/new.txt": "n2"}
 	if single {
 		before, after = map[string]string{"solo.txt": "s1"}, map[string]string{"solo.txt": "s2"}
 	}
+	e, _ := killDuringUndo(t, failpoint, before, after)
+
+	var id int64
+	var state store.RestoreState
+	err := e.db().QueryRow(`SELECT id, state FROM restores ORDER BY id DESC LIMIT 1`).Scan(&id, &state)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+	switch {
+	case err != nil || state == store.RestoreRolledBack:
+		// Never recorded, or rolled back: the workspace is as before the
+		// restore (invariant 6, engineering standards section 2.1), and
+		// the user's next Undo plans it again.
+		t.Logf("restore %d, state %d (%v): the workspace is as before", id, state, err)
+		e.wantTree(after, before)
+		e.noTemps()
+		return
+	case state == store.RestoreFailed:
+		res := e.plan(proto.RestorePlanParams{Kind: proto.RestoreKindResume, RestoreID: id})
+		if end := e.apply(res.PlanID); end.State != proto.RestoreCommitted {
+			t.Fatalf("the resume ended %+v", end)
+		}
+		t.Logf("restore %d failed: resumed", id)
+	case state != store.RestoreCommitted:
+		t.Fatalf("restore %d is in state %d after the start", id, state)
+	}
+	e.wantTree(before, after)
+	e.noTemps()
+}
+
+// killDuringUndo writes before, then changes the workspace to after as one
+// action, and kills the daemon at failpoint while it applies the undo of
+// that action. It returns after the next start, with the action's id.
+func killDuringUndo(t *testing.T, failpoint string, before, after map[string]string) (*env, int64) {
+	t.Helper()
+	e := newEnv(t, opts{tags: "failpoint", env: []string{"RWS_FAILPOINT=" + failpoint + ":crash:1"}})
 	for p, c := range before {
 		e.write(p, []byte(c))
 	}
@@ -87,31 +124,35 @@ func killAtRestore(t *testing.T, failpoint string, single bool) {
 	e.start()
 	e.barrier()
 
-	var id int64
-	var state store.RestoreState
-	err := e.db().QueryRow(`SELECT id, state FROM restores ORDER BY id DESC LIMIT 1`).Scan(&id, &state)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		t.Fatal(err)
+	return e, a.ActionID
+}
+
+// S-11, the second Undo after a crash (T1.7.13): the daemon is killed before
+// the restore is recorded, so no file changed. After the next start the
+// capture does not know yet since when it has stored every file, so the Undo
+// of the same action keeps the file the action created (absence_unknown,
+// section 5.7.5 Complete since) and restores the other files.
+func TestS11UndoAgainAfterCrash(t *testing.T) {
+	t.Parallel()
+	before := map[string]string{"a.txt": "a1", "b.txt": "b1", "c.txt": "c1", "gone.txt": "g1"}
+	after := map[string]string{"a.txt": "a2", "b.txt": "b2", "c.txt": "c2", "sub/new.txt": "n2"}
+	e, action := killDuringUndo(t, "restore.begin", before, after)
+	if n := e.queryInt(`SELECT count(*) FROM restores`); n != 0 {
+		t.Fatalf("%d restores recorded, want none", n)
 	}
-	switch {
-	case err != nil || state == store.RestoreRolledBack:
-		// Never recorded, or rolled back: the workspace is as before the
-		// restore (invariant 6, engineering standards section 2.1), and
-		// the user's next Undo plans it again.
-		t.Logf("restore %d, state %d (%v): the workspace is as before", id, state, err)
-		e.wantTree(after, before)
-		e.noTemps()
-		return
-	case state == store.RestoreFailed:
-		res := e.plan(proto.RestorePlanParams{Kind: proto.RestoreKindResume, RestoreID: id})
-		if end := e.apply(res.PlanID); end.State != proto.RestoreCommitted {
-			t.Fatalf("the resume ended %+v", end)
-		}
-		t.Logf("restore %d failed: resumed", id)
-	case state != store.RestoreCommitted:
-		t.Fatalf("restore %d is in state %d after the start", id, state)
+	e.wantTree(after, before)
+
+	plan := e.plan(proto.RestorePlanParams{Kind: proto.RestoreKindActionUndo, ActionID: action})
+	kept := []proto.RestorePath{{Path: "sub/new.txt", Reason: "absence_unknown"}}
+	if !slices.Equal(plan.NotRestorable, kept) || plan.Summary.Files != 4 || plan.Summary.Deletes != 0 {
+		t.Fatalf("plan %+v, want 4 writes, no delete and %+v kept", plan, kept)
 	}
-	e.wantTree(before, after)
+	if end := e.apply(plan.PlanID); end.State != proto.RestoreCommitted || len(end.Skipped) != 0 {
+		t.Fatalf("the undo ended %+v", end)
+	}
+	want := maps.Clone(before)
+	want["sub/new.txt"] = "n2"
+	e.wantTree(want, after)
 	e.noTemps()
 }
 
