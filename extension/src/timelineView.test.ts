@@ -339,8 +339,9 @@ afterEach(() => {
 
 describe("Timeline gap rows (P1-FR-42, S-19)", () => {
   const LIMITS =
-    "Changes made then were found when it started again: only the state of each file at that time was saved, " +
-    "not the edits in between, and a file created and deleted meanwhile is not in the history.";
+    "Rewindspace did not see changes made then as they happened. When it starts again with protection on, " +
+    "it saves the state of each protected file at that time, not the edits in between; a file created and deleted " +
+    "meanwhile is not in the history.";
   const gaps: ReportGap[] = [
     { from_ms: at(17, 0), reason: "paused" },
     { from_ms: at(15, 20), to_ms: at(15, 30), reason: "daemon_stopped" },
@@ -380,6 +381,34 @@ describe("Timeline gap rows (P1-FR-42, S-19)", () => {
     expect(stopped?.collapsibleState).toBe(0);
     expect(stopped?.accessibilityInformation?.label).toBe("Gap 15:20 - 15:30, Rewindspace was not running");
     expect(new Set(rows.map((r) => r.id)).size).toBe(rows.length);
+  });
+
+  it("does not claim that changes of a stop gap were found or saved (paused, disabled or still scanning)", async () => {
+    const stop: ReportGap = { from_ms: at(15, 20), to_ms: at(15, 30), reason: "daemon_stopped" };
+    const stillPaused: ReportGap = { from_ms: at(15, 25), reason: "paused" };
+    const d = fakeDaemon({ [WS]: [checkpoint] }, [stillPaused, stop]);
+    const rows = await items(open(d.request).provider);
+    const row = rows.find((r) => r.label === "Gap 15:20 - 15:30");
+    expect(row?.tooltip).not.toMatch(/were found|was saved/);
+  });
+
+  it("keeps the welcome when there is no action, also when older gaps are cut", async () => {
+    const scan: ReportGap = { from_ms: at(15, 0), to_ms: at(15, 0), reason: "reconcile" };
+    expect(await items(open(fakeDaemon({ [WS]: [] }, [scan], true).request).provider)).toEqual([]);
+  });
+
+  it("shows the actions without gap rows when timeline.gaps fails, and asks again on the next refresh", async () => {
+    const stop: ReportGap = { from_ms: at(15, 20), to_ms: at(15, 30), reason: "daemon_stopped" };
+    const d = fakeDaemon({ [WS]: [checkpoint] }, [stop]);
+    let failGaps = true;
+    const request: Request = <R>(method: string, params: unknown): Promise<R> =>
+      failGaps && method === Method.TimelineGaps ? Promise.reject(new Error("gaps down")) : d.request<R>(method, params);
+    const { provider } = open(request);
+
+    expect((await items(provider)).map((r) => r.label)).toEqual(["14:00  Checkpoint  before refactor"]);
+    failGaps = false;
+    await mock.commands.get("rewindspace.timeline.refresh")?.();
+    expect((await items(provider)).map((r) => r.label)).toContain("Gap 15:20 - 15:30");
   });
 
   it("asks for the gaps of the loaded time range, and says when older ones are cut", async () => {
