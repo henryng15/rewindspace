@@ -91,6 +91,11 @@ func (r *registry) timeline(ctx context.Context, p proto.TimelineListParams) (pr
 	return res, nil
 }
 
+// timelineGaps is timeline.gaps.
+func (r *registry) timelineGaps(ctx context.Context, p proto.TimelineGapsParams) (proto.TimelineGapsResult, *rpcError) {
+	return proto.TimelineGapsResult{Gaps: []proto.ReportGap{}}, nil
+}
+
 // timelineAction is the protocol form of a, its label masked, without its
 // protection summary.
 func timelineAction(a store.TimelineAction) proto.TimelineAction {

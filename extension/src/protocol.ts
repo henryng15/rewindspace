@@ -21,6 +21,7 @@ export const Method = {
   HistoryPurgePrepare: "history.purge.prepare",
   HistoryPurge: "history.purge",
   TimelineList: "timeline.list",
+  TimelineGaps: "timeline.gaps",
   EventsIngest: "events.ingest",
   RestorePlan: "restore.plan",
   RestoreApply: "restore.apply",
@@ -487,6 +488,28 @@ export interface TimelineAction {
   restorable?: number;
   /** A manual_checkpoint only: its barrier found every covered path durable (L2); absent for other kinds. */
   barrier_ok?: boolean;
+  /** Its changes were found when the daemon started: made while Rewindspace was not running (T1.7.11). */
+  while_not_running: boolean;
+}
+
+// Timeline gap rows (T1.7.11).
+
+/** The largest TimelineGapsParams.limit. */
+export const TIMELINE_MAX_GAPS = 200;
+
+/** The gaps open now or ended at or after since_ms. */
+export interface TimelineGapsParams {
+  workspace_id: string;
+  since_ms: number;
+  /** 1 to TIMELINE_MAX_GAPS. */
+  limit: number;
+}
+
+export interface TimelineGapsResult {
+  /** Newest start first. */
+  gaps: ReportGap[];
+  /** Older gaps match too. */
+  more: boolean;
 }
 
 // Event sources (T1.3.1).

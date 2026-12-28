@@ -1,0 +1,15 @@
+{
+  "gaps": [
+    {
+      "from_ms": 1766677200000,
+      "to_ms": 1766677260000,
+      "reason": "daemon_stopped"
+    },
+    {
+      "from_ms": 1766671000000,
+      "scope": "dist",
+      "reason": "backpressure"
+    }
+  ],
+  "more": true
+}

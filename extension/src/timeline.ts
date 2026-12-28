@@ -6,6 +6,7 @@ import {
   type ActionFile,
   type ActionKind,
   Method,
+  type ReportGap,
   type TimelineAction,
   type TimelineFilter,
   type TimelineListParams,
@@ -184,6 +185,18 @@ export function actionRow(a: TimelineAction, now: number): ActionRow {
   };
 }
 
+export interface GapRow {
+  label: string;
+  description: string;
+  tooltip: string[];
+  accessibility: string;
+}
+
+/** A gap row of the Timeline (P1-FR-42, DESIGN.md "Gap rows"). */
+export function gapRow(_g: ReportGap, _now: number): GapRow {
+  throw new Error("not implemented");
+}
+
 export interface FileRow {
   label: string;
   description: string;
@@ -309,6 +322,10 @@ const newestFirst = (x: TimelineAction, y: TimelineAction) => y.started_seq - x.
  */
 export class TimelinePager {
   error: string | undefined;
+  /** The gaps of the loaded time range, newest start first (T1.7.11). */
+  gaps: readonly ReportGap[] = [];
+  /** Older gaps than these exist in that range. */
+  moreGaps = false;
   private list: TimelineAction[] = [];
   /** The before_seq of the next older page; undefined once everything is loaded. */
   private next: number | undefined;

@@ -888,11 +888,29 @@ describe.skipIf(!hasGo)("Timeline view against the real daemon (T1.7.2)", () => 
       const row = rows.find((r) => /\+2/.test(r.description ?? ""));
       expect(row?.description).toMatch(/^\+2 · 8 bytes · (all 2 restorable|restorable not known yet) · best-effort$/);
       expect(row?.label).toMatch(/^\d\d:\d\d {2}External {2}2 files$/);
+
+      // A stop and a start (the extension starts the daemon again) show a
+      // gap row (P1-FR-42, T1.7.11).
+      await shutdown(socket);
+      let gap: Item | undefined;
+      await waitUntil(
+        "a gap row for the time the daemon did not run",
+        async () => {
+          await provider.refresh();
+          const items = (await provider.getChildren()).map((n) => provider.getTreeItem(n));
+          gap = items.find((i) => i.description === "Rewindspace was not running");
+          return gap !== undefined;
+        },
+        20_000,
+      );
+      expect(gap?.label).toMatch(/^Gap \d\d:\d\d - \d\d:\d\d$/);
+      expect(gap?.iconPath?.id).toBe("debug-disconnect");
+      pids.add((await helloAndStatus(socket)).status.pid);
     } finally {
       for (const d of context.subscriptions) d.dispose();
     }
     await shutdown(socket);
-  }, 40_000);
+  }, 60_000);
 });
 
 describe.skipIf(!hasGo)("Create Checkpoint against the real daemon (T1.7.9 review B1)", () => {

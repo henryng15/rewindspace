@@ -565,6 +565,34 @@ type TimelineAction struct {
 	// everything changed before it durable (spec section 2.2), so the
 	// checkpoint is L2; false, it is best-effort (T1.4.7).
 	BarrierOK *bool `json:"barrier_ok,omitempty"`
+	// WhileNotRunning says the changes of the action were found by the
+	// scan at a start of the daemon: they were made while Rewindspace was
+	// not running (S-19, T1.7.11).
+	WhileNotRunning bool `json:"while_not_running"`
+}
+
+// Timeline gap rows (T1.7.11). Kept in a block of its own.
+
+// MethodTimelineGaps lists the gaps of a workspace, newest start first
+// (P1-FR-42).
+const MethodTimelineGaps = "timeline.gaps"
+
+// TimelineMaxGaps is the largest TimelineGapsParams.Limit.
+const TimelineMaxGaps = 200
+
+// TimelineGapsParams asks for the gaps open now or ended at or after
+// SinceMS, Unix milliseconds.
+type TimelineGapsParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	SinceMS     int64  `json:"since_ms"`
+	Limit       int    `json:"limit"` // 1 to TimelineMaxGaps
+}
+
+// TimelineGapsResult is the gaps, newest start first.
+type TimelineGapsResult struct {
+	Gaps []ReportGap `json:"gaps"` // empty, not null, when none
+	// More says older gaps than these match too.
+	More bool `json:"more"`
 }
 
 // Event sources (T1.3.1). Kept in a block of its own.

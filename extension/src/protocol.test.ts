@@ -37,6 +37,8 @@ import {
   type TimelineListParams,
   type TimelineAction,
   type TimelineListResult,
+  type TimelineGapsParams,
+  type TimelineGapsResult,
   type ActionGetParams,
   type ActionGetResult,
   type FileHistoryParams,
@@ -230,6 +232,18 @@ const samples: Record<string, unknown> = {
     limit: 200,
     filter: { path: "src/*.py", kinds: ["terminal_command", "external_burst"], since_ms: 1766670000000, until_ms: 1766677320000 },
   } satisfies DeepRequired<TimelineListParams>,
+  [`${Method.TimelineGaps}.params.json`]: {
+    workspace_id: "3f2a9c4e1b7d40e8a6c5f0d9e2b1a374",
+    since_ms: 1766670000000,
+    limit: 200,
+  } satisfies DeepRequired<TimelineGapsParams>,
+  [`${Method.TimelineGaps}.result.json`]: {
+    gaps: [
+      { from_ms: 1766677200000, to_ms: 1766677260000, reason: "daemon_stopped" },
+      { from_ms: 1766671000000, scope: "dist", reason: "backpressure" },
+    ],
+    more: true,
+  } satisfies TimelineGapsResult,
   [`${Method.TimelineList}.result.json`]: {
     actions: [
       {
@@ -245,6 +259,7 @@ const samples: Record<string, unknown> = {
         bytes_changed: 0,
         paused: false,
         risky: false,
+        while_not_running: false,
         restorable: 0,
         barrier_ok: true,
       } satisfies Omit<DeepRequired<TimelineAction>, "ended_seq" | "ended_at_ms" | "path">,
@@ -264,6 +279,7 @@ const samples: Record<string, unknown> = {
         bytes_changed: 40055,
         paused: false,
         risky: true,
+        while_not_running: false,
         restorable: 1,
       } satisfies Omit<DeepRequired<TimelineAction>, "barrier_ok">,
     ],
@@ -369,6 +385,7 @@ const samples: Record<string, unknown> = {
       bytes_changed: 40055,
       paused: false,
       risky: false,
+      while_not_running: false,
       restorable: 1,
     } satisfies Omit<DeepRequired<TimelineAction>, "barrier_ok">,
     files: [

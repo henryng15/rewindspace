@@ -15,7 +15,10 @@ import {
   type ActionGetParams,
   type ActionGetResult,
   Method,
+  type ReportGap,
   type TimelineAction,
+  type TimelineGapsParams,
+  type TimelineGapsResult,
   type TimelineListParams,
   type TimelineListResult,
   type WorkspaceStatusResult,
@@ -174,7 +177,7 @@ const risky: TimelineAction = {
   deleted: 214,
   bytes_changed: 40_055_603,
   paused: false,
-  risky: true,
+  risky: true, while_not_running: false,
   restorable: 198,
 };
 const paused: TimelineAction = {
@@ -188,7 +191,7 @@ const paused: TimelineAction = {
   deleted: 20,
   bytes_changed: 0,
   paused: true,
-  risky: false,
+  risky: false, while_not_running: false,
   restorable: 8,
 };
 const checkpoint: TimelineAction = {
@@ -203,7 +206,7 @@ const checkpoint: TimelineAction = {
   deleted: 0,
   bytes_changed: 0,
   paused: false,
-  risky: false,
+  risky: false, while_not_running: false,
   restorable: 0,
 };
 
@@ -215,13 +218,18 @@ const files: ActionFile[] = [
 ];
 
 /** A stand-in daemon: timeline.list pages over actions (newest first), action.get from files. */
-function fakeDaemon(byWs: Record<string, TimelineAction[]>) {
+function fakeDaemon(byWs: Record<string, TimelineAction[]>, gaps: ReportGap[] = [], moreGaps = false) {
   const calls: { method: string; params: unknown }[] = [];
   let failure: Error | undefined;
   const request: Request = <R>(method: string, params: unknown): Promise<R> => {
     calls.push({ method, params });
     if (failure !== undefined) return Promise.reject(failure);
     if (method === Method.TimelineList) return Promise.resolve(listPage(byWs, params as TimelineListParams) as R);
+    if (method === Method.TimelineGaps) {
+      const p = params as TimelineGapsParams;
+      const hit = gaps.filter((g) => g.to_ms === undefined || g.to_ms >= p.since_ms);
+      return Promise.resolve({ gaps: hit, more: moreGaps } satisfies TimelineGapsResult as R);
+    }
     if (method === Method.ActionGet) {
       const p = params as ActionGetParams;
       const a = (byWs[p.workspace_id] ?? []).find((x) => x.action_id === p.action_id);
@@ -327,6 +335,86 @@ afterEach(() => {
   for (const v of views) v.dispose();
   views = [];
   vi.useRealTimers();
+});
+
+describe("Timeline gap rows (P1-FR-42, S-19)", () => {
+  const LIMITS =
+    "Changes made then were found when it started again: only the state of each file at that time was saved, " +
+    "not the edits in between, and a file created and deleted meanwhile is not in the history.";
+  const gaps: ReportGap[] = [
+    { from_ms: at(17, 0), reason: "paused" },
+    { from_ms: at(15, 20), to_ms: at(15, 30), reason: "daemon_stopped" },
+    { from_ms: at(15, 0), to_ms: at(15, 5), scope: "dist", reason: "backpressure" },
+    { from_ms: at(14, 30), to_ms: at(14, 40), reason: "store_disk_full" },
+    { from_ms: at(13, 0), to_ms: at(13, 30), reason: "daemon_down" },
+  ];
+
+  it("sits each gap inline by time, newest first, with its words and no children", async () => {
+    const d = fakeDaemon({ [WS]: [risky, paused, checkpoint] }, gaps);
+    const { provider } = open(d.request);
+
+    const rows = await items(provider);
+    expect(rows.map((r) => r.label)).toEqual([
+      "Gap 17:00 - now",
+      "15:42  Terminal  rm -rf dist/ data/",
+      "Gap 15:20 - 15:30",
+      "15:10  External  20 files",
+      "Gap 15:00 - 15:05",
+      "Gap 14:30 - 14:40",
+      "14:00  Checkpoint  before refactor",
+      "Gap 13:00 - 13:30",
+    ]);
+    const gapRows = rows.filter((r) => (r.label as string).startsWith("Gap"));
+    expect(gapRows.map((r) => r.description)).toEqual([
+      "Paused",
+      "Rewindspace was not running",
+      "backpressure · dist",
+      "The disk holding the history is full",
+      "Rewindspace was not running",
+    ]);
+    const stopped = gapRows[1];
+    expect(stopped?.tooltip).toBe(LIMITS);
+    expect(gapRows[4]?.tooltip).toBe(LIMITS);
+    expect(gapRows[0]?.tooltip).not.toContain(LIMITS);
+    expect(stopped?.iconPath).toMatchObject({ id: "debug-disconnect" });
+    expect(stopped?.collapsibleState).toBe(0);
+    expect(stopped?.accessibilityInformation?.label).toBe("Gap 15:20 - 15:30, Rewindspace was not running");
+    expect(new Set(rows.map((r) => r.id)).size).toBe(rows.length);
+  });
+
+  it("asks for the gaps of the loaded time range, and says when older ones are cut", async () => {
+    const many = Array.from({ length: 201 }, (_, i) => ({
+      ...checkpoint,
+      action_id: 1000 - i,
+      started_seq: 1000 - i,
+      started_at_ms: at(14, 0) - i * 1000,
+    }));
+    const d = fakeDaemon({ [WS]: many }, gaps, true);
+    const { provider } = open(d.request);
+    const since = () => d.calls.filter((c) => c.method === Method.TimelineGaps).map((c) => c.params);
+
+    let rows = await items(provider);
+    // More pages: the gaps since the oldest action loaded.
+    expect(since()).toEqual([{ workspace_id: WS, since_ms: at(14, 0) - 199_000, limit: 200 }]);
+    expect(rows.slice(-2).map((r) => r.label)).toEqual(["Older gaps are not shown", "Load older actions"]);
+
+    await mock.commands.get("rewindspace.timeline.loadMore")?.(WS);
+    rows = await items(provider);
+    expect(since().at(-1)).toEqual({ workspace_id: WS, since_ms: 0, limit: 200 });
+    expect(rows.map((r) => r.label)).toContain("Gap 13:00 - 13:30");
+  });
+
+  it("labels an action found when the daemon started as changed while it was not running", async () => {
+    const found: TimelineAction = { ...risky, kind: "external_burst", label: "", risky: false, while_not_running: true };
+    const d = fakeDaemon({ [WS]: [found] });
+    const { provider } = open(d.request);
+
+    const [row] = await items(provider);
+    expect(row?.label).toBe("15:42  Changed while Rewindspace was not running  214 files");
+    expect(row?.description).toBe("-214 · 38.2 MiB · 198 of 214 restorable · best-effort");
+    expect(row?.tooltip).toContain("Changed while Rewindspace was not running, found at ");
+    expect(row?.accessibilityInformation?.label).toContain("15:42, changed while Rewindspace was not running, 214 files");
+  });
 });
 
 describe("Timeline view rows (P1-FR-41)", () => {

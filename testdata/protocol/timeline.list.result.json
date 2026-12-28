@@ -13,6 +13,7 @@
       "bytes_changed": 0,
       "paused": false,
       "risky": false,
+      "while_not_running": false,
       "restorable": 0,
       "barrier_ok": true
     },
@@ -32,6 +33,7 @@
       "bytes_changed": 40055,
       "paused": false,
       "risky": true,
+      "while_not_running": false,
       "restorable": 1
     }
   ],
