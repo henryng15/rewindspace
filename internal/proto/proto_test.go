@@ -70,6 +70,8 @@ var goldens = []struct {
 	{MethodRestoreApply + ".result.json", func() any { return new(RestoreApplyResult) }},
 	{MethodRestoreUndo + ".params.json", func() any { return new(RestoreUndoParams) }},
 	{MethodRestoreUndo + ".result.json", func() any { return new(RestoreUndoResult) }},
+	{MethodRestoreList + ".params.json", func() any { return new(RestoreListParams) }},
+	{MethodRestoreList + ".result.json", func() any { return new(RestoreListResult) }},
 	{MethodActionGet + ".params.json", func() any { return new(ActionGetParams) }},
 	{MethodActionGet + ".result.json", func() any { return new(ActionGetResult) }},
 	{MethodFileHistory + ".params.json", func() any { return new(FileHistoryParams) }},

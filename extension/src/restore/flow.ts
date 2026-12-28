@@ -320,6 +320,11 @@ export class RestoreFlow {
     if (this.running.size > 0) this.deps.changed(false);
   }
 
+  /** Asks the daemon how the restores a lost connection interrupted ended (T1.7.12). */
+  connected(): Promise<void> {
+    throw new Error("not implemented");
+  }
+
   // Internals
 
   /** Shows the preview of plan; resolves the button pressed, or undefined. */
