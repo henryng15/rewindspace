@@ -39,7 +39,7 @@ When Rewindspace knows it missed a version (it saw the change but the content wa
 
 A file that keeps changing while it is read is read again, up to 3 times, and then once it has been quiet for 2 s.
 
-The target for the loss window is that 99% of changes are durable within 1 s, at 100 file changes per second. This target is not measured yet on the reference machine.
+The target for the loss window is that 99% of changes are durable within 1 s, at 100 file changes per second. On the reference machine it was met: 99% of changes were durable within 228 ms ([benchmark report](https://github.com/henryng15/rewindspace/blob/HEAD/bench/results/T1.8.3-report.md)). On a loaded machine the window is longer, so more versions can be lost as described above.
 
 ## Verified copies
 

@@ -11,7 +11,7 @@ Flags of `run`: `-machine` (name in the result, such as `REF-WSL`), `-runs N` (N
 
 ## P1-NFR commands
 
-Run them one at a time on an idle REF-WSL, nothing else running. Each writes one JSON per run and a `-summary.json` with the median, lowest and highest of every metric. The durations are rough: the build takes about 30 s per command, and the ingest times have not been measured yet on an idle machine.
+Run them one at a time on an idle REF-WSL, nothing else running. Each writes one JSON per run and a `-summary.json` with the median, lowest and highest of every metric. The durations are rough: the build takes about 30 s per command, and the ingest times of T1.8.3 on REF-WSL are in `bench/results/T1.8.3-report.md`.
 
 | P1-NFR | Command | Metrics | Rough duration |
 |---|---|---|---|
