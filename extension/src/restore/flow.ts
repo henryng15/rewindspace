@@ -3,7 +3,7 @@
 // failed restore, Resume. It keeps the restores this window started for
 // their Timeline rows. Free of `vscode`; ui.ts passes the UI callbacks.
 
-import { CONNECTION_CLOSED, RpcError, requestFits } from "../daemon/rpc";
+import { CONNECTION_CLOSED, NotSentError, RpcError, requestFits } from "../daemon/rpc";
 import { type ResumeDeps, showPausedRefusal } from "../pause";
 import {
   type ActionKind,
@@ -30,6 +30,7 @@ import {
   DID_NOT_START,
   FINISHED_UNSEEN,
   LEFT_FAILED,
+  NOT_SENT,
   type ChooseItem,
   type PreviewContext,
   type RestoreRecord,
@@ -299,6 +300,7 @@ export class RestoreFlow {
     r.state = p.state;
     r.done = p.done;
     r.total = p.total;
+    delete r.stoppedUnseen;
     const run = this.running.get(r);
     run?.report(progressMessage(p.done, p.total), p.total > 0 ? ((p.done - before) / p.total) * 100 : 0);
     if (p.state !== "applying") {
@@ -340,6 +342,12 @@ export class RestoreFlow {
 
   // Internals
 
+  /** Drops the row of r, if RECORDS_KEPT has not already. */
+  private remove(r: RestoreRecord): void {
+    const i = this.list.indexOf(r);
+    if (i !== -1) this.list.splice(i, 1);
+  }
+
   /** Says, once, that the connection was lost on the restore of r. */
   private interrupt(r: RestoreRecord): void {
     r.state = "unknown";
@@ -363,23 +371,21 @@ export class RestoreFlow {
     // A restore.progress or another call settled it meanwhile.
     if (!this.interrupted.has(r)) return;
     const restarted = list.daemon_started_at_ms > r.startedAt;
-    // With no restore_id, ours is the first recorded since it was asked; after
-    // a restart, one the earlier daemon recorded.
-    const row =
-      r.restoreId !== undefined
-        ? list.restores.find((x) => x.restore_id === r.restoreId)
-        : list.restores.filter((x) => !restarted || x.created_at_ms < list.daemon_started_at_ms).at(-1);
-    if (row === undefined) {
+    // restore.list names no plan, so without the id restore.apply answered no
+    // row can be proven ours: another window or rws may have recorded it. The
+    // row stays "state not known", with no Undo restore.
+    if (r.restoreId === undefined) {
       // The same daemon may still be taking the pre-restore checkpoint. An
       // earlier one records a restore before it changes any file.
-      if (!restarted || r.restoreId !== undefined) return;
+      if (!restarted || list.restores.some((x) => x.created_at_ms < list.daemon_started_at_ms)) return;
       this.interrupted.delete(r);
-      this.list.splice(this.list.indexOf(r), 1);
+      this.remove(r);
       this.deps.changed(false);
       void this.deps.info(DID_NOT_START, []);
       return;
     }
-    r.restoreId = row.restore_id;
+    const row = list.restores.find((x) => x.restore_id === r.restoreId);
+    if (row === undefined) return;
     // Still applying: its restore.progress, or the next connection, settles it.
     if (row.state === "applying") return;
     this.interrupted.delete(r);
@@ -388,8 +394,10 @@ export class RestoreFlow {
     if (rec !== undefined) {
       r.total = rec.total;
       r.skipped = rec.skipped;
-      if (rec.unreported > 0) r.countUnknown = true;
     }
+    // With no recovered, the daemon did not say what was skipped.
+    if (rec === undefined ? row.state === "committed" : rec.unreported > 0) r.countUnknown = true;
+    if (row.state === "failed") r.stoppedUnseen = true;
     if (row.state === "committed") r.done = r.total;
     this.deps.changed(true);
     if (row.state === "failed") {
@@ -447,8 +455,7 @@ export class RestoreFlow {
       return res;
     });
     if (outcome === "refused") {
-      const i = this.list.indexOf(r);
-      if (i !== -1) this.list.splice(i, 1);
+      this.remove(r);
       this.deps.changed(false);
       return;
     }
@@ -460,7 +467,8 @@ export class RestoreFlow {
    * restore.progress, then shows the result. "refused": the daemon refused
    * the call; "lost": the call got no answer (a timeout, a closed
    * connection), so the daemon may still apply it and r stays as state not
-   * known (review S3). Either is said.
+   * known (review S3). Either is said. A call
+   * never written to the service counts as refused.
    */
   private async run(r: RestoreRecord, call: () => Promise<RestoreApplyResult>): Promise<"started" | "refused" | "lost"> {
     const failedBefore = r.state === "failed";
@@ -476,6 +484,15 @@ export class RestoreFlow {
         r.restoreId = res.restore_id;
       } catch (err) {
         this.running.delete(r);
+        // Never written to the service, so no restore was started.
+        if (err instanceof NotSentError) {
+          out.outcome = "refused";
+          this.interrupted.delete(r);
+          if (failedBefore) r.state = "failed";
+          this.deps.changed(false);
+          void this.deps.info(NOT_SENT, []);
+          return;
+        }
         const closed = err instanceof Error && err.message === CONNECTION_CLOSED;
         if (err instanceof RpcError) {
           out.outcome = "refused";

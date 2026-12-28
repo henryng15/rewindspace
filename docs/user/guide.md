@@ -183,7 +183,7 @@ While a restore runs, a notification shows its progress, and the Timeline shows 
 
 - `Restored 198 files.` Its row offers **Undo restore**, which opens the preview of putting back the state saved before the restore. Files skipped as conflicts are listed under the row.
 - `Restore stopped at 120 of 198 files: the disk is full. Restored files stay restored; the rest are unchanged.` The row stays as a **failed restore**, with **Resume** to finish it and **Undo restore** to put back what it already wrote. Until you do one of them, nothing is removed from that folder's history.
-- If the background service stops during a restore, you are told the Undo did not finish. When the service starts again it finishes the restore, or puts the files back as they were, and you are told which; if it had not started, you are told no file was changed. If the service is only slow to answer, the row says the state is not known: a finished restore shows as a `Restore` action on the Timeline.
+- If the background service stops during a restore, you are told the Undo did not finish. When the service starts again it finishes or undoes the restore where it can, and you are told what it did; if it had not started, you are told no file was changed. If the service stopped before it named the restore to VS Code, VS Code cannot tell which restore was yours: the row says the state is not known, and the Timeline shows any `Restore` action. If the service is only slow to answer, the row says the state is not known: a finished restore shows as a `Restore` action on the Timeline.
 
 The Timeline keeps the restore rows of the current window session. [Restore](guarantees.md#restore) in Guarantees states the rules.
 

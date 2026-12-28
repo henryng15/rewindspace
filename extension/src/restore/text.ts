@@ -169,10 +169,13 @@ export function failedText(done: number, total: number, error: string | undefine
 
 /** The daemon connection was lost during restore.apply or a running restore (T1.7.12). */
 export const DID_NOT_FINISH =
-  "The Undo did not finish: Rewindspace stopped while restoring files. When it starts again it finishes the restore or puts the files back as they were.";
+  "The Undo did not finish: Rewindspace stopped while restoring files. When it starts again, it finishes or undoes the restore where it can, and says what it did.";
 
 /** The daemon started again and recorded no restore: it records one before it changes a file. */
 export const DID_NOT_START = "The Undo did not start before Rewindspace stopped. No file was changed.";
+
+/** restore.apply was never written to the service. */
+export const NOT_SENT = "The Undo did not start: Rewindspace could not reach the background service. No file was changed.";
 
 /** A restore found failed after the connection was lost. */
 export const LEFT_FAILED = "The Undo did not finish. Some files may be restored and others not.";
@@ -216,6 +219,8 @@ export interface RestoreRecord {
   undone: boolean;
   /** Resumed after an interruption that lost which of its first items were skipped. */
   countUnknown?: boolean;
+  /** Found failed after a lost connection: how far it went, and why it stopped, are not known. */
+  stoppedUnseen?: boolean;
 }
 
 export interface RestoreRow {
@@ -248,7 +253,9 @@ export function restoreRow(r: RestoreRecord, now: number): RestoreRow {
       if (!r.undone && restored > 0) contextValue = "restore.committed";
       break;
     case "failed":
-      label = `Restore stopped at ${count(r.done)} of ${files(r.total)}: ${failureReason(r.error)}`;
+      label = r.stoppedUnseen
+        ? `Restore of ${files(r.total)} did not finish`
+        : `Restore stopped at ${count(r.done)} of ${files(r.total)}: ${failureReason(r.error)}`;
       color = "problemsErrorIcon.foreground";
       if (!r.undone) contextValue = "restore.failed";
       break;

@@ -5,7 +5,7 @@ import type { Duplex } from "node:stream";
 
 import { ErrorCode, Method, PROTOCOL_VERSION, type HelloParams, type HelloResult } from "../protocol";
 import { Backoff } from "./backoff";
-import { RpcClient, RpcError } from "./rpc";
+import { RpcClient, RpcError, NotSentError } from "./rpc";
 import { EXIT_ALREADY_RUNNING, type SpawnedDaemon } from "./spawn";
 
 export type DaemonState = "starting" | "connected" | "not running";
@@ -64,7 +64,7 @@ export class DaemonClient {
 
   request<R>(method: string, params: unknown = {}, timeoutMs?: number): Promise<R> {
     if (this.rpc === undefined || this.current !== "connected") {
-      return Promise.reject(new Error("not connected to the background service"));
+      return Promise.reject(new NotSentError("not connected to the background service"));
     }
     return this.rpc.request<R>(method, params, timeoutMs);
   }

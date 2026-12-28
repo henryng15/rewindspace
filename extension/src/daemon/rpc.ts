@@ -103,7 +103,7 @@ export class RpcClient {
   }
 
   request<R>(method: string, params: unknown, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<R> {
-    if (this.isClosed || this.socket.destroyed) return Promise.reject(new Error(CONNECTION_CLOSED));
+    if (this.isClosed || this.socket.destroyed) return Promise.reject(new NotSentError(CONNECTION_CLOSED));
     const id = this.nextId++;
     const line = requestLine(id, method, params);
     if (Buffer.byteLength(line) + 1 > MAX_LINE_BYTES) {
