@@ -685,6 +685,11 @@ export interface FileHistoryParams {
 export interface FileHistoryResult {
   /** The path matches a secret pattern: show its content only after an explicit Reveal (P1-FR-53). */
   secret: boolean;
+  /**
+   * The workspace's current capture scope does not keep the path: a secret
+   * file that is not opted in. Absent otherwise, and when no capture runs.
+   */
+  not_protected?: "secret_file";
   versions: FileVersion[];
   /** before_seq of the next page; absent on the last page. */
   next_before_seq?: number;

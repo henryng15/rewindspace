@@ -150,6 +150,7 @@ The **File History** view, under the Timeline, lists the versions of the file in
 - Click a row, or its **Diff** button, to compare that version with the current file. The context menu adds **Diff with Previous Version** and **Diff with Version...**.
 - A binary file opens no diff: a message gives its size and hash and offers **Restore to a copy...**.
 - A file that matches a secret pattern shows a lock; its content stays hidden until you click **Reveal diff**.
+- A secret file you did not opt in reads, for example, `.env is not protected: secret file.`: Rewindspace keeps no version of it (see [Secret files](privacy.md#secret-files)).
 - **Restore This Version** (context menu) puts that version back in place, through the [restore preview](#restore): `Restore 1 file to 15:41:58?`. If the file changed since its last capture, it is skipped, not overwritten. **Undo restore** brings back what was there.
 - **Restore to a copy...** writes that version to a new file and leaves the file as it is. It asks the path, inside the folder, and suggests the name with the capture time, for example `src/auth-2026-12-27-154158.py`. A path that already exists is refused with a message, and nothing is written. The preview reads `Restore a copy from 15:41:58 to src/auth-2026-12-27-154158.py?`.
 

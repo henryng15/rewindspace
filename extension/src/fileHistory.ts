@@ -220,6 +220,8 @@ export class FileHistoryPager {
   error: string | undefined;
   /** file.history says the path is a secret file. */
   secret = false;
+  /** file.history `not_protected` of the last page. */
+  notProtected: FileHistoryResult["not_protected"];
   private list: FileVersion[] = [];
   private next: number | undefined;
   private isLoaded = false;
@@ -299,6 +301,7 @@ export class FileHistoryPager {
       throw err;
     }
     this.secret = page.secret;
+    this.notProtected = page.not_protected;
     await this.fetchLabels(page.versions);
     return page;
   }
@@ -487,4 +490,9 @@ export function noVersions(file: string): string {
 }
 export function notProtected(file: string): string {
   return `${basename(file)} is not in a protected folder.`;
+}
+
+/** EXPERIENCE "File not protected", for a secret file that is not opted in. */
+export function secretNotProtected(file: string): string {
+  return `${basename(file)} is not protected: secret file.`;
 }

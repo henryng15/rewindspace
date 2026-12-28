@@ -189,6 +189,7 @@ function version(id: number, over: Partial<FileVersion> = {}): FileVersion {
 class Daemon {
   versions = new Map<string, FileVersion[]>();
   secret = new Set<string>();
+  notProtected = new Set<string>();
   content = new Map<number, Buffer>();
   calls: { method: string; params: unknown }[] = [];
   fail: string | undefined;
@@ -204,6 +205,7 @@ class Daemon {
       const last = page[page.length - 1];
       const res: FileHistoryResult = { secret: this.secret.has(p.path), versions: page };
       if (last !== undefined && all.some((v) => v.seq < last.seq)) res.next_before_seq = last.seq;
+      if (this.notProtected.has(p.path)) res.not_protected = "secret_file";
       return Promise.resolve(res as R);
     }
     if (method === Method.ObjectRead) {
@@ -485,6 +487,25 @@ describe("File History view", () => {
     expect(mock.infos[0]?.message).toBe(
       "dump.sql is too large to open in the editor (60.0 MiB; the limit is 50.0 MiB). No diff available.",
     );
+  });
+
+  it("says a secret file is not protected, also when older versions are listed", async () => {
+    daemon.notProtected.add(".env");
+    daemon.notProtected.add("old/.env");
+    daemon.versions.set("old/.env", [version(1)]);
+    start();
+    await view.showFile(open(".env"));
+    expect(await rows()).toEqual([]);
+    expect(fakeView().message).toBe(".env is not protected: secret file.");
+    mkdirSync(path.join(dir, "old"));
+    await view.showFile(open("old/.env"));
+    expect(await rows()).toHaveLength(1);
+    expect(fakeView().message).toBe(".env is not protected: secret file.");
+    // Opted in: the next page has no not_protected.
+    daemon.notProtected.clear();
+    await view.refresh();
+    await rows();
+    expect(fakeView().message).toBeUndefined();
   });
 
   it("hides a secret file until the Reveal diff click, with no modal, then shows its diff for the window session", async () => {

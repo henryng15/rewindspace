@@ -389,7 +389,8 @@ const samples: Record<string, unknown> = {
     limit: 100,
   } satisfies DeepRequired<FileHistoryParams>,
   [`${Method.FileHistory}.result.json`]: {
-    secret: false,
+    secret: true,
+    not_protected: "secret_file",
     versions: [
       {
         version_id: 1195,

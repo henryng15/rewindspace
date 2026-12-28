@@ -1,5 +1,6 @@
 {
-  "secret": false,
+  "secret": true,
+  "not_protected": "secret_file",
   "versions": [
     {
       "version_id": 1195,

@@ -114,6 +114,9 @@ func TestS09SecretFile(t *testing.T) {
 	if !h.Secret || len(h.Versions) != 0 {
 		t.Errorf("file.history .env = %+v, want secret with no version", h)
 	}
+	if h.NotProtected != proto.NotProtectedSecretFile {
+		t.Errorf("file.history .env not_protected %q, want %q", h.NotProtected, proto.NotProtectedSecretFile)
+	}
 	if n := e.queryInt(`SELECT count(*) FROM paths WHERE rel_path = '.env'`); n != 0 {
 		t.Errorf(".env has %d paths rows", n)
 	}
