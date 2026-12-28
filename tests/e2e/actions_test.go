@@ -179,7 +179,7 @@ func TestS02GitResetHard(t *testing.T) {
 
 // S-03: git checkout . with 5 modified files. Section 5.6 groups a Git
 // run that moves no ref by the other sources, so outside VS Code it is an
-// external_burst (provisional decision of 2026-12-27 in the T1.8.1 row);
+// external_burst (owner decision of 2026-12-28 in the T1.8.1 row);
 // its undo restores the 5 edits.
 func TestS03GitCheckoutDot(t *testing.T) {
 	lookPath(t, "git")
