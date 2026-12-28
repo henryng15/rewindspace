@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/henryng15/rewindspace/internal/capture"
 
 	"github.com/henryng15/rewindspace/internal/proto"
 )
@@ -61,6 +64,13 @@ func measureRestore(ctx context.Context, r *Result, cl *rpcClient, id, ws string
 	if len(tl.Actions) > 0 {
 		before = tl.Actions[0].ActionID
 	}
+	// The probe counts no links, but the daemon captures and restores
+	// those in scope (spec section 1).
+	links, err := scopeLinks(ws)
+	if err != nil {
+		return err
+	}
+	want := r.Scope.Files + links
 	entries, err := os.ReadDir(ws)
 	if err != nil {
 		return err
@@ -95,8 +105,8 @@ func measureRestore(ctx context.Context, r *Result, cl *rpcClient, id, ws string
 			return err
 		}
 	}
-	if del.Deleted != r.Scope.Files {
-		return fmt.Errorf("the delete action deleted %d files, the scope holds %d: %+v", del.Deleted, r.Scope.Files, del)
+	if del.Deleted != want {
+		return fmt.Errorf("the delete action deleted %d files, the scope holds %d (%d links): %+v", del.Deleted, want, links, del)
 	}
 
 	cl.keep = map[string]bool{proto.NotifyRestoreProgress: true}
@@ -125,13 +135,43 @@ func measureRestore(ctx context.Context, r *Result, cl *rpcClient, id, ws string
 	if end.State != proto.RestoreCommitted || len(end.Skipped) != 0 {
 		return fmt.Errorf("the undo of the delete ended %+v", end)
 	}
-	if files, _, err := countTree(ws); err != nil || files != r.Scope.Files {
-		return fmt.Errorf("after the undo the workspace holds %d files, the scope %d (%v)", files, r.Scope.Files, err)
+	if files, _, err := countTree(ws); err != nil || files != want {
+		return fmt.Errorf("after the undo the workspace holds %d files, the scope %d (%v)", files, want, err)
 	}
 	m := &r.Metrics
 	m.RestoreTimeS = took.Seconds()
 	m.RestoreFiles, m.RestoreBytes = plan.Summary.Files, plan.Summary.Bytes
 	return nil
+}
+
+// scopeLinks counts the symlinks of the workspace ws that the default
+// scope keeps, as the probe walks it.
+func scopeLinks(ws string) (int64, error) {
+	scope, err := capture.NewScope(os.DirFS(ws), nil, false, true)
+	if err != nil {
+		return 0, err
+	}
+	var n int64
+	err = filepath.WalkDir(ws, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || p == ws {
+			return err
+		}
+		rel, err := filepath.Rel(ws, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		switch {
+		case d.IsDir():
+			if scope.Decide(rel, true).Class != capture.InScope {
+				return filepath.SkipDir
+			}
+		case d.Type()&fs.ModeSymlink != 0 && scope.Decide(rel, false).Class == capture.InScope:
+			n++
+		}
+		return nil
+	})
+	return n, err
 }
 
 // measureChurn runs the churn workload s on the workspace ws, waits for
