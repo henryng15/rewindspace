@@ -109,7 +109,7 @@ Exact file counts and sizes are measured and stored with every result.
 - Each run writes `<date>-<machine>-<git sha>.json` (schema in `bench/harness/result.go`), and `-runs N` writes the median and spread of the N runs in `<date>-<machine>-<git sha>-<corpus>-<benchmark>-summary.json` (T1.8.3); the runs kept as evidence go to `bench/results/` (`-out bench/results`) with a Markdown summary. `bench/README.md` lists the command of each P1-NFR.
 - A release MUST include a benchmark summary in the changelog.
 - Report medians of at least 5 runs and the spread. Never report a single best run.
-- A target is met when the median of the runs meets it; a report says how many runs missed it (provisional decision of 2026-12-28 on the T1.8.3 review, which the owner can override).
+- A target is met when the median of the runs meets it; a report says how many runs missed it (owner decision of 2026-12-28 (in chat), on the T1.8.3 review).
 
 ## 4. CI/CD
 
