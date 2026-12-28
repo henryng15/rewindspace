@@ -78,6 +78,7 @@ func (r *registry) fileHistory(ctx context.Context, p proto.FileHistoryParams) (
 	// or unregistered with its history kept, not the read.
 	r.mu.Lock()
 	meta, rerr := r.openReadable(ctx, p.WorkspaceID)
+	c := r.captures[p.WorkspaceID]
 	r.mu.Unlock()
 	if rerr != nil {
 		return none, rerr
@@ -116,6 +117,11 @@ func (r *registry) fileHistory(ctx context.Context, p proto.FileHistoryParams) (
 			fv.ObjectID = hex.EncodeToString(v.Object[:])
 		}
 		res.Versions = append(res.Versions, fv)
+	}
+	// Unlike Secret, this asks the scope in force, which knows whether the
+	// user opted secret files in (T1.7.10).
+	if c != nil && c.currentScope().Decide(p.Path, false).Class == capture.ExcludedSecret {
+		res.NotProtected = proto.NotProtectedSecretFile
 	}
 	if more {
 		last := page[len(page)-1].Seq

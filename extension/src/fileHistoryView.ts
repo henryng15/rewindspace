@@ -32,6 +32,7 @@ import {
   readHead,
   readVersion,
   revealHint,
+  secretNotProtected,
   cannotRestore,
   tooLargeMessage,
   versionRow,
@@ -324,6 +325,8 @@ class FileHistory implements FileHistoryView, vscode.TextDocumentContentProvider
     let message: string | undefined;
     if (t === undefined) message = NO_FILE;
     else if (t.ws === undefined) message = notProtected(t.fsPath);
+    // Said above any older versions too: they are not current protection.
+    else if (this.pager?.loaded === true && this.pager.notProtected === "secret_file") message = secretNotProtected(t.fsPath);
     else if (this.pager?.loaded === true && this.pager.versions.length === 0) message = noVersions(t.fsPath);
     // VS Code clears the message when it is set to undefined; the typings omit that.
     (this.view as { message: string | undefined }).message = message;

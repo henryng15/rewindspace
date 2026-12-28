@@ -301,6 +301,7 @@ export class FileHistoryPager {
       throw err;
     }
     this.secret = page.secret;
+    this.notProtected = page.not_protected;
     await this.fetchLabels(page.versions);
     return page;
   }
@@ -490,6 +491,8 @@ export function noVersions(file: string): string {
 export function notProtected(file: string): string {
   return `${basename(file)} is not in a protected folder.`;
 }
-export function secretNotProtected(_file: string): string {
-  throw new Error("not implemented");
+
+/** EXPERIENCE "File not protected", for a secret file that is not opted in. */
+export function secretNotProtected(file: string): string {
+  return `${basename(file)} is not protected: secret file.`;
 }
