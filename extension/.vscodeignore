@@ -5,6 +5,7 @@
 !package.json
 !README.md
 !CHANGELOG.md
+!LICENSE
 !dist/extension.js
 !bin/linux-x64/**
 !media/icon.png
