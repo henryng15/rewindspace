@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,7 +20,12 @@ import (
 func TestUndoDeleteDuringSecondRead(t *testing.T) {
 	var hold atomic.Bool
 	gate := make(chan struct{})
+	var open sync.Once
+	release := func() { open.Do(func() { close(gate) }) }
 	r, id, root := idle(t)
+	// Cleanups run last first: this one, after idle's, runs before the
+	// daemon stops, so a test that fails early leaves no read held.
+	t.Cleanup(release)
 	r.failPut = func(string) error {
 		if hold.Load() {
 			<-gate
@@ -40,7 +46,7 @@ func TestUndoDeleteDuringSecondRead(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 		hold.Store(false)
-		close(gate)
+		release()
 	})
 	var p proto.ActionRiskyParams
 	within(t, 15*time.Second, "an action.risky with its action", func() bool {
