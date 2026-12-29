@@ -6,9 +6,10 @@ package workflows
 // releases or publishes runs only for a tag push; only the signing job gets
 // an OIDC token, and it builds nothing; the workflow never runs on a branch
 // push or a pull request. The Marketplace publish lives in marketplace.yml
-// (T1.8.10), whose OIDC identity is not the one the release is signed with. The file is read line by line, not with a YAML
-// parser (no dependency for one test): jobs are the keys indented by two
-// spaces under "jobs:", and a job's own keys are indented by four.
+// (T1.8.10), whose OIDC identity is not the one the release is signed
+// with. The file is read line by line, not with a YAML parser (no
+// dependency for one test): jobs are the keys indented by two spaces under
+// "jobs:", and a job's own keys are indented by four.
 
 import (
 	"os"
@@ -200,6 +201,14 @@ func TestMarketplaceWorkflowGates(t *testing.T) {
 		verify, install, publish := j.index("cosign verify-blob"), j.index("npm ci --ignore-scripts"), j.index("vsce publish --oidc")
 		if verify < 0 || install < 0 || !(verify < install && install < publish) {
 			t.Errorf("job %s: want cosign verify-blob (line %d), then npm ci --ignore-scripts (line %d), then vsce publish --oidc (line %d)", j.name, verify, install, publish)
+		}
+		// The file checked is the file published.
+		const vsix = "rewindspace-linux-x64.vsix"
+		if l := j.index("cosign verify-blob"); l < 0 || !strings.Contains(strings.Join(j.lines[l:l+3], "\n"), "--bundle "+vsix+".sigstore.json") || !strings.Contains(strings.Join(j.lines[l:l+3], "\n"), "token.actions.githubusercontent.com "+vsix) {
+			t.Errorf("job %s does not check the signature of %s", j.name, vsix)
+		}
+		if !j.contains("--packagePath ../release/" + vsix) {
+			t.Errorf("job %s does not publish ../release/%s, the file it checked", j.name, vsix)
 		}
 		if !j.contains("/.github/workflows/release.yml@") {
 			t.Errorf("job %s does not check the signature against the identity of release.yml", j.name)

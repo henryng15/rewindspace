@@ -106,7 +106,7 @@ export XDG_RUNTIME_DIR=$dev/run XDG_STATE_HOME=$dev/state XDG_DATA_HOME=$dev/dat
 
 ## Package the VSIX
 
-The [release.yml](.github/workflows/release.yml) workflow builds the `linux-x64` binaries and VSIX. Run by hand, it uploads them unsigned as a workflow artifact and publishes nothing. On a tag push `v*` (not a manual run, even on a tag) it also signs them with Sigstore, attaches them to a GitHub pre-release and publishes the VSIX as a pre-release to the Marketplace and Open VSX (see [Release](#release)). The same build locally, from the repository root:
+The [release.yml](.github/workflows/release.yml) workflow builds the `linux-x64` binaries and VSIX. Run by hand, it uploads them unsigned as a workflow artifact and publishes nothing. On a tag push `v*` (not a manual run, even on a tag) it also signs them with Sigstore, attaches them to a GitHub pre-release and publishes the VSIX as a pre-release to Open VSX. The Marketplace publish is the separate [marketplace.yml](.github/workflows/marketplace.yml) workflow, which the owner runs by hand on the tag afterwards (see [Release](#release)). The same build locally, from the repository root:
 
 ```sh
 cd extension && npm ci && npm run build && cd ..
