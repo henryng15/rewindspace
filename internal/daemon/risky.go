@@ -341,14 +341,17 @@ func (w *timelineWriter) assess(ctx context.Context, a store.Action, closed bool
 	}
 	// A count that fails does not hide a risky action: it is sent with
 	// restorable 0, which claims nothing.
+	var entries []restore.Entry
 	if w.paused {
-		p.Restorable, err = w.pausedRestorable(ctx, counted)
+		entries, err = w.pausedEntries(ctx, counted)
 	} else {
-		p.Restorable, err = w.restorable(ctx, a.VersionIDs, counted)
+		entries, err = w.entries(ctx, a.VersionIDs, counted)
 	}
 	if err != nil {
 		w.log.Warn("cannot count the restorable files of a risky action", "err", err)
 		p.Restorable = 0
+	} else {
+		p.Restorable, p.NotRestorable = countEntries(entries)
 	}
 	p.WorkspaceID, p.Root, p.Kind, p.Label, p.StartedAtMS = w.wsID, w.riskRoot, a.Kind.String(), store.MaskCommand(a.Label), a.StartedAtMS
 	if !w.paused {
@@ -360,55 +363,54 @@ func (w *timelineWriter) assess(ctx context.Context, a store.Action, closed bool
 	return p, true
 }
 
-// restorable counts the paths of rels that the undo of the action holding
-// versionIDs can restore, by the rule of the plan builders
-// (restore.Planner.Restorable), which action.get and the protection
-// summary of timeline.list count too (T1.3.9): so the notification, the
-// Timeline row and the restore preview give one number. It reads the
-// history of every path of the action once (RestorableMany), and only for
-// a risky action.
-func (w *timelineWriter) restorable(ctx context.Context, versionIDs []int64, rels []string) (int64, error) {
+// entries says, for each path of rels, whether the undo of the action
+// holding versionIDs can restore it and if not why, by the rule of the plan
+// builders (restore.Planner.Restorable), which action.get and the
+// protection summary of timeline.list count too (T1.3.9): so the
+// notification, the Timeline row and the restore preview give one number.
+// It reads the history of every path of the action once (RestorableMany),
+// and only for a risky action.
+func (w *timelineWriter) entries(ctx context.Context, versionIDs []int64, rels []string) ([]restore.Entry, error) {
 	var since int64
 	if w.since != nil {
 		since = w.since()
 	}
-	entries, err := (&restore.Planner{Meta: w.meta, CompleteSince: since}).RestorableMany(ctx, [][]int64{versionIDs})
+	all, err := (&restore.Planner{Meta: w.meta, CompleteSince: since}).RestorableMany(ctx, [][]int64{versionIDs})
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	keep := make(map[string]bool, len(rels))
 	for _, rel := range rels {
 		keep[rel] = true
 	}
-	var n int64
-	for _, e := range entries[0] {
-		if e.Reason == "" && keep[e.Path] {
-			n++
-		}
-	}
-	return n, nil
+	return slices.DeleteFunc(all[0], func(e restore.Entry) bool { return !keep[e.Path] }), nil
 }
 
-// pausedRestorable counts the paths of rels, deleted by an action taken
-// while paused, that its undo can restore, by the rule of its plan
-// (restore.Planner.PausedRestorable), which action.get and the protection
-// summary of timeline.list count too (T1.3.8): so the notification, the
-// Timeline row and the restore preview give one number. While paused the
-// resume has not been reconciled, so the rule has no missed_version check
-// yet; action.get applies it after the resume.
-func (w *timelineWriter) pausedRestorable(ctx context.Context, rels []string) (int64, error) {
+// pausedEntries is entries for the paths rels deleted by an action taken
+// while paused, by the rule of its plan (restore.Planner.PausedRestorable),
+// which action.get and the protection summary of timeline.list count too
+// (T1.3.8). While paused the resume has not been reconciled, so the rule
+// has no missed_version check yet; action.get applies it after the resume.
+func (w *timelineWriter) pausedEntries(ctx context.Context, rels []string) ([]restore.Entry, error) {
 	entries, _, _, err := (&restore.Planner{Meta: w.meta}).PausedRestorable(ctx,
 		restore.PausedAction{Paths: rels, PausedSeq: w.pausedSeq - 1})
-	if err != nil {
-		return 0, err
-	}
-	var n int64
+	return entries, err
+}
+
+// countEntries counts the restorable entries, and the others by reason
+// (nil when there are none).
+func countEntries(entries []restore.Entry) (restorable int64, not map[string]int64) {
 	for _, e := range entries {
 		if e.Reason == "" {
-			n++
+			restorable++
+			continue
 		}
+		if not == nil {
+			not = map[string]int64{}
+		}
+		not[string(e.Reason)]++
 	}
-	return n, nil
+	return restorable, not
 }
 
 // pausedDeletes returns the paths that the paused changes ids (in id

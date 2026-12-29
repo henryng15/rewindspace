@@ -273,7 +273,8 @@ func BenchmarkRiskyCheck20k(b *testing.B) {
 	w := &timelineWriter{meta: m, since: func() int64 { return 0 }}
 	b.Run("count", func(b *testing.B) {
 		for b.Loop() {
-			if n, err := w.restorable(ctx, ids, rels); err != nil || n != files {
+			entries, err := w.entries(ctx, ids, rels)
+			if n, _ := countEntries(entries); err != nil || n != files {
 				b.Fatalf("restorable = %d, %v; want %d", n, err, files)
 			}
 		}
@@ -417,7 +418,8 @@ func BenchmarkRiskyCheckDeep(b *testing.B) {
 	w := &timelineWriter{meta: m, since: func() int64 { return 0 }}
 	b.Run("count", func(b *testing.B) {
 		for b.Loop() {
-			if n, err := w.restorable(ctx, ids, rels); err != nil || n != files {
+			entries, err := w.entries(ctx, ids, rels)
+			if n, _ := countEntries(entries); err != nil || n != files {
 				b.Fatalf("restorable = %d, %v; want %d", n, err, files)
 			}
 		}
