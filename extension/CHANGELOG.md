@@ -4,11 +4,11 @@ All notable changes to Rewindspace are listed here. The format follows [Keep a C
 
 ## [Unreleased]
 
-### 0.1.0 (pre-release, not published yet)
+## [0.1.0] - 2026-12-29
 
 The first pre-release: Phase 1, workspace protection, for Linux x86_64 and WSL2.
 
-#### Added
+### Added
 
 - Protect a folder: Rewindspace asks when you open one, and keeps versions of its files whoever changes them (the editor, a terminal command, Git, an AI coding agent). Default excludes, secret files only on opt-in, a size limit, and a folder on an unsupported filesystem refused with the reason.
 - A local background service (`rewindspaced`) with an encrypted, append-only history store, crash-safe writes and a key kept in the OS keychain or a 0600 file.
@@ -22,12 +22,12 @@ The first pre-release: Phase 1, workspace protection, for Linux x86_64 and WSL2.
 - `rws` command line: `status`, `doctor`, `fsck`, `purge`, `key export` and `key import`.
 - User guide, guarantees, limitations and privacy pages.
 
-#### Known limits
+### Known limits
 
 - Capture is best-effort: a version that changes again before it is read can be missed. See the limitations page.
 - Restore of a whole folder to a checkpoint, and recovery from the command line, are not in this version.
 
-#### Performance
+### Performance
 
 Measured on the reference machine (WSL2, 16 CPUs), median of five runs, on an otherwise idle machine; a loaded machine can be slower ([report](https://github.com/henryng15/rewindspace/blob/HEAD/bench/results/T1.8.3-report.md)):
 

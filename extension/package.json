@@ -2,7 +2,7 @@
   "name": "rewindspace",
   "displayName": "Rewindspace",
   "description": "Local history for a whole folder: keeps versions of the files changed by the editor, terminal commands, Git or AI coding agents, and undoes what one action changed. Runs on your machine only.",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "publisher": "henryng15",
   "license": "MIT",
