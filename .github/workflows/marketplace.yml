@@ -1,13 +1,13 @@
 # Marketplace (T1.8.10): publish the signed pre-release VSIX of a tag to the
 # VS Code Marketplace with Trusted Publishing, so no Marketplace token is kept.
 #
-# - Run by hand on a tag v* (workflow_dispatch, "Use workflow from" the tag)
-#   after the release run of that tag is green. A run on a branch does
-#   nothing.
-# - It lives apart from release.yml on purpose: a job with id-token: write can
-#   ask for an OIDC token with any audience. Here the token names
-#   marketplace.yml, so nothing in this job can get a Sigstore certificate
-#   with the identity of release.yml, the one users check.
+# - A reusable workflow: release.yml calls it on a tag push v*, once the
+#   GitHub pre-release exists. Nothing else starts it.
+# - It is a file of its own on purpose: a job with id-token: write can ask
+#   for an OIDC token with any audience. The token of a called workflow's job
+#   names the called file (job_workflow_ref), so nothing in this job can get a
+#   Sigstore certificate with the identity of release.yml, the one users
+#   check, and the Marketplace policy names this file.
 # - It publishes the VSIX of the GitHub pre-release only after checking its
 #   signature against release.yml at the same tag, before any npm code runs.
 #
@@ -18,7 +18,7 @@
 name: marketplace
 
 on:
-  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -26,7 +26,8 @@ permissions:
 jobs:
   marketplace:
     name: publish to the Marketplace
-    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v')
+    # Inside a called workflow the event is the caller's: a tag push.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release

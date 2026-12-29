@@ -8,9 +8,9 @@
 #   workflow's GitHub OIDC identity in a job of its own, a GitHub pre-release
 #   with the signed files, and the same VSIX published as a pre-release to
 #   Open VSX, whose token lives in the GitHub environment "release".
-# - The Marketplace publish is marketplace.yml (T1.8.10), run by hand on the
-#   tag once this run is green: Trusted Publishing needs id-token: write,
-#   which only the signing job here may have.
+# - Then marketplace.yml (T1.8.10), a reusable workflow, publishes the same
+#   VSIX to the Marketplace with Trusted Publishing. Its OIDC token names
+#   marketplace.yml, so only the signing job here can sign as release.yml.
 #
 # Every job that signs, releases or publishes is gated on the event and the
 # ref together (tests/workflows/release_test.go checks it). Actions are pinned
@@ -197,9 +197,22 @@ jobs:
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
             --title "$TAG" --generate-notes release/*
 
-  # Open VSX gets the VSIX signed above (the Marketplace gets it from
-  # marketplace.yml), with the ovsx locked in package-lock.json, installed
-  # without install scripts.
+  # The Marketplace publish (T1.8.10) is the reusable workflow
+  # marketplace.yml. This job runs no steps: it only hands its permissions on.
+  # The OIDC token of the called job names marketplace.yml (job_workflow_ref),
+  # the file the Marketplace Trusted Publishing policy names, and it cannot
+  # get a Sigstore certificate with the identity of release.yml.
+  marketplace:
+    name: Marketplace
+    needs: github-release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/marketplace.yml
+
+  # Open VSX gets the VSIX signed above, with the ovsx locked in
+  # package-lock.json, installed without install scripts.
   open-vsx:
     name: publish to Open VSX
     needs: github-release
