@@ -3,6 +3,7 @@ package capture
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -242,5 +243,79 @@ func TestReadLink(t *testing.T) {
 		if tc.status == ReadDone && res.Stat != diskStat(t, root, tc.rel) {
 			t.Errorf("ReadLink(%s) stat %+v, want the link's own %+v", tc.rel, res.Stat, diskStat(t, root, tc.rel))
 		}
+	}
+}
+
+// A file deleted while its young-file second read is out lost nothing: its
+// first read stored the content and no event came after it, so the read
+// records no missed marker, only the tombstone (T1.2.25, as T1.2.24 does for
+// a file saved over it). A marker there, dated when the second read went
+// out, fell in another action than the delete, and the undo of the delete
+// refused the file (scenario S-01 in CI).
+func TestSchedRecheckDeletedWhileOut(t *testing.T) {
+	for _, folder := range []bool{false, true} {
+		t.Run(map[bool]string{false: "file", true: "folder"}[folder], func(t *testing.T) {
+			h := newSched(t)
+			h.readOnce("d/a")
+			h.s.Complete(read("d/a"), youngResult(Stat{Size: 1}, 1))
+			h.after(RecheckDelay)
+			h.want(recheck("d/a", 1))
+			h.ev(OpDelete, "d/a")
+			if folder {
+				h.s.Event(Event{Op: OpDelete, Path: "d", Dir: true})
+			}
+			h.want()
+			h.s.Complete(recheck("d/a", 1), Result{Outcome: OutcomeVanished})
+			h.want(tomb("d/a", 1))
+		})
+	}
+}
+
+// The same delete in the other order, and the two cases that keep the
+// marker (review of 6a4d992): the second read finds the file gone before
+// the delete reaches the scheduler, with the folder already unwatched as
+// after its IN_IGNORED; a path exposed while the read was out; and a file
+// changed while the read was out.
+func TestSchedRecheckDeletedOrders(t *testing.T) {
+	// offered runs a up to its second read, lets during act, ends the
+	// read with r, delivers the deletes, and returns all work offered.
+	offered := func(t *testing.T, during func(h *sched), r Result) []Work {
+		h := newSched(t)
+		h.readOnce("d/a")
+		h.s.Complete(read("d/a"), youngResult(Stat{Size: 1}, 1))
+		h.after(RecheckDelay)
+		h.want(recheck("d/a", 1))
+		during(h)
+		h.s.Complete(recheck("d/a", 1), r)
+		h.ev(OpDelete, "d/a")
+		h.s.Event(Event{Op: OpDelete, Path: "d", Dir: true})
+		h.after(deleteGrace)
+		got := h.w.got
+		h.w.got = nil
+		return got
+	}
+	missed := func(ws []Work) bool {
+		return slices.ContainsFunc(ws, func(w Work) bool { return w.Kind == WorkMissed })
+	}
+	tombed := func(ws []Work) bool {
+		return slices.ContainsFunc(ws, func(w Work) bool { return w.Kind == WorkTombstone && w.Path == "d/a" })
+	}
+
+	t.Run("read ends before the delete event", func(t *testing.T) {
+		got := offered(t, func(h *sched) { h.s.watched = func(dir string) bool { return dir != "d" } }, Result{Outcome: OutcomeVanished})
+		if missed(got) || !tombed(got) {
+			t.Errorf("offered:\n%s\nwant the tombstone of d/a and no missed marker", workList(got))
+		}
+	})
+	for name, during := range map[string]func(h *sched){
+		"exposed while out": func(h *sched) { h.s.Expose(".") },
+		"changed while out": func(h *sched) { h.ev(OpModify, "d/a") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := offered(t, during, Result{Outcome: OutcomeVanished})
+			if !missed(got) {
+				t.Errorf("offered:\n%s\nwant a missed marker for d/a", workList(got))
+			}
+		})
 	}
 }
