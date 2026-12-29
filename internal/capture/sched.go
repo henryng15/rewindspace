@@ -1386,6 +1386,12 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 	switch {
 	case f.moved:
 	case stored && r.Outcome == OutcomeVanished && (f.over != 0 || !f.dirtied): // replaced by another file
+	case f.recheck && f.gone && !f.dirtied && !exposed &&
+		(r.Outcome == OutcomeVanished || r.Outcome == OutcomeChanged || r.Outcome == OutcomeStoreFailed):
+		// Deleted while its second read was out (T1.2.25): the first read
+		// stored the content and no event came after it, so nothing was
+		// lost; the tombstone ends it. Not s.exposedNow(p): a deleted
+		// folder leaves p unwatched, which is no gap before the delete.
 	case r.Outcome == OutcomeVanished || f.gone && (r.Outcome == OutcomeChanged || r.Outcome == OutcomeStoreFailed):
 		missed = append(missed, f.last)
 	case r.Outcome == OutcomeNotFile && !f.lost.IsZero():
