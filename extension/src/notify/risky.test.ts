@@ -158,6 +158,18 @@ describe("riskyText reasons", () => {
   });
 });
 
+// Review of PR 184: Why opens Coverage, which explains only missed files.
+describe("riskyText Why button", () => {
+  const none = (not_restorable: Record<string, number>) => labels(note({ restorable: 0, not_restorable }));
+
+  it("is offered with none restorable only when some files were never captured", () => {
+    expect(none({ changed_by_other_action: 214 })).toEqual(["Show"]);
+    expect(none({ history_expired: 214 })).toEqual(["Show"]);
+    expect(none({ changed_by_other_action: 200, corrupt: 14 })).toEqual(["Show"]);
+    expect(none({ missed_version: 1, changed_by_other_action: 213 })).toEqual(["Show", "Why"]);
+  });
+});
+
 describe("badgeTooltip", () => {
   it("counts the risky actions not reviewed", () => {
     expect(badgeTooltip(2)).toBe("2 risky actions not reviewed");
