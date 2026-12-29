@@ -6,8 +6,9 @@ package workflows
 // releases or publishes runs only for a tag push; only the signing job gets
 // an OIDC token, and it builds nothing; the workflow never runs on a branch
 // push or a pull request. The Marketplace publish lives in marketplace.yml
-// (T1.8.10), whose OIDC identity is not the one the release is signed
-// with. The file is read line by line, not with a YAML parser (no
+// (T1.8.10), a reusable workflow that release.yml calls after the GitHub
+// release: its OIDC identity (job_workflow_ref) is marketplace.yml, not the
+// one the release is signed with. The file is read line by line, not with a YAML parser (no
 // dependency for one test): jobs are the keys indented by two spaces under
 // "jobs:", and a job's own keys are indented by four.
 
@@ -89,7 +90,7 @@ func TestReleaseWorkflowGates(t *testing.T) {
 	// Each job that signs, releases or publishes runs only for a tag push.
 	sensitive := map[string]bool{}
 	for _, j := range jobs {
-		for _, marker := range []string{"id-token: write", "contents: write", "secrets.", "cosign sign-blob", "gh release", "vsce publish", "ovsx publish", "environment: release"} {
+		for _, marker := range []string{"id-token: write", "contents: write", "secrets.", "cosign sign-blob", "gh release", "vsce publish", "ovsx publish", "environment: release", marketplaceCall} {
 			if j.contains(marker) {
 				sensitive[j.name] = true
 			}
@@ -120,10 +121,33 @@ func TestReleaseWorkflowGates(t *testing.T) {
 		}
 	}
 
+	// The Marketplace publish runs on its own after the GitHub release.
+	called := false
+	for _, j := range jobs {
+		if !j.contains(marketplaceCall) {
+			continue
+		}
+		called = true
+		if !j.contains("    needs: github-release") {
+			t.Errorf("job %s calls marketplace.yml before the GitHub release exists", j.name)
+		}
+	}
+	if !called {
+		t.Errorf("no job of release.yml calls %q", marketplaceCall)
+	}
+
 	// Only the signing job asks for an OIDC token, and it builds nothing, so
-	// no dependency's install script can get a signing certificate.
+	// no dependency's install script can get a signing certificate. The one
+	// other job with id-token: write only calls marketplace.yml and has no
+	// steps: the token it passes on names marketplace.yml.
 	for _, j := range jobs {
 		if !j.contains("id-token: write") {
+			continue
+		}
+		if j.contains(marketplaceCall) {
+			if j.contains("    steps:") {
+				t.Errorf("job %s calls marketplace.yml and also has steps", j.name)
+			}
 			continue
 		}
 		if !j.contains("cosign sign-blob") {
@@ -147,12 +171,20 @@ func (j job) index(s string) int {
 	return -1
 }
 
-const tagDispatch = "github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v')"
+const (
+	marketplaceCall = "    uses: ./.github/workflows/marketplace.yml"
+	thisRepo        = "github.repository == 'henryng15/rewindspace'"
+)
 
-// The gates of .github/workflows/marketplace.yml (T1.8.10): run by hand on a
-// v* tag only, in the environment release; Trusted Publishing, so no secret;
-// the VSIX is checked against the signature release.yml made before any npm
-// code runs; nothing is built.
+// The gates of .github/workflows/marketplace.yml (T1.8.10): only called by
+// release.yml (workflow_call), so it runs for a v* tag push only. The
+// repository is public, so any repository can call it: its job runs only in
+// this one (the caller's repository is github.repository), and it runs in
+// the environment marketplace, the one the Marketplace policy names, which no
+// earlier pushed version of this file used (81b4259 called it without the
+// repository check and in the environment release); Trusted Publishing, so no secret; the VSIX is checked
+// against the signature release.yml made before any npm code runs; nothing
+// is built.
 func TestMarketplaceWorkflowGates(t *testing.T) {
 	head, jobs := readJobs(t, filepath.Join("..", "..", ".github", "workflows", "marketplace.yml"))
 	if len(jobs) == 0 {
@@ -166,22 +198,22 @@ func TestMarketplaceWorkflowGates(t *testing.T) {
 		}
 	}
 	trig := strings.Join(on, "\n")
-	for _, bad := range []string{"push", "pull_request", "schedule", "workflow_run", "release:"} {
+	for _, bad := range []string{"push", "pull_request", "schedule", "workflow_run", "workflow_dispatch", "release:"} {
 		if strings.Contains(trig, bad) {
 			t.Errorf("marketplace.yml triggers on %q", bad)
 		}
 	}
-	if !strings.Contains(trig, "workflow_dispatch:") {
-		t.Errorf("marketplace.yml should trigger on workflow_dispatch:\n%s", trig)
+	if !strings.Contains(trig, "workflow_call:") {
+		t.Errorf("marketplace.yml should trigger on workflow_call: only\n%s", trig)
 	}
 
 	published := false
 	for _, j := range jobs {
-		if cond := j.jobIf(); !strings.Contains(cond, tagDispatch) {
-			t.Errorf("job %s: its if: is %q, want it to hold %q", j.name, cond, tagDispatch)
+		if cond := j.jobIf(); !strings.Contains(cond, tagPush) || !strings.Contains(cond, thisRepo) {
+			t.Errorf("job %s: its if: is %q, want it to hold %q and %q", j.name, cond, thisRepo, tagPush)
 		}
-		if !j.contains("    environment: release") {
-			t.Errorf("job %s does not run in the environment release", j.name)
+		if !j.contains("    environment: marketplace") {
+			t.Errorf("job %s does not run in the environment marketplace", j.name)
 		}
 		for _, bad := range []string{"secrets.", "VSCE_PAT", "cosign sign-blob", "go build", "go run", "npm run", "npm install"} {
 			if j.contains(bad) {
