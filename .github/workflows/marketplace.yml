@@ -8,11 +8,16 @@
 #   names the called file (job_workflow_ref), so nothing in this job can get a
 #   Sigstore certificate with the identity of release.yml, the one users
 #   check, and the Marketplace policy names this file.
+# - The repository is public, so any repository can call this file. Its job
+#   runs only in this repository, and in the environment marketplace, which
+#   the Marketplace policy names: commit 81b4259 of pull request #179, still
+#   reachable, called this file without the repository check and in the
+#   environment release, so a token from it cannot match the policy.
 # - It publishes the VSIX of the GitHub pre-release only after checking its
 #   signature against release.yml at the same tag, before any npm code runs.
 #
 # The Marketplace publisher has a Trusted Publishing policy for this
-# repository, this file and the environment release (CONTRIBUTING.md,
+# repository, this file and the environment marketplace (CONTRIBUTING.md,
 # Release). tests/workflows/release_test.go checks the gates. Actions are
 # pinned by commit SHA, as in release.yml.
 name: marketplace
@@ -26,11 +31,12 @@ permissions:
 jobs:
   marketplace:
     name: publish to the Marketplace
-    # Inside a called workflow the event is the caller's: a tag push.
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    # Inside a called workflow the repository, the event and the ref are the
+    # caller's: only this repository's tag push.
+    if: github.repository == 'henryng15/rewindspace' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: release
+    environment: marketplace
     permissions:
       contents: read
       # vsce trades the OIDC token for a Marketplace credential that lasts
