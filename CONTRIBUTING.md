@@ -132,15 +132,17 @@ Once, before the first release:
 1. Make the repository public. The listing page links its screenshots and the user docs on GitHub (`raw/HEAD` and `blob/HEAD`), so they break while the repository is private.
 2. Choose a license, put it in `extension/LICENSE`, add `!LICENSE` to `extension/.vscodeignore` and remove `--skip-license` from the `package` script.
 3. Create the Marketplace publisher `henryng15` and the Open VSX namespace of the same name (`npx ovsx create-namespace henryng15 -p <token>`, after signing the Eclipse publisher agreement).
-4. Create the GitHub environment `release`: restrict its deployment branches and tags to the tag pattern `v*` (Selected branches and tags), add the owner as required reviewer, and add the secrets `VSCE_PAT` (an Azure DevOps token with the Marketplace Manage scope) and `OVSX_PAT` there only. Without the tag rule, a workflow on any branch could name the environment and read the tokens.
-5. Add a tag ruleset for `v*` so that only the owner can create, move or delete those tags.
-6. Create the issue labels `bug`, `data-loss`, `urgent` and `enhancement`, which the issue forms apply.
+4. Create the GitHub environment `release`: restrict its deployment branches and tags to the tag pattern `v*` (Selected branches and tags), add the owner as required reviewer, and add the secret `OVSX_PAT` there only. Without the tag rule, a workflow on any branch could name the environment and read the token.
+5. On the Marketplace publisher management page, open the publisher `henryng15`, select Trusted Publishing and add a policy: repository owner `henryng15`, repository `rewindspace`, workflow `marketplace.yml`, environment `release`. The Marketplace then takes the GitHub OIDC token of that workflow, so no Marketplace token (`VSCE_PAT`) is kept anywhere.
+6. Add a tag ruleset for `v*` so that only the owner can create, move or delete those tags.
+7. Create the issue labels `bug`, `data-loss`, `urgent` and `enhancement`, which the issue forms apply.
 
 For each release, follow [engineering standards section 4.2](docs/03-engineering-standards.md#42-release-process):
 
 1. Move the entries of `## [Unreleased]` in `extension/CHANGELOG.md` (Keep a Changelog) under the new version with the date, and add the benchmark summary.
 2. Set the version in `extension/package.json` (an odd minor for a pre-release, for example `0.1.0`) and commit both on `main`.
-3. Push the tag `v<version>` and approve the `release` environment when the run asks. The workflow refuses a tag that does not match the version.
+3. Push the tag `v<version>` and approve the `release` environment when the run asks. The workflow refuses a tag that does not match the version. It signs the files, makes the GitHub pre-release and publishes to Open VSX.
+4. Once that run is green, run the `marketplace` workflow by hand (Actions, marketplace, Run workflow, "Use workflow from" the tag `v<version>`) and approve the `release` environment. It checks the signature of the released VSIX and publishes it to the Marketplace. It lives apart from `release.yml` so that its OIDC token can never sign a file with the identity of `release.yml`.
 
 Check a signed file of the release with:
 

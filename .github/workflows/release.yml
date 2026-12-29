@@ -7,8 +7,10 @@
 # - On a tag push v*: the same build, then Sigstore keyless signing with the
 #   workflow's GitHub OIDC identity in a job of its own, a GitHub pre-release
 #   with the signed files, and the same VSIX published as a pre-release to
-#   the Marketplace and Open VSX. The store tokens live in the GitHub
-#   environment "release".
+#   Open VSX, whose token lives in the GitHub environment "release".
+# - The Marketplace publish is marketplace.yml (T1.8.10), run by hand on the
+#   tag once this run is green: Trusted Publishing needs id-token: write,
+#   which only the signing job here may have.
 #
 # Every job that signs, releases or publishes is gated on the event and the
 # ref together (tests/workflows/release_test.go checks it). Actions are pinned
@@ -195,43 +197,9 @@ jobs:
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
             --title "$TAG" --generate-notes release/*
 
-  # The two stores publish the VSIX signed above, in separate jobs so a
-  # failed one can be run again alone. Both run the tools locked in
-  # package-lock.json, installed without install scripts.
-  marketplace:
-    name: publish to the Marketplace
-    needs: github-release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    environment: release
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: lts/*
-          package-manager-cache: false
-
-      - name: npm ci
-        working-directory: extension
-        run: npm ci --ignore-scripts
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: rewindspace-linux-x64-signed
-          path: release
-
-      - name: vsce publish
-        working-directory: extension
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-        run: npx --no-install vsce publish --pre-release --packagePath ../release/rewindspace-linux-x64.vsix
-
+  # Open VSX gets the VSIX signed above (the Marketplace gets it from
+  # marketplace.yml), with the ovsx locked in package-lock.json, installed
+  # without install scripts.
   open-vsx:
     name: publish to Open VSX
     needs: github-release
