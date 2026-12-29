@@ -195,4 +195,4 @@ Spikes run with a memory cap (REF-WSL has little free RAM) and write their data 
 ## 11. Open questions
 
 - Publisher id for Marketplace and Open VSX (needs the owner's account).
-- License (MIT, Apache-2.0, or source-available with a commercial tier). Decide before the public beta.
+- License (MIT, Apache-2.0, or source-available with a commercial tier). Decided: MIT (owner decision of 2026-12-29), in `LICENSE` and `extension/LICENSE`.

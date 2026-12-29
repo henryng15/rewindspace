@@ -5,6 +5,7 @@
   "version": "0.0.0",
   "private": true,
   "publisher": "henryng15",
+  "license": "MIT",
   "preview": true,
   "icon": "media/icon.png",
   "galleryBanner": {
@@ -552,7 +553,7 @@
     "lint": "eslint . --max-warnings 0",
     "test": "vitest run --dir src",
     "test:e2e": "npm run build && rm -rf out/test/e2e && esbuild test/e2e/*.ts --bundle --platform=node --format=cjs --target=node22 --external:vscode --external:mocha --external:@vscode/test-electron --outdir=out/test/e2e --log-level=warning && node out/test/e2e/runTest.js",
-    "package": "vsce package --target linux-x64 --no-dependencies --skip-license --baseContentUrl https://github.com/henryng15/rewindspace/blob/HEAD/extension --baseImagesUrl https://github.com/henryng15/rewindspace/raw/HEAD/extension --out rewindspace-linux-x64.vsix",
+    "package": "vsce package --target linux-x64 --no-dependencies --baseContentUrl https://github.com/henryng15/rewindspace/blob/HEAD/extension --baseImagesUrl https://github.com/henryng15/rewindspace/raw/HEAD/extension --out rewindspace-linux-x64.vsix",
     "capture:listing": "npm run test:e2e -- listingCapture"
   },
   "devDependencies": {
