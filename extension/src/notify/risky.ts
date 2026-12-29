@@ -62,8 +62,9 @@ export function riskyAct(button: RiskyButton, note: ActionRiskyParams, d: RiskyA
       d.show(note);
       return;
     case "why":
-      // None of the files were captured: Coverage explains what is not
-      // protected (EXPERIENCE: Why and How to fix, T1.7.6).
+      // Offered when none can be restored and some were never captured:
+      // Coverage explains what is not protected (EXPERIENCE: Why and How
+      // to fix, T1.7.6).
       d.report("coverage");
       return;
   }
@@ -140,7 +141,7 @@ export function riskyText(p: ActionRiskyParams): RiskyText {
   const were = (n: number) => (n === 1 ? "was" : "were");
   const reasons = [
     missed > 0 ? `${count(missed)} ${were(missed)} never captured` : "",
-    changed > 0 ? `${count(changed)} ${were(changed)} changed by another action since` : "",
+    changed > 0 ? `${count(changed)} ${were(changed)} changed by a later action` : "",
     other > 0 ? `${count(other)} cannot be restored` : "",
   ]
     .filter((s) => s !== "")
@@ -151,15 +152,18 @@ export function riskyText(p: ActionRiskyParams): RiskyText {
     let none: string;
     if (missed === p.files) none = one ? "It was never captured." : "None of them were captured.";
     else if (changed === p.files) {
-      none = `${one ? "It was" : `All ${count(changed)} were`} changed by another action since.`;
+      none = `${one ? "It was" : `All ${count(changed)} were`} changed by a later action.`;
     } else if (other === p.files) none = `${one ? "It cannot" : "None of them can"} be restored.${why}`;
     else none = `None of them can be restored: ${reasons}.${why}`;
     return {
       message: `${head}. ${none}`,
-      buttons: [
-        { label: "Show", button: "show" },
-        { label: "Why", button: "why" },
-      ],
+      // Why opens Coverage, which explains only files never captured.
+      buttons: missed > 0
+        ? [
+            { label: "Show", button: "show" },
+            { label: "Why", button: "why" },
+          ]
+        : [{ label: "Show", button: "show" }],
     };
   }
   let tail: string;

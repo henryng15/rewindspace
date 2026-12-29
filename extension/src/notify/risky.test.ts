@@ -129,23 +129,23 @@ describe("riskyText reasons", () => {
 
   it("says each group on its own after the restorable count", () => {
     expect(message(198, { missed_version: 11, changed_by_other_action: 3, corrupt: 1, history_expired: 1 })).toBe(
-      `${head} 198 can be restored, 11 were never captured, 3 were changed by another action since, 2 cannot be restored. Show tells why.`,
+      `${head} 198 can be restored, 11 were never captured, 3 were changed by a later action, 2 cannot be restored. Show tells why.`,
     );
     expect(message(213, { changed_by_other_action: 1 })).toBe(
-      `${head} 213 can be restored, 1 was changed by another action since.`,
+      `${head} 213 can be restored, 1 was changed by a later action.`,
     );
     expect(message(211, { corrupt: 3 })).toBe(`${head} 211 can be restored, 3 cannot be restored. Show tells why.`);
   });
 
   it("says why none can be restored", () => {
-    expect(message(0, { changed_by_other_action: 214 })).toBe(`${head} All 214 were changed by another action since.`);
+    expect(message(0, { changed_by_other_action: 214 })).toBe(`${head} All 214 were changed by a later action.`);
     expect(message(0, { absence_unknown: 214 })).toBe(`${head} None of them can be restored. Show tells why.`);
     expect(message(0, { missed_version: 200, changed_by_other_action: 10, corrupt: 4 })).toBe(
-      `${head} None of them can be restored: 200 were never captured, 10 were changed by another action since, 4 cannot be restored. Show tells why.`,
+      `${head} None of them can be restored: 200 were never captured, 10 were changed by a later action, 4 cannot be restored. Show tells why.`,
     );
     const one = (why: string) => riskyText(note({ files: 1, bytes: 512, restorable: 0, not_restorable: { [why]: 1 } })).message;
     expect(one("changed_by_other_action")).toBe(
-      "Terminal command deleted 1 file (512 bytes). It was changed by another action since.",
+      "Terminal command deleted 1 file (512 bytes). It was changed by a later action.",
     );
     expect(one("corrupt")).toBe("Terminal command deleted 1 file (512 bytes). It cannot be restored. Show tells why.");
   });
