@@ -323,6 +323,8 @@ export interface ActionRiskyParams {
   bytes: number;
   /** Of files, how many can be restored; while paused, how many have a copy from before the pause that the undo puts back. */
   restorable: number;
+  /** The others of files by restore.Planner reason id, only those above 0; absent when all are restorable or the count failed. */
+  not_restorable?: Partial<Record<string, number>>;
   paused: boolean;
 }
 

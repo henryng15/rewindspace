@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -336,7 +337,7 @@ func TestAssessRisk(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			got, _, risky := assessRisk(root, c.files, lim, c.paused)
-			if risky != c.risky || risky && got != c.want {
+			if risky != c.risky || risky && !reflect.DeepEqual(got, c.want) {
 				t.Errorf("assessRisk = %+v, %v; want %+v, %v", got, risky, c.want, c.risky)
 			}
 		})
@@ -359,7 +360,7 @@ func TestAssessRisk(t *testing.T) {
 	}
 	noGit := t.TempDir()
 	want := proto.ActionRiskyParams{Change: proto.RiskyDeleted, Files: 30, Bytes: 300, Restorable: 15}
-	if got, _, risky := assessRisk(noGit, churn, lim, false); !risky || got != want {
+	if got, _, risky := assessRisk(noGit, churn, lim, false); !risky || !reflect.DeepEqual(got, want) {
 		t.Errorf("the root .git/ gone: assessRisk = %+v, %v; want %+v", got, risky, want)
 	}
 }

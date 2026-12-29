@@ -6,6 +6,7 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -424,5 +425,8 @@ func TestPausedRiskyCountMatchesPlan(t *testing.T) {
 	}
 	if p.Files != 20 || p.Restorable != 19 || ag.Action.Restorable == nil || *ag.Action.Restorable != 19 {
 		t.Errorf("action.risky files %d restorable %d, action.get restorable %v; want 20 and 19 in both", p.Files, p.Restorable, ag.Action.Restorable)
+	}
+	if want := map[string]int64{"corrupt": 1}; !maps.Equal(p.NotRestorable, want) {
+		t.Errorf("action.risky not_restorable %v, want %v", p.NotRestorable, want)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -85,7 +86,7 @@ func (h *writerAt) actionGetCount(id, startedSeq, since int64) (int64, map[strin
 // builders refuse two: one whose history holds another action's version
 // since the action started (the detector of T1.3.4 counted its copy), and
 // one whose copy is a missed marker. action.risky gives the count of
-// action.get.
+// action.get. T1.7.14: not_restorable counts the two refused by reason.
 func TestRiskyRestorableIsThePlanners(t *testing.T) {
 	h, notes := riskyWriter(t)
 	db := openMeta(t, h)
@@ -110,6 +111,10 @@ func TestRiskyRestorableIsThePlanners(t *testing.T) {
 	n, why := h.actionGetCount(p.ActionID, p.StartedSeq, 0)
 	if p.ActionID <= 0 || p.Change != proto.RiskyDeleted || p.Files != 25 || p.Restorable != n || n != 23 {
 		t.Errorf("action.risky %+v; action.get counts %d restorable, want 23 in both", p, n)
+	}
+	want := map[string]int64{string(restore.OtherActionBetween): 1, string(restore.MissedVersion): 1}
+	if !maps.Equal(p.NotRestorable, want) || p.Files-p.Restorable != 2 {
+		t.Errorf("not_restorable %v of %d files, %d restorable; want %v", p.NotRestorable, p.Files, p.Restorable, want)
 	}
 	if why["d/f00"] != restore.OtherActionBetween || why["d/f24"] != restore.MissedVersion {
 		t.Errorf("action.get refuses %v, want d/f00 %s and d/f24 %s", why, restore.OtherActionBetween, restore.MissedVersion)

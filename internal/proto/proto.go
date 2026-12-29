@@ -364,7 +364,12 @@ type ActionRiskyParams struct {
 	// counts the files with a copy from before the pause that the undo of
 	// the action puts back.
 	Restorable int64 `json:"restorable"`
-	Paused     bool  `json:"paused"` // the action was taken while paused
+	// NotRestorable counts the others of Files by the reason id of
+	// restore.Planner, of the same plan as Restorable (T1.7.14). Only
+	// reasons with a count are listed: it is absent when every file is
+	// restorable, and when the count failed.
+	NotRestorable map[string]int64 `json:"not_restorable,omitempty"`
+	Paused        bool             `json:"paused"` // the action was taken while paused
 }
 
 // CheckpointBarrierParams asks for a barrier (spec section 2.2).
