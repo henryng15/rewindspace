@@ -1,0 +1,75 @@
+# Marketplace (T1.8.10): publish the signed pre-release VSIX of a tag to the
+# VS Code Marketplace with Trusted Publishing, so no Marketplace token is kept.
+#
+# - Run by hand on a tag v* (workflow_dispatch, "Use workflow from" the tag)
+#   after the release run of that tag is green. A run on a branch does
+#   nothing.
+# - It lives apart from release.yml on purpose: a job with id-token: write can
+#   ask for an OIDC token with any audience. Here the token names
+#   marketplace.yml, so nothing in this job can get a Sigstore certificate
+#   with the identity of release.yml, the one users check.
+# - It publishes the VSIX of the GitHub pre-release only after checking its
+#   signature against release.yml at the same tag, before any npm code runs.
+#
+# The Marketplace publisher has a Trusted Publishing policy for this
+# repository, this file and the environment release (CONTRIBUTING.md,
+# Release). tests/workflows/release_test.go checks the gates. Actions are
+# pinned by commit SHA, as in release.yml.
+name: marketplace
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  marketplace:
+    name: publish to the Marketplace
+    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+      # vsce trades the OIDC token for a Marketplace credential that lasts
+      # 15 minutes.
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: download the signed VSIX
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir release \
+            --pattern rewindspace-linux-x64.vsix --pattern rewindspace-linux-x64.vsix.sigstore.json
+          ls -l release
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+
+      - name: check the signature
+        working-directory: release
+        run: |
+          cosign verify-blob --bundle rewindspace-linux-x64.vsix.sigstore.json \
+            --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com rewindspace-linux-x64.vsix
+
+      # vsce 4 needs Node 22 or later.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+
+      - name: npm ci
+        working-directory: extension
+        run: npm ci --ignore-scripts
+
+      - name: vsce publish
+        working-directory: extension
+        run: npx --no-install vsce publish --oidc --pre-release --packagePath ../release/rewindspace-linux-x64.vsix
