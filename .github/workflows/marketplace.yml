@@ -1,0 +1,14 @@
+# Publish to the Marketplace (T1.8.10): not implemented yet.
+name: marketplace
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  marketplace:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "not implemented"

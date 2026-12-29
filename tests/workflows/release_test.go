@@ -5,7 +5,8 @@ package workflows
 // a manual run only builds, even on a tag ref, so every job that signs,
 // releases or publishes runs only for a tag push; only the signing job gets
 // an OIDC token, and it builds nothing; the workflow never runs on a branch
-// push or a pull request. The file is read line by line, not with a YAML
+// push or a pull request. The Marketplace publish lives in marketplace.yml
+// (T1.8.10), whose OIDC identity is not the one the release is signed with. The file is read line by line, not with a YAML
 // parser (no dependency for one test): jobs are the keys indented by two
 // spaces under "jobs:", and a job's own keys are indented by four.
 
@@ -99,7 +100,16 @@ func TestReleaseWorkflowGates(t *testing.T) {
 			t.Errorf("job %s signs, releases or publishes, but its if: is %q, want it to hold %q", j.name, cond, tagPush)
 		}
 	}
-	for _, step := range []string{"cosign sign-blob", "gh release", "vsce publish", "ovsx publish"} {
+	// The Marketplace publish moved to marketplace.yml with Trusted
+	// Publishing (T1.8.10): no Marketplace token is left here.
+	for _, j := range jobs {
+		for _, gone := range []string{"vsce publish", "VSCE_PAT"} {
+			if j.contains(gone) {
+				t.Errorf("job %s in release.yml still has %q: the Marketplace publish belongs in marketplace.yml", j.name, gone)
+			}
+		}
+	}
+	for _, step := range []string{"cosign sign-blob", "gh release", "ovsx publish"} {
 		found := false
 		for _, j := range jobs {
 			found = found || (sensitive[j.name] && j.contains(step))
@@ -123,5 +133,79 @@ func TestReleaseWorkflowGates(t *testing.T) {
 				t.Errorf("job %s has id-token: write and runs %q", j.name, build)
 			}
 		}
+	}
+}
+
+// index returns the first line of the job that holds s, or -1.
+func (j job) index(s string) int {
+	for i, l := range j.lines {
+		if strings.Contains(l, s) {
+			return i
+		}
+	}
+	return -1
+}
+
+const tagDispatch = "github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v')"
+
+// The gates of .github/workflows/marketplace.yml (T1.8.10): run by hand on a
+// v* tag only, in the environment release; Trusted Publishing, so no secret;
+// the VSIX is checked against the signature release.yml made before any npm
+// code runs; nothing is built.
+func TestMarketplaceWorkflowGates(t *testing.T) {
+	head, jobs := readJobs(t, filepath.Join("..", "..", ".github", "workflows", "marketplace.yml"))
+	if len(jobs) == 0 {
+		t.Fatal("no job found in marketplace.yml")
+	}
+
+	var on []string
+	for _, l := range head {
+		if !strings.HasPrefix(strings.TrimSpace(l), "#") {
+			on = append(on, l)
+		}
+	}
+	trig := strings.Join(on, "\n")
+	for _, bad := range []string{"push", "pull_request", "schedule", "workflow_run", "release:"} {
+		if strings.Contains(trig, bad) {
+			t.Errorf("marketplace.yml triggers on %q", bad)
+		}
+	}
+	if !strings.Contains(trig, "workflow_dispatch:") {
+		t.Errorf("marketplace.yml should trigger on workflow_dispatch:\n%s", trig)
+	}
+
+	published := false
+	for _, j := range jobs {
+		if cond := j.jobIf(); !strings.Contains(cond, tagDispatch) {
+			t.Errorf("job %s: its if: is %q, want it to hold %q", j.name, cond, tagDispatch)
+		}
+		if !j.contains("    environment: release") {
+			t.Errorf("job %s does not run in the environment release", j.name)
+		}
+		for _, bad := range []string{"secrets.", "VSCE_PAT", "cosign sign-blob", "go build", "go run", "npm run", "npm install"} {
+			if j.contains(bad) {
+				t.Errorf("job %s has %q", j.name, bad)
+			}
+		}
+		if !j.contains("vsce publish") {
+			continue
+		}
+		published = true
+		if !j.contains("vsce publish --oidc") {
+			t.Errorf("job %s publishes without --oidc", j.name)
+		}
+		if !j.contains("id-token: write") {
+			t.Errorf("job %s publishes with --oidc but has no id-token: write", j.name)
+		}
+		verify, install, publish := j.index("cosign verify-blob"), j.index("npm ci --ignore-scripts"), j.index("vsce publish --oidc")
+		if verify < 0 || install < 0 || !(verify < install && install < publish) {
+			t.Errorf("job %s: want cosign verify-blob (line %d), then npm ci --ignore-scripts (line %d), then vsce publish --oidc (line %d)", j.name, verify, install, publish)
+		}
+		if !j.contains("/.github/workflows/release.yml@") {
+			t.Errorf("job %s does not check the signature against the identity of release.yml", j.name)
+		}
+	}
+	if !published {
+		t.Error("no job in marketplace.yml runs vsce publish")
 	}
 }
