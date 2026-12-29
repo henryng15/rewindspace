@@ -171,11 +171,18 @@ func (j job) index(s string) int {
 	return -1
 }
 
-const marketplaceCall = "    uses: ./.github/workflows/marketplace.yml"
+const (
+	marketplaceCall = "    uses: ./.github/workflows/marketplace.yml"
+	thisRepo        = "github.repository == 'henryng15/rewindspace'"
+)
 
 // The gates of .github/workflows/marketplace.yml (T1.8.10): only called by
-// release.yml (workflow_call), so it runs for a v* tag push only, in the
-// environment release; Trusted Publishing, so no secret; the VSIX is checked
+// release.yml (workflow_call), so it runs for a v* tag push only. The
+// repository is public, so any repository can call it: its job runs only in
+// this one (the caller's repository is github.repository), and it runs in
+// the environment marketplace, the one the Marketplace policy names, which no
+// earlier pushed version of this file used (81b4259 called it without the
+// repository check and in the environment release); Trusted Publishing, so no secret; the VSIX is checked
 // against the signature release.yml made before any npm code runs; nothing
 // is built.
 func TestMarketplaceWorkflowGates(t *testing.T) {
@@ -202,11 +209,11 @@ func TestMarketplaceWorkflowGates(t *testing.T) {
 
 	published := false
 	for _, j := range jobs {
-		if cond := j.jobIf(); !strings.Contains(cond, tagPush) {
-			t.Errorf("job %s: its if: is %q, want it to hold %q", j.name, cond, tagPush)
+		if cond := j.jobIf(); !strings.Contains(cond, tagPush) || !strings.Contains(cond, thisRepo) {
+			t.Errorf("job %s: its if: is %q, want it to hold %q and %q", j.name, cond, thisRepo, tagPush)
 		}
-		if !j.contains("    environment: release") {
-			t.Errorf("job %s does not run in the environment release", j.name)
+		if !j.contains("    environment: marketplace") {
+			t.Errorf("job %s does not run in the environment marketplace", j.name)
 		}
 		for _, bad := range []string{"secrets.", "VSCE_PAT", "cosign sign-blob", "go build", "go run", "npm run", "npm install"} {
 			if j.contains(bad) {
