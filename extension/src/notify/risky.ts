@@ -62,8 +62,9 @@ export function riskyAct(button: RiskyButton, note: ActionRiskyParams, d: RiskyA
       d.show(note);
       return;
     case "why":
-      // None of the files were captured: Coverage explains what is not
-      // protected (EXPERIENCE: Why and How to fix, T1.7.6).
+      // Offered when none can be restored and some were never captured:
+      // Coverage explains what is not protected (EXPERIENCE: Why and How
+      // to fix, T1.7.6).
       d.report("coverage");
       return;
   }
@@ -132,20 +133,42 @@ export function riskyText(p: ActionRiskyParams): RiskyText {
       ],
     };
   }
+  // The files undo would not restore, by why (T1.7.14). Every file not
+  // named as missed or changed is "other", also when no reason came.
+  const missed = p.not_restorable?.["missed_version"] ?? 0;
+  const changed = p.not_restorable?.["changed_by_other_action"] ?? 0;
+  const other = p.files - r - missed - changed;
+  const were = (n: number) => (n === 1 ? "was" : "were");
+  const reasons = [
+    missed > 0 ? `${count(missed)} ${were(missed)} never captured` : "",
+    changed > 0 ? `${count(changed)} ${were(changed)} changed by a later action` : "",
+    other > 0 ? `${count(other)} cannot be restored` : "",
+  ]
+    .filter((s) => s !== "")
+    .join(", ");
+  const why = other > 0 ? " Show tells why." : "";
   if (r === 0) {
-    const none = p.files === 1 ? "It was never captured." : "None of them were captured.";
+    const one = p.files === 1;
+    let none: string;
+    if (missed === p.files) none = one ? "It was never captured." : "None of them were captured.";
+    else if (changed === p.files) {
+      none = `${one ? "It was" : `All ${count(changed)} were`} changed by a later action.`;
+    } else if (other === p.files) none = `${one ? "It cannot" : "None of them can"} be restored.${why}`;
+    else none = `None of them can be restored: ${reasons}.${why}`;
     return {
       message: `${head}. ${none}`,
-      buttons: [
-        { label: "Show", button: "show" },
-        { label: "Why", button: "why" },
-      ],
+      // Why opens Coverage, which explains only files never captured.
+      buttons: missed > 0
+        ? [
+            { label: "Show", button: "show" },
+            { label: "Why", button: "why" },
+          ]
+        : [{ label: "Show", button: "show" }],
     };
   }
   let tail: string;
   if (r < p.files) {
-    const lost = p.files - r;
-    tail = `${count(r)} can be restored, ${count(lost)} ${lost === 1 ? "was" : "were"} never captured.`;
+    tail = `${count(r)} can be restored, ${reasons}.${why}`;
   } else {
     tail = p.files === 1 ? "It can be restored." : `All ${count(r)} can be restored.`;
   }

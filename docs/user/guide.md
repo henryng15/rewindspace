@@ -162,8 +162,10 @@ When one action deletes at least 20 files, or changes at least 50 MiB, Rewindspa
 
 `Terminal command deleted 214 files (38.2 MiB). 198 can be restored, 16 were never captured.`
 
+Files that cannot be restored are counted by reason: those never captured, those changed by a later action (undo skips them, so they stay as they are now), and all others together, for which **Show** tells why.
+
 - **Show** opens the action in the Timeline, expanded, so you see which files cannot be restored and why.
-- **Why** (when no file was captured) opens the Coverage section of the Protection Report.
+- **Why** (when none can be restored and some were never captured) opens the Coverage section of the Protection Report.
 - **Restore 198 files** opens the [restore preview](#restore) of the action's undo. Nothing is written before you confirm.
 - **Resume and review** (for an action taken while paused) resumes protection, waits for the scan of what changed while paused, then opens the preview of that action's undo: `Bring back 150 files as they were before the pause (15:02)?`
 

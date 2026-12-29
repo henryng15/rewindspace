@@ -34,6 +34,7 @@ function note(over: Partial<ActionRiskyParams> = {}): ActionRiskyParams {
     files: 214,
     bytes: BYTES,
     restorable: 198,
+    not_restorable: { missed_version: 16 },
     paused: false,
     ...over,
   };
@@ -60,7 +61,7 @@ describe("riskyText", () => {
     expect(riskyText(all).message).toBe("Terminal command deleted 214 files (38.2 MiB). All 214 can be restored.");
     expect(labels(all)).toEqual(["Restore 214 files", "Show"]);
 
-    const none = note({ restorable: 0 });
+    const none = note({ restorable: 0, not_restorable: { missed_version: 214 } });
     expect(riskyText(none).message).toBe("Terminal command deleted 214 files (38.2 MiB). None of them were captured.");
     expect(labels(none)).toEqual(["Show", "Why"]);
   });
@@ -107,16 +108,65 @@ describe("riskyText", () => {
     expect(riskyText(note({ files: 1, restorable: 1, bytes: 512 })).message).toBe(
       "Terminal command deleted 1 file (512 bytes). It can be restored.",
     );
-    expect(riskyText(note({ files: 1, restorable: 0, bytes: 512 })).message).toBe(
+    expect(riskyText(note({ files: 1, restorable: 0, bytes: 512, not_restorable: { missed_version: 1 } })).message).toBe(
       "Terminal command deleted 1 file (512 bytes). It was never captured.",
     );
-    expect(riskyText(note({ files: 1204, restorable: 1203 })).message).toBe(
+    expect(riskyText(note({ files: 1204, restorable: 1203, not_restorable: { missed_version: 1 } })).message).toBe(
       "Terminal command deleted 1,204 files (38.2 MiB). 1,203 can be restored, 1 was never captured.",
     );
     expect(riskyText(note({ paused: true, restorable: 1 })).message).toContain(
       "1 has a copy from before the pause; changes made after the pause were not saved.",
     );
     expect(labels(note({ restorable: 1 }))).toEqual(["Restore 1 file", "Show"]);
+  });
+});
+
+// T1.7.14: each reason a file cannot be restored is counted on its own.
+describe("riskyText reasons", () => {
+  const head = "Terminal command deleted 214 files (38.2 MiB).";
+  const message = (restorable: number, not_restorable: Record<string, number>, files = 214) =>
+    riskyText(note({ files, restorable, not_restorable })).message;
+
+  it("says each group on its own after the restorable count", () => {
+    expect(message(198, { missed_version: 11, changed_by_other_action: 3, corrupt: 1, history_expired: 1 })).toBe(
+      `${head} 198 can be restored, 11 were never captured, 3 were changed by a later action, 2 cannot be restored. Show tells why.`,
+    );
+    expect(message(213, { changed_by_other_action: 1 })).toBe(
+      `${head} 213 can be restored, 1 was changed by a later action.`,
+    );
+    expect(message(211, { corrupt: 3 })).toBe(`${head} 211 can be restored, 3 cannot be restored. Show tells why.`);
+  });
+
+  it("says why none can be restored", () => {
+    expect(message(0, { changed_by_other_action: 214 })).toBe(`${head} All 214 were changed by a later action.`);
+    expect(message(0, { absence_unknown: 214 })).toBe(`${head} None of them can be restored. Show tells why.`);
+    expect(message(0, { missed_version: 200, changed_by_other_action: 10, corrupt: 4 })).toBe(
+      `${head} None of them can be restored: 200 were never captured, 10 were changed by a later action, 4 cannot be restored. Show tells why.`,
+    );
+    const one = (why: string) => riskyText(note({ files: 1, bytes: 512, restorable: 0, not_restorable: { [why]: 1 } })).message;
+    expect(one("changed_by_other_action")).toBe(
+      "Terminal command deleted 1 file (512 bytes). It was changed by a later action.",
+    );
+    expect(one("corrupt")).toBe("Terminal command deleted 1 file (512 bytes). It cannot be restored. Show tells why.");
+  });
+
+  // The daemon sends restorable 0 and no reasons when its count failed.
+  it("claims no reason it was not given", () => {
+    const p = note({ restorable: 0 });
+    delete p.not_restorable;
+    expect(riskyText(p).message).toBe(`${head} None of them can be restored. Show tells why.`);
+  });
+});
+
+// Review of PR 184: Why opens Coverage, which explains only missed files.
+describe("riskyText Why button", () => {
+  const none = (not_restorable: Record<string, number>) => labels(note({ restorable: 0, not_restorable }));
+
+  it("is offered with none restorable only when some files were never captured", () => {
+    expect(none({ changed_by_other_action: 214 })).toEqual(["Show"]);
+    expect(none({ history_expired: 214 })).toEqual(["Show"]);
+    expect(none({ changed_by_other_action: 200, corrupt: 14 })).toEqual(["Show"]);
+    expect(none({ missed_version: 1, changed_by_other_action: 213 })).toEqual(["Show", "Why"]);
   });
 });
 

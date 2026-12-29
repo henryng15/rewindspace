@@ -317,6 +317,7 @@ const samples: Record<string, unknown> = {
     files: 214,
     bytes: 40055603,
     restorable: 198,
+    not_restorable: { missed_version: 13, changed_by_other_action: 3 },
     paused: false,
   } satisfies DeepRequired<ActionRiskyParams>,
   [`${Method.RestorePlan}.params.json`]: {
