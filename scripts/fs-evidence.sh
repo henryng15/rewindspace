@@ -199,7 +199,6 @@ commit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
 	echo "# Filesystem evidence run"
 	echo
 	echo "- date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-	echo "- host: $(uname -n)"
 	echo "- kernel: $kernel (before 6.13: $before613)"
 	# shellcheck source=/dev/null
 	echo "- distro: $(. /etc/os-release && echo "$PRETTY_NAME")"
@@ -271,8 +270,10 @@ setup() {
 
 if ((!racy_only)); then
 	sudo -v || die "sudo is needed to mount the images"
-	# Keep the sudo ticket, so that unmounting does not prompt mid-run.
-	while sudo -n -v 2>/dev/null; do sleep 60; done >/dev/null 2>&1 &
+	# Keep the sudo ticket, so that unmounting does not prompt mid-run; the
+	# loop ends with this script, even if it is killed.
+	main_pid=$$
+	while kill -0 "$main_pid" 2>/dev/null && sudo -n -v 2>/dev/null; do sleep 60; done >/dev/null 2>&1 &
 	keepalive=$!
 
 	for t in "${types[@]}"; do
