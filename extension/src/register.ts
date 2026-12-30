@@ -3,7 +3,7 @@
 // question, register it, and remember the answer per folder. Free of
 // `vscode`; the extension passes callbacks for the UI.
 
-import { RpcError } from "./daemon/rpc";
+import { CONNECTION_CLOSED, RpcError } from "./daemon/rpc";
 import {
   ErrorCode,
   Method,
@@ -170,9 +170,15 @@ export class Registrar {
     await this.deps.registered(folder, result.workspace_id);
   }
 
-  /** A call lost with the connection, which the next connection's sync retries. */
+  /**
+   * A call lost with the connection, which the next connection's sync retries.
+   * A call the closing connection rejects counts even while the client still
+   * says connected: the rpc rejects its calls on the socket close before the
+   * client leaves "connected", and a disposed client never leaves it (issue #182).
+   */
   private lostConnection(err: unknown): boolean {
-    return !(err instanceof RpcError) && !this.deps.connected();
+    if (err instanceof RpcError) return false;
+    return !this.deps.connected() || (err instanceof Error && err.message === CONNECTION_CLOSED);
   }
 
   /** The EXPERIENCE copy of a refused registration. */
