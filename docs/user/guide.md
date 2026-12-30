@@ -32,7 +32,7 @@ To install by hand, download `rewindspace-linux-x64.vsix` from the [GitHub relea
 code --install-extension rewindspace-linux-x64.vsix
 ```
 
-Each GitHub release also holds `SHA256SUMS` and a Sigstore signature (`.sigstore.json`) for each file, to check the download.
+Each GitHub release also holds `SHA256SUMS` and a Sigstore signature (`.sigstore.json`) for the VSIX and for each binary. To check a download, run `sha256sum -c --ignore-missing SHA256SUMS` in its folder, and check its signature with `cosign verify-blob` as [Release](../../CONTRIBUTING.md#release) in CONTRIBUTING shows.
 
 Reload the window. The package holds two programs:
 
