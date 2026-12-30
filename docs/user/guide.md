@@ -20,11 +20,19 @@ macOS and native Windows are not supported yet.
 
 ## Install
 
-Rewindspace is not on the VS Code Marketplace or Open VSX yet. Build the package from the repository, as [Package the VSIX](../../CONTRIBUTING.md#package-the-vsix) in CONTRIBUTING describes, then install it from a terminal (on WSL2, a terminal of the Remote - WSL window):
+Rewindspace is a pre-release on the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=henryng15.rewindspace) and on [Open VSX](https://open-vsx.org/extension/henryng15/rewindspace). In the Extensions view, search for `Rewindspace` and choose **Install**. On WSL2, install it in the Remote - WSL window, so it runs on the Linux side. From a terminal (on WSL2, a terminal of the Remote - WSL window):
+
+```
+code --install-extension henryng15.rewindspace --pre-release
+```
+
+To install by hand, download `rewindspace-linux-x64.vsix` from the [GitHub releases](https://github.com/henryng15/rewindspace/releases), or build it as [Package the VSIX](../../CONTRIBUTING.md#package-the-vsix) in CONTRIBUTING describes, then run:
 
 ```
 code --install-extension rewindspace-linux-x64.vsix
 ```
+
+Each GitHub release also holds `SHA256SUMS` and a Sigstore signature (`.sigstore.json`) for the VSIX and for each binary. To check a download, run `sha256sum -c --ignore-missing SHA256SUMS` in its folder, and check its signature with `cosign verify-blob` as [Release](../../CONTRIBUTING.md#release) in CONTRIBUTING shows.
 
 Reload the window. The package holds two programs:
 
@@ -270,6 +278,5 @@ These are planned for the Phase 1 beta and are not in the current version:
 - A command to protect a folder later, and a command to stop protecting a folder.
 - Recovery from the command line: `rws timeline`, `rws history`, `rws restore`.
 - Gap rows on the Timeline, and the storage details above.
-- Publication on the VS Code Marketplace and Open VSX.
 
 [Limitations](limitations.md) lists what else is not done yet.
