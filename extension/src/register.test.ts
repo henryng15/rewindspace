@@ -263,6 +263,22 @@ describe("Registrar", () => {
     expect(deps.ask).toHaveBeenCalledWith(PROTECT, ["Protect", "Not now", "Never"]);
   });
 
+  // A disposed client still says connected but sends nothing more: the next
+  // folder's call is not sent (review S1 of PR 186).
+  it("shows no error for the next registrations after the connection closed under a disposed client (review S1)", async () => {
+    const { deps, registrar } = setup({
+      folders: [app, api],
+      decisions: {
+        [app.path]: { decision: "protect", protectSecrets: false },
+        [api.path]: { decision: "protect", protectSecrets: false },
+      },
+      registerErrors: [new Error(CONNECTION_CLOSED), new NotSentError("not connected to the background service")],
+    });
+    await registrar().sync();
+    expect(deps.error).not.toHaveBeenCalled();
+    expect(deps.registered).not.toHaveBeenCalled();
+  });
+
   it("still shows a timed-out registration while connected", async () => {
     const { deps, registrar } = setup({
       decisions: { [app.path]: { decision: "protect", protectSecrets: false } },
