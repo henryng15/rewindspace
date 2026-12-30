@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { RpcError } from "./daemon/rpc";
+import { CONNECTION_CLOSED, NotSentError, RpcError } from "./daemon/rpc";
 import { ErrorCode, Method, type WorkspaceProbeResult } from "./protocol";
 import { type Decision, type Folder, protectPrompt, Registrar, type RegisterDeps } from "./register";
 
@@ -233,6 +233,59 @@ describe("Registrar", () => {
     state.connected = true;
     await r.sync();
     expect(deps.registered).toHaveBeenCalledWith(app, `id:${app.path}`);
+  });
+
+  // The connection closes under a call before the client leaves "connected":
+  // the rpc rejects its pending calls on the socket close, and the client sets
+  // its state only after that, or never once it is disposed (issue #182).
+  it("shows no error for a registration the closing connection rejects while still connected (issue #182)", async () => {
+    const { deps, registrar } = setup({
+      decisions: { [app.path]: { decision: "protect", protectSecrets: false } },
+      registerErrors: [new Error(CONNECTION_CLOSED)],
+    });
+    const r = registrar();
+    await r.sync();
+    expect(deps.error).not.toHaveBeenCalled();
+    expect(deps.registered).not.toHaveBeenCalled();
+
+    await r.sync();
+    expect(deps.registered).toHaveBeenCalledWith(app, `id:${app.path}`);
+  });
+
+  it("shows no error for a probe the closing connection rejects while still connected, and offers at the next sync (issue #182)", async () => {
+    const { deps, registrar } = setup({ probeErrors: [new NotSentError(CONNECTION_CLOSED)], answers: protectNo });
+    const r = registrar();
+    await r.sync();
+    expect(deps.error).not.toHaveBeenCalled();
+    expect(deps.ask).not.toHaveBeenCalled();
+
+    await r.sync();
+    expect(deps.ask).toHaveBeenCalledWith(PROTECT, ["Protect", "Not now", "Never"]);
+  });
+
+  // A disposed client still says connected but sends nothing more: the next
+  // folder's call is not sent (review S1 of PR 186).
+  it("shows no error for the next registrations after the connection closed under a disposed client (review S1)", async () => {
+    const { deps, registrar } = setup({
+      folders: [app, api],
+      decisions: {
+        [app.path]: { decision: "protect", protectSecrets: false },
+        [api.path]: { decision: "protect", protectSecrets: false },
+      },
+      registerErrors: [new Error(CONNECTION_CLOSED), new NotSentError("not connected to the background service")],
+    });
+    await registrar().sync();
+    expect(deps.error).not.toHaveBeenCalled();
+    expect(deps.registered).not.toHaveBeenCalled();
+  });
+
+  it("still shows a timed-out registration while connected", async () => {
+    const { deps, registrar } = setup({
+      decisions: { [app.path]: { decision: "protect", protectSecrets: false } },
+      registerErrors: [new Error("workspace.register timed out after 30000 ms")],
+    });
+    await registrar().sync();
+    expect(deps.error).toHaveBeenCalledWith("Rewindspace could not protect app: workspace.register timed out after 30000 ms");
   });
 
   it("explains a refused filesystem once per session and does not offer it (P1-FR-02)", async () => {
