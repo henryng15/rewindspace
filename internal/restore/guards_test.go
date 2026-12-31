@@ -112,7 +112,7 @@ func TestExactRestoreCompleteSinceBoundary(t *testing.T) {
 }
 
 // Pins !intact(h) in exact restore (issue #154, section 5.7.5): a path first
-// seen before the checkpoint whose earlier versions are gone may have existed
+// seen at the checkpoint whose earlier versions are gone may have existed
 // then, so it is absence_unknown and never deleted.
 func TestExactRestoreNeverDeletesAPrunedHistory(t *testing.T) {
 	e := newEnv(t)
