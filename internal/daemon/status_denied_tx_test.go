@@ -77,3 +77,39 @@ func execSQL(t *testing.T, db *sql.DB, query string) {
 		t.Fatal(err)
 	}
 }
+
+// Issue #107: every open gap of a batch keeps the id of its own row, so a
+// file that becomes readable ends its gap and no other. Two files become
+// readable one after the other: whatever order the batch had, a mix up of
+// the ids ends a wrong gap.
+func TestStatusDeniedGapsOwnRow(t *testing.T) {
+	r, id, root := deniedWorkspace(t, "a", "b", "c")
+	statusOf(t, r, id)
+	unreadable := map[string]bool{"a": true, "b": true, "c": true}
+	check := func() {
+		t.Helper()
+		seen := 0
+		for _, g := range gapsOf(t, r, id) {
+			if g.Reason != "read_denied" {
+				continue
+			}
+			seen++
+			if open := g.ToMS == 0; open != unreadable[g.Scope] {
+				t.Fatalf("gap of %s open = %v, want %v", g.Scope, open, unreadable[g.Scope])
+			}
+		}
+		if seen != 3 {
+			t.Fatalf("%d read_denied gaps, want 3", seen)
+		}
+	}
+	check()
+	for n, p := range []string{"a", "b"} {
+		if err := os.Chmod(filepath.Join(root, p), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		waitRefused(t, captureOf(r, id), 2-n)
+		statusOf(t, r, id)
+		unreadable[p] = false
+		check()
+	}
+}
