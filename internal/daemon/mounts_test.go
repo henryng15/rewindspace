@@ -760,3 +760,93 @@ func TestUndoRestoreSkipsUnsupportedSubtree(t *testing.T) {
 		t.Errorf("pre-restore checkpoint of the undo %+v, want reason %s", rec.Pre, restore.UnsupportedFilesystem)
 	}
 }
+
+// Issue #71 item 3: a tmpfs mounted over a target's folder after the apply
+// took its view of the mounts, before the poll finds it, is not written
+// into; the file it hides stays and the rest of the restore goes on.
+func TestApplyMountAfterPlan(t *testing.T) {
+	if !inMountNS(t) {
+		return
+	}
+	r, root := nsRegistry(t)
+	ctx := context.Background()
+	rels := []string{"t/seed", "t/d/deep", "out"}
+	for _, rel := range rels {
+		writeFile(t, filepath.Join(root, rel), "v1")
+	}
+	id := register(t, r, root, false)
+	for _, rel := range rels {
+		waitLatest(t, r, id, rel, content("v1"))
+	}
+	for _, rel := range rels {
+		writeFile(t, filepath.Join(root, rel), "v2")
+	}
+	wantOK(t, barrier(t, r, id, 10*time.Second))
+	c := captureOf(r, id)
+	var plan restore.Plan
+	for _, rel := range rels {
+		p, err := c.planner().File(ctx, queryInt(t, r, id, `SELECT v.id FROM versions v JOIN paths p ON p.id = v.path_id
+			WHERE p.rel_path = '`+rel+`' ORDER BY v.seq LIMIT 1`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan.Items = append(plan.Items, p.Items...)
+	}
+	a := c.applier() // before the mount: the old view
+	mountTmpfs(t, filepath.Join(root, "t"))
+	res, err := a.Apply(ctx, plan, restore.PolicyOverwrite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []restore.Result{
+		{Path: "out", Outcome: restore.Applied},
+		{Path: "t/d/deep", Outcome: restore.Skipped, Reason: restore.UnsupportedFilesystem},
+		{Path: "t/seed", Outcome: restore.Skipped, Reason: restore.UnsupportedFilesystem},
+	}
+	if !slices.Equal(res, want) {
+		t.Errorf("results %+v, want %+v", res, want)
+	}
+	if es, err := os.ReadDir(filepath.Join(root, "t")); err != nil || len(es) != 0 {
+		t.Errorf("in the tmpfs: %v, %v; want nothing", es, err)
+	}
+	umount(t, filepath.Join(root, "t"))
+	for rel, want := range map[string]string{"t/seed": "v2", "t/d/deep": "v2", "out": "v1"} {
+		if got := readFileOr(t, filepath.Join(root, rel)); got != want {
+			t.Errorf("%s = %q, want %q", rel, got, want)
+		}
+	}
+}
+
+// Issue #71 (review of PR #193): the capture gives the apply engine the
+// mount ids of the view in force, so a restore into a supported bind mount
+// that the poll has seen is applied.
+func TestApplyIntoKnownBindMount(t *testing.T) {
+	if !inMountNS(t) {
+		return
+	}
+	r, root := nsRegistry(t)
+	ctx := context.Background()
+	outside := realTemp(t)
+	writeFile(t, filepath.Join(outside, "f"), "v1")
+	bindMount(t, outside, filepath.Join(root, "b"))
+	id := register(t, r, root, false)
+	waitLatest(t, r, id, "b/f", content("v1"))
+	writeFile(t, filepath.Join(root, "b/f"), "v2")
+	wantOK(t, barrier(t, r, id, 10*time.Second))
+	c := captureOf(r, id)
+	plan, err := c.planner().File(ctx, queryInt(t, r, id, `SELECT v.id FROM versions v JOIN paths p ON p.id = v.path_id
+		WHERE p.rel_path = 'b/f' ORDER BY v.seq LIMIT 1`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := c.applier().Apply(ctx, plan, restore.PolicyOverwrite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []restore.Result{{Path: "b/f", Outcome: restore.Applied}}; !slices.Equal(res, want) {
+		t.Errorf("results %+v, want %+v", res, want)
+	}
+	if got := readFileOr(t, filepath.Join(root, "b/f")); got != "v1" {
+		t.Errorf("b/f = %q, want %q", got, "v1")
+	}
+}

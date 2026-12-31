@@ -100,6 +100,20 @@ func (c *wsCapture) unsupportedDirs() []string {
 	return slices.Sorted(maps.Keys(c.fence.Unsupported))
 }
 
+// mountIDs returns the mount id of each mount point of the view in force
+// (restore.Applier.Mounts). A table without ids gives none.
+func (c *wsCapture) mountIDs() map[string]uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ids := map[string]uint64{}
+	for rel, m := range c.tops {
+		if m.ID != 0 {
+			ids[rel] = uint64(m.ID)
+		}
+	}
+	return ids
+}
+
 // planner returns the restore planner of the workspace. Nothing in its
 // unsupported subtrees is ever a plan item (spec 4.3 and 6.3). Git objects
 // come from its gitlinks folder (T1.4.8), unprotected as the status says

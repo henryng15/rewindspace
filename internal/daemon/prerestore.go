@@ -251,12 +251,13 @@ func (c *wsCapture) statBeneath(rel string) (unix.Stat_t, error) {
 }
 
 // applier is the apply engine of the workspace, with its pre-restore
-// checkpoint, its journal and the unsupported subtrees of the mount table
-// in force, which every apply, resume, rollback and undo skips (spec 6.3).
+// checkpoint, its journal, and the unsupported subtrees and mount ids of
+// the mount table in force: every apply, resume, rollback and undo skips
+// those subtrees and any folder on another mount (spec 6.3).
 func (c *wsCapture) applier() *restore.Applier {
 	return &restore.Applier{Root: c.root, Objects: c.objs, GitLinks: filepath.Join(c.dir, gitlinksDir), Snapshots: c,
 		Journal:     restoreJournal{MetaJournal: &restore.MetaJournal{Meta: c.meta}, c: c},
-		Unsupported: c.unsupportedDirs(), OnSkip: c.restoreSkipped}
+		Unsupported: c.unsupportedDirs(), Mounts: c.mountIDs(), OnSkip: c.restoreSkipped}
 }
 
 // restoreJournal is the journal of the restores of the workspace. Once a
