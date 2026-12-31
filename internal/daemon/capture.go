@@ -227,9 +227,6 @@ type wsCapture struct {
 	// (capture.Stats.IngestGone) at that time.
 	ingestTotal, ingestGone int
 	ingestFed               bool
-	// denied holds the files that cannot be read, with the time each was
-	// first refused.
-	denied map[string]int64
 	// owed holds, by seq, each tombstone and missed marker handed over
 	// and not given to the timeline yet.
 	owed map[int64]owedMark
@@ -307,7 +304,7 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		rescan: make(chan struct{}, 1),
 		marks:  make(chan struct{}, marksInFlight),
 		scope:  st.scope, watched: st.scope, protectSecrets: st.protectSecrets,
-		paths: map[string]int64{}, owed: map[int64]owedMark{}, denied: map[string]int64{},
+		paths: map[string]int64{}, owed: map[int64]owedMark{},
 		syncs: map[uint32]chan struct{}{}, hurryCh: make(chan struct{}),
 		reg: r, dir: dir, keyInFile: keySrc == store.KeyInFile, defaultQuota: quotaFor(dir),
 		quotaGiB: st.settings.QuotaGiB, protectGitDir: st.settings.ProtectGitDir,
@@ -1212,7 +1209,6 @@ func (c *wsCapture) read(j job) capture.Result {
 		}
 		return changed
 	}
-	c.setDenied(w.Path, res.Status == capture.ReadDenied)
 	switch res.Status {
 	case capture.ReadDone:
 		if res.Stat.Mode&syscall.S_IFMT == syscall.S_IFREG && res.Stat.Size > c.maxBytes.Load() {
@@ -1302,17 +1298,6 @@ func (s *sourceReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// setDenied keeps whether the file rel cannot be read, for its gap.
-func (c *wsCapture) setDenied(rel string, denied bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !denied {
-		delete(c.denied, rel)
-	} else if _, ok := c.denied[rel]; !ok {
-		c.denied[rel] = time.Now().UnixMilli()
-	}
-}
-
 // storeLocked runs f, which takes a store lock, at the normal priority
 // when j is an ingest read: those run on a low-priority pool thread
 // (offerIngest), and a writer waiting for the lock must not wait for a
@@ -1376,7 +1361,6 @@ func (c *wsCapture) rename(j job) capture.Result {
 		c.log.Error("rename: cannot read the source version", "from", w.From, "to", w.Path, "err", err)
 		return changed
 	}
-	c.setDenied(w.From, false)
 	// The time the rename was received, however late it is handled (issue
 	// #167).
 	at := changedAt(w, time.Now())
@@ -1405,7 +1389,6 @@ func (c *wsCapture) rename(j job) capture.Result {
 // in owed until marked has handled the outcome. The row's seq, not the
 // time of its commit, orders it among the versions of its path.
 func (c *wsCapture) mark(j job, kind int64, at time.Time) {
-	c.setDenied(j.w.Path, false)
 	found := noEvent(j.w)
 	scanned := found && kind == store.VersionTombstone && c.countScanDeletes()
 	c.marks <- struct{}{}
