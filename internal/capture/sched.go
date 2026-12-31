@@ -3277,7 +3277,7 @@ func (s *Scheduler) Stats() Stats {
 		}
 	}
 	for _, f := range s.flights {
-		if f.recheck {
+		if f.recheck && !f.dirtied {
 			continue // the content is stored: the second read only checks it
 		}
 		st.Pending++
