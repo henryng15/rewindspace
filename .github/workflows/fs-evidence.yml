@@ -1,0 +1,90 @@
+# Filesystem evidence runs for the allow-list of spec 6.1 (T1.8.9); see
+# docs/spikes/filesystem-evidence.md. Run by hand only.
+name: fs-evidence
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  filesystems:
+    name: ext4, btrfs and xfs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: install the mkfs tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends btrfs-progs xfsprogs
+
+      # As in ci.yml: without this the tests that need a user namespace
+      # (S-13, the real watch limit) skip.
+      - name: allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: filesystem evidence runs
+        run: scripts/fs-evidence.sh --output "$RUNNER_TEMP/fs-evidence/results.md"
+
+      - name: job summary
+        if: always()
+        run: |
+          f="$RUNNER_TEMP/fs-evidence/results.md"
+          if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; else echo "no results file: the script stopped before writing it" >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: fs-evidence
+          path: ${{ runner.temp }}/fs-evidence/
+
+  # T1.8.9 also wants TestRacyRuleOnThisKernel on a kernel before 6.13. The
+  # ubuntu-24.04 image has a newer one; ubuntu-22.04 has 6.8.
+  old-kernel:
+    name: racy rule before 6.13
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # The job is evidence only on a kernel before 6.13: fail if the image
+      # moved to a newer one.
+      - name: kernel before 6.13
+        run: |
+          k="$(uname -r)"; k="${k%%-*}"
+          if [ "$(printf '%s\n' "$k" 6.13 | sort -V | head -n1)" = 6.13 ]; then
+            echo "kernel $(uname -r) is not before 6.13: this job gives no evidence" >&2
+            exit 1
+          fi
+
+      - name: TestRacyRuleOnThisKernel
+        run: scripts/fs-evidence.sh --racy-only --output "$RUNNER_TEMP/fs-evidence/results.md"
+
+      - name: job summary
+        if: always()
+        run: |
+          f="$RUNNER_TEMP/fs-evidence/results.md"
+          if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; else echo "no results file: the script stopped before writing it" >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: fs-evidence-old-kernel
+          path: ${{ runner.temp }}/fs-evidence/

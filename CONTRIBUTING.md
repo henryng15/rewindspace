@@ -74,6 +74,10 @@ cd ..
 - Protocol golden tests (`testdata/protocol/`) run inside `go test` and `npm test`; there is no separate step.
 - **Power-loss suite** (T1.8.2, [S6](docs/spikes/S6.md)): not in `ci`, it runs nightly ([.github/workflows/nightly.yml](.github/workflows/nightly.yml)). Locally it needs FUSE (`/dev/fuse`, `fusermount3`), git, cmake, a C++ compiler and pkg-config, no root: `RWS_LAZYFS="$(tests/fault/powerloss/build-lazyfs.sh)" go test ./tests/fault/powerloss/`. Without `RWS_LAZYFS` its tests skip.
 
+## Filesystem evidence runs
+
+The runs behind the supported filesystems (T1.8.9) are not part of `ci`: `scripts/fs-evidence.sh` mounts ext4, btrfs and xfs images (needs `sudo`, `btrfs-progs`, `xfsprogs`, `vim`) and runs the capture tests on each. `--dry-run` shows the commands without `sudo`. See [filesystem evidence](docs/spikes/filesystem-evidence.md).
+
 ## Run the daemon and CLI
 
 Start the daemon in one terminal; it stays in the foreground and logs to a file, not to the terminal. Stop it with Ctrl-C.
