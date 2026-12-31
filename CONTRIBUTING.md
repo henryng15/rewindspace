@@ -37,6 +37,9 @@ CI is one job named `ci` in [.github/workflows/ci.yml](.github/workflows/ci.yml)
 gofmt -l .                      # must print nothing
 go vet ./...
 go run "honnef.co/go/tools/cmd/staticcheck@v0.8.2" ./...
+# CI first lifts the Ubuntu AppArmor restriction on unprivileged user
+# namespaces, without which the tests that mount in one skip:
+#   sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 CGO_ENABLED=1 go test -race ./...
 
 # fault tests: failpoints exist only with the build tag failpoint
