@@ -44,10 +44,9 @@ type Reason string
 // Reasons of an uncovered path: the pre-restore checkpoint cannot capture
 // what is there now (spec section 4.3 step 1).
 const (
-	OverSize         Reason = "over_size"
-	SecretFile       Reason = "secret_file"
-	Excluded         Reason = "excluded"
-	PermissionDenied Reason = "permission_denied"
+	OverSize   Reason = "over_size"
+	SecretFile Reason = "secret_file"
+	Excluded   Reason = "excluded"
 )
 
 // Reasons of a path that no plan item changes.
@@ -64,6 +63,7 @@ const (
 	NotAFile              Reason = "not_a_file" // a FIFO, a socket or a device
 	ParentNotDirectory    Reason = "parent_not_directory"
 	CannotCheck           Reason = "cannot_check" // the current state cannot be read
+	PermissionDenied      Reason = "permission_denied"
 	BadPath               Reason = "bad_path"
 	DestinationExists     Reason = "destination_exists"
 	ChangedSince          Reason = "changed_since"    // changed, and what is there cannot be captured
@@ -378,16 +378,36 @@ func (b *builder) finish(unselected ...string) Plan {
 	for _, rel := range unselected {
 		refused = append(refused, Entry{Path: rel})
 	}
+	// left holds the paths left as they are, in order: those below a
+	// path follow path+"/", and those above it are its prefixes. A delete
+	// is never of "" or ".", which check refuses.
+	left := make([]string, len(refused))
+	for i, e := range refused {
+		left[i] = e.Path
+	}
+	slices.Sort(left)
+	has := func(rel string) bool {
+		_, found := slices.BinarySearch(left, rel)
+		return found
+	}
+	swapped := map[string]bool{}
 	b.plan.Items = slices.DeleteFunc(b.plan.Items, func(it Item) bool {
-		swap := it.Target == nil && slices.ContainsFunc(refused, func(e Entry) bool {
-			return e.Path != it.Path && (under(e.Path, it.Path) || under(it.Path, e.Path))
-		})
+		if it.Target != nil {
+			return false
+		}
+		below := it.Path + "/"
+		i, _ := slices.BinarySearch(left, below)
+		swap := has("") || has(".") || i < len(left) && strings.HasPrefix(left[i], below)
+		for j := 0; !swap && j < len(it.Path); j++ {
+			swap = it.Path[j] == '/' && has(it.Path[:j])
+		}
 		if swap {
 			b.refuse(it.Path, FileFolderSwap)
-			b.plan.Uncovered = slices.DeleteFunc(b.plan.Uncovered, func(e Entry) bool { return e.Path == it.Path })
+			swapped[it.Path] = true
 		}
 		return swap
 	})
+	b.plan.Uncovered = slices.DeleteFunc(b.plan.Uncovered, func(e Entry) bool { return swapped[e.Path] })
 	slices.SortFunc(b.plan.NotRestorable, func(x, y Entry) int { return strings.Compare(x.Path, y.Path) })
 	for _, it := range b.plan.Items {
 		if it.Target == nil {
