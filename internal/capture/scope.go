@@ -166,6 +166,11 @@ type Mounts struct {
 	// mount that a later mount on a folder above it covers is still
 	// listed, and the later mount hides its files (T1.2.21).
 	Since map[string]int64
+	// IDs maps "." and the folder of each supported mount point to the id
+	// of the mount there (mountinfo, statx STATX_MNT_ID). The reader
+	// refuses a file of a mount that is not on its path here
+	// (Scope.ReadFile). Without "." the reader checks nothing.
+	IDs map[string]int
 }
 
 // WithMounts returns a copy of s with the mount points m in place of
@@ -212,6 +217,13 @@ func (s *Scope) hiders(rel string, version int64) []string {
 			return out
 		}
 	}
+}
+
+// HidesKnown reports whether a mount point of s may hide the known path
+// rel, whose latest version has the id version, as a scan judges it
+// (Mounts.Since). A path with no version is not known.
+func (s *Scope) HidesKnown(rel string, version int64) bool {
+	return version != 0 && len(s.hiders(rel, version)) > 0
 }
 
 // mountPoint reports whether rel is the folder of a supported mount that

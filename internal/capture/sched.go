@@ -165,6 +165,12 @@ const (
 	// another file took the place of the one the read was for during the
 	// read (the read may have found that one).
 	OutcomeOverSize
+	// OutcomeHidden is a read that found no file where a mount hides the
+	// path (Scope.HidesKnown): the path is clean again with its last
+	// durable stat, as when the scope takes it out, and it gets no
+	// tombstone and no missed marker (spec 6.3). One whose delete came
+	// during the read was deleted, and ends as OutcomeVanished does.
+	OutcomeHidden
 )
 
 // Result is what Complete reports.
@@ -1388,7 +1394,7 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 	case f.moved:
 	case stored && r.Outcome == OutcomeVanished && (f.over != 0 || !f.dirtied): // replaced by another file
 	case f.recheck && !f.dirtied && !exposed && !s.inScanMode(p) && !s.overflowOpen() &&
-		(r.Outcome == OutcomeVanished || f.gone && (r.Outcome == OutcomeChanged || r.Outcome == OutcomeStoreFailed)):
+		(r.Outcome == OutcomeVanished || f.gone && (r.Outcome == OutcomeChanged || r.Outcome == OutcomeStoreFailed || r.Outcome == OutcomeHidden)):
 		// Deleted while its second read was out (T1.2.25), whether the
 		// delete reached the scheduler before this read ended or not: the
 		// first read stored the content and no event came after it, so
@@ -1396,7 +1402,7 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 		// s.exposedNow(p): a deleted folder leaves p unwatched (its
 		// IN_IGNORED can come before the files' deletes), which is no gap
 		// before the delete. Scan mode and the overflow gap still are.
-	case r.Outcome == OutcomeVanished || f.gone && (r.Outcome == OutcomeChanged || r.Outcome == OutcomeStoreFailed):
+	case r.Outcome == OutcomeVanished || f.gone && (r.Outcome == OutcomeChanged || r.Outcome == OutcomeStoreFailed || r.Outcome == OutcomeHidden):
 		missed = append(missed, f.last)
 	case r.Outcome == OutcomeNotFile && !f.lost.IsZero():
 		missed = append(missed, f.lost)
@@ -1501,6 +1507,17 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 			tombstone(f.version)
 		case f.dirtied:
 			s.redirty(p, f, f.next) // it may fit the limit now
+		default:
+			s.release(p)
+		}
+	case OutcomeHidden:
+		mark()
+		switch {
+		case f.gone:
+			s.table.Delete(p)
+			tombstone(f.version)
+		case f.dirtied:
+			s.redirty(p, f, f.next) // the mount holds a file there now
 		default:
 			s.release(p)
 		}

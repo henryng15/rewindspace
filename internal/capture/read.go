@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path"
 
 	"golang.org/x/sys/unix"
 )
@@ -49,6 +50,10 @@ const (
 	// socket, a device or a directory, which are not files in scope
 	// (spec 1.1). Nothing is opened for reading.
 	ReadNotRegular
+	// ReadHidden is a path that is now on a mount the scope does not know
+	// (Scope.ReadFile): nothing is stored, and the file it names in the
+	// workspace is hidden, not deleted (spec 6.3).
+	ReadHidden
 )
 
 // ReadResult is what ReadFile reports.
@@ -87,6 +92,23 @@ var (
 // on the file. Any other error of the file, an error of put, and a put
 // that returns without reading to the end are errors.
 func ReadFile(root, rel string, put func(io.Reader) ([32]byte, error)) (ReadResult, error) {
+	return (*Scope)(nil).ReadFile(root, rel, put)
+}
+
+// ReadFile is the package's ReadFile, which also ends ReadHidden, with
+// nothing handed to put, when rel is on a mount that is not one of
+// Mounts.IDs on its path: a mount made since the mount table of s was
+// read (issue #71). So does a path that is not read and whose deepest
+// part that is there is on such a mount: the file is hidden, not gone.
+func (s *Scope) ReadFile(root, rel string, put func(io.Reader) ([32]byte, error)) (ReadResult, error) {
+	res, err := s.readFile(root, rel, put)
+	if err == nil && res.Status != ReadDone && res.Status != ReadHidden && s.OnUnknownMount(root, rel) {
+		return ReadResult{Status: ReadHidden}, nil
+	}
+	return res, err
+}
+
+func (s *Scope) readFile(root, rel string, put func(io.Reader) ([32]byte, error)) (ReadResult, error) {
 	rootFD, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return ReadResult{}, fmt.Errorf("open root %s: %w", root, err)
@@ -113,6 +135,9 @@ func ReadFile(root, rel string, put func(io.Reader) ([32]byte, error)) (ReadResu
 		return ReadResult{}, fmt.Errorf("open %s: %w", rel, err)
 	}
 	defer unix.Close(fd)
+	if s.unknownMount(fd, rel) {
+		return ReadResult{Status: ReadHidden}, nil
+	}
 	// The clock is read before the stat: a write after the stat gets a
 	// ctime at or after the sample (spec section 8, racy timestamps).
 	sample := coarseNow()
@@ -156,6 +181,19 @@ func ReadFile(root, rel string, put func(io.Reader) ([32]byte, error)) (ReadResu
 // is gone or not a symlink; ReadDenied for EACCES or EPERM. Other errors
 // are errors.
 func ReadLink(root, rel string) (string, ReadResult, error) {
+	return (*Scope)(nil).ReadLink(root, rel)
+}
+
+// ReadLink is the package's ReadLink with the check of Scope.ReadFile.
+func (s *Scope) ReadLink(root, rel string) (string, ReadResult, error) {
+	target, res, err := s.readLink(root, rel)
+	if err == nil && res.Status != ReadDone && res.Status != ReadHidden && s.OnUnknownMount(root, rel) {
+		return "", ReadResult{Status: ReadHidden}, nil
+	}
+	return target, res, err
+}
+
+func (s *Scope) readLink(root, rel string) (string, ReadResult, error) {
 	rootFD, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return "", ReadResult{}, fmt.Errorf("open root %s: %w", root, err)
@@ -172,6 +210,9 @@ func ReadLink(root, rel string) (string, ReadResult, error) {
 		return "", ReadResult{}, fmt.Errorf("open %s: %w", rel, err)
 	}
 	defer unix.Close(fd)
+	if s.unknownMount(fd, rel) {
+		return "", ReadResult{Status: ReadHidden}, nil
+	}
 	var ust unix.Stat_t
 	if err := unix.Fstat(fd, &ust); err != nil {
 		return "", ReadResult{}, fmt.Errorf("stat %s: %w", rel, err)
@@ -201,6 +242,58 @@ func ReadLink(root, rel string) (string, ReadResult, error) {
 		return "", ReadResult{Status: ReadChanged}, nil
 	}
 	return string(buf[:n]), ReadResult{Status: ReadDone, Stat: before}, nil
+}
+
+// OnUnknownMount reports whether rel, or where it is not there the deepest folder
+// above it that is, is on a mount made since the mount table of s was read
+// (Mounts.IDs). Links are not followed. A path that cannot be checked is
+// not hidden.
+func (s *Scope) OnUnknownMount(root, rel string) bool {
+	if s == nil || s.mounts.IDs["."] == 0 {
+		return false
+	}
+	rootFD, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(rootFD)
+	for ; rel != "."; rel = path.Dir(rel) {
+		fd, err := unix.Openat2(rootFD, rel, &unix.OpenHow{
+			Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+			Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
+		})
+		if err == nil {
+			defer unix.Close(fd)
+			return s.unknownMount(fd, rel)
+		}
+	}
+	return s.unknownMount(rootFD, ".")
+}
+
+// unknownMount reports whether the mount of fd, open at rel, is not one of
+// Mounts.IDs at "." or at a mount point on the way to rel. Any mount on the
+// way counts, not only the deepest, since a later mount above may cover
+// it. Where statx is refused (ENOSYS, EPERM from a seccomp filter) or
+// reports no mount id (Linux before 5.8), nothing is unknown, as for
+// mountRoot. st_dev is no substitute: a btrfs subvolume has its own on the
+// same mount.
+func (s *Scope) unknownMount(fd int, rel string) bool {
+	if s == nil || s.mounts.IDs["."] == 0 {
+		return false
+	}
+	var stx unix.Statx_t
+	err := statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW, unix.STATX_MNT_ID, &stx)
+	if err != nil || stx.Mask&unix.STATX_MNT_ID == 0 {
+		return false
+	}
+	for ; ; rel = path.Dir(rel) {
+		if id, ok := s.mounts.IDs[rel]; ok && uint64(id) == stx.Mnt_id {
+			return false
+		}
+		if rel == "." {
+			return true
+		}
+	}
 }
 
 // coarseNow is CLOCK_REALTIME_COARSE in nanoseconds, the clock that

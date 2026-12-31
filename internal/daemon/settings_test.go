@@ -242,7 +242,7 @@ func restart(t *testing.T, r *registry) *registry {
 	t.Helper()
 	r.stop()
 	n := newRegistry(r.dataDir, r.kc, r.log)
-	n.readMounts, n.procFS = r.readMounts, r.procFS
+	n.readMounts, n.procFS, n.fakeMountIDs = r.readMounts, r.procFS, r.fakeMountIDs
 	n.start(context.Background())
 	t.Cleanup(n.stop)
 	return n

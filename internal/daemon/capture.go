@@ -1139,7 +1139,8 @@ func storeFailed(err error) capture.Result {
 // started when the workspace is paused.
 func (c *wsCapture) read(j job) capture.Result {
 	w := j.w
-	if c.pausedAt.Load() > 0 || c.currentScope().Decide(w.Path, false).Class != capture.InScope {
+	scope := c.currentScope()
+	if c.pausedAt.Load() > 0 || scope.Decide(w.Path, false).Class != capture.InScope {
 		return changed
 	}
 	if c.restoreTemp(w.Path) { // a scan found it (T1.4.5)
@@ -1148,6 +1149,16 @@ func (c *wsCapture) read(j job) capture.Result {
 	fi, err := os.Lstat(filepath.Join(c.root, w.Path))
 	if err != nil {
 		fi = nil
+	}
+	// A file on a mount made since the last poll of the mount table is not
+	// the one at this path (issue #71): the poll applies the mount, and the
+	// read is tried again.
+	hidden := func() capture.Result {
+		c.reg.pokeMounts()
+		return changed
+	}
+	if scope.OnUnknownMount(c.root, w.Path) { // before its size is judged
+		return hidden()
 	}
 	if c.over(w.Path, fi) { // out of scope (spec 1.1): not read
 		return capture.Result{Outcome: capture.OutcomeOverSize}
@@ -1171,7 +1182,7 @@ func (c *wsCapture) read(j job) capture.Result {
 	if w.Ingest {
 		ctx = store.WithLockRunner(ctx, c.reg.res.normal)
 	}
-	res, err := capture.ReadFile(c.root, w.Path, func(r io.Reader) ([32]byte, error) {
+	res, err := scope.ReadFile(c.root, w.Path, func(r io.Reader) ([32]byte, error) {
 		// A file that grows past the limit during the read is not stored
 		// whole: the read ends at the limit (review of T1.2.23, nit 6).
 		r = &limitReader{r: r, left: c.maxBytes.Load()}
@@ -1184,15 +1195,23 @@ func (c *wsCapture) read(j job) capture.Result {
 		}
 		return id, err
 	})
+	// A mount of the scope may hide the path: a file or link that is not
+	// there is then not deleted (spec 6.3).
+	gone := func(o capture.Outcome) capture.Result {
+		if e, ok := c.table.Lookup(w.Path); ok && scope.HidesKnown(w.Path, e.Version) {
+			return capture.Result{Outcome: capture.OutcomeHidden}
+		}
+		return capture.Result{Outcome: o}
+	}
 	if err == nil && res.Status == capture.ReadNotRegular {
 		// A symlink is recorded as its target (P1-FR-21). Anything else
 		// (a FIFO, a socket, a device, a directory) is not a file in
 		// scope (spec 1.1): no version of it is missed.
 		if res.Stat.Mode&syscall.S_IFMT != syscall.S_IFLNK {
-			return capture.Result{Outcome: capture.OutcomeNotFile}
+			return gone(capture.OutcomeNotFile)
 		}
 		var target string
-		target, res, err = capture.ReadLink(c.root, w.Path)
+		target, res, err = scope.ReadLink(c.root, w.Path)
 		if err == nil && res.Status == capture.ReadDone {
 			return c.commitRead(j, store.Write{Content: []byte(target), Version: c.version(store.VersionSymlink, j.seq, res.Stat)}, res.Stat, false)
 		}
@@ -1212,6 +1231,9 @@ func (c *wsCapture) read(j job) capture.Result {
 		}
 		return changed
 	}
+	if res.Status == capture.ReadHidden { // mounted since the check above
+		return hidden()
+	}
 	switch res.Status {
 	case capture.ReadDone:
 		if res.Stat.Mode&syscall.S_IFMT == syscall.S_IFREG && res.Stat.Size > c.maxBytes.Load() {
@@ -1221,7 +1243,7 @@ func (c *wsCapture) read(j job) capture.Result {
 			return capture.Result{Outcome: capture.OutcomeOverSize}
 		}
 	case capture.ReadVanished:
-		return capture.Result{Outcome: capture.OutcomeVanished}
+		return gone(capture.OutcomeVanished)
 	case capture.ReadDenied:
 		// The scheduler keeps it pending and lists it for barriers.
 		c.log.Debug("read refused", "path", w.Path, "err", res.Err)

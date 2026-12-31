@@ -156,6 +156,9 @@ type registry struct {
 	// mountPoke asks the poll to read the table at once (barriers).
 	mountStop chan struct{}
 	mountPoke chan struct{}
+	// fakeMountIDs is a seam for tests: the ids of the table of readMounts
+	// are made up, so the reader does not check them.
+	fakeMountIDs bool
 	// res are the resource limits of the daemon (resources.go).
 	res *resources
 	// plans are the restore plans of restore.plan and restore.undo, and
