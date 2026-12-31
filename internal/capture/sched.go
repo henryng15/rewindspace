@@ -337,6 +337,12 @@ type item struct {
 	// base is the queue a prioBarrier item goes back to once no barrier
 	// waits for it.
 	base prio
+	// stored says the item reads again for a second read of a young file
+	// that ended changed (racy or torn) on a trusted path (finish): the
+	// first read stored the content, so its file deleted or renamed over
+	// before an event or a scan finds a change loses nothing (lostUnread,
+	// T1.2.26).
+	stored bool
 }
 
 // itemHeap orders items by due time, then by path.
@@ -401,6 +407,9 @@ type flight struct {
 	// change that read is for (debt.young).
 	recheck bool
 	young   int64
+	// stored is item.stored of the read again of such a second read: it
+	// counts as that second read for what it finds (finish, T1.2.26).
+	stored bool
 	// lost is the time of the change the read was for, set when the file
 	// was deleted or renamed over during the read: if the read then finds
 	// no file in scope (OutcomeNotFile), or reads a file that took the
@@ -1368,11 +1377,12 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 	// (no unwatched subtree, scan mode or overflow gap; not s.exposedNow,
 	// see T1.2.25 below), with no event since the first read: on such a
 	// path a later change has events of its own (T1.2.25, T1.2.26).
-	trusted := f.recheck && !f.dirtied && !exposed && !s.inScanMode(p) && !s.overflowOpen()
+	trusted := (f.recheck || f.stored) && !f.dirtied && !exposed && !s.inScanMode(p) && !s.overflowOpen()
 	// A second read of a young file is for content the first read stored:
 	// a rename over its path loses nothing, unless a write may have ended
-	// with no event. A change since has its own marker (f.missed).
-	stored := f.recheck && !f.gone && !exposed && !s.exposedNow(p)
+	// with no event. A change since has its own marker (f.missed). So is
+	// its read again (flight.stored, T1.2.26).
+	stored := (f.recheck || f.stored) && !f.gone && !exposed && !s.exposedNow(p)
 	if stored {
 		f.lost = time.Time{}
 	}
@@ -1437,15 +1447,15 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 			s.noteAt(gen, Work{Kind: WorkTombstone, Path: p, Version: version, Reconcile: f.byScan, LastEvent: f.goneFound})
 		}
 	}
-	if trusted && !f.gone && (r.Outcome == OutcomeVanished || r.Outcome == OutcomeReplaced || r.Outcome == OutcomeChanged && !r.Denied) {
-		// It found another file than its first read stored, gone, changing
-		// (racy or torn) or replaced, before an event of p reached the
-		// scheduler: it records nothing, and p stays clean at the first
-		// read's version. The delete, create and rename events that follow
-		// record the change, dated when they are handled. What this read
-		// would record is dated when it ran, ahead of those events: before
-		// the Git operation that made the change, in another action
-		// (T1.2.26, issue #197).
+	if trusted && !f.gone && (r.Outcome == OutcomeVanished || r.Outcome == OutcomeReplaced) {
+		// It found another file than its first read stored, gone or
+		// replaced, before an event of p reached the scheduler: it records
+		// nothing, and p stays clean at the first read's version. The
+		// delete, create and rename events that follow record the change,
+		// dated when they are handled. What this read would record is
+		// dated when it ran, ahead of those events: before the Git
+		// operation that made the change, in another action (T1.2.26,
+		// issue #197). One that ends changed is read again (below).
 		mark()
 		if _, ok := s.table.Lookup(p); ok {
 			_ = s.table.Upsert(p, func(e *Entry) { e.State, e.Deadline = PathClean, 0 })
@@ -1591,8 +1601,19 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 		s.enqueue(p, prioLive, state, s.clock(now)+delay, f.last, -1, f.reconcile, tries)
 		if it := s.pending[p]; it != nil {
 			it.tried, it.since, it.denied, it.subtree = tried, uncovered, r.Denied, f.subtree
+			it.stored = trusted
 		}
 	}
+}
+
+// lostUnread says whether the change that it waits to read is lost when
+// its file is deleted or renamed over: a missed marker. The read again of
+// a second read (item.stored) loses nothing while no event or scan found
+// a change and the path is not exposed, as for the second read itself
+// (T1.2.26): its marker would be dated when the second read went out, not
+// when the file changed (issue #197).
+func (s *Scheduler) lostUnread(it *item) bool {
+	return !it.stored || !it.since.IsZero() || s.exposedNow(it.path) || s.inScanMode(it.path) || s.overflowOpen()
 }
 
 // Advance ends the rename halves whose pairing window passed and offers
@@ -1958,7 +1979,7 @@ func (s *Scheduler) candidate(p string, st Stat, now time.Time, subtree bool) {
 	}
 	s.found(p, st.Inode)
 	if it := s.pending[p]; it != nil {
-		it.base = prioLive
+		it.base, it.stored = prioLive, false
 		switch {
 		case s.owedRead(s.debts[p]):
 			s.hurry(it, s.clock(now))
@@ -2106,7 +2127,7 @@ func (s *Scheduler) gone(h held, reconcile bool, found time.Time) {
 	if h.raced != 0 {
 		s.lostRaced(h.path, h.raced)
 	}
-	if h.item != nil {
+	if h.item != nil && s.lostUnread(h.item) {
 		s.note(Work{Kind: WorkMissed, Path: h.path, LastEvent: h.item.last})
 	}
 	if h.entry.Version != 0 {
@@ -2547,7 +2568,9 @@ func (s *Scheduler) replaced(p string) {
 	delete(s.denied, p)
 	s.refusedLost(p)
 	if it := s.pending[p]; it != nil {
-		s.note(Work{Kind: WorkMissed, Path: p, LastEvent: it.last})
+		if s.lostUnread(it) {
+			s.note(Work{Kind: WorkMissed, Path: p, LastEvent: it.last})
+		}
 		s.drop(it)
 		return
 	}
@@ -3162,6 +3185,7 @@ func (s *Scheduler) pump(now time.Time) {
 				f := &flight{
 					last: it.last, tries: it.tries, reconcile: it.reconcile, tried: it.tried,
 					since: it.since, denied: it.denied, subtree: it.subtree, d: d, took: d.out,
+					stored: it.stored && it.since.IsZero(),
 				}
 				if !it.since.IsZero() {
 					f.event = it.last
