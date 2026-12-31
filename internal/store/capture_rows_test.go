@@ -47,7 +47,7 @@ func TestCommitStoredObject(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("Version(%d): %v, %v", r.VersionID, ok, err)
 	}
-	want := VersionRow{PathID: pid, Seq: 3, Kind: VersionContent, Object: id, HasObject: true, Size: v.Size, Mode: v.Mode, MtimeNS: v.MtimeNS}
+	want := VersionRow{PathID: pid, Seq: 3, Kind: VersionContent, Object: id, HasObject: true, Size: v.Size, Mode: v.Mode, MtimeNS: v.MtimeNS, CtimeNS: v.CtimeNS, Inode: v.Inode}
 	if got != want {
 		t.Errorf("Version = %+v, want %+v", got, want)
 	}

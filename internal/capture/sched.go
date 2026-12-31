@@ -1364,6 +1364,11 @@ func earliest(a, b time.Time) time.Time {
 // finish ends the read of p.
 func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 	exposed := s.settle(p, f, r)
+	// trusted: a second read of a path not exposed from the first read on
+	// (no unwatched subtree, scan mode or overflow gap; not s.exposedNow,
+	// see T1.2.25 below), with no event since the first read: on such a
+	// path a later change has events of its own (T1.2.25, T1.2.26).
+	trusted := f.recheck && !f.dirtied && !exposed && !s.inScanMode(p) && !s.overflowOpen()
 	// A second read of a young file is for content the first read stored:
 	// a rename over its path loses nothing, unless a write may have ended
 	// with no event. A change since has its own marker (f.missed).
@@ -1398,8 +1403,8 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 	switch {
 	case f.moved:
 	case stored && r.Outcome == OutcomeVanished && (f.over != 0 || !f.dirtied): // replaced by another file
-	case f.recheck && !f.dirtied && !exposed && !s.inScanMode(p) && !s.overflowOpen() &&
-		(r.Outcome == OutcomeVanished || f.gone && (r.Outcome == OutcomeChanged || r.Outcome == OutcomeStoreFailed || r.Outcome == OutcomeHidden)):
+	case trusted &&
+		(r.Outcome == OutcomeVanished || f.gone && (r.Outcome == OutcomeChanged || r.Outcome == OutcomeStoreFailed || r.Outcome == OutcomeHidden || r.Outcome == OutcomeReplaced)):
 		// Deleted while its second read was out (T1.2.25), whether the
 		// delete reached the scheduler before this read ended or not: the
 		// first read stored the content and no event came after it, so
@@ -1407,7 +1412,7 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 		// s.exposedNow(p): a deleted folder leaves p unwatched (its
 		// IN_IGNORED can come before the files' deletes), which is no gap
 		// before the delete. Scan mode and the overflow gap still are.
-	case r.Outcome == OutcomeVanished || f.gone && (r.Outcome == OutcomeChanged || r.Outcome == OutcomeStoreFailed || r.Outcome == OutcomeHidden):
+	case r.Outcome == OutcomeVanished || f.gone && (r.Outcome == OutcomeChanged || r.Outcome == OutcomeStoreFailed || r.Outcome == OutcomeHidden || r.Outcome == OutcomeReplaced):
 		missed = append(missed, f.last)
 	case r.Outcome == OutcomeNotFile && !f.lost.IsZero():
 		missed = append(missed, f.lost)
@@ -1431,6 +1436,21 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 		if version != 0 {
 			s.noteAt(gen, Work{Kind: WorkTombstone, Path: p, Version: version, Reconcile: f.byScan, LastEvent: f.goneFound})
 		}
+	}
+	if trusted && !f.gone && (r.Outcome == OutcomeVanished || r.Outcome == OutcomeReplaced || r.Outcome == OutcomeChanged && !r.Denied) {
+		// It found another file than its first read stored, gone, changing
+		// (racy or torn) or replaced, before an event of p reached the
+		// scheduler: it records nothing, and p stays clean at the first
+		// read's version. The delete, create and rename events that follow
+		// record the change, dated when they are handled. What this read
+		// would record is dated when it ran, ahead of those events: before
+		// the Git operation that made the change, in another action
+		// (T1.2.26, issue #197).
+		mark()
+		if _, ok := s.table.Lookup(p); ok {
+			_ = s.table.Upsert(p, func(e *Entry) { e.State, e.Deadline = PathClean, 0 })
+		}
+		return
 	}
 	if r.Outcome != OutcomeChanged || f.gone {
 		if r.Outcome != OutcomeStoreFailed || f.gone {
@@ -1526,6 +1546,15 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 		default:
 			s.release(p)
 		}
+	case OutcomeReplaced:
+		// Exposed, or an event came: the file found is read as a change.
+		mark()
+		if f.gone {
+			s.table.Delete(p)
+			tombstone(f.version)
+			return
+		}
+		s.redirty(p, f, f.next)
 	case OutcomeNotFile, OutcomeVanished:
 		mark()
 		if f.dirtied && !f.gone {
@@ -3182,9 +3211,14 @@ func (s *Scheduler) lstatBeneath(rel string) (Stat, error) {
 // beneath calls stat with the folder of rel, opened beneath the root
 // without following a link, and the name of rel in it (lstatBeneath).
 func (s *Scheduler) beneath(rel string, stat func(dirFD int, name string) error) error {
-	rootFD, err := unix.Open(s.root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	return beneath(s.root, rel, stat)
+}
+
+// beneath is Scheduler.beneath for the workspace root.
+func beneath(root, rel string, stat func(dirFD int, name string) error) error {
+	rootFD, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return fmt.Errorf("open root %s: %v", s.root, err)
+		return fmt.Errorf("open root %s: %v", root, err)
 	}
 	defer unix.Close(rootFD)
 	dirFD := rootFD
@@ -3207,9 +3241,17 @@ func (s *Scheduler) beneath(rel string, stat func(dirFD int, name string) error)
 // when its file is deleted, replaced or moved away, or a folder above it
 // is moved away (racedRead, racedMoved).
 func (s *Scheduler) lstatBorn(rel string) (Stat, int64, error) {
+	return LstatBorn(s.root, rel)
+}
+
+// LstatBorn is the lstat of rel beneath root, with no link followed, and
+// its birth time in ns, 0 when the filesystem does not give one. The
+// worker asks it for a second read that found another content, to tell
+// another file from the same one written (T1.2.26).
+func LstatBorn(root, rel string) (Stat, int64, error) {
 	var st Stat
 	var birth int64
-	err := s.beneath(rel, func(dirFD int, name string) error {
+	err := beneath(root, rel, func(dirFD int, name string) error {
 		var x unix.Statx_t
 		if err := unix.Statx(dirFD, name, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &x); err != nil {
 			return err
