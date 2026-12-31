@@ -152,7 +152,7 @@ type wsCapture struct {
 	statusDone   chan struct{}
 	stale        atomic.Bool // the slow status inputs are to be taken again
 	diskFull     atomic.Bool
-	writeFailed  atomic.Bool // a write to the store failed, the disk not full
+	writeFailed  atomic.Bool // a mark could not be stored, the disk not full
 	rootGone     atomic.Bool
 	// ingesting says the initial ingest of the workspace is not done.
 	ingesting atomic.Bool
@@ -606,7 +606,7 @@ func (c *wsCapture) storeMissed(deadline time.Time) unstored {
 			rows[i] = store.Missed{Path: m.Path, Seq: c.seq.Add(1), AtMS: m.At.UnixMilli()}
 		}
 		err := c.meta.AddMissed(context.Background(), rows)
-		c.noteStore(err)
+		c.noteMark(err)
 		if err != nil {
 			c.log.Error("storing missed markers failed", "err", err)
 			break
@@ -1453,7 +1453,7 @@ func (c *wsCapture) countScanDeletes() bool {
 // marked handles the end of a mark. One that cannot be stored is logged
 // and gets a gap record.
 func (c *wsCapture) marked(j job, kind int64, at time.Time, err error) {
-	c.noteStore(err)
+	c.noteMark(err)
 	if err != nil {
 		c.markFailed.Add(1)
 		c.log.Error("storing a marker failed", "path", j.w.Path, "kind", kind, "err", err)

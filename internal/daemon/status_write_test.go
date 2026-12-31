@@ -306,3 +306,31 @@ func TestStatusRecoveryStoresAll(t *testing.T) {
 		}
 	}
 }
+
+// Issue #107: a failed content write is counted on its path only, so
+// taking the path out of scope ends it without another write.
+func TestStatusWriteFailedEndsOnExclude(t *testing.T) {
+	fastStatus(t)
+	r := testRegistry(t, rootExt4)
+	var f failures
+	f.install(r, func(p string) error {
+		if p == "new" {
+			return syscall.EIO
+		}
+		return nil
+	})
+	root := realTemp(t)
+	writeFile(t, filepath.Join(root, "a"), "a")
+	id := register(t, r, root, false)
+	waitLatest(t, r, id, "a", content("a"))
+	waitStatus(t, r, id, inState(proto.StateProtected))
+	writeFile(t, filepath.Join(root, "new"), "new")
+	writeFailed(t, r, id)
+	if rerr := setSetting(r, id, "exclude", `["new"]`); rerr != nil {
+		t.Fatal(rerr)
+	}
+	waitStatus(t, r, id, inState(proto.StateProtected))
+	if gaps := gapsOf(t, r, id); !hasGap(gaps, "store_write_failed", "", false) {
+		t.Errorf("gaps = %+v, want the store_write_failed gap closed", gaps)
+	}
+}

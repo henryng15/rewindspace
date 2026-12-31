@@ -617,7 +617,7 @@ func TestBarrierFailedMark(t *testing.T) {
 // its timeout, and only that barrier reports it.
 func TestBarrierWriteFailedIdle(t *testing.T) {
 	r, id, _ := idle(t)
-	captureOf(r, id).noteStore(errors.New("injected"))
+	captureOf(r, id).noteMark(errors.New("injected"))
 	res := barrier(t, r, id, 30*time.Second)
 	wantGaps(t, res, proto.BarrierGap{Reason: proto.BarrierTimeout})
 	if res.DurationMS > 10_000 {
