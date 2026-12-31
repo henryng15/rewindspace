@@ -351,7 +351,7 @@ The columns hold the Phase 1 settings of section 8, one per key, with the sectio
 **Event payloads** (`internal/store/payload.go`, T1.6.2, P1-FR-82): every `events.payload` value is encrypted with XChaCha20-Poly1305 under the `payload` derived key (Phase 1 section 5.9).
 
 - **Layout:** `version(u8 = 1) | nonce(24) | ciphertext | tag(16)`, with a random 192-bit nonce per value. The plaintext is not compressed.
-- **Associated data:** `"RWSE" | version(u8) | workspace_id(16) | seq | source | at_ms`, the last three as little-endian u64. A payload copied to another row or workspace, or whose row had one of these columns changed, fails authentication. These columns are never updated after the insert. `id` and `action_id` are not bound.
+- **Associated data:** `"RWSE" | version(u8) | workspace_id(16) | seq | source | at_ms`, the last three as little-endian u64. A payload copied to another workspace, or to a row that differs in `seq`, `source` or `at_ms`, fails authentication, and so does one whose row had one of these columns changed. The daemon gives every row it writes its own `seq` (`events.ingest`), but the schema does not make `seq` unique, so a copy onto a row with the same three values would still authenticate. These columns are never updated after the insert. `id` and `action_id` are not bound.
 - **Errors:** a value that is too short or has another version is malformed; any other change, or a wrong key, fails authentication. Neither is ever returned as plaintext.
 
 **Event rows** (`internal/store/events.go`, T1.3.1; provisional decision of 2026-12-26, the owner can override it):
