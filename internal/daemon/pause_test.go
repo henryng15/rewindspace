@@ -563,6 +563,49 @@ func TestPauseManyUnreadScanned(t *testing.T) {
 	}
 }
 
+// A stop whose bound is used up still writes the first batch of missed
+// markers (issue #155); the changes after it are covered by one gap.
+func TestStopMarksFirstBatchPastBound(t *testing.T) {
+	for _, n := range []int{3, missedBatch + 100} {
+		t.Run(fmt.Sprintf("changes=%d", n), func(t *testing.T) {
+			r, id, root, armed := pauseWithHeldReads(t)
+			armed.Store(true)
+			for i := range n {
+				writeFile(t, filepath.Join(root, "d", fmt.Sprintf("f%05d", i)), "x")
+			}
+			// Until the scheduler has seen every change.
+			sched := captureOf(r, id).sched
+			for deadline := time.Now().Add(captureTimeout); ; time.Sleep(20 * time.Millisecond) {
+				events, _ := sched.Missed()
+				if len(events)+len(sched.Unfinished()) >= n {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("the changes did not reach the scheduler")
+				}
+			}
+			bound := drainBound
+			drainBound = 0
+			t.Cleanup(func() { drainBound = bound })
+			r.stop()
+			want, wantGaps := n, 0
+			if n > missedBatch {
+				want, wantGaps = missedBatch, 1
+			}
+			marked := count(t, r, id, missedRows)
+			gaps := 0
+			for _, g := range gapsOf(t, r, id) {
+				if g.Reason == "unrecorded" && g.Scope == "" {
+					gaps++
+				}
+			}
+			if marked != want || gaps != wantGaps {
+				t.Errorf("%d markers and %d workspace gaps for %d unread files, want %d and %d", marked, gaps, n, want, wantGaps)
+			}
+		})
+	}
+}
+
 // An unreadable file gets no missed marker at a stop: nothing of it
 // changed, and its gap says it cannot be read.
 func TestStopMarksNoUnreadableFile(t *testing.T) {
