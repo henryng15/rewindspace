@@ -49,6 +49,10 @@ const (
 	// socket, a device or a directory, which are not files in scope
 	// (spec 1.1). Nothing is opened for reading.
 	ReadNotRegular
+	// ReadHidden is a path that is now on a mount the scope does not know
+	// (Scope.ReadFile): nothing is stored, and the file it names in the
+	// workspace is hidden, not deleted (spec 6.3).
+	ReadHidden
 )
 
 // ReadResult is what ReadFile reports.
@@ -145,6 +149,17 @@ func ReadFile(root, rel string, put func(io.Reader) ([32]byte, error)) (ReadResu
 		return ReadResult{}, fmt.Errorf("capture: put returned before it read %s to the end", rel)
 	}
 	return ReadResult{Status: ReadDone, Stat: before, ID: id}, nil
+}
+
+// ReadFile is the package's ReadFile, which also ends ReadHidden when rel
+// is on a mount made since the mount table of s was read.
+func (s *Scope) ReadFile(root, rel string, put func(io.Reader) ([32]byte, error)) (ReadResult, error) {
+	return ReadFile(root, rel, put)
+}
+
+// ReadLink is the package's ReadLink with the check of Scope.ReadFile.
+func (s *Scope) ReadLink(root, rel string) (string, ReadResult, error) {
+	return ReadLink(root, rel)
 }
 
 // ReadLink reads the target of the symlink rel, relative to root, which

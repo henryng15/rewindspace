@@ -170,6 +170,7 @@ func unknownMountChild(t *testing.T, root string) {
 		t.Fatal(err)
 	}
 	equal(t, "changes with the mount unknown", describe(res.Changes), nil)
+	equal(t, "mounts not entered", res.Hidden, []string{"m"})
 	if _, ok := res.State["m/old.txt"]; !ok {
 		t.Error("the hidden m/old.txt left the scan's state")
 	}

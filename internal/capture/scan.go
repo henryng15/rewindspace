@@ -117,6 +117,10 @@ type ScanResult struct {
 	// or whose entries could not be stat'ed (EACCES, EPERM). Known paths
 	// below them are neither deleted nor changed: the scan cannot tell.
 	Unreadable []string
+	// Hidden lists the folders not entered because each is the root of a
+	// mount that the scope does not know: the caller reads the mount
+	// table again.
+	Hidden []string
 	// Unhidden lists, sorted, the mount points of Mounts.Since with a
 	// Since above 0 whose whole folder the scan walked and below which it
 	// found every known path that the mount could hide (T1.2.21).
