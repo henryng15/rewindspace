@@ -214,6 +214,7 @@ commit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
 } >"$out"
 
 failed=()
+skipped=0 # skips over all suites: a skip is not evidence
 
 # run_suite TYPE TMPDIR label mode package regex; an empty TMPDIR keeps the
 # caller's.
@@ -233,6 +234,7 @@ run_suite() {
 	fail=$(grep -c '^--- FAIL' "$log" || true)
 	skip=$(grep -cE '^ *--- SKIP' "$log" || true)
 	((pass > 0)) || status=FAIL
+	skipped=$((skipped + skip))
 	[[ $status == PASS ]] || failed+=("$type $label")
 	{
 		echo
@@ -303,10 +305,10 @@ printf '\n## Racy rule on this kernel (before 6.13: %s)\n\nTMPDIR filesystem: %s
 run_suite kernel "" racy-T1.2.7 plain ./internal/capture "$racy_test"
 
 if ((${#failed[@]})); then
-	printf '\n## Result: FAIL\n\n' >>"$out"
+	printf '\n## Result: FAIL (%d skipped)\n\n' "$skipped" >>"$out"
 	printf -- '- %s\n' "${failed[@]}" >>"$out"
 else
-	printf '\n## Result: PASS\n' >>"$out"
+	printf '\n## Result: PASS (%d skipped)\n' "$skipped" >>"$out"
 fi
 echo "results: $out"
 ((${#failed[@]} == 0))

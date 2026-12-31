@@ -38,7 +38,9 @@ jobs:
 
       - name: job summary
         if: always()
-        run: cat "$RUNNER_TEMP/fs-evidence/results.md" >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          f="$RUNNER_TEMP/fs-evidence/results.md"
+          if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; else echo "no results file: the script stopped before writing it" >> "$GITHUB_STEP_SUMMARY"; fi
 
       - uses: actions/upload-artifact@v7
         if: always()
@@ -62,12 +64,24 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      # The job is evidence only on a kernel before 6.13: fail if the image
+      # moved to a newer one.
+      - name: kernel before 6.13
+        run: |
+          k="$(uname -r)"; k="${k%%-*}"
+          if [ "$(printf '%s\n' "$k" 6.13 | sort -V | head -n1)" = 6.13 ]; then
+            echo "kernel $(uname -r) is not before 6.13: this job gives no evidence" >&2
+            exit 1
+          fi
+
       - name: TestRacyRuleOnThisKernel
         run: scripts/fs-evidence.sh --racy-only --output "$RUNNER_TEMP/fs-evidence/results.md"
 
       - name: job summary
         if: always()
-        run: cat "$RUNNER_TEMP/fs-evidence/results.md" >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          f="$RUNNER_TEMP/fs-evidence/results.md"
+          if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; else echo "no results file: the script stopped before writing it" >> "$GITHUB_STEP_SUMMARY"; fi
 
       - uses: actions/upload-artifact@v7
         if: always()
