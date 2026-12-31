@@ -657,10 +657,11 @@ func diskIsFull(err error) bool {
 }
 
 // noteStore keeps how the last writes to the store ended (spec section 8);
-// err is from a write, never from reading the workspace. A failed one sets
-// diskFull or writeFailed, and a write that succeeds clears both. Free
+// err is from a write, never from reading the workspace. A full disk sets
+// diskFull, and a write that succeeds clears it and writeFailed. Free
 // space found by refresh clears diskFull. A path that stays unstored
-// keeps its causes whatever these say (capture.Stats.StoreFailed).
+// keeps its causes whatever these say (capture.Stats.StoreFailed), so
+// another failure sets nothing here: see noteMark.
 func (c *wsCapture) noteStore(err error) {
 	switch {
 	case err == nil:
@@ -669,7 +670,15 @@ func (c *wsCapture) noteStore(err error) {
 	case errors.Is(err, context.Canceled): // the capture stops
 	case diskIsFull(err):
 		c.diskFull.Store(true)
-	default:
+	}
+}
+
+// noteMark is noteStore for a tombstone or missed marker. No path stays
+// unstored for a failed one, so it sets writeFailed until the next write
+// that succeeds.
+func (c *wsCapture) noteMark(err error) {
+	c.noteStore(err)
+	if err != nil && !errors.Is(err, context.Canceled) && !diskIsFull(err) {
 		c.writeFailed.Store(true)
 	}
 }
