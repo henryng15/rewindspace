@@ -152,10 +152,11 @@ const (
 	// marker (spec 2.1).
 	OutcomeNotFile
 	// OutcomeStoreFailed is content read but not stored: a write to the
-	// store failed. The path is read again every storeRetry, without
-	// using up tries, and counts in Stats.StoreFailed until it is stored,
-	// deleted, moved (the new path takes it over) or out of scope. A
-	// WorkRename with this outcome counts its target.
+	// store failed. The path is read again after storeRetry, doubling up
+	// to storeRetryMax, without using up tries, and counts in
+	// Stats.StoreFailed until it is stored, deleted, moved (the new path
+	// takes it over) or out of scope. A WorkRename with this outcome
+	// counts its target.
 	OutcomeStoreFailed
 	// OutcomeOverSize is a read that found a regular file over the
 	// per-file limit (P1-FR-05, spec 1.1): it is out of scope and nothing
@@ -253,6 +254,9 @@ const (
 	// storeRetry is how soon a path whose write to the store failed is
 	// read again.
 	storeRetry = 2 * time.Second
+	// storeRetryMax caps the wait between the reads of a path whose write
+	// keeps failing: the wait starts at storeRetry and doubles.
+	storeRetryMax = time.Minute
 	// tornReads is the number of reads with a changing stat after which
 	// a path is unstable.
 	tornReads = 3
@@ -332,6 +336,8 @@ type item struct {
 	// base is the queue a prioBarrier item goes back to once no barrier
 	// waits for it.
 	base prio
+	// kept says the item counts in Scheduler.kept.
+	kept bool
 }
 
 // itemHeap orders items by due time, then by path.
@@ -611,7 +617,10 @@ type Scheduler struct {
 	halves     map[uint32]*half
 	// reconciling counts the items of prioLive that are scan candidates.
 	reconciling int
-	modes       map[string]*modeDir
+	// kept counts the items of prioLive that back-pressure keeps: not
+	// scan candidates, of a path that is unstored or refused (mustKeep).
+	kept  int
+	modes map[string]*modeDir
 	// scanID is the last id given to the scan of a folder in scan mode.
 	scanID int64
 	// committing maps each rename offered and not completed to the
@@ -641,6 +650,9 @@ type Scheduler struct {
 	// why. Each has a pending read or one out, or
 	// is the target of a rename to be offered.
 	unstored map[string]storeFail
+	// waits is the wait before the next read of an unstored path whose
+	// write failed before (storeWait).
+	waits map[string]time.Duration
 	// quotaRefused are the paths whose content the quota policy refused
 	// (Result.Quota), with the last event of the change refused (zero for
 	// one a scan found). They have no pending read for it.
@@ -730,6 +742,7 @@ func newScheduler(root string, scope *Scope, table *Table, worker Worker, now fu
 		halves:       map[uint32]*half{},
 		modes:        map[string]*modeDir{},
 		unstored:     map[string]storeFail{},
+		waits:        map[string]time.Duration{},
 		quotaRefused: map[string]time.Time{},
 		ingest:       map[string]IngestClass{},
 
@@ -1160,7 +1173,7 @@ func (s *Scheduler) Complete(w Work, r Result) {
 		}
 		if r.Outcome == OutcomeDurable {
 			if s.pending[w.Path] == nil && s.flights[w.Path] == nil {
-				delete(s.unstored, w.Path)
+				s.delUnstored(w.Path)
 			}
 			s.resolve(w.Path, ph, r.Version)
 			s.renamedAway(w, cr.gen, r.At)
@@ -1265,8 +1278,57 @@ func (s *Scheduler) renameLost(w Work, ph int64, now time.Time, r Result) {
 // keepUnstored counts p as unstored for why and sees that it is read
 // again, for a change at the wall time at.
 func (s *Scheduler) keepUnstored(p string, why storeFail, at, now time.Time) {
-	s.unstored[p] = why
+	s.setUnstored(p, why)
 	s.requeue(p, s.clock(now)+storeRetry, at)
+}
+
+func (s *Scheduler) setUnstored(p string, why storeFail) {
+	s.unstored[p] = why
+	s.rekeep(p)
+}
+
+func (s *Scheduler) delUnstored(p string) {
+	delete(s.unstored, p)
+	delete(s.waits, p)
+	s.rekeep(p)
+}
+
+func (s *Scheduler) setDenied(p string, at time.Time) {
+	s.denied[p] = at
+	s.rekeep(p)
+}
+
+func (s *Scheduler) delDenied(p string) {
+	delete(s.denied, p)
+	s.rekeep(p)
+}
+
+// storeWait returns the wait before p, whose write just failed, is read
+// again, and doubles the next one.
+func (s *Scheduler) storeWait(p string) time.Duration {
+	w := max(s.waits[p], storeRetry)
+	s.waits[p] = min(2*w, storeRetryMax)
+	return w
+}
+
+// keeps reports whether it counts in s.kept.
+func (s *Scheduler) keeps(it *item) bool {
+	return it.prio == prioLive && !it.reconcile && s.mustKeep(it.path)
+}
+
+// rekeep counts the item of p again after p entered or left unstored or
+// denied.
+func (s *Scheduler) rekeep(p string) {
+	it := s.pending[p]
+	if it == nil || it.kept == s.keeps(it) {
+		return
+	}
+	it.kept = !it.kept
+	if it.kept {
+		s.kept++
+	} else {
+		s.kept--
+	}
 }
 
 // requeue sees that p, which is not stored, is read again: after the read
@@ -1429,7 +1491,7 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 	}
 	if r.Outcome != OutcomeChanged || f.gone {
 		if r.Outcome != OutcomeStoreFailed || f.gone {
-			delete(s.denied, p)
+			s.delDenied(p)
 		}
 	}
 	if r.Outcome == OutcomeStoreFailed && r.Quota && !f.gone {
@@ -1443,8 +1505,8 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 			_ = s.table.Upsert(p, func(e *Entry) { e.Stat = Stat{} })
 		}
 		mark()
-		delete(s.unstored, p)
-		delete(s.denied, p)
+		s.delUnstored(p)
+		s.delDenied(p)
 		s.quotaRefused[p] = f.last
 		if f.dirtied {
 			s.redirty(p, f, uncovered)
@@ -1453,19 +1515,19 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 	}
 	if r.Outcome == OutcomeStoreFailed && !f.gone {
 		mark()
-		s.unstored[p] = failOf(r)
+		s.setUnstored(p, failOf(r))
 		if f.dirtied {
 			s.redirty(p, f, uncovered)
 			return
 		}
-		s.enqueue(p, prioLive, PathDirty, s.clock(now)+storeRetry, f.last, -1, f.reconcile, f.tries)
+		s.enqueue(p, prioLive, PathDirty, s.clock(now)+s.storeWait(p), f.last, -1, f.reconcile, f.tries)
 		if it := s.pending[p]; it != nil {
 			it.tried, it.since, it.subtree = f.tried, uncovered, f.subtree
 		}
 		return
 	}
 	if f.gone || r.Outcome != OutcomeChanged {
-		delete(s.unstored, p) // stored, or nothing left to store
+		s.delUnstored(p) // stored, or nothing left to store
 		delete(s.quotaRefused, p)
 	}
 	switch r.Outcome {
@@ -1540,7 +1602,7 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 		tried := f.tried
 		if r.Denied {
 			if _, ok := s.denied[p]; !ok {
-				s.denied[p] = now // the file stays pending
+				s.setDenied(p, now) // the file stays pending
 			}
 		}
 		delay := time.Duration(settleDelay)
@@ -1694,7 +1756,7 @@ func (s *Scheduler) SetScope(scope *Scope) {
 	s.past = slices.DeleteFunc(s.past, func(l paid) bool { return !s.inScope(l.path, false) })
 	for p := range s.unstored {
 		if !s.inScope(p, false) {
-			delete(s.unstored, p)
+			s.delUnstored(p)
 		}
 	}
 	for p := range s.quotaRefused {
@@ -1704,7 +1766,7 @@ func (s *Scheduler) SetScope(scope *Scope) {
 	}
 	for p := range s.denied {
 		if !s.inScope(p, false) {
-			delete(s.denied, p)
+			s.delDenied(p)
 		}
 	}
 	if !s.closed {
@@ -1717,9 +1779,9 @@ func (s *Scheduler) SetScope(scope *Scope) {
 // earlier versions are kept.
 func (s *Scheduler) release(p string) {
 	s.forgive(p)
-	delete(s.unstored, p)
+	s.delUnstored(p)
 	delete(s.quotaRefused, p)
-	delete(s.denied, p)
+	s.delDenied(p)
 	if e, ok := s.table.Lookup(p); ok && e.Version != 0 {
 		_ = s.table.Upsert(p, func(e *Entry) { e.State, e.Deadline = PathClean, 0 })
 	} else {
@@ -1977,6 +2039,9 @@ func (s *Scheduler) enqueue(p string, pr prio, state PathState, due time.Duratio
 func (s *Scheduler) queue(it *item) {
 	it.ready = false
 	heap.Push(&s.timers, it)
+	if it.kept = s.keeps(it); it.kept {
+		s.kept++
+	}
 	if it.prio == prioLive {
 		s.live++
 		s.liveBytes += it.size
@@ -1992,6 +2057,10 @@ func (s *Scheduler) unqueue(it *item) {
 		heap.Remove(&s.ready[it.prio], it.index)
 	} else {
 		heap.Remove(&s.timers, it.index)
+	}
+	if it.kept {
+		it.kept = false
+		s.kept--
 	}
 	if it.prio == prioLive {
 		s.live--
@@ -2033,8 +2102,8 @@ func (s *Scheduler) scan(dir string, due time.Duration, event bool) {
 // found it gone (outScan.event), zero otherwise: the tombstone's
 // Work.LastEvent.
 func (s *Scheduler) deleted(p string, reconcile bool, found time.Time) {
-	delete(s.unstored, p)
-	delete(s.denied, p)
+	s.delUnstored(p)
+	s.delDenied(p)
 	s.refusedLost(p)
 	raced := s.racedRead(p)
 	unread := s.closeFile(p)
@@ -2189,7 +2258,7 @@ func (s *Scheduler) detachMoved(h *half) {
 	for p := range s.denied {
 		if under(p) {
 			h.denied[p] = true
-			delete(s.denied, p)
+			s.delDenied(p)
 		}
 	}
 	raced := s.racedMoved(h)
@@ -2225,7 +2294,7 @@ func (s *Scheduler) detachMoved(h *half) {
 	for p, why := range s.unstored {
 		if p == h.path || h.dir && inSubtree(p, h.path) {
 			h.unstored[p] = why
-			delete(s.unstored, p)
+			s.delUnstored(p)
 		}
 	}
 	for p, at := range s.quotaRefused {
@@ -2353,7 +2422,7 @@ func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
 	defer func() {
 		for p := range from.denied {
 			if q := to + p[len(from.path):]; s.inScope(q, false) {
-				s.denied[q] = now
+				s.setDenied(q, now)
 				s.requeue(q, s.clock(now)+settleDelay, now)
 			}
 		}
@@ -2509,8 +2578,8 @@ func (s *Scheduler) replaced(p string) {
 		f.keepLost()
 		return
 	}
-	delete(s.unstored, p) // the content that was not stored is gone
-	delete(s.denied, p)
+	s.delUnstored(p) // the content that was not stored is gone
+	s.delDenied(p)
 	s.refusedLost(p)
 	if it := s.pending[p]; it != nil {
 		s.note(Work{Kind: WorkMissed, Path: p, LastEvent: it.last})
@@ -2754,13 +2823,7 @@ func (s *Scheduler) backpressure() {
 		return
 	}
 	// The reads of unstored paths stay, as a scan may not find them.
-	kept := 0
-	for p, it := range s.pending {
-		if s.mustKeep(p) && it.prio == prioLive && !it.reconcile {
-			kept++
-		}
-	}
-	if s.live-s.reconciling-kept <= s.highPaths {
+	if s.live-s.reconciling-s.kept <= s.highPaths {
 		return
 	}
 	groups := map[string][]*item{}
@@ -2774,7 +2837,7 @@ func (s *Scheduler) backpressure() {
 	byCount := slices.Clone(dirs)
 	slices.SortStableFunc(byCount, func(a, b string) int { return len(groups[b]) - len(groups[a]) })
 	counted := map[string]bool{}
-	remaining := s.live - s.reconciling - kept
+	remaining := s.live - s.reconciling - s.kept
 	var chosen []string
 	for _, d := range byCount {
 		if remaining <= s.lowPaths {
