@@ -461,3 +461,19 @@ func TestScanCoveredMountHides(t *testing.T) {
 	}
 	equal(t, "unhidden", res.Unhidden, nil)
 }
+
+// TestHidesKnownPlaceholder pins issue #208: the negative placeholder
+// version of a rename target still committing is hidden by no mount, as a
+// scan and the daemon read's gone() judge it.
+func TestHidesKnownPlaceholder(t *testing.T) {
+	s := scopeFor(t, t.TempDir()).WithMounts(Mounts{Since: map[string]int64{".": 0, "d": 10}})
+	if got := s.hiders("d/c", -1); got != nil {
+		t.Errorf("hiders(d/c, -1) = %q, want none", got)
+	}
+	if s.HidesKnown("d/c", -1) {
+		t.Error("HidesKnown(d/c, -1) = true, want false")
+	}
+	if !s.HidesKnown("d/c", 5) {
+		t.Error("HidesKnown(d/c, 5) = false, want true (mount d seen at 10)")
+	}
+}
