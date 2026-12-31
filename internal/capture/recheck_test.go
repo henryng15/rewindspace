@@ -471,17 +471,51 @@ func TestSchedRecheckReplacedFile(t *testing.T) {
 
 // T1.2.26: a racy second read on a path that is not exposed is read again,
 // as before: a write through a shared memory map makes no event, and that
-// read is its only net. The read again is still the second read's: if the
-// file is then found gone before its delete reaches the scheduler, it
-// records nothing, and the delete event gives the tombstone.
+// read is its only net. The read again is still the second read: it goes
+// out as one, with the first read's version, so the worker can tell a
+// file that replaced it (OutcomeReplaced, review of PR #204). If it finds
+// the file gone or replaced before an event reaches the scheduler, it
+// records nothing, and the events give the tombstone and the read.
 func TestSchedRecheckRacedReadAgain(t *testing.T) {
+	for name, tc := range map[string]struct {
+		r     Result
+		after func(h *sched)
+		want  []Work
+	}{
+		"gone": {Result{Outcome: OutcomeVanished}, func(h *sched) { h.ev(OpDelete, "a.txt") }, []Work{tomb("a.txt", 1)}},
+		"replaced": {Result{Outcome: OutcomeReplaced, Stat: Stat{Size: 2, Inode: 6}}, func(h *sched) {
+			h.ev(OpDelete, "a.txt")
+			h.ev(OpCreate, "a.txt")
+			h.ev(OpCloseWrite, "a.txt")
+			h.after(settleDelay)
+		}, []Work{tomb("a.txt", 1), read("a.txt")}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := secondReadOut(t)
+			h.s.Complete(recheck("a.txt", 1), Result{Outcome: OutcomeChanged, Racy: true})
+			h.after(settleDelay)
+			h.want(recheck("a.txt", 1))
+			h.s.Complete(recheck("a.txt", 1), tc.r)
+			h.after(settleDelay + deleteGrace)
+			h.want()
+			h.wantState("a.txt", PathClean)
+			tc.after(h)
+			h.want(tc.want...)
+		})
+	}
+}
+
+// A path exposed while the read again of a racy second read waits (a
+// folder that lost its watch) is no longer trusted: a delete then gives
+// the marker, as for any change not read (review of PR #204, nit 3).
+func TestSchedRecheckRacedThenExposed(t *testing.T) {
 	h := secondReadOut(t)
 	h.s.Complete(recheck("a.txt", 1), Result{Outcome: OutcomeChanged, Racy: true})
-	h.after(settleDelay)
-	h.want(read("a.txt"))
-	h.s.Complete(read("a.txt"), Result{Outcome: OutcomeVanished})
-	h.after(deleteGrace)
-	h.want()
+	h.s.Expose(".")
 	h.ev(OpDelete, "a.txt")
-	h.want(tomb("a.txt", 1))
+	got := h.w.got
+	h.w.got = nil
+	if !slices.ContainsFunc(got, func(w Work) bool { return w.Kind == WorkMissed && w.Path == "a.txt" }) {
+		t.Errorf("offered:\n%s\nwant a missed marker for a.txt", workList(got))
+	}
 }
