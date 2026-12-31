@@ -144,7 +144,8 @@ type Applier struct {
 	// Planner; nothing in them is written.
 	Unsupported []string
 	// Mounts maps the folder of each known mount point, "." being the one
-	// that holds the root, to its mount id.
+	// that holds the root, to its mount id. A folder on another mount than
+	// the one Mounts gives it, or else the root's, is not written into.
 	Mounts    map[string]uint64
 	Snapshots Snapshotter
 	Journal   Journal
@@ -401,6 +402,9 @@ func syncFD(fd int) error {
 // reasonOf maps an error of one path to the reason to skip it. Any other
 // error, such as a full or failing disk, stops the restore.
 func reasonOf(err error) (Reason, bool) {
+	if errors.Is(err, errMount) {
+		return UnsupportedFilesystem, true
+	}
 	for _, m := range []struct {
 		errno unix.Errno
 		why   Reason
@@ -438,9 +442,55 @@ func (d *destination) Write(p []byte) (int, error) {
 // is no fault of one path.
 var errRoot = errors.New("restore apply: cannot open the workspace root")
 
+// errMount is a folder on a mount that the apply does not know: made since
+// the mount table was read, it may hide the files to restore.
+var errMount = errors.New("restore apply: on an unknown mount")
+
+// mountID returns the id of the mount that holds fd. ok is false where
+// statx is refused (ENOSYS, EPERM from a seccomp filter) or does not
+// report it (Linux before 5.8): then there is no check. The device number
+// would not do: a btrfs subvolume has its own on the same mount.
+func mountID(fd int) (id uint64, ok bool, err error) {
+	var stx unix.Statx_t
+	err = statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW, unix.STATX_MNT_ID, &stx)
+	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return stx.Mnt_id, stx.Mask&unix.STATX_MNT_ID != 0, nil
+}
+
+// checkMount returns errMount when the folder dir, open as fd, is not on
+// the mount of its deepest known mount point, or else of the root fd.
+func (r *run) checkMount(root, fd int, dir string) error {
+	got, ok, err := mountID(fd)
+	if !ok {
+		return err
+	}
+	for d := dir; ; d = path.Dir(d) {
+		if want, known := r.a.Mounts[d]; known {
+			if got != want {
+				return errMount
+			}
+			return nil
+		}
+		if d == "." {
+			break
+		}
+	}
+	want, ok, err := mountID(root)
+	if ok && got != want {
+		return errMount
+	}
+	return err
+}
+
 // openParent opens the directory that holds rel, resolved from the root
 // with no link followed and nothing above the root. With create it makes
-// the directories that are missing.
+// the directories that are missing. It fails with errMount rather than
+// open, or make a folder in, one on an unknown mount.
 func (r *run) openParent(rel string, create bool) (int, error) {
 	root, err := unix.Openat2(unix.AT_FDCWD, r.a.Root, &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
@@ -457,17 +507,39 @@ func (r *run) openParent(rel string, create bool) (int, error) {
 			Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
 		})
 	}
-	fd, err := open()
-	if !create || !errors.Is(err, unix.ENOENT) {
+	checked := func() (int, error) {
+		fd, err := open()
+		if err != nil {
+			return -1, err
+		}
+		if err := r.checkMount(root, fd, dir); err != nil {
+			unix.Close(fd)
+			return -1, err
+		}
+		return fd, nil
+	}
+	fd, err := checked()
+	if !errors.Is(err, unix.ENOENT) {
 		return fd, err
 	}
+	// A folder is missing. The last one that is there is checked too: a new
+	// mount may be what hides it.
 	cur, err := unix.Dup(root)
 	if err != nil {
 		return -1, err
 	}
 	defer func() { unix.Close(cur) }()
+	at := "."
 	for _, seg := range strings.Split(dir, "/") {
-		switch err := unix.Mkdirat(cur, seg, 0o777); {
+		if err := r.checkMount(root, cur, at); err != nil {
+			return -1, err
+		}
+		at = path.Join(at, seg)
+		var err error = unix.EEXIST // without create, nothing is made
+		if create {
+			err = unix.Mkdirat(cur, seg, 0o777)
+		}
+		switch {
 		case err == nil && r.single:
 			// cur may be O_PATH, which cannot be synced.
 			p, err := unix.Openat(cur, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
@@ -489,7 +561,7 @@ func (r *run) openParent(rel string, create bool) (int, error) {
 		unix.Close(cur)
 		cur = next
 	}
-	return open() // again from the root, in case a folder moved meanwhile
+	return checked() // again from the root, in case a folder moved meanwhile
 }
 
 // addDev keeps fd's filesystem in devs.
