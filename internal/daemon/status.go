@@ -86,6 +86,8 @@ const (
 	// diskRoom is the free space at which a full store disk counts as
 	// having room again (provisional).
 	diskRoom = 16 << 20
+	// inodeRoom is the same for free inodes (provisional).
+	inodeRoom = 1024
 	// aliveName is the file in the workspace store whose modification
 	// time says when the capture last ran.
 	aliveName = "alive"
@@ -439,7 +441,7 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		m, _, rerr := c.reg.mountFor(c.root)
 		st.unsupportedFS = rerr == nil && m.Class().Refused()
 		c.touchAlive()
-		if free, ok := diskFree(c.dir); ok && free >= diskRoom {
+		if free, ok := diskFree(c.dir); ok && free >= diskRoom && inodesFree(c.dir) {
 			c.diskFull.Store(false) // a write that fails sets it again
 		}
 	}
@@ -825,14 +827,25 @@ func dirBytes(dir string) int64 {
 	return n
 }
 
+// statfs is unix.Statfs. A var so tests can fill the disk or use up its
+// inodes.
+var statfs = unix.Statfs
+
 // diskFree returns the bytes free for the daemon on the filesystem of
 // dir. A var so tests can fill the disk.
 var diskFree = func(dir string) (int64, bool) {
 	var st unix.Statfs_t
-	if err := unix.Statfs(dir, &st); err != nil {
+	if err := statfs(dir, &st); err != nil {
 		return 0, false
 	}
 	return int64(st.Bavail) * int64(st.Bsize), true
+}
+
+// inodesFree reports whether the filesystem of dir has inodeRoom free
+// inodes. One that reports no inode count, such as btrfs, has no limit.
+func inodesFree(dir string) bool {
+	var st unix.Statfs_t
+	return statfs(dir, &st) == nil && (st.Files == 0 || st.Ffree >= inodeRoom)
 }
 
 // quotaFor is the default disk quota of the workspace store in dir: 5 GiB
