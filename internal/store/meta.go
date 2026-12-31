@@ -623,13 +623,14 @@ type VersionRow struct {
 	HasObject         bool
 	Size, Mode        sql.NullInt64
 	MtimeNS           sql.NullInt64
+	CtimeNS, Inode    sql.NullInt64
 }
 
 // Version returns the versions row id. ok is false when there is none.
 func (m *Meta) Version(ctx context.Context, id int64) (v VersionRow, ok bool, err error) {
 	var obj []byte
-	err = m.db.QueryRowContext(ctx, `SELECT path_id, seq, kind, object_id, size, mode, mtime_ns FROM versions WHERE id = ?`, id).
-		Scan(&v.PathID, &v.Seq, &v.Kind, &obj, &v.Size, &v.Mode, &v.MtimeNS)
+	err = m.db.QueryRowContext(ctx, `SELECT path_id, seq, kind, object_id, size, mode, mtime_ns, ctime_ns, inode FROM versions WHERE id = ?`, id).
+		Scan(&v.PathID, &v.Seq, &v.Kind, &obj, &v.Size, &v.Mode, &v.MtimeNS, &v.CtimeNS, &v.Inode)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return VersionRow{}, false, nil

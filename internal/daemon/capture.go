@@ -1263,6 +1263,11 @@ func (c *wsCapture) read(j job) capture.Result {
 			same.Version = w.Version
 			return same
 		}
+		if err == nil && ok && c.otherFile(w.Path, v, res.Stat) {
+			// The scheduler leaves it to the events of the replacement,
+			// or has it read on an exposed path (T1.2.26).
+			return capture.Result{Outcome: capture.OutcomeReplaced, Stat: res.Stat}
+		}
 	} else if prev, ok := c.unconfirmed(w.Path); ok && prev.object == obj && prev.stat == res.Stat {
 		// Still young: the mark stays for the second read asked for.
 		if !young {
@@ -1274,6 +1279,23 @@ func (c *wsCapture) read(j job) capture.Result {
 	v := c.version(store.VersionContent, j.seq, res.Stat)
 	v.Young = young
 	return c.commitRead(j, store.Write{Object: &obj, Version: v}, res.Stat, young)
+}
+
+// otherFile says whether st, the stat of a second read of rel, is of
+// another file than v, the version its first read stored: another inode,
+// or that inode with a birth time after v's ctime (ext4 gives a freed
+// inode number again). With no birth time, a ctime before the birth time
+// (the clock stepped back), or when the file at rel is no longer the one
+// read, it counts as the same file, stored as before.
+func (c *wsCapture) otherFile(rel string, v store.VersionRow, st capture.Stat) bool {
+	if !v.Inode.Valid || !v.CtimeNS.Valid {
+		return false
+	}
+	if st.Inode != uint64(v.Inode.Int64) {
+		return true
+	}
+	cur, birth, err := capture.LstatBorn(c.root, rel)
+	return err == nil && cur.Inode == st.Inode && birth != 0 && birth > v.CtimeNS.Int64 && cur.CtimeNs >= birth
 }
 
 func (c *wsCapture) unconfirmed(rel string) (unconfirmed, bool) {
