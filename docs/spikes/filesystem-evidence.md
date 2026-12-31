@@ -2,7 +2,7 @@
 
 - **Task:** T1.8.9 ([phase 1 M1.8](../phases/phase-1-workspace-protection.md))
 - **Question:** do the capture tests pass with the workspace and the store on each filesystem type of the allow-list ([spec 6.1](../01-protection-guarantees.md#61-supported-at-phase-1-beta): ext4, btrfs, xfs)?
-- **Status:** REF-WSL run recorded (2026-12-31, every suite passes on ext4, btrfs and xfs). Pending, tracked in issue #212: the GitHub runs, including the racy rule on a kernel before 6.13, and the owner's approval.
+- **Status:** REF-WSL and GitHub runner runs recorded (2026-12-31): every suite passes on ext4, btrfs and xfs on REF-WSL, and every suite but power loss (not run there) on the GitHub runner, and the racy rule holds on a kernel before 6.13 (6.8). Pending, tracked in issue #212: the owner's approval.
 
 ## What a run does
 
@@ -46,7 +46,26 @@ Recorded per environment from the results file: date, kernel, tool versions, mou
 
 ### GitHub runner (ubuntu-24.04, and ubuntu-22.04 for the racy rule)
 
-Pending: not run yet.
+Run [53036514864](https://github.com/henryng15/rewindspace/actions/runs/53036514864) of 2026-12-31 (20:53 UTC) at commit `5cb35ba` on `main`. Result: **PASS** for both jobs, no test failed or skipped. `RWS_LAZYFS` is not set on the runner, so the power-loss suite did not run there (it runs on REF-WSL, below).
+
+Job `ext4, btrfs and xfs` (`ubuntu-24.04`):
+
+- Kernel: 7.0.0-1020-azure (not before 6.13), Ubuntu 24.04.5 LTS, go1.27.5 linux/amd64.
+- Tools: e2fsprogs (mke2fs) 1.47.0, btrfs-progs v6.6.3, xfsprogs 6.6.0, vim 9.1.
+- Mount options: ext4 `rw,relatime`; btrfs `rw,relatime,ssd,discard=async,space_cache=v2,subvolid=5,subvol=/`; xfs `rw,relatime,inode64,logbufs=8,logbsize=32k,noquota`.
+
+| Suite | ext4 | btrfs | xfs |
+|---|---|---|---|
+| Watcher (T1.2.3) | pass 24 | pass 24 | pass 24 |
+| Reconcile (T1.2.4) | pass 26 | pass 26 | pass 26 |
+| Scenarios (S-01, S-04 to S-07, S-13, S-14, S-17 to S-19) | pass 10 | pass 10 | pass 10 |
+| S-20, capture | pass 2 | pass 2 | pass 2 |
+| S-20, daemon | pass 3 | pass 3 | pass 3 |
+| Power loss (T1.8.2) | not run | not run | not run |
+
+Racy rule (T1.2.7) on this job, default `TMPDIR` (ext4): pass 1; coarse clock resolution 1000000 ns, 0 of 2000 second writes left the stat equal, 0 of them not flagged racy.
+
+Job `racy rule before 6.13` (`ubuntu-22.04`): kernel 6.8.0-1077-azure (before 6.13), Ubuntu 22.04.5 LTS, go1.27.5, default `TMPDIR` on ext4. `TestRacyRuleOnThisKernel`: pass 1. Counts: coarse clock resolution 1000000 ns, **1999 of 2000 second writes left the stat equal, 0 of them not flagged racy**: on a kernel without multigrain timestamps a second write within the clock tick almost always leaves the stat tuple equal, and the racy rule flagged every one of them.
 
 ### REF-WSL
 
