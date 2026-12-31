@@ -143,8 +143,11 @@ type Applier struct {
 	// Unsupported are the folders of the unsupported subtrees, as in
 	// Planner; nothing in them is written.
 	Unsupported []string
-	Snapshots   Snapshotter
-	Journal     Journal
+	// Mounts maps the folder of each known mount point, "." being the one
+	// that holds the root, to its mount id.
+	Mounts    map[string]uint64
+	Snapshots Snapshotter
+	Journal   Journal
 	// OnSkip, when set, is told each item that a run of restore id
 	// skipped: nothing was written at its path.
 	OnSkip func(id int64, path string)
@@ -165,6 +168,9 @@ var (
 	unlinkat = unix.Unlinkat // of an item, not of a temporary file
 	linkat   = unix.Linkat   // of a Git object from its link (T1.4.8)
 )
+
+// statx is unix.Statx; tests replace it.
+var statx = unix.Statx
 
 // run is one apply in the making.
 type run struct {
