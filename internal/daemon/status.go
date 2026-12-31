@@ -825,11 +825,15 @@ func dirBytes(dir string) int64 {
 	return n
 }
 
+// statfs is unix.Statfs. A var so tests can fill the disk or use up its
+// inodes.
+var statfs = unix.Statfs
+
 // diskFree returns the bytes free for the daemon on the filesystem of
 // dir. A var so tests can fill the disk.
 var diskFree = func(dir string) (int64, bool) {
 	var st unix.Statfs_t
-	if err := unix.Statfs(dir, &st); err != nil {
+	if err := statfs(dir, &st); err != nil {
 		return 0, false
 	}
 	return int64(st.Bavail) * int64(st.Bsize), true

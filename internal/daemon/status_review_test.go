@@ -22,6 +22,7 @@ import (
 	"github.com/henryng15/rewindspace/internal/capture"
 	"github.com/henryng15/rewindspace/internal/proto"
 	"github.com/henryng15/rewindspace/internal/store"
+	"golang.org/x/sys/unix"
 )
 
 // holder holds the work items that match, one release channel each.
@@ -381,5 +382,43 @@ func TestStatusScrubCorrupt(t *testing.T) {
 	res := waitStatus(t, r, id, inState(proto.StateDegraded))
 	if !slices.Equal(causes(res), []string{"scrub_corrupt"}) || res.Reasons[0].Count != 1 {
 		t.Errorf("status = %+v, want scrub_corrupt of 1 copy", res)
+	}
+}
+
+// A full store disk stays full while it has no free inode, whatever the
+// free bytes are. A filesystem that reports no inode count has no limit.
+func TestStatusDiskFullInodes(t *testing.T) {
+	fastStatus(t)
+	real := statfs
+	var files, free atomic.Uint64
+	files.Store(1 << 20)
+	statfs = func(_ string, st *unix.Statfs_t) error {
+		*st = unix.Statfs_t{Bsize: 4096, Blocks: 1 << 30, Bavail: 1 << 30, Files: files.Load(), Ffree: free.Load()}
+		return nil
+	}
+	t.Cleanup(func() { statfs = real })
+	r := testRegistry(t, rootExt4)
+	id := register(t, r, realTemp(t), false)
+	c := captureOf(r, id)
+	scansDone(t, c)
+	full := func(res proto.WorkspaceStatusResult) bool {
+		return slices.Contains(causes(res), "store_disk_full")
+	}
+	for _, tc := range []struct {
+		name        string
+		files, free uint64
+	}{{"inodes free again", 1 << 20, 1 << 19}, {"no inode count", 0, 0}} {
+		files.Store(1 << 20)
+		free.Store(0)
+		c.noteStore(syscall.ENOSPC)
+		for range 3 {
+			time.Sleep(2 * statusSlow)
+			if res := statusOf(t, r, id); !full(res) {
+				t.Fatalf("%s: status with no free inode = %+v, want store_disk_full", tc.name, res)
+			}
+		}
+		files.Store(tc.files)
+		free.Store(tc.free)
+		waitStatus(t, r, id, func(res proto.WorkspaceStatusResult) bool { return !full(res) })
 	}
 }
