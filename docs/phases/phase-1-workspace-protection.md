@@ -504,7 +504,7 @@ The builders read the store and the workspace; they write nothing. `items` are t
 
 **Expected state.** It is the newest durable version of the path (`file`, `checkpoint`, `to_copy` expects nothing there) or the state the action recorded (undo). A missed marker is skipped over for `file` and `checkpoint`; a corrupt version is a valid expected state, since only its id is compared. For an uncovered item the content on disk is hashed at plan time: `file` and `checkpoint` expect that (spec 4.2), and an undo refuses the path (`changed_since`) when it differs from what the action recorded, because a newer change that cannot be captured could never be overwritten.
 
-**Unchanged paths.** A checkpoint restore and a paused-action undo leave out a path whose newest version equals the target (object, type, mode) while the disk still has that version's type, size, mode and mtime. They are not items and not counted.
+**Unchanged paths.** A checkpoint restore and a paused-action undo leave out a path whose newest version equals the target (object, type, mode) while the disk still has that version's type, size, mode and mtime. They are not items and not counted. The check comes after the path refusals below and before anything reads content: an unchanged path is not hashed, also when its current content cannot be captured, and it is left out, not refused `corrupt`, when its stored copy is corrupt.
 
 **Delete.** An undo or an exact restore deletes a path only when the planner is told a seq since which every file has been stored (initial ingest ended, and no exclude rule, secret answer or size limit kept a file out since). The store keeps no record of that, so without it every such path is `absence_unknown`, also after a tombstone. In addition:
 
