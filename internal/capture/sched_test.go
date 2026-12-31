@@ -4,11 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -3248,6 +3250,182 @@ func TestSchedStoreFailed(t *testing.T) {
 	})
 }
 
+// Issue #107: the read of an unstored path stays through back-pressure, as
+// a scan may not find the path, and does not count toward the high bound.
+func TestSchedBackpressureKeepsUnstored(t *testing.T) {
+	// unstored runs n files in d up to a failed write each.
+	unstored := func(t *testing.T, n int) *sched {
+		h := newSched(t)
+		h.s.lowPaths, h.s.highPaths = 2, 4
+		for i := range n {
+			p := fmt.Sprintf("d/u%d", i)
+			put(t, h.root, p, "u")
+			h.ev(OpCreate, p)
+			h.after(settleDelay)
+			h.want(read(p))
+			h.s.Complete(read(p), Result{Outcome: OutcomeStoreFailed})
+		}
+		return h
+	}
+	t.Run("not counted", func(t *testing.T) {
+		h := unstored(t, 6)
+		h.ev(OpCreate, "d/new")
+		h.wantModeDirs()
+	})
+	t.Run("not dropped", func(t *testing.T) {
+		h := unstored(t, 1)
+		for i := range 5 {
+			h.ev(OpCreate, fmt.Sprintf("d/f%d", i))
+		}
+		h.wantModeDirs("d")
+		if got := h.s.Stats(); got.Pending != 1 || got.StoreFailed != 1 {
+			t.Errorf("Stats in scan mode = %+v, want the unstored path pending", got)
+		}
+		h.after(storeRetry)
+		if !slices.Contains(h.w.got, read("d/u0")) {
+			t.Errorf("offered:\n%s\nwant the read of d/u0", workList(h.w.got))
+		}
+		h.w.got = nil
+	})
+}
+
+// Issue #107: a rename that was not stored counts on its target.
+func TestSchedStoreFailedRename(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "a", "a")
+	h.durable("a", 1)
+	h.mv("a", "b", 1)
+	h.want(renamed("a", "b", 1))
+	h.s.Complete(renamed("a", "b", 1), Result{Outcome: OutcomeStoreFailed})
+	if got := h.s.Stats().StoreFailed; got != 1 {
+		t.Errorf("StoreFailed after the failed rename = %d, want 1", got)
+	}
+	// The count is on b: deleting it ends it.
+	h.ev(OpDelete, "b")
+	if got := h.s.Stats().StoreFailed; got != 0 {
+		t.Errorf("StoreFailed after deleting the target = %d, want 0", got)
+	}
+}
+
+// Issue #107: a rename that replaces an unstored path ends its count, as
+// the content that was not stored is gone.
+func TestSchedStoreFailedReplaced(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "a", "a")
+	h.durable("a", 1)
+	put(t, h.root, "b", "b")
+	h.ev(OpCreate, "b")
+	h.after(settleDelay)
+	h.want(read("b"))
+	h.s.Complete(read("b"), Result{Outcome: OutcomeStoreFailed})
+	h.mv("a", "b", 1)
+	if got := h.s.Stats().StoreFailed; got != 0 {
+		t.Errorf("StoreFailed after b was replaced = %d, want 0", got)
+	}
+}
+
+// keptWalk counts the pending reads back-pressure keeps as it did before
+// the running counter (issue #107): by walking all of them.
+func keptWalk(s *Scheduler) int {
+	kept := 0
+	for p, it := range s.pending {
+		if s.mustKeep(p) && it.prio == prioLive && !it.reconcile {
+			kept++
+		}
+	}
+	return kept
+}
+
+// Issue #107: the running count of kept reads equals the walk it replaced
+// after any order of events, results, scans, renames, scope changes and
+// barriers, so back-pressure decides as before.
+func TestSchedKeptCountRandom(t *testing.T) {
+	rng := rand.New(rand.NewPCG(107, 107))
+	h := newSched(t)
+	h.s.lowPaths, h.s.highPaths = 3, 6
+	var out []Work
+	h.s.worker = workerFunc(func(w Work) bool {
+		out = append(out, w)
+		return true
+	})
+	var names []string
+	for _, d := range []string{"d", "e", "d/s"} {
+		for i := range 16 {
+			names = append(names, fmt.Sprintf("%s/f%d", d, i))
+		}
+	}
+	for _, p := range names {
+		put(t, h.root, p, "x")
+	}
+	peak := 0
+	for step := range 20000 {
+		p, q := names[rng.IntN(len(names))], names[rng.IntN(len(names))]
+		switch rng.IntN(12) {
+		case 0, 1:
+			put(t, h.root, p, strconv.Itoa(step))
+			h.s.Event(Event{Op: OpCreate, Path: p})
+		case 2:
+			_ = os.Remove(filepath.Join(h.root, p))
+			h.s.Event(Event{Op: OpDelete, Path: p})
+		case 3:
+			if p != q && os.Rename(filepath.Join(h.root, p), filepath.Join(h.root, q)) == nil {
+				h.s.Event(Event{Op: OpMovedFrom, Path: p, Cookie: uint32(step + 1)})
+				h.s.Event(Event{Op: OpMovedTo, Path: q, Cookie: uint32(step + 1)})
+			}
+		case 4:
+			if st, err := h.s.lstat(p); err == nil {
+				h.s.Scanned(scanOf("."), ScanResult{Changes: []Change{{Path: p, Kind: ChangeModified, Stat: st}}}, nil)
+			}
+		case 5:
+			if rng.IntN(20) == 0 {
+				h.s.SetScope(scopeFor(t, h.root, "e"))
+			} else {
+				h.s.SetScope(scopeFor(t, h.root))
+			}
+		case 6:
+			mark, _ := h.s.Begin(0)
+			if err := ledgerError(h.s); err != nil {
+				t.Fatalf("step %d: %v", step, err)
+			}
+			h.s.End(mark)
+		case 7:
+			h.clock.add(time.Duration(rng.IntN(200)) * time.Millisecond)
+			h.s.Advance()
+		default:
+			if len(out) == 0 {
+				break
+			}
+			i := rng.IntN(len(out))
+			w := out[i]
+			out = slices.Delete(out, i, i+1)
+			switch w.Kind {
+			case WorkScan:
+				h.s.Scanned(w, ScanResult{}, nil)
+			case WorkRead, WorkRename:
+				st, _ := h.s.lstat(w.Path)
+				r := []Result{
+					durableResult(st, int64(step+1)),
+					{Outcome: OutcomeStoreFailed},
+					{Outcome: OutcomeStoreFailed},
+					{Outcome: OutcomeChanged},
+					{Outcome: OutcomeChanged, Denied: true},
+					{Outcome: OutcomeVanished},
+				}[rng.IntN(6)]
+				h.s.Complete(w, r)
+			}
+		}
+		if err := ledgerError(h.s); err != nil {
+			t.Fatalf("step %d: %v", step, err)
+		}
+		h.s.mu.Lock()
+		peak = max(peak, h.s.kept)
+		h.s.mu.Unlock()
+	}
+	if peak <= h.s.highPaths {
+		t.Errorf("peak kept = %d, want over the high bound %d", peak, h.s.highPaths)
+	}
+}
+
 // A table rebuilt at daemon start can hold a ctime later than the file's:
 // the wall clock stepped back before the file was changed while the daemon
 // was down. The candidate is what is on disk, so it is read.
@@ -4278,6 +4456,9 @@ func ledgerError(s *Scheduler) error {
 	defer s.mu.Unlock()
 	asked := func(p string, d *debt) bool {
 		return slices.ContainsFunc(s.rechecks, func(r *recheckReq) bool { return r.path == p && r.version == d.youngVer })
+	}
+	if n := keptWalk(s); s.kept != n {
+		return fmt.Errorf("kept = %d, the walk counts %d", s.kept, n)
 	}
 	for p, d := range s.debts {
 		if d.unread != 0 && s.pending[p] == nil && s.flights[p] == nil && !s.closed {

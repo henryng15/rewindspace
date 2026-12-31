@@ -1034,10 +1034,10 @@ func TestGapRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.CloseGap(ctx, a, 2000); err != nil {
+	if err := m.CloseGaps(ctx, []int64{a}, 2000); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.CloseGap(ctx, a, 9000); err != nil { // already closed: kept
+	if err := m.CloseGaps(ctx, []int64{a}, 9000); err != nil { // already closed: kept
 		t.Fatal(err)
 	}
 	if n, err := m.RecentGaps(ctx, 1700); err != nil || n != 2 {
@@ -1142,5 +1142,75 @@ func TestNewestCaptureSince(t *testing.T) {
 	}
 	if !strings.Contains(plan, "INTEGER PRIMARY KEY") {
 		t.Errorf("query plan %q, want a search by the primary key", plan)
+	}
+}
+
+// Issue #107: OpenGaps returns the ids in the order of its gaps, so that
+// the caller ends the gap of the right file, and writes all of them or
+// none.
+func TestOpenGaps(t *testing.T) {
+	ctx := context.Background()
+	m := mustOpen(t, t.TempDir())
+	defer mustClose(t, m)
+	in := []Gap{
+		{FromMS: 1000, Scope: "c", Reason: "read_denied"},
+		{FromMS: 1100, ToMS: 1200, Scope: "a", Reason: "unrecorded"},
+		{FromMS: 1300, Reason: "reconcile"},
+	}
+	want := slices.Clone(in)
+	ids, err := m.OpenGaps(ctx, in)
+	if err != nil || len(ids) != len(in) {
+		t.Fatalf("OpenGaps = %v, %v; want %d ids", ids, err, len(in))
+	}
+	for i := range want {
+		want[i].ID = ids[i]
+	}
+	if got, err := m.Gaps(ctx); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("gaps = %+v, %v; want %+v", got, err, want)
+	}
+
+	if _, err := m.db.ExecContext(ctx, `CREATE TRIGGER refuse BEFORE INSERT ON gaps WHEN NEW.scope = 'refused'
+		BEGIN SELECT RAISE(ABORT, 'refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.OpenGaps(ctx, []Gap{{FromMS: 1, Scope: "d", Reason: "read_denied"}, {FromMS: 2, Scope: "refused", Reason: "read_denied"}})
+	if err == nil {
+		t.Fatal("OpenGaps of a refused row: no error")
+	}
+	if got, err := m.Gaps(ctx); err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("gaps after a failed OpenGaps = %+v, %v; want %+v", got, err, want)
+	}
+}
+
+// Issue #107: CloseGaps ends exactly the gaps of its ids, and leaves one
+// closed already as it is.
+func TestCloseGaps(t *testing.T) {
+	ctx := context.Background()
+	m := mustOpen(t, t.TempDir())
+	defer mustClose(t, m)
+	ids, err := m.OpenGaps(ctx, []Gap{
+		{FromMS: 1000, ToMS: 1500, Scope: "closed", Reason: "read_denied"},
+		{FromMS: 1000, Scope: "a", Reason: "read_denied"},
+		{FromMS: 1000, Scope: "kept", Reason: "read_denied"},
+		{FromMS: 1000, Scope: "b", Reason: "read_denied"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CloseGaps(ctx, []int64{ids[0], ids[1], ids[3]}, 2000); err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.Gaps(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Gap{
+		{ID: ids[0], FromMS: 1000, ToMS: 1500, Scope: "closed", Reason: "read_denied"},
+		{ID: ids[1], FromMS: 1000, ToMS: 2000, Scope: "a", Reason: "read_denied"},
+		{ID: ids[2], FromMS: 1000, Scope: "kept", Reason: "read_denied"},
+		{ID: ids[3], FromMS: 1000, ToMS: 2000, Scope: "b", Reason: "read_denied"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("gaps = %+v, want %+v", got, want)
 	}
 }
