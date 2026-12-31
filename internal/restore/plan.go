@@ -378,16 +378,36 @@ func (b *builder) finish(unselected ...string) Plan {
 	for _, rel := range unselected {
 		refused = append(refused, Entry{Path: rel})
 	}
+	// left holds the paths left as they are, in order: those below a
+	// path follow path+"/", and those above it are its prefixes. A delete
+	// is never of "" or ".", which check refuses.
+	left := make([]string, len(refused))
+	for i, e := range refused {
+		left[i] = e.Path
+	}
+	slices.Sort(left)
+	has := func(rel string) bool {
+		_, found := slices.BinarySearch(left, rel)
+		return found
+	}
+	swapped := map[string]bool{}
 	b.plan.Items = slices.DeleteFunc(b.plan.Items, func(it Item) bool {
-		swap := it.Target == nil && slices.ContainsFunc(refused, func(e Entry) bool {
-			return e.Path != it.Path && (under(e.Path, it.Path) || under(it.Path, e.Path))
-		})
+		if it.Target != nil {
+			return false
+		}
+		below := it.Path + "/"
+		i, _ := slices.BinarySearch(left, below)
+		swap := has("") || has(".") || i < len(left) && strings.HasPrefix(left[i], below)
+		for j := 0; !swap && j < len(it.Path); j++ {
+			swap = it.Path[j] == '/' && has(it.Path[:j])
+		}
 		if swap {
 			b.refuse(it.Path, FileFolderSwap)
-			b.plan.Uncovered = slices.DeleteFunc(b.plan.Uncovered, func(e Entry) bool { return e.Path == it.Path })
+			swapped[it.Path] = true
 		}
 		return swap
 	})
+	b.plan.Uncovered = slices.DeleteFunc(b.plan.Uncovered, func(e Entry) bool { return swapped[e.Path] })
 	slices.SortFunc(b.plan.NotRestorable, func(x, y Entry) int { return strings.Compare(x.Path, y.Path) })
 	for _, it := range b.plan.Items {
 		if it.Target == nil {
