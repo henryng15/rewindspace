@@ -152,11 +152,10 @@ const (
 	// marker (spec 2.1).
 	OutcomeNotFile
 	// OutcomeStoreFailed is content read but not stored: a write to the
-	// store failed. The path is read again after storeRetry, doubling up
-	// to storeRetryMax, without using up tries, and counts in
-	// Stats.StoreFailed until it is stored, deleted, moved (the new path
-	// takes it over) or out of scope. A WorkRename with this outcome
-	// counts its target.
+	// store failed. The path is read again every storeRetry, without
+	// using up tries, and counts in Stats.StoreFailed until it is stored,
+	// deleted, moved (the new path takes it over) or out of scope. A
+	// WorkRename with this outcome counts its target.
 	OutcomeStoreFailed
 	// OutcomeOverSize is a read that found a regular file over the
 	// per-file limit (P1-FR-05, spec 1.1): it is out of scope and nothing
@@ -254,9 +253,6 @@ const (
 	// storeRetry is how soon a path whose write to the store failed is
 	// read again.
 	storeRetry = 2 * time.Second
-	// storeRetryMax caps the wait between the reads of a path whose write
-	// keeps failing: the wait starts at storeRetry and doubles.
-	storeRetryMax = time.Minute
 	// tornReads is the number of reads with a changing stat after which
 	// a path is unstable.
 	tornReads = 3
@@ -650,9 +646,6 @@ type Scheduler struct {
 	// why. Each has a pending read or one out, or
 	// is the target of a rename to be offered.
 	unstored map[string]storeFail
-	// waits is the wait before the next read of an unstored path whose
-	// write failed before (storeWait).
-	waits map[string]time.Duration
 	// quotaRefused are the paths whose content the quota policy refused
 	// (Result.Quota), with the last event of the change refused (zero for
 	// one a scan found). They have no pending read for it.
@@ -742,7 +735,6 @@ func newScheduler(root string, scope *Scope, table *Table, worker Worker, now fu
 		halves:       map[uint32]*half{},
 		modes:        map[string]*modeDir{},
 		unstored:     map[string]storeFail{},
-		waits:        map[string]time.Duration{},
 		quotaRefused: map[string]time.Time{},
 		ingest:       map[string]IngestClass{},
 
@@ -1289,8 +1281,7 @@ func (s *Scheduler) setUnstored(p string, why storeFail) {
 
 func (s *Scheduler) delUnstored(p string) {
 	delete(s.unstored, p)
-	delete(s.waits, p)
-	s.rekeep(p)
+	s.rekeep(p) // defensive: each caller has no item queued or drops it next
 }
 
 func (s *Scheduler) setDenied(p string, at time.Time) {
@@ -1300,15 +1291,7 @@ func (s *Scheduler) setDenied(p string, at time.Time) {
 
 func (s *Scheduler) delDenied(p string) {
 	delete(s.denied, p)
-	s.rekeep(p)
-}
-
-// storeWait returns the wait before p, whose write just failed, is read
-// again, and doubles the next one.
-func (s *Scheduler) storeWait(p string) time.Duration {
-	w := max(s.waits[p], storeRetry)
-	s.waits[p] = min(2*w, storeRetryMax)
-	return w
+	s.rekeep(p) // defensive: each caller has no item queued or drops it next
 }
 
 // keeps reports whether it counts in s.kept.
@@ -1520,7 +1503,7 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 			s.redirty(p, f, uncovered)
 			return
 		}
-		s.enqueue(p, prioLive, PathDirty, s.clock(now)+s.storeWait(p), f.last, -1, f.reconcile, f.tries)
+		s.enqueue(p, prioLive, PathDirty, s.clock(now)+storeRetry, f.last, -1, f.reconcile, f.tries)
 		if it := s.pending[p]; it != nil {
 			it.tried, it.since, it.subtree = f.tried, uncovered, f.subtree
 		}

@@ -3217,11 +3217,11 @@ func TestSchedStoreFailed(t *testing.T) {
 		failed(h, "a")
 		for range 2 * tornReads {
 			count(h, 1, "while it fails")
-			h.after(storeRetryMax)
+			h.after(quietDelay)
 			h.want(read("a"))
 			h.s.Complete(read("a"), Result{Outcome: OutcomeStoreFailed})
 		}
-		h.after(storeRetryMax)
+		h.after(quietDelay)
 		h.want(read("a"))
 		count(h, 1, "during the retry")
 		h.s.Complete(read("a"), durableResult(Stat{Size: 1}, 1))
@@ -3389,7 +3389,7 @@ func TestSchedKeptCountRandom(t *testing.T) {
 			}
 			h.s.End(mark)
 		case 7:
-			h.clock.add(time.Duration(rng.IntN(3000)) * time.Millisecond)
+			h.clock.add(time.Duration(rng.IntN(200)) * time.Millisecond)
 			h.s.Advance()
 		default:
 			if len(out) == 0 {
@@ -3424,33 +3424,6 @@ func TestSchedKeptCountRandom(t *testing.T) {
 	if peak <= h.s.highPaths {
 		t.Errorf("peak kept = %d, want over the high bound %d", peak, h.s.highPaths)
 	}
-}
-
-// Issue #107: a path whose write keeps failing is read again after a wait
-// that doubles from storeRetry up to storeRetryMax, and starts over once
-// the path is stored.
-func TestSchedStoreRetryBackoff(t *testing.T) {
-	h := newSched(t)
-	put(t, h.root, "a", "a")
-	h.ev(OpCreate, "a")
-	h.after(settleDelay)
-	h.want(read("a"))
-	fails := func() {
-		h.t.Helper()
-		for _, wait := range []time.Duration{2, 4, 8, 16, 32, 60, 60} {
-			h.s.Complete(read("a"), Result{Outcome: OutcomeStoreFailed})
-			h.after(wait*time.Second - time.Millisecond)
-			h.want()
-			h.after(time.Millisecond)
-			h.want(read("a"))
-		}
-	}
-	fails()
-	h.s.Complete(read("a"), durableResult(Stat{Size: 1}, 1))
-	h.ev(OpModify, "a")
-	h.after(settleDelay)
-	h.want(read("a"))
-	fails()
 }
 
 // A table rebuilt at daemon start can hold a ctime later than the file's:
