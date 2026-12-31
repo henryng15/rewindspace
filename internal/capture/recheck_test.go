@@ -468,3 +468,20 @@ func TestSchedRecheckReplacedFile(t *testing.T) {
 		}
 	})
 }
+
+// T1.2.26: a racy second read on a path that is not exposed is read again,
+// as before: a write through a shared memory map makes no event, and that
+// read is its only net. The read again is still the second read's: if the
+// file is then found gone before its delete reaches the scheduler, it
+// records nothing, and the delete event gives the tombstone.
+func TestSchedRecheckRacedReadAgain(t *testing.T) {
+	h := secondReadOut(t)
+	h.s.Complete(recheck("a.txt", 1), Result{Outcome: OutcomeChanged, Racy: true})
+	h.after(settleDelay)
+	h.want(read("a.txt"))
+	h.s.Complete(read("a.txt"), Result{Outcome: OutcomeVanished})
+	h.after(deleteGrace)
+	h.want()
+	h.ev(OpDelete, "a.txt")
+	h.want(tomb("a.txt", 1))
+}
