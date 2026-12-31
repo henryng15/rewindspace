@@ -816,3 +816,37 @@ func TestApplyMountAfterPlan(t *testing.T) {
 		}
 	}
 }
+
+// Issue #71 (review of PR #193): the capture gives the apply engine the
+// mount ids of the view in force, so a restore into a supported bind mount
+// that the poll has seen is applied.
+func TestApplyIntoKnownBindMount(t *testing.T) {
+	if !inMountNS(t) {
+		return
+	}
+	r, root := nsRegistry(t)
+	ctx := context.Background()
+	outside := realTemp(t)
+	writeFile(t, filepath.Join(outside, "f"), "v1")
+	bindMount(t, outside, filepath.Join(root, "b"))
+	id := register(t, r, root, false)
+	waitLatest(t, r, id, "b/f", content("v1"))
+	writeFile(t, filepath.Join(root, "b/f"), "v2")
+	wantOK(t, barrier(t, r, id, 10*time.Second))
+	c := captureOf(r, id)
+	plan, err := c.planner().File(ctx, queryInt(t, r, id, `SELECT v.id FROM versions v JOIN paths p ON p.id = v.path_id
+		WHERE p.rel_path = 'b/f' ORDER BY v.seq LIMIT 1`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := c.applier().Apply(ctx, plan, restore.PolicyOverwrite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []restore.Result{{Path: "b/f", Outcome: restore.Applied}}; !slices.Equal(res, want) {
+		t.Errorf("results %+v, want %+v", res, want)
+	}
+	if got := readFileOr(t, filepath.Join(root, "b/f")); got != "v1" {
+		t.Errorf("b/f = %q, want %q", got, "v1")
+	}
+}
