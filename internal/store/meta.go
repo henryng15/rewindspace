@@ -785,11 +785,54 @@ func insertCheckpoint(ctx context.Context, tx *sql.Tx, seq, atMS int64, reason s
 	return id, nil
 }
 
-// CloseGap ends the open gap id at toMS. A gap already closed is left as
-// it is.
-func (m *Meta) CloseGap(ctx context.Context, id, toMS int64) error {
-	if _, err := m.db.ExecContext(ctx, `UPDATE gaps SET to_ms = ? WHERE id = ? AND to_ms IS NULL`, toMS, id); err != nil {
-		return fmt.Errorf("close gap: %w", err)
+// OpenGaps inserts gaps as OpenGap does, in one transaction, and returns
+// their ids in order.
+func (m *Meta) OpenGaps(ctx context.Context, gaps []Gap) ([]int64, error) {
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("record gaps: %w", err)
+	}
+	defer tx.Rollback()
+	insert, err := tx.PrepareContext(ctx, `INSERT INTO gaps(from_ms, to_ms, scope, reason) VALUES (?, ?, ?, ?)`)
+	if err != nil {
+		return nil, fmt.Errorf("record gaps: %w", err)
+	}
+	ids := make([]int64, len(gaps))
+	for i, g := range gaps {
+		res, err := insert.ExecContext(ctx, g.FromMS, sql.NullInt64{Int64: g.ToMS, Valid: g.ToMS != 0},
+			sql.NullString{String: g.Scope, Valid: g.Scope != ""}, g.Reason)
+		if err == nil {
+			ids[i], err = res.LastInsertId()
+		}
+		if err != nil {
+			return nil, fmt.Errorf("record gaps: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("record gaps: %w", err)
+	}
+	return ids, nil
+}
+
+// CloseGaps ends the open gaps ids at toMS, in one transaction. A gap
+// already closed is left as it is.
+func (m *Meta) CloseGaps(ctx context.Context, ids []int64, toMS int64) error {
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("close gaps: %w", err)
+	}
+	defer tx.Rollback()
+	update, err := tx.PrepareContext(ctx, `UPDATE gaps SET to_ms = ? WHERE id = ? AND to_ms IS NULL`)
+	if err != nil {
+		return fmt.Errorf("close gaps: %w", err)
+	}
+	for _, id := range ids {
+		if _, err := update.ExecContext(ctx, toMS, id); err != nil {
+			return fmt.Errorf("close gaps: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("close gaps: %w", err)
 	}
 	return nil
 }

@@ -1034,10 +1034,10 @@ func TestGapRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.CloseGap(ctx, a, 2000); err != nil {
+	if err := m.CloseGaps(ctx, []int64{a}, 2000); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.CloseGap(ctx, a, 9000); err != nil { // already closed: kept
+	if err := m.CloseGaps(ctx, []int64{a}, 9000); err != nil { // already closed: kept
 		t.Fatal(err)
 	}
 	if n, err := m.RecentGaps(ctx, 1700); err != nil || n != 2 {

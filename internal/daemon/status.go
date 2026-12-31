@@ -313,36 +313,59 @@ func (c *wsCapture) flushGaps() {
 // openGapAt stores the gap k, open since from, unless it is open already.
 // The caller holds status.mu.
 func (c *wsCapture) openGapAt(k gapKey, from int64) {
-	g := c.status.open[k]
-	if g == nil {
-		g = &openGap{from: from}
-		c.status.open[k] = g
-	}
-	if g.id != 0 {
-		return
-	}
-	id, err := c.meta.OpenGap(context.Background(), g.from, 0, k.scope, k.reason)
-	if err != nil {
-		c.log.Warn("cannot record a gap", "reason", k.reason, "err", err)
-		return
-	}
-	g.id = id
+	c.openGaps(map[gapKey]int64{k: from})
 }
 
-// closeGap ends the open gap k at to. The caller holds status.mu.
-func (c *wsCapture) closeGap(k gapKey, to int64) {
-	g := c.status.open[k]
-	delete(c.status.open, k)
-	if g.id != 0 {
-		err := c.meta.CloseGap(context.Background(), g.id, to)
-		if err == nil {
-			return
+// openGaps is openGapAt for every gap of want, open since its value, in
+// one transaction: there is one per unreadable file (issue #107). The
+// caller holds status.mu.
+func (c *wsCapture) openGaps(want map[gapKey]int64) {
+	var rows []store.Gap
+	var add []*openGap
+	for k, from := range want {
+		g := c.status.open[k]
+		if g == nil {
+			g = &openGap{from: from}
+			c.status.open[k] = g
 		}
-		// The next start ends it (recoverGaps).
-		c.log.Warn("cannot end a gap", "reason", k.reason, "err", err)
+		if g.id == 0 {
+			rows = append(rows, store.Gap{FromMS: g.from, Scope: k.scope, Reason: k.reason})
+			add = append(add, g)
+		}
+	}
+	if len(rows) == 0 {
 		return
 	}
-	c.status.backlog = append(c.status.backlog, store.Gap{FromMS: g.from, ToMS: to, Scope: k.scope, Reason: k.reason})
+	ids, err := c.meta.OpenGaps(context.Background(), rows)
+	if err != nil {
+		c.log.Warn("cannot record gaps", "gaps", len(rows), "reason", rows[0].Reason, "err", err)
+		return
+	}
+	for i, g := range add {
+		g.id = ids[i]
+	}
+}
+
+// closeGaps ends the open gaps keys at to, in one transaction. The caller
+// holds status.mu.
+func (c *wsCapture) closeGaps(keys []gapKey, to int64) {
+	var ids []int64
+	for _, k := range keys {
+		g := c.status.open[k]
+		delete(c.status.open, k)
+		if g.id != 0 {
+			ids = append(ids, g.id)
+		} else {
+			c.status.backlog = append(c.status.backlog, store.Gap{FromMS: g.from, ToMS: to, Scope: k.scope, Reason: k.reason})
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	if err := c.meta.CloseGaps(context.Background(), ids, to); err != nil {
+		// The next start ends them (recoverGaps).
+		c.log.Warn("cannot end gaps", "gaps", len(ids), "err", err)
+	}
 }
 
 // refresh evaluates the status of the capture, records the gaps it calls
@@ -484,7 +507,7 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 	for _, p := range ended {
 		k := gapKey{gapScope(p.Dir), causeBackpressure}
 		if st.open[k] != nil {
-			c.closeGap(k, p.To.UnixMilli())
+			c.closeGaps([]gapKey{k}, p.To.UnixMilli())
 		} else {
 			st.backlog = append(st.backlog, store.Gap{FromMS: p.From.UnixMilli(), ToMS: p.To.UnixMilli(), Scope: k.scope, Reason: k.reason})
 		}
@@ -525,14 +548,14 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 	for _, it := range in.unsupported {
 		want[gapKey{gapScope(it.Path), causeUnsupportedSubtree}] = ms
 	}
+	var gone []gapKey
 	for k := range st.open {
 		if _, ok := want[k]; !ok {
-			c.closeGap(k, ms)
+			gone = append(gone, k)
 		}
 	}
-	for k, at := range want {
-		c.openGapAt(k, at)
-	}
+	c.closeGaps(gone, ms)
+	c.openGaps(want)
 	c.flushGaps()
 	if st.pauseEnd != 0 {
 		err := c.meta.EndPauseGap(context.Background(), st.pauseEnd)
@@ -626,11 +649,13 @@ func (c *wsCapture) stopGaps(lost []string, left unstored) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	now := time.Now().UnixMilli()
+	var end []gapKey
 	for k := range st.open {
 		if k.reason != causeBackpressure {
-			c.closeGap(k, now)
+			end = append(end, k)
 		}
 	}
+	c.closeGaps(end, now)
 	if len(lost) > maxLostGaps {
 		left.n += len(lost)
 		lost = nil
