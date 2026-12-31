@@ -44,10 +44,9 @@ type Reason string
 // Reasons of an uncovered path: the pre-restore checkpoint cannot capture
 // what is there now (spec section 4.3 step 1).
 const (
-	OverSize         Reason = "over_size"
-	SecretFile       Reason = "secret_file"
-	Excluded         Reason = "excluded"
-	PermissionDenied Reason = "permission_denied"
+	OverSize   Reason = "over_size"
+	SecretFile Reason = "secret_file"
+	Excluded   Reason = "excluded"
 )
 
 // Reasons of a path that no plan item changes.
@@ -64,6 +63,7 @@ const (
 	NotAFile              Reason = "not_a_file" // a FIFO, a socket or a device
 	ParentNotDirectory    Reason = "parent_not_directory"
 	CannotCheck           Reason = "cannot_check" // the current state cannot be read
+	PermissionDenied      Reason = "permission_denied"
 	BadPath               Reason = "bad_path"
 	DestinationExists     Reason = "destination_exists"
 	ChangedSince          Reason = "changed_since"    // changed, and what is there cannot be captured
