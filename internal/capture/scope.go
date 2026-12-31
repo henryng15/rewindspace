@@ -219,6 +219,13 @@ func (s *Scope) hiders(rel string, version int64) []string {
 	}
 }
 
+// HidesKnown reports whether a mount point of s may hide the known path
+// rel, whose latest version has the id version, as a scan judges it
+// (Mounts.Since). A path with no version is not known.
+func (s *Scope) HidesKnown(rel string, version int64) bool {
+	return version != 0 && len(s.hiders(rel, version)) > 0
+}
+
 // mountPoint reports whether rel is the folder of a supported mount that
 // a scan may enter.
 func (s *Scope) mountPoint(rel string) bool { return s.mounts.Supported[rel] }

@@ -1195,12 +1195,20 @@ func (c *wsCapture) read(j job) capture.Result {
 		}
 		return id, err
 	})
+	// A mount of the scope may hide the path: a file or link that is not
+	// there is then not deleted (spec 6.3).
+	gone := func(o capture.Outcome) capture.Result {
+		if e, ok := c.table.Lookup(w.Path); ok && scope.HidesKnown(w.Path, e.Version) {
+			return capture.Result{Outcome: capture.OutcomeHidden}
+		}
+		return capture.Result{Outcome: o}
+	}
 	if err == nil && res.Status == capture.ReadNotRegular {
 		// A symlink is recorded as its target (P1-FR-21). Anything else
 		// (a FIFO, a socket, a device, a directory) is not a file in
 		// scope (spec 1.1): no version of it is missed.
 		if res.Stat.Mode&syscall.S_IFMT != syscall.S_IFLNK {
-			return capture.Result{Outcome: capture.OutcomeNotFile}
+			return gone(capture.OutcomeNotFile)
 		}
 		var target string
 		target, res, err = scope.ReadLink(c.root, w.Path)
@@ -1235,7 +1243,7 @@ func (c *wsCapture) read(j job) capture.Result {
 			return capture.Result{Outcome: capture.OutcomeOverSize}
 		}
 	case capture.ReadVanished:
-		return capture.Result{Outcome: capture.OutcomeVanished}
+		return gone(capture.OutcomeVanished)
 	case capture.ReadDenied:
 		// The scheduler keeps it pending and lists it for barriers.
 		c.log.Debug("read refused", "path", w.Path, "err", res.Err)
