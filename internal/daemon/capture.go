@@ -1157,7 +1157,7 @@ func (c *wsCapture) read(j job) capture.Result {
 		c.reg.pokeMounts()
 		return changed
 	}
-	if scope.Hidden(c.root, w.Path) { // before its size is judged
+	if scope.OnUnknownMount(c.root, w.Path) { // before its size is judged
 		return hidden()
 	}
 	if c.over(w.Path, fi) { // out of scope (spec 1.1): not read

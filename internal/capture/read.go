@@ -102,7 +102,7 @@ func ReadFile(root, rel string, put func(io.Reader) ([32]byte, error)) (ReadResu
 // part that is there is on such a mount: the file is hidden, not gone.
 func (s *Scope) ReadFile(root, rel string, put func(io.Reader) ([32]byte, error)) (ReadResult, error) {
 	res, err := s.readFile(root, rel, put)
-	if err == nil && res.Status != ReadDone && res.Status != ReadHidden && s.Hidden(root, rel) {
+	if err == nil && res.Status != ReadDone && res.Status != ReadHidden && s.OnUnknownMount(root, rel) {
 		return ReadResult{Status: ReadHidden}, nil
 	}
 	return res, err
@@ -187,7 +187,7 @@ func ReadLink(root, rel string) (string, ReadResult, error) {
 // ReadLink is the package's ReadLink with the check of Scope.ReadFile.
 func (s *Scope) ReadLink(root, rel string) (string, ReadResult, error) {
 	target, res, err := s.readLink(root, rel)
-	if err == nil && res.Status != ReadDone && res.Status != ReadHidden && s.Hidden(root, rel) {
+	if err == nil && res.Status != ReadDone && res.Status != ReadHidden && s.OnUnknownMount(root, rel) {
 		return "", ReadResult{Status: ReadHidden}, nil
 	}
 	return target, res, err
@@ -244,11 +244,11 @@ func (s *Scope) readLink(root, rel string) (string, ReadResult, error) {
 	return string(buf[:n]), ReadResult{Status: ReadDone, Stat: before}, nil
 }
 
-// Hidden reports whether rel, or where it is not there the deepest folder
+// OnUnknownMount reports whether rel, or where it is not there the deepest folder
 // above it that is, is on a mount made since the mount table of s was read
 // (Mounts.IDs). Links are not followed. A path that cannot be checked is
 // not hidden.
-func (s *Scope) Hidden(root, rel string) bool {
+func (s *Scope) OnUnknownMount(root, rel string) bool {
 	if s == nil || s.mounts.IDs["."] == 0 {
 		return false
 	}
