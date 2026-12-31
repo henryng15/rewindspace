@@ -2383,6 +2383,41 @@ func (h *sched) rm(p string) {
 	h.ev(OpDelete, p)
 }
 
+// Issue #208: a folder renamed and then removed before the watcher
+// placed its delete events (the watcher reports an overflow). The scan
+// that runs while the rename of a file below it still commits finds the
+// file gone at its new name, whose entry holds the rename's placeholder
+// version. The placeholder stands for a version newer than any mount of
+// Mounts.Since, so the root's own mount does not hide the path: it gets
+// its tombstone once the rename has its version.
+func TestSchedRenamedFolderGoneBeforeCommit(t *testing.T) {
+	h := newSched(t)
+	scope := scopeFor(t, h.root).WithMounts(Mounts{Since: map[string]int64{".": 0}})
+	h.s = newScheduler(h.root, scope, h.tab, h.w, h.clock.now)
+	put(t, h.root, "e/c", "c")
+	h.durable("e/c", 5)
+	if err := os.Rename(filepath.Join(h.root, "e"), filepath.Join(h.root, "d")); err != nil {
+		t.Fatal(err)
+	}
+	h.move(OpMovedFrom, "e", true, 1)
+	h.move(OpMovedTo, "d", true, 1)
+	h.want(renamed("e/c", "d/c", 5), scanOf("d"))
+	if err := os.RemoveAll(filepath.Join(h.root, "d")); err != nil {
+		t.Fatal(err)
+	}
+	h.ev(OpOverflow, "")
+	h.want(scanOf("."))
+	for _, dir := range []string{".", "d"} {
+		res, err := Scan(h.root, scope, dir, h.tab)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.s.Scanned(scanOf(dir), res, nil)
+	}
+	h.s.Complete(renamed("e/c", "d/c", 5), Result{Outcome: OutcomeDurable, Version: 6, At: h.clock.now()})
+	h.want(tomb("e/c", 5), Work{Kind: WorkTombstone, Path: "d/c", Version: 6, Reconcile: true})
+}
+
 // TestSchedRenameOrder is the regression test of the second review of
 // PR 57: rename and tombstone work on a path goes out in event order,
 // each item waits until every earlier rename on its paths has committed,

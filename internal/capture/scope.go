@@ -203,9 +203,15 @@ func (s *Scope) rootUnsupported() bool {
 
 // hiders returns the mount points of Mounts.Since at or above rel whose
 // Since is not below version: each may hide the known path rel, whose
-// latest version has the id version.
+// latest version has the id version. A negative version is the
+// placeholder of a rename that has not committed yet (Scheduler.landFile):
+// its version will be newer than every mount seen before the rename
+// committed, so nothing hides it (issue #208). A mount the poll finds
+// between the commit and Complete can take that version into its Since;
+// a scan in that window then gives the hidden target a tombstone, which
+// the reconcile after the unmount makes good (phase 1, Not closed).
 func (s *Scope) hiders(rel string, version int64) []string {
-	if len(s.mounts.Since) == 0 {
+	if len(s.mounts.Since) == 0 || version < 0 {
 		return nil
 	}
 	var out []string
