@@ -543,7 +543,8 @@ func (c *wsCapture) settle() {
 // stop stops the capture. The scheduler offers no more reads or scans;
 // the work its notes need is carried out until deadline, and then the
 // goroutines end. The changes left unread get missed markers until
-// deadline, what is left gets a gap record, and the store is closed.
+// deadline, though the first batch of them always, what is left gets a gap
+// record, and the store is closed.
 // Changes not read yet are found by the reconcile scan of the next start.
 func (c *wsCapture) stop(deadline time.Time) {
 	// The drain waits for the reads in progress: ingest reads are not
@@ -589,14 +590,16 @@ type unstored struct {
 }
 
 // storeMissed records, after Close, a missed marker for each change of an
-// event that was not read (spec 2.1), in batches until deadline. It
-// returns the changes without one: those that did not fit, and those only
-// a scan found, which get no marker each, as the next start finds them
-// again.
+// event that was not read (spec 2.1), in batches: the first always, the
+// others until deadline. It returns the changes without one: those that
+// did not fit, and those only a scan found, which get no marker each, as
+// the next start finds them again.
 func (c *wsCapture) storeMissed(deadline time.Time) unstored {
 	events, scanned := c.sched.Missed()
 	left := unstored{n: scanned, fromMS: time.Now().UnixMilli()}
-	for len(events) > 0 && time.Now().Before(deadline) {
+	// The first batch is written even past the deadline, which one stuck
+	// read can use up (issue #155).
+	for first := true; len(events) > 0 && (first || time.Now().Before(deadline)); first = false {
 		batch := events[:min(missedBatch, len(events))]
 		rows := make([]store.Missed, len(batch))
 		for i, m := range batch {
