@@ -2,7 +2,7 @@
 
 - **Task:** T1.8.9 ([phase 1 M1.8](../phases/phase-1-workspace-protection.md))
 - **Question:** do the capture tests pass with the workspace and the store on each filesystem type of the allow-list ([spec 6.1](../01-protection-guarantees.md#61-supported-at-phase-1-beta): ext4, btrfs, xfs)?
-- **Status:** pending. No run is recorded yet.
+- **Status:** REF-WSL run recorded (2026-12-31, every suite passes on ext4, btrfs and xfs). Pending: the GitHub runs, including the racy rule on a kernel before 6.13, and the owner's approval.
 
 ## What a run does
 
@@ -50,4 +50,19 @@ Pending: not run yet.
 
 ### REF-WSL
 
-Pending: not run yet.
+Run of 2026-12-31 (18:39 UTC) at commit `d310952` (this branch rebased on `main` 6ae742c), with `RWS_LAZYFS` set, so the power-loss suite ran on each type. Result: **PASS**, no test failed or skipped.
+
+- Kernel: 6.18.58.1-microsoft-standard-WSL2 (not before 6.13), Ubuntu 24.04.3 LTS, go1.27.5 linux/amd64.
+- Tools: e2fsprogs (mke2fs) 1.47.0, btrfs-progs v6.6.3, xfsprogs 6.6.0, vim 9.1, LazyFS built by `tests/fault/powerloss/build-lazyfs.sh`.
+- Mount options: ext4 `rw,relatime`; btrfs `rw,relatime,discard=async,space_cache=v2,subvolid=5,subvol=/`; xfs `rw,relatime,inode64,logbufs=8,logbsize=32k,noquota`.
+
+| Suite | ext4 | btrfs | xfs |
+|---|---|---|---|
+| Watcher (T1.2.3) | pass 24 | pass 24 | pass 24 |
+| Reconcile (T1.2.4) | pass 26 | pass 26 | pass 26 |
+| Scenarios (S-01, S-04 to S-07, S-13, S-14, S-17 to S-19) | pass 10 | pass 10 | pass 10 |
+| S-20, capture | pass 2 | pass 2 | pass 2 |
+| S-20, daemon | pass 3 | pass 3 | pass 3 |
+| Power loss (T1.8.2) | pass 2 | pass 2 | pass 2 |
+
+Racy rule (T1.2.7), on the default `TMPDIR` (ext4): pass 1. Counts: coarse clock resolution 4000000 ns, 0 of 2000 second writes left the stat equal, 0 of them not flagged racy. This kernel has multigrain timestamps, so it does not stand for a kernel before 6.13.
