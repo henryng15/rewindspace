@@ -372,7 +372,9 @@ func (s *Scheduler) settle(p string, f *flight, r Result) (exposed bool) {
 			s.losePaid(out, r.Stat.CtimeNs, at)
 			s.pay(d, paid{p, out, r.Stat.CtimeNs, at})
 		}
-	case r.Outcome == OutcomeVanished:
+	case r.Outcome == OutcomeVanished, r.Outcome == OutcomeReplaced:
+		// The read again of a second read (T1.2.26) found another file:
+		// what it was for is lost, as when the file is gone.
 		s.lose(out, at)
 	case r.Outcome == OutcomeNotFile:
 		// With no event to come, nothing will say what replaced it.
@@ -626,6 +628,12 @@ func (s *Scheduler) Expose(dir string) {
 }
 
 func (s *Scheduler) expose(dir string) {
+	// The read again of a second read is trusted no longer (lostUnread).
+	for p, it := range s.pending {
+		if inSubtree(p, dir) {
+			it.stored = false
+		}
+	}
 	for p, d := range s.debts {
 		if inSubtree(p, dir) && (d.young != 0 || d.out != 0) {
 			d.exposed = true

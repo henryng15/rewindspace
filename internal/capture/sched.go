@@ -3174,7 +3174,15 @@ func (s *Scheduler) pump(now time.Time) {
 				if !it.since.IsZero() || it.subtree {
 					changed = it.last
 				}
-				if !s.worker.Offer(Work{Kind: WorkRead, Path: it.path, LastEvent: changed, Reconcile: it.reconcile, Ingest: it.prio > prioLive}) {
+				w := Work{Kind: WorkRead, Path: it.path, LastEvent: changed, Reconcile: it.reconcile, Ingest: it.prio > prioLive}
+				// The read again of a second read goes out as one, with
+				// the first read's version, so the worker can tell a file
+				// that replaced it (T1.2.26).
+				stored := it.stored && it.since.IsZero()
+				if e, ok := s.table.Lookup(it.path); stored && ok && e.Version != 0 {
+					w.Recheck, w.Version = true, e.Version
+				}
+				if !s.worker.Offer(w) {
 					for _, x := range later {
 						heap.Push(q, x)
 					}
@@ -3185,7 +3193,7 @@ func (s *Scheduler) pump(now time.Time) {
 				f := &flight{
 					last: it.last, tries: it.tries, reconcile: it.reconcile, tried: it.tried,
 					since: it.since, denied: it.denied, subtree: it.subtree, d: d, took: d.out,
-					stored: it.stored && it.since.IsZero(),
+					stored: stored,
 				}
 				if !it.since.IsZero() {
 					f.event = it.last

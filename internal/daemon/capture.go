@@ -1284,8 +1284,9 @@ func (c *wsCapture) read(j job) capture.Result {
 // otherFile says whether st, the stat of a second read of rel, is of
 // another file than v, the version its first read stored: another inode,
 // or that inode with a birth time after v's ctime (ext4 gives a freed
-// inode number again). With no birth time, or when the file at rel is no
-// longer the one read, it counts as the same file, stored as before.
+// inode number again). With no birth time, a ctime before the birth time
+// (the clock stepped back), or when the file at rel is no longer the one
+// read, it counts as the same file, stored as before.
 func (c *wsCapture) otherFile(rel string, v store.VersionRow, st capture.Stat) bool {
 	if !v.Inode.Valid || !v.CtimeNS.Valid {
 		return false
@@ -1294,7 +1295,7 @@ func (c *wsCapture) otherFile(rel string, v store.VersionRow, st capture.Stat) b
 		return true
 	}
 	cur, birth, err := capture.LstatBorn(c.root, rel)
-	return err == nil && cur.Inode == st.Inode && birth != 0 && birth > v.CtimeNS.Int64
+	return err == nil && cur.Inode == st.Inode && birth != 0 && birth > v.CtimeNS.Int64 && cur.CtimeNs >= birth
 }
 
 func (c *wsCapture) unconfirmed(rel string) (unconfirmed, bool) {
