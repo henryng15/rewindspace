@@ -340,11 +340,22 @@ type change struct {
 	// now, when set, is the newest durable row: the path is left out when
 	// it is unchanged.
 	now *store.HistoryRow
+	// why, when set, refuses the path unless it is unchanged.
+	why Reason
 }
 
 // add puts the restore of one path into the plan, or says why it cannot.
 func (b *builder) add(c change) {
 	fi, refused, uncovered := b.check(c.path)
+	// Before any read of the content: an unchanged path is not hashed, and
+	// a corrupt copy of what is on disk does not matter.
+	if refused == "" && c.now != nil && unchanged(c.target, *c.now, fi) {
+		return
+	}
+	if c.why != "" {
+		b.refuse(c.path, c.why)
+		return
+	}
 	if refused == "" && uncovered != "" {
 		disk, why := b.diskState(c.path, fi)
 		switch {
@@ -358,9 +369,6 @@ func (b *builder) add(c change) {
 	}
 	if refused != "" {
 		b.refuse(c.path, refused)
-		return
-	}
-	if c.now != nil && unchanged(c.target, *c.now, fi) {
 		return
 	}
 	b.plan.Items = append(b.plan.Items, Item{Path: c.path, Target: c.target, Expected: c.expected})
@@ -644,18 +652,21 @@ func (b *builder) linkVersion(rel, name string) (*Version, error) {
 	return &Version{GitLink: true, Link: name, Object: id, Size: st.Size, Mode: int64(st.Mode), MtimeNS: st.Mtim.Nano()}, nil
 }
 
-// wanted is the target that restores row r.
+// wanted is the target that restores row r. With Corrupt the target still
+// says what r recorded, for the unchanged check.
 func wanted(r store.HistoryRow) (*Version, Reason) {
 	switch {
 	case r.Kind == store.VersionTombstone:
 		return nil, ""
 	case r.Kind == store.VersionMissed:
 		return nil, MissedVersion
-	case !r.Readable:
-		return nil, Corrupt
+	}
+	var why Reason
+	if !r.Readable {
+		why = Corrupt
 	}
 	return &Version{ID: r.ID, Symlink: r.Kind == store.VersionSymlink, Object: r.Object,
-		Size: r.Size, Mode: r.Mode, MtimeNS: r.MtimeNS}, ""
+		Size: r.Size, Mode: r.Mode, MtimeNS: r.MtimeNS}, why
 }
 
 // state is the state row r recorded; ok is false for a missed marker.
@@ -996,11 +1007,11 @@ func (p *Planner) UndoPausedAction(ctx context.Context, a PausedAction) (Plan, e
 	}
 	for _, rel := range paths {
 		d, now, _ := decidePaused(hs[rel], a, b.cutoffMS)
-		if d.why != "" {
+		if d.why != "" && d.why != Corrupt {
 			b.refuse(rel, d.why)
 			continue
 		}
-		b.add(change{path: rel, target: d.target, expected: d.expected, now: &now})
+		b.add(change{path: rel, target: d.target, expected: d.expected, now: &now, why: d.why})
 	}
 	return b.finishGit("")
 }
@@ -1144,11 +1155,11 @@ func (p *Planner) Checkpoint(ctx context.Context, id int64, o CheckpointOptions)
 		if why == "" && !known {
 			why = MissedVersion
 		}
-		if why != "" {
+		if why != "" && why != Corrupt {
 			b.refuse(h.Path, why)
 			return nil
 		}
-		c := change{path: h.Path, target: target, expected: now, fromDisk: true}
+		c := change{path: h.Path, target: target, expected: now, fromDisk: true, why: why}
 		if newest.Kind != store.VersionMissed {
 			c.now = &newest
 		}
