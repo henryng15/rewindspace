@@ -573,7 +573,8 @@ func TestStopMarksFirstBatchPastBound(t *testing.T) {
 			for i := range n {
 				writeFile(t, filepath.Join(root, "d", fmt.Sprintf("f%05d", i)), "x")
 			}
-			// Until the scheduler has seen every change.
+			// Until the scheduler has seen every change. Missed is meant for
+			// after Close; here it is only a progress probe.
 			sched := captureOf(r, id).sched
 			for deadline := time.Now().Add(captureTimeout); ; time.Sleep(20 * time.Millisecond) {
 				events, _ := sched.Missed()
