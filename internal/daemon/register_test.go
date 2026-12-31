@@ -65,6 +65,7 @@ func testRegistry(t *testing.T, list []mounts.Mount) *registry {
 	r := newRegistry(filepath.Join(t.TempDir(), "data"), &memKeychain{items: map[string]string{}}, log)
 	r.readMounts = func() ([]mounts.Mount, error) { return list, nil }
 	r.procFS = fstest.MapFS{}
+	r.fakeMountIDs = true
 	r.start(context.Background())
 	t.Cleanup(r.stop)
 	return r

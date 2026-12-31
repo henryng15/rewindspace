@@ -197,7 +197,7 @@ func nsRegistry(t *testing.T) (r *registry, root string) {
 	t.Helper()
 	fastStatus(t)
 	r = testRegistry(t, nil)
-	r.readMounts = readMountTable
+	r.readMounts, r.fakeMountIDs = readMountTable, false
 	root = realTemp(t)
 	list, err := readMountTable()
 	if err != nil {

@@ -415,7 +415,7 @@ func inSubtree(rel, dir string) bool {
 func (w *scanner) result(dir string, known Known) ScanResult {
 	slices.Sort(w.unreadable)
 	w.unreadable = slices.Compact(w.unreadable)
-	res := ScanResult{State: w.state, Unreadable: w.unreadable}
+	res := ScanResult{State: w.state, Unreadable: w.unreadable, Hidden: w.hidden}
 	for p, st := range w.state {
 		old, ok := known.LookupStat(p)
 		switch {

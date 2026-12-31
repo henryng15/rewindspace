@@ -38,6 +38,7 @@ func mountsIn(root string, list []mounts.Mount) (capture.Mounts, map[string]moun
 		m.Unsupported["."] = top.Type
 	}
 	tops["."] = top
+	m.IDs = map[string]int{".": top.ID}
 	prefix := strings.TrimSuffix(root, "/") + "/"
 	for _, x := range list {
 		dir := filepath.Clean(x.Dir)
@@ -50,8 +51,18 @@ func mountsIn(root string, list []mounts.Mount) (capture.Mounts, map[string]moun
 		if top.Class().Refused() {
 			m.Unsupported[rel] = top.Type
 		} else {
-			m.Supported[rel] = true
+			m.Supported[rel], m.IDs[rel] = true, top.ID
 		}
+	}
+	return m, tops
+}
+
+// mountsIn is mountsIn for the workspace, without the mount ids where the
+// registry says they are not those of the kernel.
+func (c *wsCapture) mountsIn(list []mounts.Mount) (capture.Mounts, map[string]mounts.Mount) {
+	m, tops := mountsIn(c.root, list)
+	if c.reg.fakeMountIDs {
+		m.IDs = nil
 	}
 	return m, tops
 }
@@ -221,6 +232,9 @@ type shownMounts struct {
 // to hide nothing, and asks the poll of the mount table to end their
 // hidden state (show).
 func (c *wsCapture) noteShown(scope *capture.Scope, res capture.ScanResult) {
+	if len(res.Hidden) > 0 { // a mount made since the last poll
+		c.reg.pokeMounts()
+	}
 	if len(res.Unhidden) == 0 {
 		return
 	}
@@ -348,7 +362,7 @@ func (c *wsCapture) readFence() {
 		c.log.Warn("cannot read the mount table", "err", err)
 		return
 	}
-	c.fence, c.tops = mountsIn(c.root, list)
+	c.fence, c.tops = c.mountsIn(list)
 	c.records = since(&c.fence, c.tops, list, c.loadMountRecords(), c.lastVersion(), c.knownUnder)
 	c.saveMountRecords(c.records)
 }
@@ -369,7 +383,7 @@ func (c *wsCapture) readFence() {
 // a barrier that waits for it waits for them too. The caller holds r.mu.
 func (c *wsCapture) mountsChanged(list []mounts.Mount) (restart bool) {
 	c.show()
-	fence, tops := mountsIn(c.root, list)
+	fence, tops := c.mountsIn(list)
 	if c.rootGone.Load() && c.rootReachable() {
 		// The root is back. Its new mount can have the same line as the
 		// old one, as the kernel reuses mount ids.
@@ -441,7 +455,7 @@ func (c *wsCapture) syncMounts(ctx context.Context) bool {
 		if err != nil {
 			return true // unsupportedMounts reports it
 		}
-		fence, tops := mountsIn(c.root, list)
+		fence, tops := c.mountsIn(list)
 		c.mu.Lock()
 		same := maps.Equal(c.tops, tops)
 		rootChanged := c.tops["."] != tops["."]
