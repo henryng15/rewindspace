@@ -3159,6 +3159,39 @@ func TestSchedStatsReconcileInFlight(t *testing.T) {
 	}
 }
 
+// Issue #107: a second read is not pending work, but one during which a
+// change dirtied its path is: the path waits to be read again.
+func TestSchedStatsDirtiedRecheck(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change      func(h *sched)
+		reconciling int
+	}{
+		"event": {func(h *sched) { h.ev(OpModify, "a") }, 0},
+		"scan": {func(h *sched) {
+			h.s.Scanned(scanOf("."), ScanResult{Changes: []Change{{Path: "a", Kind: ChangeModified, Stat: diskStat(h.t, h.root, "a")}}}, nil)
+		}, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newSched(t)
+			put(t, h.root, "a", "v1")
+			h.ev(OpCreate, "a")
+			h.after(settleDelay)
+			h.want(read("a"))
+			h.s.Complete(read("a"), Result{Outcome: OutcomeDurable, Stat: diskStat(t, h.root, "a"), Version: 1, Recheck: true})
+			h.after(RecheckDelay)
+			h.want(recheck("a", 1))
+			if got := h.s.Stats(); got.Pending != 0 || got.Reconciling != 0 {
+				t.Errorf("Stats during a clean second read = %+v, want none pending", got)
+			}
+			put(t, h.root, "a", "v2 v2")
+			tc.change(h)
+			if got := h.s.Stats(); got.Pending != 1 || got.Reconciling != tc.reconciling {
+				t.Errorf("Stats during a dirtied second read = %+v, want 1 pending, %d reconciling", got, tc.reconciling)
+			}
+		})
+	}
+}
+
 // Third PR #105 review: a path whose write to the store failed is read
 // again without end and stays counted until it is stored, deleted, moved
 // or out of scope; a move carries it to the new path.
