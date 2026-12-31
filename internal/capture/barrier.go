@@ -653,7 +653,7 @@ func (s *Scheduler) overflowOpen() bool {
 // not find it.
 func (s *Scheduler) mustKeep(p string) bool {
 	_, unstored := s.unstored[p]
-	return unstored || s.denied[p]
+	return unstored || !s.denied[p].IsZero()
 }
 
 // Denied returns, sorted, the files in scope whose last content read was
@@ -662,6 +662,14 @@ func (s *Scheduler) Denied() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Sorted(maps.Keys(s.denied))
+}
+
+// DeniedSince returns the files of Denied, with the time each was first
+// refused.
+func (s *Scheduler) DeniedSince() map[string]time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return maps.Clone(s.denied)
 }
 
 // SetBounds sets the low and high bounds of the live queue (section

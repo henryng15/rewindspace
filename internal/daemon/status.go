@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -359,11 +358,11 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 	c.mu.Lock()
 	reason, from, gen := c.catchReason, c.catchFrom, c.catchGen
 	scanning := c.rescanPending || c.rescanBusy || c.quotaScanning || c.overflowDone < c.overflows
-	denied := maps.Clone(c.denied)
 	total, goneBefore, fed := c.ingestTotal, c.ingestGone, c.ingestFed
 	quotaGiB, protectGitDir, scope := c.quotaGiB, c.protectGitDir, c.scope
 	c.mu.Unlock()
 	stats := c.sched.Stats()
+	denied := c.sched.DeniedSince()
 	open, ended := c.sched.ScanModePeriods()
 	if c.reg.holdRefresh != nil {
 		c.reg.holdRefresh()
@@ -507,7 +506,7 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 	}
 	for p, at := range denied {
 		if scope.Decide(p, false).Class == capture.InScope {
-			want[gapKey{p, gapReadDenied}] = at
+			want[gapKey{p, gapReadDenied}] = at.UnixMilli()
 		}
 	}
 	for _, r := range reasons {

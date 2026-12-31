@@ -657,8 +657,9 @@ type Scheduler struct {
 	past      []paid
 	outScans  []outScan
 	scanToken int64
-	// denied are the files whose last content read was refused.
-	denied map[string]bool
+	// denied are the files whose last content read was refused, with the
+	// time each was first refused.
+	denied map[string]time.Time
 	// watched says whether a folder has a live watch; nil for all.
 	watched func(dir string) bool
 }
@@ -731,7 +732,7 @@ func newScheduler(root string, scope *Scope, table *Table, worker Worker, now fu
 		gen:        1,
 		debts:      map[string]*debt{},
 		runs:       map[int64]*run{},
-		denied:     map[string]bool{},
+		denied:     map[string]time.Time{},
 	}
 	s.lstat = s.lstatBeneath
 	s.born = s.lstatBorn
@@ -1521,7 +1522,9 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 		}
 		tried := f.tried
 		if r.Denied {
-			s.denied[p] = true // the file stays pending
+			if _, ok := s.denied[p]; !ok {
+				s.denied[p] = now // the file stays pending
+			}
 		}
 		delay := time.Duration(settleDelay)
 		tries, state := f.tries+1, PathDirty
@@ -1773,7 +1776,7 @@ func (s *Scheduler) Missed() (events []MissedChange, scanned int) {
 	defer s.mu.Unlock()
 	for p, it := range s.pending {
 		switch {
-		case it.denied || s.denied[p]:
+		case it.denied || !s.denied[p].IsZero():
 		case !it.since.IsZero():
 			events = append(events, MissedChange{Path: p, At: it.last})
 		case it.reconcile:
@@ -2333,7 +2336,7 @@ func (s *Scheduler) land(from *half, to string, toInScope bool, now time.Time) {
 	defer func() {
 		for p := range from.denied {
 			if q := to + p[len(from.path):]; s.inScope(q, false) {
-				s.denied[q] = true
+				s.denied[q] = now
 				s.requeue(q, s.clock(now)+settleDelay, now)
 			}
 		}
