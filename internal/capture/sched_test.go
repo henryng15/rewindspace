@@ -3248,6 +3248,80 @@ func TestSchedStoreFailed(t *testing.T) {
 	})
 }
 
+// Issue #107: the read of an unstored path stays through back-pressure, as
+// a scan may not find the path, and does not count toward the high bound.
+func TestSchedBackpressureKeepsUnstored(t *testing.T) {
+	// unstored runs n files in d up to a failed write each.
+	unstored := func(t *testing.T, n int) *sched {
+		h := newSched(t)
+		h.s.lowPaths, h.s.highPaths = 2, 4
+		for i := range n {
+			p := fmt.Sprintf("d/u%d", i)
+			put(t, h.root, p, "u")
+			h.ev(OpCreate, p)
+			h.after(settleDelay)
+			h.want(read(p))
+			h.s.Complete(read(p), Result{Outcome: OutcomeStoreFailed})
+		}
+		return h
+	}
+	t.Run("not counted", func(t *testing.T) {
+		h := unstored(t, 6)
+		h.ev(OpCreate, "d/new")
+		h.wantModeDirs()
+	})
+	t.Run("not dropped", func(t *testing.T) {
+		h := unstored(t, 1)
+		for i := range 5 {
+			h.ev(OpCreate, fmt.Sprintf("d/f%d", i))
+		}
+		h.wantModeDirs("d")
+		if got := h.s.Stats(); got.Pending != 1 || got.StoreFailed != 1 {
+			t.Errorf("Stats in scan mode = %+v, want the unstored path pending", got)
+		}
+		h.after(storeRetry)
+		if !slices.Contains(h.w.got, read("d/u0")) {
+			t.Errorf("offered:\n%s\nwant the read of d/u0", workList(h.w.got))
+		}
+		h.w.got = nil
+	})
+}
+
+// Issue #107: a rename that was not stored counts on its target.
+func TestSchedStoreFailedRename(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "a", "a")
+	h.durable("a", 1)
+	h.mv("a", "b", 1)
+	h.want(renamed("a", "b", 1))
+	h.s.Complete(renamed("a", "b", 1), Result{Outcome: OutcomeStoreFailed})
+	if got := h.s.Stats().StoreFailed; got != 1 {
+		t.Errorf("StoreFailed after the failed rename = %d, want 1", got)
+	}
+	// The count is on b: deleting it ends it.
+	h.ev(OpDelete, "b")
+	if got := h.s.Stats().StoreFailed; got != 0 {
+		t.Errorf("StoreFailed after deleting the target = %d, want 0", got)
+	}
+}
+
+// Issue #107: a rename that replaces an unstored path ends its count, as
+// the content that was not stored is gone.
+func TestSchedStoreFailedReplaced(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "a", "a")
+	h.durable("a", 1)
+	put(t, h.root, "b", "b")
+	h.ev(OpCreate, "b")
+	h.after(settleDelay)
+	h.want(read("b"))
+	h.s.Complete(read("b"), Result{Outcome: OutcomeStoreFailed})
+	h.mv("a", "b", 1)
+	if got := h.s.Stats().StoreFailed; got != 0 {
+		t.Errorf("StoreFailed after b was replaced = %d, want 0", got)
+	}
+}
+
 // A table rebuilt at daemon start can hold a ctime later than the file's:
 // the wall clock stepped back before the file was changed while the daemon
 // was down. The candidate is what is on disk, so it is read.
