@@ -5222,3 +5222,38 @@ func TestSchedRecheckRenamedOver(t *testing.T) {
 		h.w.got = nil
 	})
 }
+
+// TestSchedDeniedSince: a refused file keeps the time of its first
+// refusal through later refusals and torn reads, and leaves the set once
+// a read is durable (review of PR #188).
+func TestSchedDeniedSince(t *testing.T) {
+	h := newSched(t)
+	h.ev(OpCreate, "a.txt")
+	h.after(settleDelay)
+	h.want(read("a.txt"))
+	first := h.clock.now()
+	h.s.Complete(read("a.txt"), Result{Outcome: OutcomeChanged, Denied: true})
+	if at, ok := h.s.DeniedSince()["a.txt"]; !ok || !at.Equal(first) {
+		t.Fatalf("DeniedSince after the first refusal = %v %v, want %v", at, ok, first)
+	}
+	h.after(settleDelay)
+	h.want(read("a.txt"))
+	h.s.Complete(read("a.txt"), Result{Outcome: OutcomeChanged, Denied: true})
+	if at := h.s.DeniedSince()["a.txt"]; !at.Equal(first) {
+		t.Errorf("DeniedSince after a second refusal = %v, want %v", at, first)
+	}
+	h.after(settleDelay)
+	h.want(read("a.txt"))
+	h.s.Complete(read("a.txt"), Result{Outcome: OutcomeChanged, Racy: true})
+	if at := h.s.DeniedSince()["a.txt"]; !at.Equal(first) {
+		t.Errorf("DeniedSince after a torn read = %v, want %v", at, first)
+	}
+	// Three tries leave the path unstable: it is read again after a
+	// quiet time.
+	h.after(quietDelay)
+	h.want(read("a.txt"))
+	h.s.Complete(read("a.txt"), durableResult(Stat{Mode: 0o100600, Size: 1, MtimeNs: 1, CtimeNs: 1, Inode: 1}, 2))
+	if at, ok := h.s.DeniedSince()["a.txt"]; ok {
+		t.Errorf("DeniedSince after a durable read = %v, want none", at)
+	}
+}
