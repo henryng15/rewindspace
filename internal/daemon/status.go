@@ -299,15 +299,25 @@ func (c *wsCapture) addGap(g store.Gap) {
 // status.mu.
 func (c *wsCapture) flushGaps() {
 	st := &c.status
-	for len(st.backlog) > 0 {
-		g := st.backlog[0]
-		if _, err := c.meta.OpenGap(context.Background(), g.FromMS, g.ToMS, g.Scope, g.Reason); err != nil {
-			c.log.Warn("cannot record a gap", "reason", g.Reason, "err", err)
-			st.backlog = st.backlog[max(0, len(st.backlog)-gapBacklog):]
-			return
-		}
-		st.backlog = st.backlog[1:]
+	if len(st.backlog) == 0 {
+		return
 	}
+	if _, err := c.meta.OpenGaps(context.Background(), st.backlog); err != nil {
+		c.log.Warn("cannot record gaps", "gaps", len(st.backlog), "reasons", gapReasons(st.backlog), "err", err)
+		st.backlog = st.backlog[max(0, len(st.backlog)-gapBacklog):]
+		return
+	}
+	st.backlog = nil
+}
+
+// gapReasons returns the reasons of gaps, sorted, each once.
+func gapReasons(gaps []store.Gap) []string {
+	reasons := make([]string, len(gaps))
+	for i, g := range gaps {
+		reasons[i] = g.Reason
+	}
+	slices.Sort(reasons)
+	return slices.Compact(reasons)
 }
 
 // openGapAt stores the gap k, open since from, unless it is open already.
@@ -338,7 +348,7 @@ func (c *wsCapture) openGaps(want map[gapKey]int64) {
 	}
 	ids, err := c.meta.OpenGaps(context.Background(), rows)
 	if err != nil {
-		c.log.Warn("cannot record gaps", "gaps", len(rows), "reason", rows[0].Reason, "err", err)
+		c.log.Warn("cannot record gaps", "gaps", len(rows), "reasons", gapReasons(rows), "err", err)
 		return
 	}
 	for i, g := range add {
