@@ -25,21 +25,44 @@ func noPoll(t *testing.T) {
 // Nothing of the tmpfs is stored, the hidden file gets no tombstone and no
 // missed marker, and the read asks for the mount table (issue #71).
 func readUnderNewMount(t *testing.T, secret bool) {
+	r, id, root, release := holdReadOfA(t)
+	mountTmpfs(t, filepath.Join(root, "t"))
+	if secret {
+		writeFile(t, filepath.Join(root, "t/a.txt"), "secret")
+	}
+	release()
+
+	time.Sleep(2 * time.Second) // the read, and its retries
+	if vs := versionsOf(t, r, id, "t/a.txt"); !slices.Equal(vs, []version{content("a")}) {
+		t.Errorf("versions of t/a.txt = %v, want only %q", vs, "a")
+	}
+	waitStatus(t, r, id, listsOnly(tmpfsItem))
+	wantGaps(t, barrier(t, r, id, 10*time.Second), tmpfsGap)
+	settle(t, r, id, root)
+	if vs := versionsOf(t, r, id, "t/a.txt"); !slices.Equal(vs, []version{content("a")}) {
+		t.Errorf("versions of t/a.txt = %v, want only %q", vs, "a")
+	}
+}
+
+// holdReadOfA registers a workspace that holds t/a.txt, writes it again
+// and holds the read of that change until release is called. The mount
+// table is not polled.
+func holdReadOfA(t *testing.T) (r *registry, id, root string, release func()) {
 	noPoll(t)
-	r, root := nsRegistry(t)
+	r, root = nsRegistry(t)
 	var armed atomic.Bool
-	reached, release := make(chan struct{}), make(chan struct{})
+	reached, held := make(chan struct{}), make(chan struct{})
 	r.holdWork = func(ctx context.Context, w capture.Work) {
 		if w.Kind == capture.WorkRead && w.Path == "t/a.txt" && armed.CompareAndSwap(true, false) {
 			close(reached)
 			select {
-			case <-release:
+			case <-held:
 			case <-ctx.Done():
 			}
 		}
 	}
 	writeFile(t, filepath.Join(root, "t/a.txt"), "a")
-	id := register(t, r, root, false)
+	id = register(t, r, root, false)
 	waitLatest(t, r, id, "t/a.txt", content("a"))
 	waitStatus(t, r, id, inState(proto.StateProtected))
 
@@ -50,19 +73,25 @@ func readUnderNewMount(t *testing.T, secret bool) {
 	case <-time.After(captureTimeout):
 		t.Fatal("no read of t/a.txt")
 	}
-	mountTmpfs(t, filepath.Join(root, "t"))
-	if secret {
-		writeFile(t, filepath.Join(root, "t/a.txt"), "secret")
-	}
-	close(release)
+	return r, id, root, func() { close(held) }
+}
 
-	time.Sleep(2 * time.Second) // the read, and its retries
-	if vs := versionsOf(t, r, id, "t/a.txt"); !slices.Equal(vs, []version{content("a")}) {
-		t.Errorf("versions of t/a.txt = %v, want only %q", vs, "a")
+// Review of PR #192: a mount of a supported type is applied by the poll the
+// refused read asks for, and the retry under the new scope finds no file.
+// The hidden file still gets no tombstone and no missed marker (spec 6.3).
+func TestReadUnderUnknownSupportedMount(t *testing.T) {
+	if !inMountNS(t) {
+		return
 	}
-	waitStatus(t, r, id, listsOnly(tmpfsItem))
-	wantGaps(t, barrier(t, r, id, 10*time.Second), tmpfsGap)
+	r, id, root, release := holdReadOfA(t)
+	bindMount(t, realTemp(t), filepath.Join(root, "t"))
+	release()
+
+	time.Sleep(2 * time.Second) // the read, and its retry
 	settle(t, r, id, root)
+	if res := barrier(t, r, id, 10*time.Second); !res.BarrierOK {
+		t.Errorf("barrier = %+v, want ok", res)
+	}
 	if vs := versionsOf(t, r, id, "t/a.txt"); !slices.Equal(vs, []version{content("a")}) {
 		t.Errorf("versions of t/a.txt = %v, want only %q", vs, "a")
 	}
