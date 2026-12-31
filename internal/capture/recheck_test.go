@@ -319,3 +319,152 @@ func TestSchedRecheckDeletedOrders(t *testing.T) {
 		})
 	}
 }
+
+// T1.2.26 (a): a second read that races the file's replacement ends
+// changed (racy) before the delete reaches the scheduler; the delete, a
+// delete and create, or a rename over the path follows. The first read
+// stored the content and no event came after it, so this records no
+// missed marker, only the tombstone of the delete. A marker there was
+// dated when the second read went out, before the Git operation whose
+// unlink and create of the file raced it: it fell in another action, and
+// the undo of git reset --hard refused the file (scenario S-02 in CI,
+// issue #197). A file changed or a path exposed since the first read keeps
+// the marker.
+func TestSchedRecheckRacedThenDeleted(t *testing.T) {
+	// offered runs a.txt up to its racy second read, lets before act
+	// before the read ends, ends it, lets end take the file away, and
+	// returns all work offered from the second read on.
+	offered := func(t *testing.T, before func(h *sched), end func(h *sched)) []Work {
+		h := newSched(t)
+		h.readOnce("a.txt")
+		h.s.Complete(read("a.txt"), youngResult(Stat{Size: 1}, 1))
+		h.after(RecheckDelay)
+		h.want(recheck("a.txt", 1))
+		before(h)
+		h.s.Complete(recheck("a.txt", 1), Result{Outcome: OutcomeChanged, Racy: true})
+		end(h)
+		h.after(deleteGrace)
+		got := h.w.got
+		h.w.got = nil
+		return got
+	}
+	hasMissed := func(ws []Work) bool {
+		return slices.ContainsFunc(ws, func(w Work) bool { return w.Kind == WorkMissed && w.Path == "a.txt" })
+	}
+	nothing := func(*sched) {}
+	deleted := func(h *sched) { h.ev(OpDelete, "a.txt") }
+	recreated := func(h *sched) { // git checkout of a file: unlink, then create
+		h.ev(OpDelete, "a.txt")
+		h.ev(OpCreate, "a.txt")
+		h.ev(OpCloseWrite, "a.txt")
+	}
+	renamedOver := func(h *sched) {
+		h.move(OpMovedFrom, "b.txt", false, 7)
+		h.move(OpMovedTo, "a.txt", false, 7)
+	}
+	for name, end := range map[string]func(*sched){"deleted": deleted, "deleted and made again": recreated, "renamed over": renamedOver} {
+		t.Run(name, func(t *testing.T) {
+			if got := offered(t, nothing, end); hasMissed(got) {
+				t.Errorf("offered:\n%s\nwant no missed marker for a.txt", workList(got))
+			}
+		})
+	}
+	t.Run("deleted, tombstone", func(t *testing.T) {
+		got := offered(t, nothing, deleted)
+		if !slices.Contains(got, tomb("a.txt", 1)) {
+			t.Errorf("offered:\n%s\nwant the tombstone of a.txt", workList(got))
+		}
+	})
+	for name, before := range map[string]func(*sched){
+		"exposed while out": func(h *sched) { h.s.Expose(".") },
+		"changed while out": func(h *sched) { h.ev(OpModify, "a.txt") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := offered(t, before, deleted); !hasMissed(got) {
+				t.Errorf("offered:\n%s\nwant a missed marker for a.txt", workList(got))
+			}
+		})
+	}
+	t.Run("changed after the read", func(t *testing.T) {
+		got := offered(t, nothing, func(h *sched) {
+			h.ev(OpModify, "a.txt")
+			h.ev(OpDelete, "a.txt")
+		})
+		if !hasMissed(got) {
+			t.Errorf("offered:\n%s\nwant a missed marker for a.txt", workList(got))
+		}
+	})
+}
+
+// secondReadOut runs a.txt up to its second read, which is out.
+func secondReadOut(t *testing.T) *sched {
+	h := newSched(t)
+	h.readOnce("a.txt")
+	h.s.Complete(read("a.txt"), youngResult(Stat{Size: 1, Inode: 5}, 1))
+	h.after(RecheckDelay)
+	h.want(recheck("a.txt", 1))
+	return h
+}
+
+// T1.2.26 (b): a second read that finds its file gone before the delete
+// reaches the scheduler records nothing: the delete event gives the
+// tombstone, dated when it is handled. A tombstone dated when the second
+// read ended fell before the Git operation that deleted the file (issue
+// #197). An exposed path keeps the tombstone at once.
+func TestSchedRecheckVanishedBeforeEvent(t *testing.T) {
+	h := secondReadOut(t)
+	h.s.Complete(recheck("a.txt", 1), Result{Outcome: OutcomeVanished})
+	h.after(deleteGrace)
+	h.want()
+	h.wantState("a.txt", PathClean)
+	h.after(time.Second)
+	at := h.clock.now()
+	h.ev(OpDelete, "a.txt")
+	h.want(tomb("a.txt", 1))
+	if n := len(h.w.tombAt); n == 0 || !h.w.tombAt[n-1].Equal(at) {
+		t.Errorf("tombstone times %v, want the last one %v, when the delete was handled", h.w.tombAt, at)
+	}
+
+	t.Run("exposed", func(t *testing.T) {
+		h := secondReadOut(t)
+		h.s.Expose(".")
+		h.s.Complete(recheck("a.txt", 1), Result{Outcome: OutcomeVanished})
+		got := h.w.got
+		h.w.got = nil
+		if !slices.Contains(got, tomb("a.txt", 1)) {
+			t.Errorf("offered:\n%s\nwant the tombstone of a.txt at once", workList(got))
+		}
+	})
+}
+
+// T1.2.26 (c): a second read that read another file, which replaced its
+// own (OutcomeReplaced: the worker stored nothing), records nothing; the
+// events of the replacement have that file read. A version stored by the
+// second read was dated when it was stored, before the Git operation that
+// wrote the file, and the undo restored the reset's content (issue #197).
+// On an exposed path the file found is read again and stored.
+func TestSchedRecheckReplacedFile(t *testing.T) {
+	other := Result{Outcome: OutcomeReplaced, Stat: Stat{Size: 2, Inode: 6}}
+	h := secondReadOut(t)
+	h.s.Complete(recheck("a.txt", 1), other)
+	h.after(settleDelay + RecheckDelay)
+	h.want()
+	h.wantState("a.txt", PathClean)
+	h.ev(OpDelete, "a.txt")
+	h.ev(OpCreate, "a.txt")
+	h.ev(OpCloseWrite, "a.txt")
+	h.after(settleDelay)
+	h.want(tomb("a.txt", 1), read("a.txt"))
+
+	t.Run("exposed", func(t *testing.T) {
+		h := secondReadOut(t)
+		h.s.Expose(".")
+		h.s.Complete(recheck("a.txt", 1), other)
+		h.after(settleDelay)
+		got := h.w.got
+		h.w.got = nil
+		if !slices.Contains(got, read("a.txt")) || slices.ContainsFunc(got, func(w Work) bool { return w.Kind == WorkTombstone }) {
+			t.Errorf("offered:\n%s\nwant a read of a.txt and no tombstone", workList(got))
+		}
+	})
+}

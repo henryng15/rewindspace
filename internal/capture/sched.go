@@ -171,6 +171,11 @@ const (
 	// tombstone and no missed marker (spec 6.3). One whose delete came
 	// during the read was deleted, and ends as OutcomeVanished does.
 	OutcomeHidden
+	// OutcomeReplaced is a second read (Work.Recheck) that read another
+	// file than the one its first read stored: another inode, or that
+	// inode born after the first read's ctime. Nothing was stored
+	// (T1.2.26).
+	OutcomeReplaced
 )
 
 // Result is what Complete reports.
