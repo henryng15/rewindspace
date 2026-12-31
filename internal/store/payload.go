@@ -15,7 +15,7 @@ const PayloadVersion = 1
 
 // Errors of PayloadCipher.Open. Every rejected payload matches exactly one of
 // them with errors.Is. ErrPayloadAuth covers tampering, a wrong key and a
-// payload of another row alike.
+// payload of a row with other bound columns alike.
 var (
 	ErrPayloadMalformed = errors.New("event payload: malformed")
 	ErrPayloadAuth      = errors.New("event payload: authentication failed")
