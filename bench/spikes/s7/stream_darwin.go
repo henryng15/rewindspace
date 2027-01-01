@@ -10,6 +10,7 @@ package main
 import "C"
 
 import (
+	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -39,8 +40,6 @@ func Open(root string, o Options) *Stream {
 	h := uintptr(handles.Add(1))
 	s := newStream(h)
 	streams.Store(h, s)
-	croot := C.CString(root)
-	defer C.free(unsafe.Pointer(croot))
 	since := o.Since
 	if since == 0 {
 		since = sinceNow
@@ -49,9 +48,19 @@ func Open(root string, o Options) *Stream {
 	if flags == 0 {
 		flags = defaultFlags
 	}
-	s.c = unsafe.Pointer(C.s7open(croot, C.uint64_t(since), C.double(o.Latency), C.uint32_t(flags), C.uintptr_t(h)))
-	if s.c == nil {
-		panic("FSEventStreamCreate or Start failed for " + root)
+	open := func(roots []string, share *C.struct_s7stream) *C.struct_s7stream {
+		croots := C.CString(strings.Join(roots, "\n"))
+		defer C.free(unsafe.Pointer(croots))
+		c := C.s7open(croots, C.uint64_t(since), C.double(o.Latency), C.uint32_t(flags), C.uintptr_t(h), share)
+		if c == nil {
+			panic("FSEventStreamCreate or Start failed for " + strings.Join(roots, " "))
+		}
+		return c
+	}
+	first := open(append([]string{root}, o.Also...), nil)
+	s.c = unsafe.Pointer(first)
+	if o.Second != "" {
+		s.c2 = unsafe.Pointer(open([]string{o.Second}, first))
 	}
 	return s
 }
@@ -59,13 +68,21 @@ func Open(root string, o Options) *Stream {
 func (s *Stream) ref() *C.struct_s7stream { return (*C.struct_s7stream)(s.c) }
 
 // Flush is FSEventStreamFlushSync.
-func (s *Stream) Flush() { C.s7flush(s.ref()) }
+func (s *Stream) Flush() {
+	C.s7flush(s.ref())
+	if s.c2 != nil {
+		C.s7flush((*C.struct_s7stream)(s.c2))
+	}
+}
 
 // Latest is FSEventStreamGetLatestEventId.
 func (s *Stream) Latest() uint64 { return uint64(C.s7latest(s.ref())) }
 
 // Close stops and releases the stream.
 func (s *Stream) Close() {
+	if s.c2 != nil {
+		C.s7close((*C.struct_s7stream)(s.c2))
+	}
 	C.s7close(s.ref())
 	streams.Delete(s.h)
 }

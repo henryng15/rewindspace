@@ -102,3 +102,9 @@ func mountGroup() {
 	s.Quiet(1500*time.Millisecond, 10*time.Second)
 	dump(root, s.From(mark), time.Time{})
 }
+
+func output(name string, args ...string) string {
+	out, err := exec.Command(name, args...).Output()
+	check(err)
+	return string(out)
+}

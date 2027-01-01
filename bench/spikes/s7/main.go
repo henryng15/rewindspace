@@ -94,6 +94,8 @@ type Options struct {
 	Latency float64
 	Since   uint64
 	Flags   uint32
+	Also    []string // further paths of the same stream
+	Second  string   // path of a second stream on the same queue
 }
 
 // Ev is one delivered event.
@@ -108,8 +110,9 @@ type Ev struct {
 
 // Stream collects the events of one FSEvents stream.
 type Stream struct {
-	c unsafe.Pointer
-	h uintptr
+	c  unsafe.Pointer
+	c2 unsafe.Pointer
+	h  uintptr
 
 	mu     sync.Mutex
 	evs    []Ev
@@ -293,11 +296,14 @@ var groups = map[string]func(){
 	"mount":    mountGroup,
 	"kqueue":   kqueueGroup,
 	"idle":     idleGroup,
+	"outside":  outsideGroup,
+	"traces":   tracesGroup,
 }
 
 func main() {
 	group := flag.String("group", "", "probe group to run")
 	child := flag.String("idle-child", "", "internal: idle measurement of a tree")
+	flag.StringVar(&traceDir, "traces", "traces", "folder the traces group writes to")
 	stream := flag.Bool("stream", false, "internal: the idle child opens a stream")
 	flag.Parse()
 	if *child != "" {

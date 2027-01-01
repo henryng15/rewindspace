@@ -45,20 +45,27 @@ static void s7callback(ConstFSEventStreamRef ref, void *info, size_t n, void *pa
 	s7batch(h);
 }
 
-struct s7stream *s7open(const char *root, uint64_t since, double latency, uint32_t flags, uintptr_t h) {
-	CFStringRef p = CFStringCreateWithCString(NULL, root, kCFStringEncodingUTF8);
-	CFArrayRef arr = CFArrayCreate(NULL, (const void **)&p, 1, &kCFTypeArrayCallBacks);
+// s7open watches the newline separated roots. With share it delivers on the
+// queue of that stream.
+struct s7stream *s7open(const char *roots, uint64_t since, double latency, uint32_t flags, uintptr_t h, struct s7stream *share) {
+	CFStringRef joined = CFStringCreateWithCString(NULL, roots, kCFStringEncodingUTF8);
+	CFArrayRef arr = CFStringCreateArrayBySeparatingStrings(NULL, joined, CFSTR("\n"));
 	uintptr_t info = (h << 1) | ((flags & kFSEventStreamCreateFlagUseCFTypes) ? 1 : 0);
 	FSEventStreamContext ctx = {0, (void *)info, NULL, NULL, NULL};
 	FSEventStreamRef ref = FSEventStreamCreate(NULL, s7callback, &ctx, arr, since, latency, flags);
 	CFRelease(arr);
-	CFRelease(p);
+	CFRelease(joined);
 	if (ref == NULL) {
 		return NULL;
 	}
 	struct s7stream *s = malloc(sizeof *s);
 	s->ref = ref;
-	s->queue = dispatch_queue_create("s7", DISPATCH_QUEUE_SERIAL);
+	if (share != NULL) {
+		dispatch_retain(share->queue);
+		s->queue = share->queue;
+	} else {
+		s->queue = dispatch_queue_create("s7", DISPATCH_QUEUE_SERIAL);
+	}
 	FSEventStreamSetDispatchQueue(ref, s->queue);
 	if (!FSEventStreamStart(ref)) {
 		FSEventStreamInvalidate(ref);
