@@ -361,6 +361,69 @@ func TestCaptureReadAgainSameFile(t *testing.T) {
 	}
 }
 
+// Issue #206: a read that finds the file as its last version stored still
+// stores a version when a missed marker of the path was handed over after
+// that version, stored or not yet: the latest row of a file that is there
+// is its content, not the marker.
+func TestCaptureReadAgainAfterMarker(t *testing.T) {
+	r := testRegistry(t, rootExt4)
+	held, release := make(chan struct{}), make(chan struct{})
+	var armed atomic.Bool
+	r.holdWork = func(ctx context.Context, w capture.Work) {
+		if w.Kind == capture.WorkMissed && w.Path == "b.txt" && armed.Load() {
+			held <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+	}
+	root := realTemp(t)
+	id := register(t, r, root, false)
+	c := captureOf(r, id)
+	missed := version{kind: store.VersionMissed}
+	for _, tc := range []struct {
+		name, rel string
+		hold      bool
+	}{
+		{"marker stored", "a.txt", false},
+		{"marker handed over", "b.txt", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeFile(t, filepath.Join(root, tc.rel), "save 1")
+			waitLatest(t, r, id, tc.rel, content("save 1"))
+			waitFor(t, "the read of "+tc.rel+" is in the table", func() bool {
+				e, ok := c.table.Lookup(tc.rel)
+				return ok && e.Version != 0 && e.State == capture.PathClean
+			})
+			armed.Store(tc.hold)
+			if !c.Offer(capture.Work{Kind: capture.WorkMissed, Path: tc.rel, LastEvent: time.Now()}) {
+				t.Fatal("the marker was refused")
+			}
+			if tc.hold {
+				<-held
+			} else {
+				waitLatest(t, r, id, tc.rel, missed)
+			}
+			waitNotRacy(t, root, tc.rel)
+			res := c.read(job{w: capture.Work{Kind: capture.WorkRead, Path: tc.rel}, seq: c.seq.Add(1)})
+			if tc.hold {
+				release <- struct{}{}
+			}
+			if res.Outcome != capture.OutcomeDurable {
+				t.Errorf("read of %s: %+v, want durable", tc.rel, res)
+			}
+			want := []version{content("save 1"), missed, content("save 1")}
+			waitFor(t, "the marker of "+tc.rel+" is stored", func() bool {
+				return slices.Contains(versionsOf(t, r, id, tc.rel), missed)
+			})
+			if vs := versionsOf(t, r, id, tc.rel); !slices.Equal(vs, want) {
+				t.Errorf("versions of %s: %v, want %v", tc.rel, vs, want)
+			}
+		})
+	}
+}
+
 // Review of the rename-away fix, should-fix 2: the source's tombstone is
 // stored after the rename's version, here more than a command's 500 ms
 // tail later, but it has the rename's time, so both rows are in the

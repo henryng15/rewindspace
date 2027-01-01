@@ -1275,6 +1275,14 @@ func (c *wsCapture) read(j job) capture.Result {
 		}
 		same.Version, same.Recheck = prev.version, young
 		return same
+	} else if id, ok := c.stored(w.Path, obj, res.Stat); ok {
+		// It read again the file that the last version stored, after an
+		// event during that read (issue #206): no version is new.
+		if !young {
+			c.storeLocked(j, func() { c.confirm(id) })
+		}
+		same.Version, same.Recheck = id, young
+		return same
 	}
 	v := c.version(store.VersionContent, j.seq, res.Stat)
 	v.Young = young
@@ -1296,6 +1304,38 @@ func (c *wsCapture) otherFile(rel string, v store.VersionRow, st capture.Stat) b
 	}
 	cur, birth, err := capture.LstatBorn(c.root, rel)
 	return err == nil && cur.Inode == st.Inode && birth != 0 && birth > v.CtimeNS.Int64 && cur.CtimeNs >= birth
+}
+
+// stored returns the last version of rel when it is of the file a read
+// found with content obj and stat st: the same content, inode, mode, size
+// and mtime. Only the ctime may differ, as after a chmod to the same mode,
+// which is no change (phase 1 section 5.4, IN_ATTRIB). A tombstone or
+// missed marker of rel handed over before this read, stored or not, is
+// later than that version, so the read stores a version after it.
+func (c *wsCapture) stored(rel string, obj [32]byte, st capture.Stat) (int64, bool) {
+	e, ok := c.table.Lookup(rel)
+	if !ok || e.Version == 0 || e.Earlier || e.Stat.Inode != st.Inode || e.Stat.Mode != st.Mode ||
+		e.Stat.Size != st.Size || e.Stat.MtimeNs != st.MtimeNs {
+		return 0, false
+	}
+	v, ok, err := c.meta.Version(c.ctx, e.Version)
+	if err != nil || !ok || v.Kind != store.VersionContent || !v.HasObject || v.Object != obj {
+		return 0, false
+	}
+	// The marks handed over first: one leaves owed only once it is stored.
+	c.mu.Lock()
+	owed := false
+	for _, m := range c.owed {
+		owed = owed || m.path == rel
+	}
+	c.mu.Unlock()
+	if owed {
+		return 0, false
+	}
+	if newer, err := c.meta.NewerVersion(c.ctx, e.Version); err != nil || newer {
+		return 0, false
+	}
+	return e.Version, true
 }
 
 func (c *wsCapture) unconfirmed(rel string) (unconfirmed, bool) {

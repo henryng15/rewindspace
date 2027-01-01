@@ -645,6 +645,17 @@ func (m *Meta) Version(ctx context.Context, id int64) (v VersionRow, ok bool, er
 	return v, true, nil
 }
 
+// NewerVersion reports whether the path of the versions row id has a row
+// with a later seq, such as a missed marker stored after it.
+func (m *Meta) NewerVersion(ctx context.Context, id int64) (bool, error) {
+	var n int64
+	err := m.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM versions v JOIN versions n ON n.path_id = v.path_id AND n.seq > v.seq WHERE v.id = ?)`, id).Scan(&n)
+	if err != nil {
+		return false, fmt.Errorf("read the rows after versions row %d: %w", id, err)
+	}
+	return n != 0, nil
+}
+
 // LastVersionID returns the id of the newest versions row, 0 when there
 // is none. The daemon keeps it for each mount point inside the workspace
 // when it first sees the mount (T1.2.16).
