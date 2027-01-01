@@ -1232,6 +1232,11 @@ func (s *Scheduler) Complete(w Work, r Result) {
 	s.pump(now)
 }
 
+// renameAwayGrace is how long the source of a rename waits for a new file
+// before its tombstone goes out (issue #218, phase 1 section 5.4, "Rename
+// away"; provisional).
+const renameAwayGrace = 100 * time.Millisecond
+
 // renamedAway ends the history of the source of the rename w, stored
 // with the generation gen: its tombstone, unless a file was made at the
 // source again since (an editor that renames the file away to a backup

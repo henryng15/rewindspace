@@ -1933,6 +1933,83 @@ func TestSchedRenameAway(t *testing.T) {
 	})
 }
 
+// Issue #218: the rename of a save commits before the scheduler hears of
+// the new file at the old path (the editor paused between the rename and
+// the new file, or its IN_CREATE is handled late). The source's tombstone
+// waits renameAwayGrace for that file, so the save is still no delete;
+// with no file made there by then, at a barrier, at Close or at another
+// event of the path, the tombstone goes out at once.
+func TestSchedRenameAwayLate(t *testing.T) {
+	// stored runs the save up to the commit of the rename, before the new
+	// notes.txt is made.
+	stored := func(t *testing.T) *sched {
+		h := newSched(t)
+		put(t, h.root, "notes.txt", "v1")
+		h.durable("notes.txt", 7)
+		h.mv("notes.txt", "notes.txt~", 5)
+		h.want(renamed("notes.txt", "notes.txt~", 7))
+		h.s.Complete(renamed("notes.txt", "notes.txt~", 7), durableResult(Stat{}, 8))
+		h.want()
+		return h
+	}
+	t.Run("file made in the window", func(t *testing.T) {
+		h := stored(t)
+		h.after(renameAwayGrace - time.Millisecond)
+		put(t, h.root, "notes.txt", "v1 and v2")
+		h.ev(OpCreate, "notes.txt")
+		h.ev(OpCloseWrite, "notes.txt")
+		h.rm("notes.txt~")
+		h.want(tomb("notes.txt~", 8))
+		if e, _ := h.tab.Lookup("notes.txt"); e.Version != 7 || !e.Earlier {
+			t.Errorf("entry of the new notes.txt %+v, want the version 7 of the earlier file", e)
+		}
+		h.after(time.Second)
+		h.want(read("notes.txt"))
+	})
+	t.Run("no file made", func(t *testing.T) {
+		h := stored(t)
+		h.after(renameAwayGrace - time.Millisecond)
+		h.want()
+		h.after(time.Millisecond)
+		h.want(tomb("notes.txt", 7))
+		put(t, h.root, "notes.txt", "v2")
+		h.ev(OpCreate, "notes.txt")
+		h.after(time.Second)
+		h.want(read("notes.txt"))
+		if e, _ := h.tab.Lookup("notes.txt"); e.Earlier {
+			t.Errorf("entry of the file made after the window %+v, want a new file", e)
+		}
+	})
+	t.Run("barrier in the window", func(t *testing.T) {
+		h := stored(t)
+		h.w.room = 0
+		mark := h.begin()
+		if !h.s.Owed(mark).Work {
+			t.Error("the barrier does not wait for the tombstone of the rename")
+		}
+		h.w.room = -1
+		h.s.Kick()
+		h.want(tomb("notes.txt", 7))
+		put(t, h.root, "notes.txt", "v2")
+		h.ev(OpCreate, "notes.txt")
+		if e, _ := h.tab.Lookup("notes.txt"); e.Version != 0 || e.Earlier {
+			t.Errorf("entry of the file made after the barrier began %+v, want a new file with no version", e)
+		}
+	})
+	t.Run("close in the window", func(t *testing.T) {
+		h := stored(t)
+		h.s.Close()
+		h.want(tomb("notes.txt", 7))
+	})
+	t.Run("other event in the window", func(t *testing.T) {
+		h := stored(t)
+		put(t, h.root, "other.txt", "o")
+		h.durable("other.txt", 9)
+		h.mv("other.txt", "notes.txt", 6)
+		h.want(tomb("notes.txt", 7), renamed("other.txt", "notes.txt", 9))
+	})
+}
+
 // TestSchedDirMove: a directory renamed inside the workspace renames
 // every known file below it (P1-FR-17), then its new path is scanned.
 func TestSchedDirMove(t *testing.T) {
