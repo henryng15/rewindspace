@@ -2034,6 +2034,88 @@ func TestSchedRenameAwayLate(t *testing.T) {
 		h.mv("other.txt", "notes.txt", 6)
 		h.want(tomb("notes.txt", 7), renamed("other.txt", "notes.txt", 9))
 	})
+	// Review of PR #219, should-fix 1: each other release point sends the
+	// tombstone out ahead of what it queues for the path.
+	storedIn := func(t *testing.T, h *sched, p string) {
+		t.Helper()
+		put(t, h.root, p, "v1")
+		h.durable(p, 7)
+		h.mv(p, p+"~", 5)
+		h.want(renamed(p, p+"~", 7))
+		h.s.Complete(renamed(p, p+"~", 7), durableResult(Stat{}, 8))
+		h.want()
+	}
+	t.Run("scan finds the new file", func(t *testing.T) {
+		h := stored(t)
+		put(t, h.root, "notes.txt", "v2")
+		res, err := Scan(h.root, scopeFor(t, h.root), ".", h.tab)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.s.Scanned(scanOf("."), res, nil)
+		h.want(tomb("notes.txt", 7), reconcile("notes.txt"))
+	})
+	t.Run("folder deleted", func(t *testing.T) {
+		h := newSched(t)
+		storedIn(t, h, "d/notes.txt")
+		h.move(OpDelete, "d", true, 0)
+		h.want(tomb("d/notes.txt", 7))
+	})
+	t.Run("folder moved away", func(t *testing.T) {
+		h := newSched(t)
+		storedIn(t, h, "d/notes.txt")
+		h.move(OpMovedFrom, "d", true, 9)
+		h.want(tomb("d/notes.txt", 7))
+	})
+	t.Run("overflow", func(t *testing.T) {
+		h := stored(t)
+		h.ev(OpOverflow, "")
+		h.want(tomb("notes.txt", 7), scanOf("."))
+	})
+	t.Run("scope change", func(t *testing.T) {
+		h := stored(t)
+		h.s.SetScope(scopeFor(t, h.root))
+		h.after(0)
+		h.want(tomb("notes.txt", 7))
+	})
+	t.Run("ingest of the path", func(t *testing.T) {
+		h := stored(t)
+		put(t, h.root, "notes.txt", "v2")
+		h.s.Ingest("notes.txt", IngestUntracked, diskStat(t, h.root, "notes.txt"))
+		h.after(0)
+		h.want(tomb("notes.txt", 7), read("notes.txt"))
+	})
+	t.Run("new file out of scope", func(t *testing.T) {
+		h := stored(t)
+		h.s.mu.Lock()
+		h.s.scope = scopeFor(t, h.root, "notes.txt") // as if no release ran
+		h.s.mu.Unlock()
+		put(t, h.root, "notes.txt", "v2")
+		h.ev(OpCreate, "notes.txt")
+		h.want(tomb("notes.txt", 7))
+	})
+	t.Run("new file in a folder in scan mode", func(t *testing.T) {
+		h := newSched(t)
+		h.s.lowPaths, h.s.highPaths = 2, 4
+		storedIn(t, h, "hot/notes.txt")
+		// hot enters scan mode during the window, its scan not out yet.
+		h.w.room = 0
+		for i := range 5 {
+			h.ev(OpModify, fmt.Sprintf("hot/f%d", i))
+		}
+		h.wantModeDirs("hot")
+		put(t, h.root, "hot/notes.txt", "v2")
+		h.ev(OpCreate, "hot/notes.txt")
+		if e, _ := h.tab.Lookup("hot/notes.txt"); e.Earlier {
+			t.Errorf("entry of hot/notes.txt %+v, want no earlier version: the folder's scan finds the file new", e)
+		}
+		h.w.room = -1
+		h.s.Kick()
+		if got := h.w.got; len(got) == 0 || got[0] != tomb("hot/notes.txt", 7) {
+			t.Errorf("offered:\n%s\nwant the tombstone of hot/notes.txt first", workList(got))
+		}
+		h.w.got = nil
+	})
 }
 
 // TestSchedDirMove: a directory renamed inside the workspace renames
