@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -56,6 +57,21 @@ func idleGroup() {
 		for f := range files {
 			write(filepath.Join(dir, fmt.Sprint(f)), "x")
 		}
+	}
+	fmt.Println()
+	table("full walk with lstat of every entry (what a barrier without events would cost)", "entries", "ms")
+	for i := range 3 {
+		start := time.Now()
+		entries := 0
+		check(filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			entries++
+			_, err = d.Info()
+			return err
+		}))
+		row(fmt.Sprintf("run %d", i+1), entries, ms(time.Since(start)))
 	}
 	time.Sleep(15 * time.Second)
 	exe, err := os.Executable()

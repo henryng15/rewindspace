@@ -27,7 +27,7 @@ type barrier struct {
 
 // barrierGroup answers question 5.
 func barrierGroup() {
-	fmt.Println("\nA miss is an operation that returned before the barrier started and whose event was not delivered when the barrier returned. For `cookie` the barrier is a new file in the root; it returns when the delivery that carries it ends. `behind cookie` counts events delivered after the cookie's event in delivery order. `late` is how long after the barrier the missed events arrived.")
+	fmt.Println("\nA miss is an operation that returned before the barrier started and whose event was not delivered when the barrier returned. For `cookie+flush` FlushSync is called until the cookie is there. For `cookie` the barrier is a new file in the root; it returns when the delivery that carries it ends. `behind cookie` counts events delivered after the cookie's event in delivery order. `late` is how long after the barrier the missed events arrived.")
 	fmt.Println("`flagged` are rounds in which a MustScanSubDirs event had arrived when the barrier returned; `unflagged misses` are misses in the other rounds. `cookie lost` are rounds whose cookie did not arrive within 5 s.")
 	table("barrier", "latency", "operation", "rounds x ops", "load in / outside", "callback stall", "misses", "unflagged misses", "never arrived", "flagged rounds", "cookie lost", "behind cookie", "late p50", "late p95", "late p99", "late max (ms)", "barrier p50", "barrier p95", "barrier p99", "barrier max (ms)")
 	var bs []barrier
@@ -53,6 +53,12 @@ func barrierGroup() {
 			barrier{kind: kind, latency: 0.05, rounds: 30, files: 2000, op: "create", stall: 200 * time.Millisecond},
 		)
 	}
+	bs = append(bs,
+		barrier{kind: "cookie+flush", latency: 0.05, rounds: 1000, files: 1, op: "create"},
+		barrier{kind: "cookie+flush", latency: 0.5, rounds: 1000, files: 1, op: "create"},
+		barrier{kind: "cookie+flush", latency: 0.05, rounds: 500, files: 80, op: "parallel", load: 4},
+		barrier{kind: "cookie+flush", latency: 0.05, rounds: 100, files: 200, op: "create"},
+	)
 	for _, b := range bs {
 		b.run()
 	}
@@ -159,6 +165,14 @@ func (b barrier) run() {
 		} else {
 			cookie := filepath.Join(root, fmt.Sprintf(".cookie-%d", r))
 			write(cookie, "")
+			if b.kind == "cookie+flush" {
+				// Flushing until the cookie is there skips the rest of
+				// the stream latency.
+				for _, _, ok := s.Find(cookie, mark, 0); !ok && time.Since(start) < 5*time.Second; _, _, ok = s.Find(cookie, mark, 0) {
+					s.Flush()
+					time.Sleep(500 * time.Microsecond)
+				}
+			}
 			if _, i, ok := s.Wait(cookie, mark, 0, 5*time.Second); ok {
 				cookieAt = i
 			} else {
@@ -187,7 +201,7 @@ func (b barrier) run() {
 				behind++
 			}
 		}
-		if b.kind == "cookie" {
+		if b.kind != "flush" {
 			check(os.Remove(filepath.Join(root, fmt.Sprintf(".cookie-%d", r))))
 		}
 	}
@@ -206,7 +220,7 @@ func (b barrier) run() {
 		}
 	}
 	behindText := "-"
-	if b.kind == "cookie" {
+	if b.kind != "flush" {
 		behindText = fmt.Sprint(behind)
 	}
 	row(b.kind, b.latency, b.op, fmt.Sprintf("%d x %d", rounds, b.files), fmt.Sprintf("%d / %d", b.load, b.outside), b.stall, len(misses), unflagged, never, flagged, cookieLost, behindText, pct(late), pct(waits))

@@ -56,6 +56,42 @@ func mountGroup() {
 	s.Close()
 	attach()
 	defer detach()
+	// Is the parent's stream ordered across the two volumes? A cookie on the
+	// parent volume after a write on the mounted one.
+	table("cookie on the parent volume, writes on the mounted volume: stream latency", "rounds", "misses when the cookie arrived", "of them flagged MustScanSubDirs", "never arrived")
+	for _, latency := range []float64{0, 0.05} {
+		s = Open(root, Options{Latency: latency})
+		s.Settle()
+		misses, flagged, never, rounds := 0, 0, 0, 0
+		var missed []string
+		start := time.Now()
+		for ; rounds < 1000 && time.Since(start) < 25*time.Second; rounds++ {
+			mark := s.Len()
+			p := filepath.Join(mnt, fmt.Sprintf("r%v-%d", latency, rounds))
+			write(p, "x")
+			cookie := filepath.Join(root, fmt.Sprintf(".cookie%v-%d", latency, rounds))
+			write(cookie, "")
+			s.Wait(cookie, mark, 0, 5*time.Second)
+			if _, _, ok := s.Find(p, mark, fCreated); !ok {
+				misses++
+				missed = append(missed, p)
+				for _, e := range s.From(mark) {
+					if e.Flags&fMustScan != 0 {
+						flagged++
+						break
+					}
+				}
+			}
+		}
+		s.Quiet(2*time.Second, 10*time.Second)
+		for _, p := range missed {
+			if _, _, ok := s.Find(p, 0, fCreated); !ok {
+				never++
+			}
+		}
+		row(latency, rounds, misses, flagged, never)
+		s.Close()
+	}
 	s = Open(mnt, Options{})
 	defer s.Close()
 	s.Settle()

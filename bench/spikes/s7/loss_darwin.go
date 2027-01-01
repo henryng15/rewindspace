@@ -11,6 +11,9 @@ import (
 	"time"
 )
 
+// burstFlags are the create flags of the next burst.
+var burstFlags uint32 = defaultFlags
+
 // lossGroup answers question 3.
 func lossGroup() {
 	table("load", "callback", "stream latency", "files", "writing took (s)", "last event after writing (s)", "paths never reported", "of them not under a MustScanSubDirs path", "events", "deliveries", "MustScanSubDirs", "of them on the watched root", "UserDropped", "KernelDropped", "IdsWrapped")
@@ -22,6 +25,16 @@ func lossGroup() {
 	for _, latency := range []float64{0, 0.05} {
 		burst("burst, 10,000 files in 200 new folders", latency, 10000, 200, true, fast)
 		burst("burst, 10,000 files in 200 old folders", latency, 10000, 200, false, fast)
+	}
+	for _, latency := range []float64{0.5, 1} {
+		burst("burst, 10,000 files in 200 old folders", latency, 10000, 200, false, fast)
+		burst("burst, 100,000 files in 500 old folders", latency, 100000, 500, false, fast)
+	}
+	for range 2 {
+		burstFlags = noDefer | watchRoot | fileEvents
+		burst("burst, 10,000 files in 200 old folders, raw paths (no extended data)", 0.05, 10000, 200, false, fast)
+		burstFlags = defaultFlags
+		burst("burst, 10,000 files in 200 old folders", 0.05, 10000, 200, false, fast)
 	}
 	for _, st := range []stall{{"100 ms per delivery", 100 * time.Millisecond, 0}, {"1 s per delivery", time.Second, 0}, {"blocked 15 s once", 0, 15 * time.Second}} {
 		burst("burst, 10,000 files in 200 old folders", 0.05, 10000, 200, false, st)
@@ -45,7 +58,7 @@ func burst(name string, latency float64, files, dirs int, newDirs bool, st struc
 			mkdir(dir(i))
 		}
 	}
-	s := Open(root, Options{Latency: latency})
+	s := Open(root, Options{Latency: latency, Flags: burstFlags})
 	defer s.Close()
 	mark := s.Settle()
 	s.SetStall(st.each, st.once)

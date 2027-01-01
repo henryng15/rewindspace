@@ -14,6 +14,7 @@ func historyGroup() {
 	root := tempDir("hist")
 	defer os.RemoveAll(root)
 	fmt.Printf("\nFSEventsCopyUUIDForDevice(%s): %q\n", "temp folder", deviceUUID(root))
+	fmt.Println()
 	table("changes while no stream ran", "id saved from", "wait before restart", "changed paths", "never replayed", "events", "HistoryDone", "start to HistoryDone (ms)", "MustScanSubDirs/Dropped events", "events before the saved id")
 	for _, n := range []int{100, 10000} {
 		for _, wait := range []time.Duration{0, 10 * time.Second} {
@@ -81,9 +82,17 @@ func replay(n int, wait time.Duration, from string) {
 	time.Sleep(time.Second)
 	s := Open(root, Options{Latency: 0.01})
 	s.Settle()
-	write(filepath.Join(root, "last-seen"), "x")
-	s.Flush()
+	seen := filepath.Join(root, "last-seen")
+	// Before anything is delivered the latest id is still sinceWhen.
+	empty := s.Latest()
+	write(seen, "x")
+	if _, _, ok := s.Wait(seen, 0, 0, 5*time.Second); !ok {
+		panic("last-seen never delivered")
+	}
 	id := s.Latest()
+	if n == 100 && wait == 0 {
+		fmt.Printf("<!-- latest id of a stream with no delivery yet: %#x; after: %d, current %d -->\n", empty, id, currentEventID())
+	}
 	if from == "FSEventsGetCurrentEventId" {
 		id = currentEventID()
 	}
