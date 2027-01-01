@@ -23,7 +23,11 @@ jobs:
         # Each shard is its own runner, so the groups of one never disturb
         # another; inside a shard they run one after the other.
         shard:
-          - { name: traces, groups: traces }
+          - { name: events, groups: latency coalesce rename paths ops mount }
+          - { name: barrier, groups: barrier }
+          - { name: volume, groups: loss history kqueue }
+          - { name: sync, groups: outside traces }
+          - { name: misc, groups: history2 idle }
     name: ${{ matrix.os }} ${{ matrix.shard.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
