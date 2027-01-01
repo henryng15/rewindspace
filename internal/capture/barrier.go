@@ -57,8 +57,11 @@ type paid struct {
 // run is one barrier that runs.
 type run struct {
 	since int64 // the coarse clock before the call
-	lost  bool
-	late  bool // a read paid a debt since the last call of Late
+	// marked is the coarse clock at the mark: a change with an older
+	// ctime came before it.
+	marked int64
+	lost   bool
+	late   bool // a read paid a debt since the last call of Late
 }
 
 // older returns the older of two generations.
@@ -168,6 +171,19 @@ func (s *Scheduler) lose(gen, at int64) {
 func (s *Scheduler) losePaid(gen, ctime, at int64) {
 	for g, r := range s.runs {
 		if gen < g && g <= at && ctime >= r.since {
+			r.lost = true
+		}
+	}
+}
+
+// loseLeft is lose for a file that a scan saw at gen and that left its
+// path by the time left (leftAt), found when the generation was at: a
+// barrier whose mark came after that time does not hear of it, as a file
+// deleted or replaced while step 1 drains the events is not reported
+// (spec 2.2).
+func (s *Scheduler) loseLeft(gen, left, at int64) {
+	for g, r := range s.runs {
+		if gen != 0 && gen < g && g <= at && left >= r.marked {
 			r.lost = true
 		}
 	}
@@ -423,14 +439,16 @@ func (s *Scheduler) pay(d *debt, l paid) {
 // are owed to it. Their reads and scans are due at once and go ahead of
 // the queue; second reads keep their time. since is the coarse clock
 // before the call (CoarseNow). It returns the mark for Owed, Lost, Late
-// and End, and the folders in scan mode, which the barrier scans.
+// and End, and the folders in scan mode, which the barrier scans. A caller
+// that reads Lost calls Begin only once CoarseNow() != since, so a file a
+// scan saw that left before the call is not told as lost (issue #205).
 func (s *Scheduler) Begin(since int64) (mark int64, modes []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
 	t := s.clock(now)
 	s.gen++
-	s.runs[s.gen] = &run{since: since}
+	s.runs[s.gen] = &run{since: since, marked: coarseNow()}
 	for _, it := range s.pending {
 		s.hurry(it, t)
 	}

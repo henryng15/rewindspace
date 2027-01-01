@@ -600,6 +600,22 @@ func TestBarrierWatchGainedAtMark(t *testing.T) {
 	})
 }
 
+// A barrier takes its mark in a later tick of the coarse clock than its
+// call, so a file a scan saw that left before the call is dated before
+// the mark (issue #205).
+func TestBarrierMarkAfterTick(t *testing.T) {
+	r, id, _ := idle(t)
+	var at int64
+	r.holdMark = func() { at = capture.CoarseNow() }
+	for range 10 {
+		call := capture.CoarseNow()
+		wantOK(t, barrier(t, r, id, 10*time.Second))
+		if at <= call {
+			t.Fatalf("the mark at %d is in the tick of the call at %d", at, call)
+		}
+	}
+}
+
 // A tombstone that could not be stored is reported by one barrier, also
 // after a later write succeeded.
 func TestBarrierFailedMark(t *testing.T) {

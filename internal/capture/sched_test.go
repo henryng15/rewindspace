@@ -4098,6 +4098,120 @@ func TestSchedBarrierLostBeforeMark(t *testing.T) {
 	}
 }
 
+// A file a scan walk saw, gone or replaced before the mark, its scan
+// reported after the mark, is not a loss (issue #205): the ctimes on its
+// path tell that it left before the mark. Gone after the mark, it is.
+func TestSchedBarrierScanGoneBeforeMark(t *testing.T) {
+	remove := func(h *sched, p string) {
+		_ = os.Remove(filepath.Join(h.root, p))
+		h.ev(OpDelete, p)
+	}
+	replace := func(h *sched, p string) {
+		tmp := path.Join(path.Dir(p), "tmp")
+		put(h.t, h.root, tmp, "new")
+		if err := os.Rename(filepath.Join(h.root, tmp), filepath.Join(h.root, p)); err != nil {
+			h.t.Fatal(err)
+		}
+		h.move(OpMovedFrom, tmp, false, 7)
+		h.move(OpMovedTo, p, false, 7)
+	}
+	// replaceThenBusy replaces p, then makes a file next to it a tick
+	// later: the ctime of the file there, not that of its folder, dates
+	// the replacement.
+	replaceThenBusy := func(h *sched, p string) {
+		replace(h, p)
+		waitCoarsePast(h.t, diskStat(h.t, h.root, p).CtimeNs)
+		put(h.t, h.root, path.Join(path.Dir(p), "b"), "b")
+		h.ev(OpCreate, path.Join(path.Dir(p), "b"))
+	}
+	// swap puts another folder x, with an older file at the same path, in
+	// the place of x.
+	swap := func(h *sched, _ string) {
+		for _, m := range [][2]string{{"x", "gone"}, {"y", "x"}} {
+			if err := os.Rename(filepath.Join(h.root, m[0]), filepath.Join(h.root, m[1])); err != nil {
+				h.t.Fatal(err)
+			}
+		}
+	}
+	// removeDir deletes p and its folder: with no folder to date it, the
+	// loss is told even before the mark.
+	removeDir := func(h *sched, p string) {
+		if err := os.RemoveAll(filepath.Join(h.root, path.Dir(p))); err != nil {
+			h.t.Fatal(err)
+		}
+		h.ev(OpDelete, p)
+	}
+	// denied makes p unreadable: with no ctime to date it, the loss is
+	// told even before the mark.
+	denied := func(h *sched, p string) {
+		h.s.lstat = func(rel string) (Stat, error) {
+			if rel == p {
+				return Stat{}, unix.EACCES
+			}
+			return h.s.lstatBeneath(rel)
+		}
+	}
+	realNow := coarseNow
+	t.Cleanup(func() { coarseNow = realNow })
+	for _, c := range []struct {
+		name       string
+		path       string
+		act        func(h *sched, p string)
+		inFlight   bool // a read of the file is out when the scan reports
+		lostBefore bool // the loss is told even before the mark
+	}{
+		{"deleted", "a", remove, false, false},
+		{"deleted in a folder", "d/a", remove, false, false},
+		{"folder removed", "d/a", removeDir, false, true},
+		{"unreadable", "d/a", denied, false, true},
+		{"replaced", "a", replace, false, false},
+		{"replaced, read out", "a", replace, true, false},
+		{"replaced in a busy folder", "d/a", replaceThenBusy, false, false},
+		{"folder above swapped", "x/d/a", swap, false, false},
+	} {
+		for _, before := range []bool{true, false} {
+			name := c.name + ", after the mark"
+			if before {
+				name = c.name + ", before the mark"
+			}
+			t.Run(name, func(t *testing.T) {
+				h := newSched(t)
+				if !c.inFlight {
+					h.w.room = 0
+				}
+				put(t, h.root, "y/d/a", "old")
+				put(t, h.root, c.path, "a")
+				walk := diskStat(t, h.root, c.path)
+				w := h.s.TrackScanAt(".", h.s.Generation())
+				// The coarse clock at the mark: past every ctime the
+				// change gave, or not past the clock before it.
+				var marked int64
+				if before {
+					c.act(h, c.path)
+					marked = time.Now().UnixNano() + 1
+					if c.name == "replaced in a busy folder" {
+						marked = diskStat(t, h.root, c.path).CtimeNs + 1
+					}
+				} else {
+					marked = realNow()
+				}
+				coarseNow = func() int64 { return marked }
+				mark := h.begin()
+				coarseNow = realNow
+				if !before {
+					c.act(h, c.path)
+				}
+				if c.inFlight {
+					h.after(settleDelay)
+					h.want(read(c.path))
+				}
+				h.s.Scanned(w, ScanResult{Changes: []Change{{Kind: ChangeCreated, Path: c.path, Stat: walk}}}, nil)
+				h.wantLost(mark, !before || c.lostBefore)
+			})
+		}
+	}
+}
+
 // refusedRecheck has an exposed second read of a and a refused read of a
 // later change of it.
 func refusedRecheck(t *testing.T) *sched {
