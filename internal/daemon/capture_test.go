@@ -361,6 +361,60 @@ func TestCaptureReadAgainSameFile(t *testing.T) {
 	}
 }
 
+// Review of PR #217: a second read that finds the content of its version
+// gives the table the stat it read, a chmod to another mode included, with
+// no new version. A read after it, for the event of that chmod, compares
+// the file with the version row, not with the table, and stores the new
+// mode: the latest version keeps the mode of the file on disk.
+func TestCaptureReadAgainModeChanged(t *testing.T) {
+	r := testRegistry(t, rootExt4)
+	release := make(chan struct{})
+	var armed atomic.Bool
+	r.holdWork = func(ctx context.Context, w capture.Work) {
+		if w.Path == "a.txt" && armed.Load() {
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+	}
+	t.Cleanup(func() { close(release) })
+	root := realTemp(t)
+	id := register(t, r, root, false)
+	c := captureOf(r, id)
+	p := filepath.Join(root, "a.txt")
+	writeFile(t, p, "save 1")
+	waitLatest(t, r, id, "a.txt", content("save 1"))
+	var e capture.Entry
+	waitFor(t, "the read of a.txt is in the table", func() bool {
+		var ok bool
+		e, ok = c.table.Lookup("a.txt")
+		return ok && e.Version != 0 && e.State == capture.PathClean
+	})
+	armed.Store(true) // the workers' own reads of the chmod wait
+	time.Sleep(10 * time.Millisecond)
+	if err := os.Chmod(p, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	waitNotRacy(t, root, "a.txt")
+	res := c.read(job{w: capture.Work{Kind: capture.WorkRead, Path: "a.txt", Recheck: true, Version: e.Version}, seq: c.seq.Add(1)})
+	if res.Outcome != capture.OutcomeDurable || res.Version != e.Version {
+		t.Fatalf("second read of a.txt: %+v, want durable at its version %d", res, e.Version)
+	}
+	// As Complete gives the table the stat the second read found.
+	if err := c.table.Upsert("a.txt", func(en *capture.Entry) { en.Stat = res.Stat }); err != nil {
+		t.Fatal(err)
+	}
+	res = c.read(job{w: capture.Work{Kind: capture.WorkRead, Path: "a.txt"}, seq: c.seq.Add(1)})
+	if res.Outcome != capture.OutcomeDurable || res.Version == e.Version {
+		t.Fatalf("read of a.txt after the chmod: %+v, want a new version after %d", res, e.Version)
+	}
+	v, ok, err := c.meta.Version(context.Background(), res.Version)
+	if err != nil || !ok || v.Mode.Int64&0o777 != 0o755 {
+		t.Errorf("latest version of a.txt: %+v %v %v, want mode 0755", v, ok, err)
+	}
+}
+
 // Issue #206: a read that finds the file as its last version stored still
 // stores a version when a missed marker of the path was handed over after
 // that version, stored or not yet: the latest row of a file that is there
