@@ -302,6 +302,28 @@ func TestSchedOldestUnread(t *testing.T) {
 	if at, ok := h.s.OldestUnread(); ok {
 		t.Errorf("OldestUnread = %v after the missed marker was handed over", at)
 	}
+
+	// So does the source tombstone of a stored rename while it waits for a
+	// new file there (issue #218), by the time of the rename's version:
+	// the target's version is not written in an action without it (review
+	// of PR #219, blocking 1; issue #167).
+	h = newSched(t)
+	put(t, h.root, "e.txt", "e")
+	h.durable("e.txt", 7)
+	h.mv("e.txt", "f.txt", 5)
+	h.want(renamed("e.txt", "f.txt", 7))
+	renamedAt := h.clock.now()
+	h.s.Complete(renamed("e.txt", "f.txt", 7), Result{Outcome: OutcomeDurable, Version: 8, At: renamedAt})
+	h.after(renameAwayGrace / 2)
+	h.want()
+	if at, ok := h.s.OldestUnread(); !ok || !at.Equal(renamedAt) {
+		t.Errorf("OldestUnread with a held tombstone = %v %v, want %v", at, ok, renamedAt)
+	}
+	h.after(renameAwayGrace / 2)
+	h.want(tomb("e.txt", 7))
+	if at, ok := h.s.OldestUnread(); ok {
+		t.Errorf("OldestUnread = %v after the held tombstone was handed over", at)
+	}
 }
 
 // TestSchedRenameLostKeepsEventTime: when storing a rename fails, the
@@ -1835,7 +1857,9 @@ func TestSchedRenameDirty(t *testing.T) {
 		h.after(150 * time.Millisecond)
 		h.want()
 		h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
-		h.want(tomb("a.txt", 7), read("b.txt"))
+		h.want(read("b.txt"))
+		h.after(renameAwayGrace) // a.txt waited for a new file (issue #218)
+		h.want(tomb("a.txt", 7))
 	})
 	t.Run("target", func(t *testing.T) {
 		h := newSched(t)
@@ -1929,7 +1953,168 @@ func TestSchedRenameAway(t *testing.T) {
 		h.mv("a.txt", "b.txt", 5)
 		h.want(renamed("a.txt", "b.txt", 7))
 		h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
+		h.want()
+		h.after(renameAwayGrace) // no new file came (issue #218)
 		h.want(tomb("a.txt", 7))
+	})
+}
+
+// Issue #218: the rename of a save commits before the scheduler hears of
+// the new file at the old path (the editor paused between the rename and
+// the new file, or its IN_CREATE is handled late). The source's tombstone
+// waits renameAwayGrace for that file, so the save is still no delete;
+// with no file made there by then, at a barrier, at Close or at another
+// event of the path, the tombstone goes out at once.
+func TestSchedRenameAwayLate(t *testing.T) {
+	// stored runs the save up to the commit of the rename, before the new
+	// notes.txt is made.
+	stored := func(t *testing.T) *sched {
+		h := newSched(t)
+		put(t, h.root, "notes.txt", "v1")
+		h.durable("notes.txt", 7)
+		h.mv("notes.txt", "notes.txt~", 5)
+		h.want(renamed("notes.txt", "notes.txt~", 7))
+		h.s.Complete(renamed("notes.txt", "notes.txt~", 7), durableResult(Stat{}, 8))
+		h.want()
+		return h
+	}
+	t.Run("file made in the window", func(t *testing.T) {
+		h := stored(t)
+		h.after(renameAwayGrace - time.Millisecond)
+		put(t, h.root, "notes.txt", "v1 and v2")
+		h.ev(OpCreate, "notes.txt")
+		h.ev(OpCloseWrite, "notes.txt")
+		h.rm("notes.txt~")
+		h.want(tomb("notes.txt~", 8))
+		if e, _ := h.tab.Lookup("notes.txt"); e.Version != 7 || !e.Earlier {
+			t.Errorf("entry of the new notes.txt %+v, want the version 7 of the earlier file", e)
+		}
+		h.after(time.Second)
+		h.want(read("notes.txt"))
+	})
+	t.Run("no file made", func(t *testing.T) {
+		h := stored(t)
+		h.after(renameAwayGrace - time.Millisecond)
+		h.want()
+		h.after(time.Millisecond)
+		h.want(tomb("notes.txt", 7))
+		put(t, h.root, "notes.txt", "v2")
+		h.ev(OpCreate, "notes.txt")
+		h.after(time.Second)
+		h.want(read("notes.txt"))
+		if e, _ := h.tab.Lookup("notes.txt"); e.Earlier {
+			t.Errorf("entry of the file made after the window %+v, want a new file", e)
+		}
+	})
+	t.Run("barrier in the window", func(t *testing.T) {
+		h := stored(t)
+		h.w.room = 0
+		mark := h.begin()
+		if !h.s.Owed(mark).Work {
+			t.Error("the barrier does not wait for the tombstone of the rename")
+		}
+		h.w.room = -1
+		h.s.Kick()
+		h.want(tomb("notes.txt", 7))
+		put(t, h.root, "notes.txt", "v2")
+		h.ev(OpCreate, "notes.txt")
+		if e, _ := h.tab.Lookup("notes.txt"); e.Version != 0 || e.Earlier {
+			t.Errorf("entry of the file made after the barrier began %+v, want a new file with no version", e)
+		}
+	})
+	t.Run("close in the window", func(t *testing.T) {
+		h := stored(t)
+		h.s.Close()
+		h.want(tomb("notes.txt", 7))
+	})
+	t.Run("other event in the window", func(t *testing.T) {
+		h := stored(t)
+		put(t, h.root, "other.txt", "o")
+		h.durable("other.txt", 9)
+		h.mv("other.txt", "notes.txt", 6)
+		h.want(tomb("notes.txt", 7), renamed("other.txt", "notes.txt", 9))
+	})
+	// Review of PR #219, should-fix 1: each other release point sends the
+	// tombstone out ahead of what it queues for the path.
+	storedIn := func(t *testing.T, h *sched, p string) {
+		t.Helper()
+		put(t, h.root, p, "v1")
+		h.durable(p, 7)
+		h.mv(p, p+"~", 5)
+		h.want(renamed(p, p+"~", 7))
+		h.s.Complete(renamed(p, p+"~", 7), durableResult(Stat{}, 8))
+		h.want()
+	}
+	t.Run("scan finds the new file", func(t *testing.T) {
+		h := stored(t)
+		put(t, h.root, "notes.txt", "v2")
+		res, err := Scan(h.root, scopeFor(t, h.root), ".", h.tab)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.s.Scanned(scanOf("."), res, nil)
+		h.want(tomb("notes.txt", 7), reconcile("notes.txt"))
+	})
+	t.Run("folder deleted", func(t *testing.T) {
+		h := newSched(t)
+		storedIn(t, h, "d/notes.txt")
+		h.move(OpDelete, "d", true, 0)
+		h.want(tomb("d/notes.txt", 7))
+	})
+	t.Run("folder moved away", func(t *testing.T) {
+		h := newSched(t)
+		storedIn(t, h, "d/notes.txt")
+		h.move(OpMovedFrom, "d", true, 9)
+		h.want(tomb("d/notes.txt", 7))
+	})
+	t.Run("overflow", func(t *testing.T) {
+		h := stored(t)
+		h.ev(OpOverflow, "")
+		h.want(tomb("notes.txt", 7), scanOf("."))
+	})
+	t.Run("scope change", func(t *testing.T) {
+		h := stored(t)
+		h.s.SetScope(scopeFor(t, h.root))
+		h.after(0)
+		h.want(tomb("notes.txt", 7))
+	})
+	t.Run("ingest of the path", func(t *testing.T) {
+		h := stored(t)
+		put(t, h.root, "notes.txt", "v2")
+		h.s.Ingest("notes.txt", IngestUntracked, diskStat(t, h.root, "notes.txt"))
+		h.after(0)
+		h.want(tomb("notes.txt", 7), read("notes.txt"))
+	})
+	t.Run("new file out of scope", func(t *testing.T) {
+		h := stored(t)
+		h.s.mu.Lock()
+		h.s.scope = scopeFor(t, h.root, "notes.txt") // as if no release ran
+		h.s.mu.Unlock()
+		put(t, h.root, "notes.txt", "v2")
+		h.ev(OpCreate, "notes.txt")
+		h.want(tomb("notes.txt", 7))
+	})
+	t.Run("new file in a folder in scan mode", func(t *testing.T) {
+		h := newSched(t)
+		h.s.lowPaths, h.s.highPaths = 2, 4
+		storedIn(t, h, "hot/notes.txt")
+		// hot enters scan mode during the window, its scan not out yet.
+		h.w.room = 0
+		for i := range 5 {
+			h.ev(OpModify, fmt.Sprintf("hot/f%d", i))
+		}
+		h.wantModeDirs("hot")
+		put(t, h.root, "hot/notes.txt", "v2")
+		h.ev(OpCreate, "hot/notes.txt")
+		if e, _ := h.tab.Lookup("hot/notes.txt"); e.Earlier {
+			t.Errorf("entry of hot/notes.txt %+v, want no earlier version: the folder's scan finds the file new", e)
+		}
+		h.w.room = -1
+		h.s.Kick()
+		if got := h.w.got; len(got) == 0 || got[0] != tomb("hot/notes.txt", 7) {
+			t.Errorf("offered:\n%s\nwant the tombstone of hot/notes.txt first", workList(got))
+		}
+		h.w.got = nil
 	})
 }
 
@@ -2338,7 +2523,9 @@ func TestSchedRenameThenDelete(t *testing.T) {
 	h.ev(OpDelete, "b.txt")
 	h.want()
 	h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
-	h.want(tomb("a.txt", 7), tomb("b.txt", 8))
+	h.want(tomb("b.txt", 8))
+	h.after(renameAwayGrace) // a.txt waited for a new file (issue #218)
+	h.want(tomb("a.txt", 7))
 }
 
 // TestSchedAtomicSaveTempRead is the regression test of PR 57 review
@@ -2415,7 +2602,9 @@ func TestSchedRenamedFolderGoneBeforeCommit(t *testing.T) {
 		h.s.Scanned(scanOf(dir), res, nil)
 	}
 	h.s.Complete(renamed("e/c", "d/c", 5), Result{Outcome: OutcomeDurable, Version: 6, At: h.clock.now()})
-	h.want(tomb("e/c", 5), Work{Kind: WorkTombstone, Path: "d/c", Version: 6, Reconcile: true})
+	h.want(Work{Kind: WorkTombstone, Path: "d/c", Version: 6, Reconcile: true})
+	h.after(renameAwayGrace) // e/c waited for a new file (issue #218)
+	h.want(tomb("e/c", 5))
 }
 
 // TestSchedRenameOrder is the regression test of the second review of
@@ -2435,7 +2624,9 @@ func TestSchedRenameOrder(t *testing.T) {
 		h.mv("c.txt", "b.txt", 2)
 		h.want()
 		h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
-		h.want(tomb("a.txt", 7), tomb("b.txt", 8), renamed("c.txt", "b.txt", 9))
+		h.want(tomb("b.txt", 8), renamed("c.txt", "b.txt", 9))
+		h.after(renameAwayGrace) // a.txt waited for a new file (issue #218)
+		h.want(tomb("a.txt", 7))
 	})
 	t.Run("mv a b; mv b c; mv d b", func(t *testing.T) {
 		h := newSched(t)
@@ -2449,9 +2640,11 @@ func TestSchedRenameOrder(t *testing.T) {
 		h.mv("d.txt", "b.txt", 3)
 		h.want()
 		h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
-		h.want(tomb("a.txt", 7), renamed("b.txt", "c.txt", 8))
+		h.want(renamed("b.txt", "c.txt", 8))
 		h.s.Complete(renamed("b.txt", "c.txt", 8), durableResult(Stat{}, 9))
 		h.want(tomb("b.txt", 8), renamed("d.txt", "b.txt", 20))
+		h.after(renameAwayGrace) // a.txt waited for a new file (issue #218)
+		h.want(tomb("a.txt", 7))
 	})
 	t.Run("mv a b; mv b c; rm c", func(t *testing.T) {
 		h := newSched(t)
@@ -2463,9 +2656,11 @@ func TestSchedRenameOrder(t *testing.T) {
 		h.rm("c.txt")
 		h.want()
 		h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
-		h.want(tomb("a.txt", 7), renamed("b.txt", "c.txt", 8))
+		h.want(renamed("b.txt", "c.txt", 8))
 		h.s.Complete(renamed("b.txt", "c.txt", 8), durableResult(Stat{}, 9))
-		h.want(tomb("b.txt", 8), tomb("c.txt", 9))
+		h.want(tomb("c.txt", 9))
+		h.after(renameAwayGrace) // a.txt and b.txt waited for new files (issue #218)
+		h.want(tomb("a.txt", 7), tomb("b.txt", 8))
 	})
 }
 
