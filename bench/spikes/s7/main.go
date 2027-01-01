@@ -111,14 +111,13 @@ type Stream struct {
 	c unsafe.Pointer
 	h uintptr
 
-	mu      sync.Mutex
-	evs     []Ev
-	byPath  map[string][]int
-	batch   int
-	signal  chan struct{}
-	stall   time.Duration // slept after every delivery
-	stall1  time.Duration // slept once, after the next delivery
-	pending bool
+	mu     sync.Mutex
+	evs    []Ev
+	byPath map[string][]int
+	batch  int
+	signal chan struct{}
+	stall  time.Duration // slept after every delivery
+	stall1 time.Duration // slept once, after the next delivery
 }
 
 func newStream(h uintptr) *Stream {

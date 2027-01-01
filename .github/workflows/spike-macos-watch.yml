@@ -19,6 +19,13 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-15, macos-26, macos-26-intel]
+        # Each shard is its own runner, so the groups of one never disturb
+        # another; inside a shard they run one after the other.
+        shard:
+          - { name: events, groups: latency coalesce rename paths ops mount }
+          - { name: barrier, groups: barrier }
+          - { name: volume, groups: loss history kqueue idle }
+    name: ${{ matrix.os }} ${{ matrix.shard.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -34,7 +41,7 @@ jobs:
       - name: machine facts
         run: |
           {
-            echo "# S7 on ${{ matrix.os }}"
+            echo "# S7 on ${{ matrix.os }}, ${{ matrix.shard.name }}"
             echo '```'
             sw_vers
             uname -mr
@@ -50,11 +57,12 @@ jobs:
         working-directory: bench/spikes
         run: CGO_ENABLED=1 go build -o "$RUNNER_TEMP/s7" ./s7
 
-      # One group after the other, so none disturbs the latencies of another.
       - name: probes
+        env:
+          GROUPS_TO_RUN: ${{ matrix.shard.groups }}
         run: |
           failed=""
-          for g in latency coalesce barrier loss rename history paths ops mount kqueue idle; do
+          for g in $GROUPS_TO_RUN; do
             echo "::group::$g"
             "$RUNNER_TEMP/s7" -group "$g" 2>&1 | tee -a results.md || failed="$failed $g"
             echo "::endgroup::"
@@ -71,5 +79,5 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: s7-${{ matrix.os }}
+          name: s7-${{ matrix.os }}-${{ matrix.shard.name }}
           path: results.md

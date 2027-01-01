@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,11 +28,12 @@ type barrier struct {
 // barrierGroup answers question 5.
 func barrierGroup() {
 	fmt.Println("\nA miss is an operation that returned before the barrier started and whose event was not delivered when the barrier returned. For `cookie` the barrier is a new file in the root; it returns when the delivery that carries it ends. `behind cookie` counts events delivered after the cookie's event in delivery order. `late` is how long after the barrier the missed events arrived.")
-	table("barrier", "latency", "operation", "rounds x ops", "load in / outside", "callback stall", "misses", "never arrived", "behind cookie", "late p50 | p95 | p99 | max (ms)", "", "", "", "barrier p50 | p95 | p99 | max (ms)", "", "", "")
+	fmt.Println("`flagged` are rounds in which a MustScanSubDirs event had arrived when the barrier returned; `unflagged misses` are misses in the other rounds. `cookie lost` are rounds whose cookie did not arrive within 5 s.")
+	table("barrier", "latency", "operation", "rounds x ops", "load in / outside", "callback stall", "misses", "unflagged misses", "never arrived", "flagged rounds", "cookie lost", "behind cookie", "late p50", "late p95", "late p99", "late max (ms)", "barrier p50", "barrier p95", "barrier p99", "barrier max (ms)")
 	var bs []barrier
 	for _, kind := range []string{"flush", "cookie"} {
 		for _, latency := range []float64{0, 0.05} {
-			bs = append(bs, barrier{kind: kind, latency: latency, rounds: 2000, files: 1, op: "create"})
+			bs = append(bs, barrier{kind: kind, latency: latency, rounds: 1000, files: 1, op: "create"})
 		}
 		for _, op := range []string{"overwrite", "rename", "delete", "mkdir-create"} {
 			bs = append(bs, barrier{kind: kind, latency: 0.05, rounds: 500, files: 1, op: op})
@@ -47,7 +47,10 @@ func barrierGroup() {
 			barrier{kind: kind, latency: 0.05, rounds: 500, files: 10, op: "create", load: 4},
 			barrier{kind: kind, latency: 0, rounds: 500, files: 10, op: "create", load: 4},
 			barrier{kind: kind, latency: 0.05, rounds: 500, files: 10, op: "create", outside: 4},
+			barrier{kind: kind, latency: 0.05, rounds: 500, files: 80, op: "parallel"},
+			barrier{kind: kind, latency: 0, rounds: 500, files: 80, op: "parallel", load: 4},
 			barrier{kind: kind, latency: 0.05, rounds: 200, files: 10, op: "create", load: 4, stall: 20 * time.Millisecond},
+			barrier{kind: kind, latency: 0.05, rounds: 30, files: 2000, op: "create", stall: 200 * time.Millisecond},
 		)
 	}
 	for _, b := range bs {
@@ -100,7 +103,8 @@ func (b barrier) run() {
 	}
 	var misses []miss
 	behind := 0
-	deadline := time.Now().Add(100 * time.Second)
+	deadline := time.Now().Add(25 * time.Second)
+	unflagged, flagged, cookieLost := 0, 0, 0
 	rounds := 0
 	for r := 0; r < b.rounds && time.Now().Before(deadline); r++ {
 		rounds++
@@ -110,9 +114,22 @@ func (b barrier) run() {
 			mask uint32
 		}
 		var wants []want
+		if b.op == "parallel" {
+			var writers sync.WaitGroup
+			for w := range 8 {
+				writers.Go(func() {
+					for k := w; k < b.files; k += 8 {
+						write(src[r*b.files+k], "x")
+					}
+				})
+			}
+			writers.Wait()
+		}
 		for k := range b.files {
 			p := src[r*b.files+k]
 			switch b.op {
+			case "parallel":
+				wants = append(wants, want{p, fCreated})
 			case "create":
 				write(p, "x")
 				wants = append(wants, want{p, fCreated})
@@ -142,19 +159,30 @@ func (b barrier) run() {
 		} else {
 			cookie := filepath.Join(root, fmt.Sprintf(".cookie-%d", r))
 			write(cookie, "")
-			_, i, ok := s.Wait(cookie, mark, 0, 20*time.Second)
-			if !ok {
-				fmt.Println("cookie never arrived in round", r)
-				break
+			if _, i, ok := s.Wait(cookie, mark, 0, 5*time.Second); ok {
+				cookieAt = i
+			} else {
+				cookieLost++
 			}
-			cookieAt = i
 		}
 		end := time.Now()
 		waits = append(waits, end.Sub(start))
+		var rescan []string
+		for _, e := range s.From(mark) {
+			if e.Flags&fMustScan != 0 {
+				rescan = append(rescan, e.Path)
+			}
+		}
+		if len(rescan) > 0 {
+			flagged++
+		}
 		for _, w := range wants {
 			_, i, ok := s.Find(w.path, mark, w.mask)
 			if !ok {
 				misses = append(misses, miss{w.path, mark, end, w.mask})
+				if !covered(w.path, rescan) {
+					unflagged++
+				}
 			} else if cookieAt >= 0 && i > cookieAt {
 				behind++
 			}
@@ -181,12 +209,5 @@ func (b barrier) run() {
 	if b.kind == "cookie" {
 		behindText = fmt.Sprint(behind)
 	}
-	row(b.kind, b.latency, b.op, fmt.Sprintf("%d x %d", rounds, b.files), fmt.Sprintf("%d / %d", b.load, b.outside), b.stall, len(misses), never, behindText, pct(late), pct(waits))
-	if never > 0 {
-		var ex []string
-		for _, m := range misses[:min(3, len(misses))] {
-			ex = append(ex, strings.TrimPrefix(m.path, root))
-		}
-		fmt.Println("<!-- examples:", ex, "-->")
-	}
+	row(b.kind, b.latency, b.op, fmt.Sprintf("%d x %d", rounds, b.files), fmt.Sprintf("%d / %d", b.load, b.outside), b.stall, len(misses), unflagged, never, flagged, cookieLost, behindText, pct(late), pct(waits))
 }

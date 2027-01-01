@@ -13,7 +13,7 @@ import (
 
 // lossGroup answers question 3.
 func lossGroup() {
-	table("load", "callback", "stream latency", "files", "writing took (s)", "last event after writing (s)", "paths never reported", "of them not under a MustScanSubDirs path", "events", "deliveries", "MustScanSubDirs", "UserDropped", "KernelDropped", "IdsWrapped")
+	table("load", "callback", "stream latency", "files", "writing took (s)", "last event after writing (s)", "paths never reported", "of them not under a MustScanSubDirs path", "events", "deliveries", "MustScanSubDirs", "of them on the watched root", "UserDropped", "KernelDropped", "IdsWrapped")
 	type stall struct {
 		name       string
 		each, once time.Duration
@@ -67,10 +67,10 @@ func burst(name string, latency float64, files, dirs int, newDirs bool, st struc
 	}
 	wg.Wait()
 	wrote := time.Now()
-	report(name, st.name, latency, s, mark, paths, start, wrote)
+	report(root, name, st.name, latency, s, mark, paths, start, wrote)
 }
 
-func report(name, callback string, latency float64, s *Stream, mark int, paths []string, start, wrote time.Time) {
+func report(root, name, callback string, latency float64, s *Stream, mark int, paths []string, start, wrote time.Time) {
 	// A blocked or slow callback may be silent for a while; wait it out.
 	s.Quiet(5*time.Second, 3*time.Minute)
 	s.SetStall(0, 0)
@@ -78,12 +78,15 @@ func report(name, callback string, latency float64, s *Stream, mark int, paths [
 	s.Quiet(2*time.Second, time.Minute)
 	evs := s.From(mark)
 	var scan []string
-	var must, user, kernel, wrapped, batches int
+	var onRoot, must, user, kernel, wrapped, batches int
 	last, lastBatch := wrote, -1
 	for _, e := range evs {
 		if e.Flags&fMustScan != 0 {
 			must++
 			scan = append(scan, e.Path)
+			if e.Path == root {
+				onRoot++
+			}
 		}
 		if e.Flags&fUserDrop != 0 {
 			user++
@@ -107,17 +110,11 @@ func report(name, callback string, latency float64, s *Stream, mark int, paths [
 			continue
 		}
 		missing++
-		covered := false
-		for _, d := range scan {
-			if p == d || strings.HasPrefix(p, d+"/") {
-				covered = true
-			}
-		}
-		if !covered {
+		if !covered(p, scan) {
 			uncovered++
 		}
 	}
-	row(name, callback, latency, len(paths), fmt.Sprintf("%.1f", wrote.Sub(start).Seconds()), fmt.Sprintf("%.2f", last.Sub(wrote).Seconds()), missing, uncovered, len(evs), batches, must, user, kernel, wrapped)
+	row(name, callback, latency, len(paths), fmt.Sprintf("%.1f", wrote.Sub(start).Seconds()), fmt.Sprintf("%.2f", last.Sub(wrote).Seconds()), missing, uncovered, len(evs), batches, must, onRoot, user, kernel, wrapped)
 }
 
 func sustained(latency float64, st struct {
@@ -139,5 +136,15 @@ func sustained(latency float64, st struct {
 		paths[i] = filepath.Join(root, fmt.Sprintf("f%05d", i))
 		write(paths[i], "x")
 	}
-	report("sustained, 100 new files/s for 30 s", st.name, latency, s, mark, paths, start, time.Now())
+	report(root, "sustained, 100 new files/s for 30 s", st.name, latency, s, mark, paths, start, time.Now())
+}
+
+// covered says whether path is at or below one of the folders to scan again.
+func covered(path string, scan []string) bool {
+	for _, d := range scan {
+		if path == d || strings.HasPrefix(path, d+"/") {
+			return true
+		}
+	}
+	return false
 }
