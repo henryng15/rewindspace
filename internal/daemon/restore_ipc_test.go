@@ -739,10 +739,14 @@ func TestGCStopsForRestoreClaim(t *testing.T) {
 }
 
 // restorableListed is the protection summary timeline.list gives for
-// action of workspace id, once the background fill has computed it.
+// action of workspace id, once a background fill has computed it. One fill
+// may not be enough: a summary holds for one stamp (the complete-since
+// seq, the retention and the gaps rows), which can change before the next
+// call, as the gap of a reconcile is recorded after its complete-since seq
+// moved (issue #207).
 func restorableListed(t *testing.T, r *registry, id string, action int64) int64 {
 	t.Helper()
-	for try := 0; ; try++ {
+	for end := time.Now().Add(captureTimeout); ; {
 		res, rerr := r.timeline(context.Background(), proto.TimelineListParams{WorkspaceID: id, Limit: proto.TimelineMaxLimit})
 		if rerr != nil {
 			t.Fatalf("timeline.list: %+v", rerr)
@@ -754,10 +758,31 @@ func restorableListed(t *testing.T, r *registry, id string, action int64) int64 
 		if n := res.Actions[i].Restorable; n != nil {
 			return *n
 		}
-		if try > 0 {
-			t.Fatalf("action %d has no restorable after the background fill", action)
+		if time.Now().After(end) {
+			t.Fatalf("action %d has no restorable after the background fills of %v", action, captureTimeout)
 		}
 		r.fills.Wait()
+	}
+}
+
+// Issue #207: the stamp of the summaries can change while a background
+// fill runs, as when the end of a reconcile records its gap after the
+// complete-since seq moved. The fill's summary then no longer holds, the
+// next timeline.list gives no restorable and starts another fill, and
+// restorableListed waits for that one.
+func TestRestorableListedStampChange(t *testing.T) {
+	r, id, _ := idle(t)
+	seedActions(t, r, id)
+	c := captureOf(r, id)
+	var changed atomic.Bool
+	r.holdFill = func(context.Context) {
+		if !changed.Swap(true) {
+			now := time.Now().UnixMilli()
+			c.addGap(store.Gap{FromMS: now, ToMS: now, Reason: gapReconcile})
+		}
+	}
+	if n := restorableListed(t, r, id, 1002); n != 1 {
+		t.Errorf("restorable %d, want 1 for the checkout", n)
 	}
 }
 
