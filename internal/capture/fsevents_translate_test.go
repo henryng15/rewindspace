@@ -255,6 +255,21 @@ func TestTranslate(t *testing.T) {
 			want:       []string{"moved_from a #1", "moved_to b #1"},
 		},
 		{
+			name: "moved in over a file",
+			deliveries: one(
+				rec("b", isFile|fsRenamed, 10, 1, file(1)),
+				rec("b", isFile|fsRenamed|fsCreated|fsModified, 11, 2, file(1))),
+			want: []string{"moved_to b #1"},
+		},
+		{
+			name: "moved in over a file, split",
+			deliveries: [][]fsRecord{
+				{rec("b", isFile|fsRenamed, 10, 1, file(1))},
+				{rec("b", isFile|fsRenamed|fsCreated|fsModified, 11, 2, file(1))},
+			},
+			want: []string{"moved_to b #1"},
+		},
+		{
 			name:       "drop inside a rename pair",
 			deliveries: [][]fsRecord{{from}, {rec(".", fsMustScanSubDirs|fsUserDropped, 20, 0, dir(rootInode))}, {to}},
 			want:       []string{"overflow", "moved_from a #1", "moved_to b #1"},
@@ -323,25 +338,73 @@ func TestTranslate(t *testing.T) {
 }
 
 func TestTranslatePairWindow(t *testing.T) {
-	tr := newFSTranslator(7)
 	now := time.Unix(100, 0)
+	from := []fsRecord{{Path: "a", Flags: fsRenamed, ID: 10, Inode: 1}}
+	to := []fsRecord{{Path: "b", Flags: fsRenamed, ID: 11, Inode: 1, Now: fsStat{Exists: true, Inode: 1}}}
+	check := func(what string, got []Event, want ...string) {
+		t.Helper()
+		if !slices.Equal(show(got), want) {
+			t.Errorf("%s: got %q, want %q", what, show(got), want)
+		}
+	}
+
+	// The ids prove a pair, however late the next delivery is handled.
+	tr := newFSTranslator(7)
 	if !tr.deadline().IsZero() {
 		t.Fatalf("deadline with no half: %v", tr.deadline())
 	}
-	out, _ := tr.translate([]fsRecord{{Path: "a", Flags: fsRenamed, ID: 10, Inode: 1}}, now)
-	if len(out) != 0 || tr.deadline() != now.Add(movePairWindow) {
-		t.Fatalf("half: events %q, deadline %v", show(out), tr.deadline())
+	out, _ := tr.translate(from, now)
+	check("half", out)
+	if tr.deadline() != now.Add(movePairWindow) {
+		t.Fatalf("deadline: %v", tr.deadline())
 	}
-	if got := tr.expire(now.Add(movePairWindow - 1)); len(got) != 0 {
-		t.Fatalf("expired early: %q", show(got))
-	}
-	// A second half after the window does not pair, also when nothing
-	// called expire.
-	out, _ = tr.translate([]fsRecord{{Path: "b", Flags: fsRenamed, ID: 11, Inode: 1, Now: fsStat{Exists: true, Inode: 1}}}, now.Add(movePairWindow))
-	if want := []string{"moved_from a #1", "close_write b"}; !slices.Equal(show(out), want) {
-		t.Errorf("events: got %q, want %q", show(out), want)
-	}
+	check("early expire", tr.expire(now.Add(movePairWindow-1)))
+	out, _ = tr.translate(to, now.Add(150*time.Millisecond))
+	check("late pair", out, "moved_from a #1", "moved_to b #1")
 	if !tr.deadline().IsZero() {
-		t.Errorf("deadline after the half: %v", tr.deadline())
+		t.Errorf("deadline after the pair: %v", tr.deadline())
 	}
+
+	// Only an expire call before the second record splits the pair. The
+	// renamed file then waits for a record of a file it replaced.
+	tr = newFSTranslator(7)
+	tr.translate(from, now)
+	check("expire", tr.expire(now.Add(movePairWindow)), "moved_from a #1")
+	out, _ = tr.translate(to, now.Add(movePairWindow))
+	check("second half", out)
+	if tr.deadline() != now.Add(2*movePairWindow) {
+		t.Errorf("deadline of the renamed file: %v", tr.deadline())
+	}
+	check("expire again", tr.expire(now.Add(2*movePairWindow)), "close_write b")
+}
+
+// TestTranslateRenameOverMissed: a file moved over one whose change was
+// not read yet reaches the scheduler as a moved-to, so the change gets its
+// missed marker (spec 2.2).
+func TestTranslateRenameOverMissed(t *testing.T) {
+	h := newSched(t)
+	put(t, h.root, "b", "old")
+	h.durable("b", 7)
+	put(t, h.root, "b", "unread change")
+	replaced := diskStat(t, h.root, "b").Inode
+	h.ev(OpCloseWrite, "b")
+	changed := h.clock.now()
+	put(t, h.root, "new", "moved in")
+	if err := os.Rename(filepath.Join(h.root, "new"), filepath.Join(h.root, "b")); err != nil {
+		t.Fatal(err)
+	}
+	inode := diskStat(t, h.root, "b").Inode
+
+	tr := newFSTranslator(7)
+	holds := fsStat{Exists: true, Inode: inode}
+	out, _ := tr.translate([]fsRecord{
+		{Path: "b", Flags: fsRenamed, ID: 10, Inode: inode, Now: holds},
+		{Path: "b", Flags: fsRenamed | fsCreated | fsModified, ID: 11, Inode: replaced, Now: holds},
+	}, h.clock.now())
+	for _, e := range append(out, tr.expire(h.clock.now().Add(movePairWindow))...) {
+		h.s.Event(e)
+	}
+	h.after(movePairWindow)
+	h.after(time.Second)
+	h.want(missed("b", changed), read("b"))
 }
