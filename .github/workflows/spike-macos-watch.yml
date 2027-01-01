@@ -1,0 +1,75 @@
+# Spike S7: measures FSEvents and kqueue on macOS runners. Not a gate.
+# See docs/spikes/S7.md.
+name: spike-macos-watch
+
+on:
+  push:
+    branches: [chore/spike-s7-fsevents]
+    paths:
+      - bench/spikes/s7/**
+      - .github/workflows/spike-macos-watch.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: machine facts
+        run: |
+          {
+            echo "# S7 on ${{ matrix.os }}"
+            echo '```'
+            sw_vers
+            uname -mr
+            sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+            diskutil info / | grep -E 'Type \(Bundle\)|Solid State|Protocol|Case' || true
+            df -h /private/tmp
+            go version
+            xcodebuild -version || true
+            echo '```'
+          } | tee results.md
+
+      - name: build
+        working-directory: bench/spikes
+        run: CGO_ENABLED=1 go build -o "$RUNNER_TEMP/s7" ./s7
+
+      # One group after the other, so none disturbs the latencies of another.
+      - name: probes
+        run: |
+          failed=""
+          for g in latency coalesce barrier loss rename history paths ops mount kqueue idle; do
+            echo "::group::$g"
+            "$RUNNER_TEMP/s7" -group "$g" 2>&1 | tee -a results.md || failed="$failed $g"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "failed groups:$failed"
+            exit 1
+          fi
+
+      - name: report
+        if: always()
+        run: head -c 1000000 results.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: s7-${{ matrix.os }}
+          path: results.md
