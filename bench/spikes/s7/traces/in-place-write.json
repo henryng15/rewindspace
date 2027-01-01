@@ -1,0 +1,5 @@
+{"scenario":"in-place-write","machine":"macOS 26.7.3 arm64, APFS","stream_latency_s":0.05,"create_flags":87,
+"ops":[
+{"t_ms":0.448,"op":"truncate-write-close","path":"a.txt","inode":3097557}],
+"events":[
+{"t_ms":11.15,"batch":0,"path":"a.txt","flags":["Created","InodeMetaMod","Modified","IsFile"],"flags_raw":70912,"id":30028366,"inode":3097557}]}

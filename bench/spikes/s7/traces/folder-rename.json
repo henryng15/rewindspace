@@ -1,0 +1,8 @@
+{"scenario":"folder-rename","machine":"macOS 26.7.3 arm64, APFS","stream_latency_s":0.05,"create_flags":87,
+"ops":[
+{"t_ms":0.321,"op":"rename","path":"tree","to":"tree2","inode":3097955},
+{"t_ms":301.755,"op":"append-close","path":"tree2/sub/y","inode":3097958}],
+"events":[
+{"t_ms":11.195,"batch":0,"path":"tree","flags":["Created","Renamed","IsDir"],"flags_raw":133376,"id":30033951,"inode":3097955},
+{"t_ms":11.21,"batch":0,"path":"tree2","flags":["Renamed","IsDir"],"flags_raw":133120,"id":30033952,"inode":3097955},
+{"t_ms":316.345,"batch":1,"path":"tree2/sub/y","flags":["Modified","IsFile"],"flags_raw":69632,"id":30034025,"inode":3097958}]}

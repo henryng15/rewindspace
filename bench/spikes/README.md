@@ -1,6 +1,6 @@
-# Phase 0 spikes
+# Spikes
 
-Throwaway measurement programs for spikes S1-S4 (T0.9). The reports with numbers and decisions are in [`docs/spikes/`](../../docs/spikes/). No tests: the reports are the proof.
+Throwaway measurement programs for spikes S1-S4 (T0.9) and S7 (macOS file watching, which runs on GitHub macOS runners through `.github/workflows/spike-macos-watch.yml`). The reports with numbers and decisions are in [`docs/spikes/`](../../docs/spikes/). No tests: the reports are the proof.
 
 This folder is its own Go module, so `modernc.org/sqlite` stays out of the main module until Phase 1 needs it. Run from this folder, always under a memory cap, with data in a temp folder outside the repo:
 
