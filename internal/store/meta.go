@@ -321,7 +321,8 @@ func createFile(path string) error {
 // section 3), a busy timeout, foreign keys (section 4.2 declares them) and
 // BEGIN IMMEDIATE, so a write transaction takes the write lock when it starts
 // instead of failing with SQLITE_BUSY when it first writes. mode=rw never
-// creates the file, so it keeps the mode createFile gave it.
+// creates the file, so it keeps the mode createFile gave it. fullSyncPragmas
+// is per OS.
 func metaDSN(path string) string {
 	q := url.Values{}
 	q.Set("mode", "rw")
@@ -330,8 +331,15 @@ func metaDSN(path string) string {
 	q.Set("_synchronous", "FULL")
 	q.Set("_foreign_keys", "1")
 	q.Set("_txlock", "immediate")
+	addFullSync(q)
 	u := url.URL{Scheme: "file", Path: path, RawQuery: q.Encode()}
 	return u.String()
+}
+
+func addFullSync(q url.Values) {
+	for _, p := range fullSyncPragmas {
+		q.Add("_pragma", p)
+	}
 }
 
 // openMetaReadOnly opens dir/meta.sqlite3 for reading only: it never
@@ -350,6 +358,7 @@ func openMetaReadOnly(ctx context.Context, dir string, minVersion int) (*Meta, e
 	q := url.Values{}
 	q.Set("mode", "ro")
 	q.Set("_busy_timeout", strconv.Itoa(busyTimeoutMS))
+	addFullSync(q)
 	u := url.URL{Scheme: "file", Path: path, RawQuery: q.Encode()}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
