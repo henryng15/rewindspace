@@ -36,6 +36,7 @@ var groups = []struct {
 	{"socket", socket},
 	{"proc", process},
 	{"keychain", keychain},
+	{"longwrite", longWrite},
 }
 
 func main() {
