@@ -3573,8 +3573,9 @@ func release[V any](m *map[string]V) {
 // leaving out those whose last read was refused, as the waiting samples of
 // the lag warning do (slow); over the files taken away while being read,
 // by the time they were; and over the notes not handed over yet and the
-// renames not reported with Complete, by their Work.LastEvent (issue
-// #167). ok is false when there is none.
+// renames not reported with Complete, by their Work.LastEvent, and the
+// source tombstones of stored renames that wait for a new file (issue
+// #167, #218). ok is false when there is none.
 func (s *Scheduler) OldestUnread() (at time.Time, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -3596,6 +3597,9 @@ func (s *Scheduler) OldestUnread() (at time.Time, ok bool) {
 	}
 	for _, r := range s.committing {
 		at = earliest(at, r.at)
+	}
+	for _, a := range s.aways {
+		at = earliest(at, a.n.w.LastEvent) // a rename's source tombstone, held
 	}
 	return at, !at.IsZero()
 }
