@@ -199,9 +199,15 @@ func nfs(dir string) {
 		say("nfsd: %s", strings.ReplaceAll(s, "\n", "; "))
 	}
 	time.Sleep(3 * time.Second)
-	s := out("sudo", "-n", "mount_nfs", "-o", "vers=3,resvport,locallocks,soft,timeo=10,retrans=2", "localhost:"+src, mnt)
-	if s != "" {
-		say("mount_nfs: %s", s)
+	ok := false
+	for _, opts := range []string{"vers=3,locallocks", "vers=3,nolocks", "vers=4"} {
+		s := out("sudo", "-n", "mount_nfs", "-o", opts+",resvport,soft,timeo=10,retrans=2", "localhost:"+src, mnt)
+		say("mount_nfs -o %s: %q", opts, strings.ReplaceAll(s, dir, "<dir>"))
+		if ok = s == ""; ok {
+			break
+		}
+	}
+	if !ok {
 		return
 	}
 	say("NFS loopback: %s", describe(mnt))

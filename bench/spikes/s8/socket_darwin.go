@@ -138,6 +138,7 @@ func peer(fd int) {
 
 // otherUser connects as nobody to sockets in /tmp with various modes.
 func otherUser() {
+	must(os.Chdir("/")) // nobody cannot enter the work folder
 	const py = "import socket,sys\ns=socket.socket(socket.AF_UNIX)\ntry:\n s.connect(sys.argv[1]); print('ok')\nexcept OSError as e:\n print(e.strerror)"
 	for _, c := range []struct{ folder, sock os.FileMode }{{0o700, 0o777}, {0o755, 0o600}, {0o755, 0o700}, {0o755, 0o777}} {
 		d, err := os.MkdirTemp("/tmp", "s8-")
@@ -146,7 +147,7 @@ func otherUser() {
 		must(err)
 		must(os.Chmod(d+"/s", c.sock))
 		must(os.Chmod(d, c.folder))
-		say("nobody connects, folder %#o socket %#o: %s", c.folder, c.sock, out("sudo", "-n", "-u", "nobody", "/usr/bin/python3", "-c", py, d+"/s"))
+		say("nobody connects, folder %#o socket %#o: %s", c.folder, c.sock, out("sudo", "-n", "-u", "nobody", "/usr/bin/python3", "-I", "-c", py, d+"/s"))
 		_ = unix.Close(fd)
 		must(os.RemoveAll(d))
 	}
