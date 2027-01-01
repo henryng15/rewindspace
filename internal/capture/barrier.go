@@ -57,8 +57,11 @@ type paid struct {
 // run is one barrier that runs.
 type run struct {
 	since int64 // the coarse clock before the call
-	lost  bool
-	late  bool // a read paid a debt since the last call of Late
+	// marked is the coarse clock at the mark: a change with an older
+	// ctime came before it.
+	marked int64
+	lost   bool
+	late   bool // a read paid a debt since the last call of Late
 }
 
 // older returns the older of two generations.
@@ -168,6 +171,19 @@ func (s *Scheduler) lose(gen, at int64) {
 func (s *Scheduler) losePaid(gen, ctime, at int64) {
 	for g, r := range s.runs {
 		if gen < g && g <= at && ctime >= r.since {
+			r.lost = true
+		}
+	}
+}
+
+// loseLeft is lose for a file that a scan saw at gen and that left its
+// path by the time left (leftAt), found when the generation was at: a
+// barrier whose mark came after that time does not hear of it, as a file
+// deleted or replaced while step 1 drains the events is not reported
+// (spec 2.2).
+func (s *Scheduler) loseLeft(gen, left, at int64) {
+	for g, r := range s.runs {
+		if gen != 0 && gen < g && g <= at && left >= r.marked {
 			r.lost = true
 		}
 	}
@@ -430,7 +446,7 @@ func (s *Scheduler) Begin(since int64) (mark int64, modes []string) {
 	now := s.now()
 	t := s.clock(now)
 	s.gen++
-	s.runs[s.gen] = &run{since: since}
+	s.runs[s.gen] = &run{since: since, marked: coarseNow()}
 	for _, it := range s.pending {
 		s.hurry(it, t)
 	}

@@ -11,6 +11,7 @@ import (
 	"container/heap"
 	"fmt"
 	"maps"
+	"math"
 	"path"
 	"slices"
 	"strings"
@@ -918,7 +919,7 @@ func (s *Scheduler) Scanned(w Work, res ScanResult, err error) {
 			// gone or another one by now was never read.
 			cur, err := s.lstat(c.Path)
 			if (err != nil || cur.Inode != c.Stat.Inode) && s.inScope(c.Path, false) {
-				s.lose(s.cur(), s.gen)
+				s.loseLeft(s.cur(), s.leftAt(c.Path, cur, err), s.gen)
 			}
 			if err == nil {
 				if !f.dirtied {
@@ -944,7 +945,7 @@ func (s *Scheduler) Scanned(w Work, res ScanResult, err error) {
 			continue
 		}
 		if (err != nil || cur.Inode != c.Stat.Inode) && s.inScope(c.Path, false) {
-			s.lose(s.cur(), s.gen) // gone or replaced since the walk
+			s.loseLeft(s.cur(), s.leftAt(c.Path, cur, err), s.gen) // gone or replaced since the walk
 		}
 		if err != nil {
 			continue // its delete event follows, if it has one
@@ -954,6 +955,37 @@ func (s *Scheduler) Scanned(w Work, res ScanResult, err error) {
 		s.candidate(c.Path, cur, now, subtree)
 	}
 	s.pump(now)
+}
+
+// leftAt returns a time no earlier than when the file a scan saw at p,
+// gone or another one by now, left p (issue #205), from the ctimes of what
+// the path goes through now: cur, the file there now, was made or moved
+// there after, and a folder changes its ctime when a file or folder is
+// made, deleted or moved in it. With no file there (err), the folder that
+// held p changed; with one, only the folders above it need a look, for a
+// folder that came to a path above p. It is math.MaxInt64 when one cannot
+// be read.
+func (s *Scheduler) leftAt(p string, cur Stat, err error) int64 {
+	var last int64
+	dir := path.Dir(p)
+	switch {
+	case err == nil && dir == ".":
+		return cur.CtimeNs
+	case err == nil:
+		last, dir = cur.CtimeNs, path.Dir(dir)
+	case !gone(err):
+		return math.MaxInt64
+	}
+	for ; ; dir = path.Dir(dir) {
+		st, err := s.lstat(dir)
+		if err != nil {
+			return math.MaxInt64
+		}
+		last = max(last, st.CtimeNs)
+		if dir == "." {
+			return last
+		}
+	}
 }
 
 // modeScanned handles the outcome of a scan for scan mode (spec 5).

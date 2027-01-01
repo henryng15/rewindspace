@@ -199,6 +199,13 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 		drained = true
 	case <-ctx.Done():
 	}
+	// The mark comes in a later tick of the coarse clock than the call, so
+	// a file a scan saw that left before the call has a ctime older than
+	// the mark (capture.Scheduler.Begin, issue #205). It is one tick at
+	// most.
+	for capture.CoarseNow() == since && ctx.Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
 	// A mount change the poll has not applied yet is applied now, before
 	// the mark, so the scans it calls for are waited for below (spec 2.2
 	// step 1 and 6.3).
