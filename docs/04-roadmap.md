@@ -28,7 +28,7 @@ flowchart LR
 
 - Phase 3 needs Phase 2 for session identity and Read tool events.
 - Phase 4 needs the restore engine (accept = journaled restore) and the object store (materialize drafts).
-- macOS support can start any time after Phase 1 M1.2 (capture) is stable, in parallel with Phase 2.
+- macOS support can start any time after Phase 1 M1.2 (capture) is stable, in parallel with Phase 2. Plan: [Phase 1 on macOS](phases/phase-1-macos.md).
 
 ## 3. Effort estimate
 

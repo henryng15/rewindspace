@@ -1,0 +1,89 @@
+# Spike S7: measures FSEvents and kqueue on macOS runners. Not a gate.
+# See docs/spikes/S7.md.
+name: spike-macos-watch
+
+on:
+  push:
+    branches: [chore/spike-s7-fsevents]
+    paths:
+      - bench/spikes/s7/**
+      - "!bench/spikes/s7/traces/**"
+      - .github/workflows/spike-macos-watch.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26, macos-26-intel]
+        # Each shard is its own runner, so the groups of one never disturb
+        # another; inside a shard they run one after the other.
+        shard:
+          - { name: events, groups: latency coalesce rename paths ops mount }
+          - { name: barrier, groups: barrier }
+          - { name: volume, groups: loss history kqueue }
+          - { name: sync, groups: outside }
+          - { name: history, groups: history2 }
+          - { name: misc, groups: idle traces }
+    name: ${{ matrix.os }} ${{ matrix.shard.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: machine facts
+        run: |
+          {
+            echo "# S7 on ${{ matrix.os }}, ${{ matrix.shard.name }}"
+            echo '```'
+            sw_vers
+            uname -mr
+            sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+            diskutil info / | grep -E 'Type \(Bundle\)|Solid State|Protocol|Case' || true
+            df -h /private/tmp
+            go version
+            xcodebuild -version || true
+            echo '```'
+          } | tee results.md
+
+      - name: build
+        working-directory: bench/spikes
+        run: CGO_ENABLED=1 go build -o "$RUNNER_TEMP/s7" ./s7
+
+      - name: probes
+        env:
+          GROUPS_TO_RUN: ${{ matrix.shard.groups }}
+        run: |
+          failed=""
+          for g in $GROUPS_TO_RUN; do
+            echo "::group::$g"
+            "$RUNNER_TEMP/s7" -group "$g" -traces traces 2>&1 | tee -a results.md || failed="$failed $g"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "failed groups:$failed"
+            exit 1
+          fi
+
+      - name: report
+        if: always()
+        run: head -c 1000000 results.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: s7-${{ matrix.os }}-${{ matrix.shard.name }}
+          path: |
+            results.md
+            traces/

@@ -1,0 +1,7 @@
+{"scenario":"append-after-20s","machine":"macOS 26.7.3 arm64, APFS","stream_latency_s":0.05,"create_flags":87,
+"ops":[
+{"t_ms":0.643,"op":"create-write-close","path":"a.txt","inode":3097715},
+{"t_ms":20003.743,"op":"append-close","path":"a.txt","inode":3097715}],
+"events":[
+{"t_ms":12.51,"batch":0,"path":"a.txt","flags":["Created","Modified","IsFile"],"flags_raw":69888,"id":30030517,"inode":3097715},
+{"t_ms":20015.449,"batch":1,"path":"a.txt","flags":["Modified","IsFile"],"flags_raw":69632,"id":30031231,"inode":3097715}]}

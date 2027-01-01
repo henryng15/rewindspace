@@ -1,0 +1,8 @@
+{"scenario":"atomic-save","machine":"macOS 26.7.3 arm64, APFS","stream_latency_s":0.05,"create_flags":87,
+"ops":[
+{"t_ms":0.434,"op":"create-write-close","path":".a.txt.tmp","inode":3097649},
+{"t_ms":0.681,"op":"rename","path":".a.txt.tmp","to":"a.txt","inode":3097649}],
+"events":[
+{"t_ms":11.515,"batch":0,"path":".a.txt.tmp","flags":["Created","Renamed","Modified","IsFile"],"flags_raw":71936,"id":30029481,"inode":3097649},
+{"t_ms":11.579,"batch":0,"path":"a.txt","flags":["Renamed","IsFile"],"flags_raw":67584,"id":30029482,"inode":3097649},
+{"t_ms":11.581,"batch":0,"path":"a.txt","flags":["Created","Renamed","Modified","IsFile"],"flags_raw":71936,"id":30029483,"inode":3097634}]}
