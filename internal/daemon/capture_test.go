@@ -307,6 +307,60 @@ func TestCaptureRenameAwaySave(t *testing.T) {
 	}
 }
 
+// Issue #206 (S-07 on a loaded machine): an event handled while a read is
+// out, such as vim's chmod and close of the file it just wrote, makes the
+// scheduler read the file again, and that read finds the file the last
+// version stored: the same content, inode, mode, size and mtime, with the
+// same ctime or a later one (a chmod to the same mode). It reports that
+// version and stores no second one of the same content. The read runs
+// here as a worker would run it.
+func TestCaptureReadAgainSameFile(t *testing.T) {
+	r := testRegistry(t, rootExt4)
+	root := realTemp(t)
+	id := register(t, r, root, false)
+	c := captureOf(r, id)
+	for _, tc := range []struct {
+		name, rel string
+		chmod     bool
+	}{
+		{"unchanged", "a.txt", false},
+		{"chmod to the same mode", "b.txt", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(root, tc.rel)
+			writeFile(t, p, "save 1")
+			waitLatest(t, r, id, tc.rel, content("save 1"))
+			var e capture.Entry
+			waitFor(t, "the read of "+tc.rel+" is in the table", func() bool {
+				var ok bool
+				e, ok = c.table.Lookup(tc.rel)
+				return ok && e.Version != 0 && e.State == capture.PathClean
+			})
+			if tc.chmod {
+				time.Sleep(10 * time.Millisecond) // past the coarse tick of the write
+				if err := os.Chmod(p, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				var st syscall.Stat_t
+				if err := syscall.Lstat(p, &st); err != nil {
+					t.Fatal(err)
+				}
+				if st.Ctim.Nano() == e.Stat.CtimeNs {
+					t.Fatalf("the chmod left the ctime %d", st.Ctim.Nano())
+				}
+			}
+			waitNotRacy(t, root, tc.rel)
+			res := c.read(job{w: capture.Work{Kind: capture.WorkRead, Path: tc.rel}, seq: c.seq.Add(1)})
+			if res.Outcome != capture.OutcomeDurable || res.Version != e.Version {
+				t.Errorf("read of %s again: %+v, want durable at its version %d", tc.rel, res, e.Version)
+			}
+			if vs := versionsOf(t, r, id, tc.rel); !slices.Equal(vs, []version{content("save 1")}) {
+				t.Errorf("versions of %s: %v, want the one save", tc.rel, vs)
+			}
+		})
+	}
+}
+
 // Review of the rename-away fix, should-fix 2: the source's tombstone is
 // stored after the rename's version, here more than a command's 500 ms
 // tail later, but it has the rename's time, so both rows are in the

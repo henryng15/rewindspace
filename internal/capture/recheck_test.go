@@ -107,6 +107,25 @@ func TestSchedRecheckDroppedByLaterChange(t *testing.T) {
 	h.want(read("b.txt"))
 }
 
+// Issue #206: a later read that finds the file the young version stored
+// reports that version again, young. Its second read is RecheckDelay
+// after that later read, not after the first one.
+func TestSchedRecheckAfterReadAgain(t *testing.T) {
+	h := newSched(t)
+	h.readOnce("a.txt")
+	st := Stat{Mode: 0o100644, Size: 3, MtimeNs: 5, CtimeNs: 5, Inode: 7}
+	h.s.Complete(read("a.txt"), youngResult(st, 1))
+	h.after(time.Second)
+	h.ev(OpModify, "a.txt")
+	h.after(settleDelay)
+	h.want(read("a.txt"))
+	h.s.Complete(read("a.txt"), youngResult(st, 1))
+	h.after(RecheckDelay - time.Second - settleDelay)
+	h.want()
+	h.after(time.Second + settleDelay)
+	h.want(recheck("a.txt", 1))
+}
+
 // A change during the first read makes it read again at once: that read
 // is a normal one, and the first read's young flag asks for nothing more.
 func TestSchedRecheckNotAfterDirtiedRead(t *testing.T) {
