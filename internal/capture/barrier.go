@@ -439,7 +439,9 @@ func (s *Scheduler) pay(d *debt, l paid) {
 // are owed to it. Their reads and scans are due at once and go ahead of
 // the queue; second reads keep their time. since is the coarse clock
 // before the call (CoarseNow). It returns the mark for Owed, Lost, Late
-// and End, and the folders in scan mode, which the barrier scans.
+// and End, and the folders in scan mode, which the barrier scans. A caller
+// that reads Lost calls Begin only once CoarseNow() != since, so a file a
+// scan saw that left before the call is not told as lost (issue #205).
 func (s *Scheduler) Begin(since int64) (mark int64, modes []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

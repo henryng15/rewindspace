@@ -918,7 +918,7 @@ func (s *Scheduler) Scanned(w Work, res ScanResult, err error) {
 			// the path again after it. A file the scan found that is
 			// gone or another one by now was never read.
 			cur, err := s.lstat(c.Path)
-			if (err != nil || cur.Inode != c.Stat.Inode) && s.inScope(c.Path, false) {
+			if len(s.runs) > 0 && (err != nil || cur.Inode != c.Stat.Inode) && s.inScope(c.Path, false) {
 				s.loseLeft(s.cur(), s.leftAt(c.Path, cur, err), s.gen)
 			}
 			if err == nil {
@@ -944,7 +944,7 @@ func (s *Scheduler) Scanned(w Work, res ScanResult, err error) {
 		if known && old.Stat.CtimeNs > c.Stat.CtimeNs && (err != nil || cur != c.Stat) {
 			continue
 		}
-		if (err != nil || cur.Inode != c.Stat.Inode) && s.inScope(c.Path, false) {
+		if len(s.runs) > 0 && (err != nil || cur.Inode != c.Stat.Inode) && s.inScope(c.Path, false) {
 			s.loseLeft(s.cur(), s.leftAt(c.Path, cur, err), s.gen) // gone or replaced since the walk
 		}
 		if err != nil {
