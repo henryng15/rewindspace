@@ -89,7 +89,7 @@ The preview also keeps the key in the existing 0600 file instead of the Keychain
 | T1.9.1 | Record the owner's answers to section 3 in the spec, and accept ADR 0007 | `docs/` | Owner approves the pull request | S7, S8 |
 | T1.9.2 | macOS CI: `GOOS=darwin` vet and staticcheck in `ci` for the packages that compile, and a `macos` workflow that tests them on `macos-15` for pull requests and also on `macos-26` nightly and on `main` | `.github/workflows/`, `scripts/` | Both jobs green on the packages that compile today | - |
 | T1.9.3 **H** | `internal/osfs` for both systems | `internal/osfs/` | `TestOpenBeneathSwap` and `TestLinkVerifiesInode` on both systems | T1.9.1 |
-| T1.9.4 **H** | Capture uses the seams; `inotify.go` becomes `inotify_linux.go`; `ReadFileAt` and `ReadLinkAt` land first in their own pull request | `internal/capture/` | Linux suite green with unchanged assertions; `TestReadFileAt`; `TestBirthTimeAfterMtime` on macOS; the package vets for darwin except the watcher | T1.9.3, #219 merged |
+| T1.9.4 **H** | Capture uses the seams; `inotify.go` becomes `inotify_linux.go`; `ReadFileAt` and `ReadLinkAt` land first in their own pull request | `internal/capture/` | Linux suite green with unchanged assertions; `TestReadFileAt`; `TestBirthTimeAfterMtime` on macOS; the package vets for darwin except the watcher | T1.9.3 |
 | T1.9.5 **H** | Restore uses the seams | `internal/restore/` | Restore and fault suites green; `TestApplySyncOrder` | T1.9.3, `ReadFileAt` |
 | T1.9.6 **H** | Daemon parts per system: purge, quota clock, memory, priority, report (all without cgo, S8) | `internal/daemon/`, `cmd/rws/purge*` | `TestPurgeSwap` and `TestBootClock` on macOS | T1.9.3 |
 | T1.9.7 | Mount table, APFS class, real case of the root path, doctor without WSL and inotify checks | `internal/mounts/`, `internal/doctor/`, `internal/daemon/register*` | `TestForDataVolume`, `TestResolveRootCase`, `TestDoctorDarwin` | T1.9.1 |
@@ -122,7 +122,7 @@ The preview also keeps the key in the existing 0600 file instead of the Keychain
 
 | Wave | Tasks in parallel |
 |---|---|
-| 0 | T1.9.1, T1.9.2; pull request #219 merges |
+| 0 | T1.9.1, T1.9.2 |
 | 1 | T1.9.3, T1.9.8, T1.9.9, T1.9.10, T1.9.7 |
 | 2 | T1.9.4, T1.9.5, T1.9.6 |
 | 3 | T1.10.1 - T1.10.5 |
