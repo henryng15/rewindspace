@@ -1,0 +1,63 @@
+# Tests on macOS runners the packages listed in scripts/darwin-packages.txt
+# (T1.9.2). Not a required status check, because a path-filtered required
+# check would block other pull requests; port pull requests merge only when
+# it is green.
+name: macos
+
+on:
+  pull_request:
+    paths:
+      - "**.go"
+      - "go.mod"
+      - "go.sum"
+      - "scripts/**"
+      - ".github/workflows/macos.yml"
+      - "**/testdata/**"
+  push:
+    branches: [main]
+  schedule:
+    - cron: "43 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # As in ci.yml: only a new push to a pull request cancels a run.
+  group: macos-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos:
+    name: macos
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["macos-15"]' || '["macos-15", "macos-26"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # -v so that a skipped test is named in the log; the last step lists
+      # them. The runner's bash is 3.2, which has no mapfile.
+      - name: go test (race, cgo on)
+        shell: bash
+        run: CGO_ENABLED=1 go test -v -race -timeout 30m $(grep -v '^#' scripts/darwin-packages.txt) 2>&1 | tee "$RUNNER_TEMP/test-race.log"
+
+      - name: list skipped Go tests
+        if: always()
+        run: |
+          log="$RUNNER_TEMP/test-race.log"
+          [ -f "$log" ] || exit 0
+          {
+            echo "== ${log##*/}: $(grep -cE -- '--- SKIP' "$log") skipped"
+            grep -E -B1 -- '--- SKIP' "$log" || true
+          } | tee -a "$GITHUB_STEP_SUMMARY"

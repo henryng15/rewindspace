@@ -64,6 +64,17 @@ jobs:
       - name: staticcheck
         run: go run "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}" ./...
 
+      # The macOS port (T1.9.2): the packages that build for darwin, tested
+      # on macOS runners by macos.yml. staticcheck is installed first, because
+      # `go run` under GOOS=darwin would build a darwin staticcheck.
+      - name: go vet and staticcheck (darwin)
+        shell: bash
+        run: |
+          go install "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}"
+          pkgs="$(grep -v '^#' scripts/darwin-packages.txt)"
+          GOOS=darwin CGO_ENABLED=0 go vet $pkgs
+          GOOS=darwin CGO_ENABLED=0 "$(go env GOPATH)/bin/staticcheck" $pkgs
+
       # Ubuntu runners restrict unprivileged user namespaces through
       # AppArmor, so the tests that need one would skip (issue #100). The
       # runner is thrown away after the job.
