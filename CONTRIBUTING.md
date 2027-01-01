@@ -30,13 +30,18 @@ go version          # go1.27.5
 
 ## Checks CI runs
 
-CI is one job named `ci` in [.github/workflows/ci.yml](.github/workflows/ci.yml). These are its commands in its order, run from the repository root unless a `cd` says otherwise. Run them all before you push.
+CI is one job named `ci` in [.github/workflows/ci.yml](.github/workflows/ci.yml). These are its commands in its order, run from the repository root unless a `cd` says otherwise. Run them all before you push. A second workflow, [.github/workflows/macos.yml](.github/workflows/macos.yml), tests the packages in `scripts/darwin-packages.txt` on macOS runners.
 
 ```sh
 # Go, main module
 gofmt -l .                      # must print nothing
 go vet ./...
 go run "honnef.co/go/tools/cmd/staticcheck@v0.8.2" ./...
+# the packages that build for darwin; staticcheck is installed first, because
+# `go run` under GOOS=darwin would build a darwin staticcheck
+go install "honnef.co/go/tools/cmd/staticcheck@v0.8.2"
+GOOS=darwin CGO_ENABLED=0 go vet $(grep -v '^#' scripts/darwin-packages.txt)
+GOOS=darwin CGO_ENABLED=0 "$(go env GOPATH)/bin/staticcheck" $(grep -v '^#' scripts/darwin-packages.txt)
 # CI first lifts the Ubuntu AppArmor restriction on unprivileged user
 # namespaces, without which the tests that mount in one skip (and fail
 # under CI=true):
