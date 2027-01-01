@@ -1609,6 +1609,9 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 			}
 			d.exposed = exposed || s.exposedNow(p)
 			d.ino = r.Stat.Inode
+			// A read that found the version an earlier read stored
+			// reports it again: its second read is N after this read.
+			s.rechecks = slices.DeleteFunc(s.rechecks, func(q *recheckReq) bool { return q.path == p })
 			s.rechecks = append(s.rechecks, &recheckReq{path: p, version: r.Version, due: s.clock(now) + RecheckDelay})
 		}
 	case OutcomeOverSize:
