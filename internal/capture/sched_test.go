@@ -302,6 +302,28 @@ func TestSchedOldestUnread(t *testing.T) {
 	if at, ok := h.s.OldestUnread(); ok {
 		t.Errorf("OldestUnread = %v after the missed marker was handed over", at)
 	}
+
+	// So does the source tombstone of a stored rename while it waits for a
+	// new file there (issue #218), by the time of the rename's version:
+	// the target's version is not written in an action without it (review
+	// of PR #219, blocking 1; issue #167).
+	h = newSched(t)
+	put(t, h.root, "e.txt", "e")
+	h.durable("e.txt", 7)
+	h.mv("e.txt", "f.txt", 5)
+	h.want(renamed("e.txt", "f.txt", 7))
+	renamedAt := h.clock.now()
+	h.s.Complete(renamed("e.txt", "f.txt", 7), Result{Outcome: OutcomeDurable, Version: 8, At: renamedAt})
+	h.after(renameAwayGrace / 2)
+	h.want()
+	if at, ok := h.s.OldestUnread(); !ok || !at.Equal(renamedAt) {
+		t.Errorf("OldestUnread with a held tombstone = %v %v, want %v", at, ok, renamedAt)
+	}
+	h.after(renameAwayGrace / 2)
+	h.want(tomb("e.txt", 7))
+	if at, ok := h.s.OldestUnread(); ok {
+		t.Errorf("OldestUnread = %v after the held tombstone was handed over", at)
+	}
 }
 
 // TestSchedRenameLostKeepsEventTime: when storing a rename fails, the
