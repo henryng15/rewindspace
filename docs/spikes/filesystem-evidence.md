@@ -2,7 +2,7 @@
 
 - **Task:** T1.8.9 ([phase 1 M1.8](../phases/phase-1-workspace-protection.md))
 - **Question:** do the capture tests pass with the workspace and the store on each filesystem type of the allow-list ([spec 6.1](../01-protection-guarantees.md#61-supported-at-phase-1-beta): ext4, btrfs, xfs)?
-- **Status:** REF-WSL and GitHub runner runs recorded (2026-12-31): every suite passes on ext4, btrfs and xfs on REF-WSL, and every suite but power loss (not run there) on the GitHub runner, and the racy rule holds on a kernel before 6.13 (6.8). Pending, tracked in issue #212: the owner's approval.
+- **Status:** REF-WSL and GitHub runner runs recorded (2026-12-31): every suite passes on ext4, btrfs and xfs on REF-WSL, and every suite but power loss (not run there) on the GitHub runner, and the racy rule holds on a kernel before 6.13 (6.8). Approved by the owner on 2026-12-31 (in chat): ext4, btrfs and xfs stay in spec 6.1 (issue #212 closed).
 
 ## What a run does
 
