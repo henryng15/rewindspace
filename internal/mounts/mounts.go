@@ -1,8 +1,9 @@
-// Package mounts parses /proc/self/mounts and /proc/self/mountinfo and
+// Package mounts parses /proc/self/mounts and /proc/self/mountinfo, reads
+// the mount table of macOS (T1.9.7) and
 // classifies the filesystem that holds a path (T1.2.2). Registration
 // (T1.2.13), the daemon's check of the mount points inside a workspace
 // (T1.2.16) and rws doctor all call it, so they never disagree about a
-// path.
+// path. RealPath gives the name of a folder as it is on disk.
 //
 // The parser is a pure function over a reader, so tests run it on the
 // fixture files in testdata/.
@@ -13,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -34,6 +36,9 @@ type Mount struct {
 	Dir     string // mount point
 	Type    string
 	Options string
+	// fsid is the filesystem id of a mount of Table on macOS; zero for a
+	// parsed line.
+	fsid [2]int32
 }
 
 // Parse parses the content of /proc/self/mounts: one mount per line,
@@ -123,8 +128,19 @@ func isOctal(c byte) bool { return c >= '0' && c <= '7' }
 // already resolved: the deepest mount point that is p or a parent of it.
 // When one directory is mounted more than once, the later line is the
 // mount on top.
+//
+// For a list of Table on macOS the kernel says which mount holds p: the
+// longest prefix is wrong through a firmlink, since /Users is on
+// /System/Volumes/Data, not on the system volume at "/" (S8 section 6).
 func For(mounts []Mount, p string) (Mount, bool) {
 	p = path.Clean(p)
+	if id, ok := fsidOf(p); ok {
+		for _, m := range mounts {
+			if m.fsid == id {
+				return m, true
+			}
+		}
+	}
 	best, found := Mount{}, false
 	for _, m := range mounts {
 		dir := path.Clean(m.Dir)
@@ -176,7 +192,7 @@ const (
 	// has no class of its own, for example tmpfs, overlay, zfs, vfat,
 	// virtiofs, lxfs, 9p over virtio or an unknown type (spec 6.3).
 	Untested  Class = iota
-	Supported       // ext4, btrfs, xfs (spec 6.1)
+	Supported       // ext4, btrfs, xfs (spec 6.1); local apfs on macOS (G1)
 	Drvfs           // a Windows drive in WSL (spec 6.3)
 	NFS             // spec 6.3
 	SMB             // SMB or CIFS share (spec 6.3)
@@ -216,7 +232,19 @@ var types = map[string]Class{
 }
 
 // Class classifies m by its type.
+//
+// macOS (G1, approved 2027-01-01): APFS is pending its evidence run
+// (T1.11.2), and until then only darwin builds accept it, none of them
+// released. Of a mount from Table only local APFS is supported.
 func (m Mount) Class() Class {
+	if runtime.GOOS == "darwin" {
+		if m.Type == "apfs" && m.option("local") {
+			return Supported
+		}
+		if m.fsid != [2]int32{} && types[m.Type] == Supported {
+			return Untested
+		}
+	}
 	if c, ok := types[m.Type]; ok {
 		return c
 	}
