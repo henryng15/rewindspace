@@ -1,0 +1,6 @@
+{"scenario":"create-delete","machine":"macOS 26.7.3 arm64, APFS","stream_latency_s":0.05,"create_flags":87,
+"ops":[
+{"t_ms":0.62,"op":"create-write-close","path":"a.txt","inode":3097685},
+{"t_ms":0.789,"op":"remove","path":"a.txt"}],
+"events":[
+{"t_ms":12.319,"batch":0,"path":"a.txt","flags":["Created","Removed","Modified","IsFile"],"flags_raw":70400,"id":30030047,"inode":3097685}]}

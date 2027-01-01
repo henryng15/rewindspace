@@ -1,0 +1,8 @@
+{"scenario":"folder-moved-in-and-out","machine":"macOS 26.7.3 arm64, APFS","stream_latency_s":0.05,"create_flags":87,
+"ops":[
+{"t_ms":0.262,"op":"rename","path":"(outside)/in","to":"in","inode":3097974},
+{"t_ms":301.582,"op":"rename","path":"leaving","to":"(outside)/leaving","inode":3097978},
+{"t_ms":602.863,"op":"append-close","path":"(outside)/leaving/x","inode":3097980}],
+"events":[
+{"t_ms":17.064,"batch":0,"path":"in","flags":["Renamed","IsDir"],"flags_raw":133120,"id":30034231,"inode":3097974},
+{"t_ms":329.491,"batch":1,"path":"leaving","flags":["Created","Renamed","IsDir"],"flags_raw":133376,"id":30034237,"inode":3097978}]}

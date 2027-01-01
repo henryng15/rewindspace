@@ -1,0 +1,6 @@
+{"scenario":"case-only-rename","machine":"macOS 26.7.3 arm64, APFS","stream_latency_s":0.05,"create_flags":87,
+"ops":[
+{"t_ms":0.259,"op":"rename","path":"case.txt","to":"CASE.txt","inode":3097988}],
+"events":[
+{"t_ms":11.933,"batch":0,"path":"case.txt","flags":["Created","Renamed","Modified","IsFile"],"flags_raw":71936,"id":30034304,"inode":3097988},
+{"t_ms":11.976,"batch":0,"path":"CASE.txt","flags":["Renamed","IsFile"],"flags_raw":67584,"id":30034306,"inode":3097988}]}

@@ -1,0 +1,6 @@
+{"scenario":"rename-pair","machine":"macOS 26.7.3 arm64, APFS","stream_latency_s":0.05,"create_flags":87,
+"ops":[
+{"t_ms":0.167,"op":"rename","path":"a.txt","to":"b.txt","inode":3097767}],
+"events":[
+{"t_ms":1.684,"batch":0,"path":"a.txt","flags":["Created","Renamed","Modified","IsFile"],"flags_raw":71936,"id":30033632,"inode":3097767},
+{"t_ms":1.691,"batch":0,"path":"b.txt","flags":["Renamed","IsFile"],"flags_raw":67584,"id":30033633,"inode":3097767}]}

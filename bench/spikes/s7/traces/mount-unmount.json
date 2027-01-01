@@ -1,0 +1,9 @@
+{"scenario":"mount-unmount","machine":"macOS 26.7.3 arm64, APFS","stream_latency_s":0.05,"create_flags":87,
+"ops":[
+{"t_ms":1026.568,"op":"hdiutil-attach","path":"mnt","inode":2},
+{"t_ms":1331.027,"op":"create-write-close","path":"mnt/a.txt","inode":16},
+{"t_ms":12369.781,"op":"hdiutil-detach","path":"mnt","inode":3108924}],
+"events":[
+{"t_ms":1009.012,"batch":0,"path":"mnt","flags":["Mount"],"flags_raw":64,"id":30144098,"inode":0},
+{"t_ms":1337.591,"batch":1,"path":"mnt/a.txt","flags":["Created","Modified","IsFile"],"flags_raw":69888,"id":30144280,"inode":16},
+{"t_ms":12390.819,"batch":2,"path":"mnt","flags":["Unmount"],"flags_raw":128,"id":30150464,"inode":0}]}
