@@ -26,7 +26,8 @@ The Linux behaviour does not change. A refactoring pull request may change Linux
 - **Files per system, no interface.** `capture.Watcher` stays a concrete type with the same methods on both systems: each binary has exactly one watcher, and the scheduler tests already run without one. This replaces the watcher interface that section 5.4 of the [Phase 1 plan](phase-1-workspace-protection.md) and the architecture document announce.
 - **`internal/osfs`** (new) holds the filesystem calls that differ: open, stat, link and rename beneath a folder without following symlinks, atomic exchange, and the sync calls. Capture, restore and daemon use it.
 - **`internal/macos`** (new) is the only package with cgo: the FSEvents stream. A stub for `darwin && !cgo` lets Linux CI type-check the rest.
-- **Shared and unchanged:** scheduler, torn-read check, ingest, barrier accounting, restore planner, journal, store format, protocol framing.
+- **Shared and unchanged:** torn-read check, ingest, restore planner, journal, store format, protocol framing.
+- **Shared, with one rule per system:** the scheduler and barrier accounting. On Linux a write that ends on a watched path always sends an event, and two rules rely on it (`exposedNow` in `internal/capture/barrier.go`, `trusted` in `internal/capture/sched.go`). On macOS a file that stays open sends nothing until it is closed (S7), so every path counts as exposed: a pending second read of a young file holds the barrier, and a delete before that read gets its missed marker (T1.10.2).
 
 Type-check with `GOOS=darwin` on commit `26387ea`: 15 non-test files do not compile (6 in `capture`, 5 in `daemon`, 2 in `restore`, 1 in `doctor`, 1 in `cmd/rws`) and 13 test files. `store`, `proto`, `mounts` and `failpoint` compile as they are. The reads of `/proc` compile but fail at run time. On the runners the tests of those four packages pass, and so do the extension's build, lint and 581 unit tests; 2 extension test files wait for a daemon that builds (S8).
 
@@ -34,9 +35,10 @@ Type-check with `GOOS=darwin` on commit `26387ea`: 15 non-test files do not comp
 
 FSEvents is a hint, not a record (S7): one stream covers the whole tree, flags add up per file, a write is reported only when the file is closed, and large bursts drop events, always with a flag on the root. Delivery takes about 11 ms at best.
 
-- **Translator:** a pure function from FSEvents records to the existing capture events. It trusts `lstat`, the inode and the event id, never one flag alone. It has no build tag, so recorded S7 traces test it on Linux.
-- **Drops** become the existing overflow: a gap and a full scan.
-- **Barrier:** create a sync file in a private folder outside the workspace, wait for its event, then scan the workspace. In S7 no earlier event came after the sync file in 39,300 rounds, and every miss carried a drop flag. The workspace and the private folder must be two paths of **one** stream: with two streams the order broke in 98 to 418 of 1,000 rounds. `FSEventStreamFlushSync` is not used: it missed the last change in over 92% of rounds.
+- **Translator:** a function from FSEvents records and an `lstat` result for each record's path to the existing capture events. It trusts the `lstat` result, the inode and the event id, never one flag alone. It has no build tag, so recorded S7 traces test it on Linux: the traces hold no `lstat` results, so the test derives them from the file operations recorded with each trace.
+- **Drops:** a drop flag on any path of the stream becomes the existing overflow, a gap and a full scan.
+- **Barrier:** create a sync file in a private folder outside the workspace, wait for its event, then scan the workspace. No sync event within the timeout is a `timeout`. The workspace and the private folder must be two paths of **one** stream: with two streams the order broke in 98 to 418 of 1,000 rounds. `FSEventStreamFlushSync` is not used: it missed the last change in 92% or more of rounds.
+- **Barrier evidence (S7):** with the planned layout (private folder, one stream with two paths), no operation came after the sync file in any of 28,439 rounds (run 53164341112), but only 13 of them had a drop flag, and no burst or stalled callback was run. With the sync file inside the root, 39,300 rounds had no operation after it, and every miss carried a drop flag. So `TestSyncNoMiss` and `TestDropIsOverflow` run the two-path stream with a burst (T1.10.1).
 - **Start:** always a full scan, as after a restart on Linux. The event history of macOS is not used: one replay in S7 lost about 90% of 12,502 paths without a flag, cause unknown.
 - **Periodic scan:** every `max(30 s, 100 x the last scan time)`, at most 5 min apart, finds writes to files that stay open. Walking 101,000 entries took 232 to 342 ms on the arm64 runners.
 
@@ -49,7 +51,7 @@ FSEvents is a hint, not a record (S7): one stream covers the whole tree, flags a
 | Birth time as file identity | Birth time, but setting an older mtime moves it back | A restore sets mtime, so the identity check must expect the change (T1.9.4, T1.9.5) |
 | `linkat` from `/proc/self/fd` (Git objects) | `linkat` by name, then compare device and inode, remove on a mismatch | `/dev/fd` links fail |
 | `renameat2` exchange, no-replace | `renameatx_np` swap, exclusive | |
-| `fsync`, `syncfs` | `fsync` per file, then one `F_FULLFSYNC` per volume | Go's `File.Sync` is already `F_FULLFSYNC` (p50 0.7 ms on arm64). SQLite gets `fullfsync` and `checkpoint_fullfsync` |
+| `fsync`, `syncfs` | The fallback of spec 4.3 step 3: each temporary file and each touched directory is synced with `F_FULLFSYNC` | Go's `File.Sync` is already `F_FULLFSYNC` (p50 0.7 ms on arm64). 1,000 files take about 0.9 s (S8). A faster order (about 0.2 s) would need a spec change and is not proposed. Whether `F_FULLFSYNC` reports a writeback error, which the redo rule of step 3 needs, is not verified (G1). SQLite gets `fullfsync` and `checkpoint_fullfsync` |
 | `/proc/self/mountinfo` | `getfsstat` | `/Users` lives on the Data volume, not on the read-only `/` |
 
 Names are stored as on disk and looked up by exact name, so a rename from `a.txt` to `A.txt` leaves a tombstone. A restore never writes two targets that macOS treats as one file.
@@ -64,8 +66,8 @@ Each row changes [the spec](../01-protection-guarantees.md) for macOS only. Noth
 
 | # | Spec | On macOS | Against Linux | Proposal |
 |---|---|---|---|---|
-| G1 | 6.1 | APFS joins the allow-list without a power-loss run (LazyFS is Linux only). It rests on Apple's description of `F_FULLFSYNC` | Weaker evidence | Accept and state it |
-| G2 | 2.1, 2.2 | A write to a file that stays open is found by the periodic scan (30 s to 5 min) or the next barrier. Versions in between are lost without a marker | Weaker | Accept |
+| G1 | 6.1 | APFS joins the allow-list as **pending** until its evidence run (T1.11.2) is approved, and with no power-loss run in that evidence (LazyFS is Linux only). Until then only darwin builds accept it, and none is released. It rests on Apple's description of `F_FULLFSYNC`; whether that call reports a writeback error is not verified | Weaker evidence; the evidence rule of 6.1 is kept for the order | Accept and state it |
+| G2 | 2.1, 2.2 | A write to a file that stays open sends no event until the file is closed. It is found by the periodic scan (30 s to 5 min) or the next barrier, and until then the workspace stays Protected. Versions in between are lost without a marker. If the file is deleted before it is found, what was written while it was open is lost too: an undo brings back the older content, with a missed marker only when a second read of a young file was still pending. A barrier still waits for every pending second read, so it never returns ok on a read taken during a write | Weaker | Accept |
 | G3 | 2.1, 2.2 | A file created and deleted, or a version replaced, within one delivery (usually 10 to 40 ms) gets no missed marker | Weaker | Accept |
 | G4 | 2.2 | Every barrier scans the workspace. Own target, for now p95 at most 1 s with 100,000 files | Slower, more complete | Accept |
 | G5 | 6.2 | No watch limit, but bursts of about 10,000 files or more can cause an overflow gap and a scan; 100 writes a second lost nothing (S7) | Different | Accept, publish the numbers |
@@ -86,7 +88,7 @@ The preview also keeps the key in the existing 0600 file instead of the Keychain
 
 | Id | Task | Output | Done when | Needs |
 |---|---|---|---|---|
-| T1.9.1 | Record the owner's answers to section 3 in the spec, and accept ADR 0007 | `docs/` | Owner approves the pull request | S7, S8 |
+| T1.9.1 | Record the owner's answers to section 3 in the spec, and accept ADR 0007. Amend the watcher interface in `docs/phases/phase-1-workspace-protection.md` section 5.4 and `docs/02-architecture.md` section 7, with "amended by ADR 0007" notes in ADR 0004 and ADR 0006 | `docs/` | Owner approves the pull request | S7, S8 |
 | T1.9.2 | macOS CI: `GOOS=darwin` vet and staticcheck in `ci` for the packages that compile, and a `macos` workflow that tests them on `macos-15` for pull requests and also on `macos-26` nightly and on `main` | `.github/workflows/`, `scripts/` | Both jobs green on the packages that compile today | - |
 | T1.9.3 **H** | `internal/osfs` for both systems | `internal/osfs/` | `TestOpenBeneathSwap` and `TestLinkVerifiesInode` on both systems | T1.9.1 |
 | T1.9.4 **H** | Capture uses the seams; `inotify.go` becomes `inotify_linux.go`; `ReadFileAt` and `ReadLinkAt` land first in their own pull request | `internal/capture/` | Linux suite green with unchanged assertions; `TestReadFileAt`; `TestBirthTimeAfterMtime` on macOS; the package vets for darwin except the watcher | T1.9.3 |
@@ -96,23 +98,24 @@ The preview also keeps the key in the existing 0600 file instead of the Keychain
 | T1.9.8 **H** | SQLite full sync on macOS | `internal/store/meta*` | `TestFullfsyncPragma` reads back 1 and 1 | T1.9.1 |
 | T1.9.9 | `internal/macos`: FSEvents stream, stub without cgo | `internal/macos/` | `TestStreamDelivers`, and `TestStreamCloseRace` with `-race`, on macOS | T1.9.1 |
 | T1.9.10 **H** | FSEvents translator | `internal/capture/fsevents_translate.go` | `TestTranslateTraces` on Linux for every S7 trace | T1.9.1 |
+| T1.9.11 | Measure when APFS moves `ctime` and `mtime` during one long write in place, and during writes to a file that stays open (S8 addendum); G2 and T1.10.2 follow the result | `bench/spikes/s8/`, `docs/spikes/S8.md` | Numbers for macOS 15 and 26 in S8 | - |
 
 ### M1.10 - Working protection
 
 | Id | Task | Output | Done when | Needs |
 |---|---|---|---|---|
-| T1.10.1 **H** | FSEvents watcher and its sync file | `internal/capture/fsevents_darwin.go` | `TestWatcherContract`, `TestSyncNoMiss` (1,000 rounds), `TestDropIsOverflow` | T1.9.4, T1.9.9, T1.9.10 |
-| T1.10.2 **H** | Barrier scan and periodic scan | `internal/daemon/barrier.go`, `internal/daemon/capture.go`, `internal/capture/fullscan.go` | `TestBarrierFindsHeldOpenWrite`, `TestFullScanPacing`; the state stays Protected during a periodic scan | T1.9.4 |
+| T1.10.1 **H** | FSEvents watcher and its sync file | `internal/capture/fsevents_darwin.go` | `TestWatcherContract`; `TestSyncNoMiss` (1,000 rounds) and `TestDropIsOverflow`, both on the two-path stream and with a burst that sets a drop flag | T1.9.4, T1.9.9, T1.9.10 |
+| T1.10.2 **H** | Barrier scan and periodic scan; every path counts as exposed on macOS (section 2.1) | `internal/daemon/barrier.go`, `internal/daemon/capture.go`, `internal/capture/fullscan.go`, `internal/capture/barrier.go`, `internal/capture/sched.go` | `TestBarrierFindsHeldOpenWrite`, `TestBarrierWaitsSecondReadHeldOpen` (a read during a long write of a file that stays open never gives `barrier_ok = true`), `TestHeldOpenDeleteMarker` (a young file written again while open and deleted before its second read gets a missed marker), `TestFullScanPacing`; the state stays Protected during a periodic scan | T1.9.4, T1.9.11 |
 | T1.10.3 **H** | Exact-name lookups; secret patterns ignore case | `internal/osfs/`, `internal/capture/scope*` | `TestCaseRenameTombstone`, `TestSecretCase` | T1.9.4 |
 | T1.10.4 **H** | Restore targets that collide by case or Unicode form | `internal/restore/` | `TestUndoCaseRenameKeepsFile` | T1.9.5 |
 | T1.10.5 | Denied folders, cloud folders, the new cause, extension copy | `internal/daemon/{register,status}*`, `internal/proto`, `testdata/protocol`, `extension/src` | `TestRootDeniedUnprotected` (injected `EPERM` and a blocked open), `TestCloudRootRefused`, golden files in both languages | T1.9.7 |
-| T1.10.6 **H** | End-to-end, model and fault suites on macOS | `tests/` | All scenarios except S-13 and S-15, and 1,000 model sequences, green on the runner; each skip states its reason | T1.10.1 - T1.10.5 |
+| T1.10.6 **H** | End-to-end, model and fault suites on macOS | `tests/` | All scenarios except S-13 and S-15 (S-14 forces an FSEvents drop with a burst instead of a lowered inotify queue), and 1,000 model sequences, green on the runner; each skip states its reason | T1.10.1 - T1.10.5 |
 
 ### M1.11 - Preview release
 
 | Id | Task | Output | Done when | Needs |
 |---|---|---|---|---|
-| T1.11.1 **H** | Release job for `darwin-arm64`: built with cgo on a macOS runner, ad-hoc signed, then the existing Sigstore and publishing jobs | `release.yml`, `marketplace.yml`, `extension/package.json`, `tests/workflows` | `TestReleaseWorkflowGates`; the VSIX activates and protects a folder in VS Code on the runner | T1.10.1, T1.10.5 |
+| T1.11.1 **H** | Release job for `darwin-arm64`: built with cgo on a macOS runner, ad-hoc signed, then the existing Sigstore and publishing jobs | `release.yml`, `marketplace.yml`, `extension/package.json`, `tests/workflows` | `TestReleaseWorkflowGates`; the VSIX activates and protects a folder in VS Code on the runner; no release tag before T1.11.2 is approved (G1) | T1.10.1 - T1.10.5 |
 | T1.11.2 | APFS evidence run for G1 | `scripts/`, `docs/spikes/` | Report approved by the owner | T1.10.6 |
 | T1.11.3 | Benchmarks: barrier, idle CPU and memory, missed versions, overflow rate (a runner is a VM, so these show trends) | `bench/` | Report; the G4 target confirmed or revised | T1.10.6 |
 | T1.11.4 | Session on a borrowed Mac: folder permission allowed, denied and after an update; sleep and wake; `TestSyncNoMiss`; VS Code closed; iCloud Desktop | Filled checklist | Every denied case shows Unprotected | T1.11.1 |
@@ -123,7 +126,7 @@ The preview also keeps the key in the existing 0600 file instead of the Keychain
 | Wave | Tasks in parallel |
 |---|---|
 | 0 | T1.9.1, T1.9.2 |
-| 1 | T1.9.3, T1.9.8, T1.9.9, T1.9.10, T1.9.7 |
+| 1 | T1.9.3, T1.9.7, T1.9.8, T1.9.9, T1.9.10, T1.9.11 |
 | 2 | T1.9.4, T1.9.5, T1.9.6 |
 | 3 | T1.10.1 - T1.10.5 |
 | 4 | T1.10.6, T1.11.1 |
