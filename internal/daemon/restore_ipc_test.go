@@ -761,6 +761,27 @@ func restorableListed(t *testing.T, r *registry, id string, action int64) int64 
 	}
 }
 
+// Issue #207: the stamp of the summaries can change while a background
+// fill runs, as when the end of a reconcile records its gap after the
+// complete-since seq moved. The fill's summary then no longer holds, the
+// next timeline.list gives no restorable and starts another fill, and
+// restorableListed waits for that one.
+func TestRestorableListedStampChange(t *testing.T) {
+	r, id, _ := idle(t)
+	seedActions(t, r, id)
+	c := captureOf(r, id)
+	var changed atomic.Bool
+	r.holdFill = func(context.Context) {
+		if !changed.Swap(true) {
+			now := time.Now().UnixMilli()
+			c.addGap(store.Gap{FromMS: now, ToMS: now, Reason: gapReconcile})
+		}
+	}
+	if n := restorableListed(t, r, id, 1002); n != 1 {
+		t.Errorf("restorable %d, want 1 for the checkout", n)
+	}
+}
+
 // T1.4.6 review 2 follow-up: timeline.list gives no restorable for a
 // closed action whose summary is not known yet, and a background fill
 // computes it for the next call; an open action gets it at once.
