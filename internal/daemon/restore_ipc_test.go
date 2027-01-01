@@ -739,10 +739,14 @@ func TestGCStopsForRestoreClaim(t *testing.T) {
 }
 
 // restorableListed is the protection summary timeline.list gives for
-// action of workspace id, once the background fill has computed it.
+// action of workspace id, once a background fill has computed it. One fill
+// may not be enough: a summary holds for one stamp (the complete-since
+// seq, the retention and the gaps rows), which can change before the next
+// call, as the gap of a reconcile is recorded after its complete-since seq
+// moved (issue #207).
 func restorableListed(t *testing.T, r *registry, id string, action int64) int64 {
 	t.Helper()
-	for try := 0; ; try++ {
+	for end := time.Now().Add(captureTimeout); ; {
 		res, rerr := r.timeline(context.Background(), proto.TimelineListParams{WorkspaceID: id, Limit: proto.TimelineMaxLimit})
 		if rerr != nil {
 			t.Fatalf("timeline.list: %+v", rerr)
@@ -754,8 +758,8 @@ func restorableListed(t *testing.T, r *registry, id string, action int64) int64 
 		if n := res.Actions[i].Restorable; n != nil {
 			return *n
 		}
-		if try > 0 {
-			t.Fatalf("action %d has no restorable after the background fill", action)
+		if time.Now().After(end) {
+			t.Fatalf("action %d has no restorable after the background fills of %v", action, captureTimeout)
 		}
 		r.fills.Wait()
 	}
