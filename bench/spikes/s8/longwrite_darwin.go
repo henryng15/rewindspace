@@ -35,10 +35,10 @@ func longWrite(dir string) {
 
 func stampRounds(dir, label string) {
 	fmt.Printf("\n### one long write, %s\n\n", label)
-	fmt.Println("Times are ms from the start of the write call. \"during\" counts stats that started and ended inside it: old = ctime from before the write, final = the ctime the file keeps, other = anything else. \"mixed\" counts reads that saw the new first byte and the old last byte.")
+	fmt.Println("Times are ms from the start of the write call. \"during\" counts stats that started and ended inside it: old = ctime from before the write, final = the ctime the file keeps, other = anything else. \"mixed\" counts reads that saw the new first byte and the old last byte; \"mixed after new ctime\" those of them that started after a stat had already returned the new ctime.")
 	fmt.Println()
-	fmt.Println("| case | write ms | stats during | old / final / other | longest stat ms | ctime first moved | final ctime | mtime first moved | final mtime | size first moved | moved after return | reads during | mixed | longest read ms |")
-	fmt.Println("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+	fmt.Println("| case | write ms | stats during | old / final / other | longest stat ms | ctime first moved | final ctime | mtime first moved | final mtime | size first moved | moved after return | reads during | mixed | mixed after new ctime | longest read ms |")
+	fmt.Println("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
 	for _, c := range []struct {
 		size    int
 		nocache bool
@@ -148,19 +148,20 @@ func oneWrite(dir string, size int, nocache, extend bool, rep int) {
 		must(fmt.Errorf("short write %d", n))
 	}
 	atReturn := stampOf(p)
-	time.Sleep(1100 * time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
 	final := stampOf(p)
 
 	ms := func(t int64) string { return fmt.Sprintf("%+.3f", float64(t-start)/1e6) }
 	var during, old, fin, other int
 	var longest int64
 	firstC, firstM, firstS := "never", "never", "never"
+	var seen int64 // when the first stat with a new ctime returned
 	for _, s := range stats {
 		longest = max(longest, s.t1-s.t0)
 		// The window in which the first stat with a new value ran.
 		span := ms(s.t0) + ".." + ms(s.t1)
 		if firstC == "never" && s.ctime != pre.ctime {
-			firstC = span
+			firstC, seen = span, s.t1
 		}
 		if firstM == "never" && s.mtime != pre.mtime {
 			firstM = span
@@ -181,7 +182,7 @@ func oneWrite(dir string, size int, nocache, extend bool, rep int) {
 			other++
 		}
 	}
-	var rn, mixed int
+	var rn, mixed, late int
 	var rlongest int64
 	for _, r := range reads {
 		rlongest = max(rlongest, r.t1-r.t0)
@@ -189,6 +190,9 @@ func oneWrite(dir string, size int, nocache, extend bool, rep int) {
 			rn++
 			if r.mixed {
 				mixed++
+				if seen != 0 && r.t0 >= seen {
+					late++
+				}
 			}
 		}
 	}
@@ -202,9 +206,9 @@ func oneWrite(dir string, size int, nocache, extend bool, rep int) {
 		name += ", F_NOCACHE"
 	}
 	moved := atReturn.ctime != final.ctime || atReturn.mtime != final.mtime || atReturn.size != final.size
-	fmt.Printf("| %s #%d | %s | %d | %d / %d / %d | %.3f | %s | %s | %s | %s | %s | %v | %d | %d | %.3f |\n",
+	fmt.Printf("| %s #%d | %s | %d | %d / %d / %d | %.3f | %s | %s | %s | %s | %s | %v | %d | %d | %d | %.3f |\n",
 		name, rep+1, ms(end), during, old, fin, other, float64(longest)/1e6,
-		firstC, ms(final.ctime), firstM, ms(final.mtime), firstS, moved, rn, mixed, float64(rlongest)/1e6)
+		firstC, ms(final.ctime), firstM, ms(final.mtime), firstS, moved, rn, mixed, late, float64(rlongest)/1e6)
 }
 
 // smallWrites writes 4 KiB many times to one descriptor and stats after each.
