@@ -16,6 +16,7 @@ Phase plans (requirements, design, tasks, tests, exit criteria):
 |---|---|---|
 | 0 | [Foundation](phases/phase-0-foundation.md) | Delivery, systems |
 | 1 | [Workspace Protection & Recovery](phases/phase-1-workspace-protection.md) | Data Infrastructure |
+| 1 on macOS | [Port plan](phases/phase-1-macos.md) (proposed) | Systems |
 | 2 | [AI Agent Observability](phases/phase-2-agent-observability.md) | AI Infra: execution tracing |
 | 3 | [Context Change Feed](phases/phase-3-context-change-feed.md) | AI Infra: context management |
 | 4 | [Safe Agent Execution](phases/phase-4-safe-execution.md) | AI Infra: agent runtime |
