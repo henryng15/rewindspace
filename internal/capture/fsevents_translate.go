@@ -45,17 +45,25 @@ type fsRecord struct {
 const pairIDGap = 2
 
 // fsTranslator keeps what one stream's records leave for later ones. The
-// records of the stream go through one translator, in delivery order.
+// records of the workspace go through one translator, in delivery order.
+//
+// The stream also watches the daemon's private sync folder (section 2.2).
+// The watcher takes the records of that folder out before translate, and
+// reports OpOverflow itself for a drop flag on one of them: their paths are
+// not below the root, and RootChanged is checked for the workspace root
+// only.
 type fsTranslator struct {
 	rootInode uint64
 	rootGone  bool
 	cookie    uint32
-	// half is a renamed record whose path no longer holds its file: the
-	// old name of a rename whose other record has not come yet.
-	half    fsRecord
-	waiting bool // half is set
+	// held is a renamed record that the next record decides. Its path
+	// either no longer holds its file, so it is the old name of a rename
+	// whose other record has not come yet, or holds it, so it is a file
+	// that a rename brought there, possibly over another one.
+	held    fsRecord
+	waiting bool // held is set
 	expires time.Time
-	// landed is the last renamed record whose path holds its file.
+	// landed is the last pair or folder record whose path holds its file.
 	landed fsRecord
 }
 
@@ -73,11 +81,10 @@ func newFSTranslator(rootInode uint64) *fsTranslator {
 // The flags of a record add up over the life of a file, so they only say
 // where to look; the lstat result and the inode say what is there.
 func (t *fsTranslator) translate(recs []fsRecord, now time.Time) (out []Event, mounts bool) {
-	out = t.expire(now)
 	for _, r := range recs {
 		switch {
 		case r.Flags&(fsMustScanSubDirs|fsUserDropped|fsKernelDropped) != 0:
-			// A waiting half stays: its other record can still come.
+			// A held record stays: the one that decides it can still come.
 			out = append(out, Event{Op: OpOverflow})
 		case r.Flags&fsRootChanged != 0:
 			if !t.rootGone && (!r.Now.Dir || r.Now.Inode != t.rootInode) {
@@ -93,18 +100,20 @@ func (t *fsTranslator) translate(recs []fsRecord, now time.Time) (out []Event, m
 	return out, mounts
 }
 
-// file translates a record of an entry below the root.
+// file translates a record of an entry below the root. A held record is
+// paired or decided by r however long ago it came: the ids are stronger
+// than the time r is handled at.
 func (t *fsTranslator) file(r fsRecord, now time.Time, out []Event) []Event {
 	holds := r.holds()
 	renamed := r.Flags&fsRenamed != 0
 	// The two records of a rename follow each other, old name first, with
 	// the same inode.
-	if t.waiting && renamed && r.Inode == t.half.Inode && r.ID > t.half.ID && r.ID-t.half.ID <= pairIDGap {
+	if t.waiting && !t.held.holds() && renamed && r.Inode == t.held.Inode && r.ID > t.held.ID && r.ID-t.held.ID <= pairIDGap {
 		t.waiting = false
 		t.cookie++
 		dir := r.dir()
 		out = append(out,
-			Event{Op: OpMovedFrom, Path: t.half.Path, Dir: dir, Cookie: t.cookie},
+			Event{Op: OpMovedFrom, Path: t.held.Path, Dir: dir, Cookie: t.cookie},
 			Event{Op: OpMovedTo, Path: r.Path, Dir: dir, Cookie: t.cookie})
 		t.landed = r
 		if !r.Now.Exists && r.Flags&fsRemoved != 0 {
@@ -112,14 +121,21 @@ func (t *fsTranslator) file(r fsRecord, now time.Time, out []Event) []Event {
 		}
 		return out
 	}
-	out = t.flush(out)
 	// A rename over a file also reports the replaced file at the new name,
-	// right after the moved one. It is gone, and the rename said so.
-	if r.Path == t.landed.Path && r.ID == t.landed.ID+1 && r.Inode != t.landed.Inode {
-		return out
+	// right after the moved one.
+	if t.waiting && t.held.holds() && r.replacedBy(t.held) {
+		// The moved file has no old name here, and the scheduler has to
+		// hear of the replacement: an unread change of the old file is lost.
+		t.waiting = false
+		t.cookie++
+		return append(out, Event{Op: OpMovedTo, Path: t.held.Path, Cookie: t.cookie})
+	}
+	out = t.flush(out)
+	if r.replacedBy(t.landed) {
+		return out // the move to its name said so
 	}
 	if renamed && !holds {
-		t.half, t.waiting, t.expires = r, true, now.Add(movePairWindow)
+		t.hold(r, now)
 		return out
 	}
 	if !r.Now.Exists {
@@ -129,18 +145,17 @@ func (t *fsTranslator) file(r fsRecord, now time.Time, out []Event) []Event {
 		out = append(out, Event{Op: OpDelete, Path: r.Path, Dir: r.dir()})
 		return append(out, Event{Op: OpCreate, Path: r.Path, Dir: r.Now.Dir})
 	}
-	if renamed {
-		t.landed = r
-	}
 	e := Event{Op: OpAttrib, Path: r.Path, Dir: r.Now.Dir}
 	switch {
-	case e.Dir && renamed:
+	case renamed && !e.Dir:
+		t.hold(r, now)
+		return out
+	case renamed:
 		// Moved in, as far as the records tell.
+		t.landed = r
 		t.cookie++
 		e.Op, e.Cookie = OpMovedTo, t.cookie
-	case !e.Dir && (renamed || r.Flags&fsModified != 0):
-		// A renamed file is read too: it may have been moved in, and
-		// reading an unchanged file stores nothing.
+	case !e.Dir && r.Flags&fsModified != 0:
 		e.Op = OpCloseWrite
 	case r.Flags&fsCreated != 0:
 		e.Op = OpCreate
@@ -148,14 +163,24 @@ func (t *fsTranslator) file(r fsRecord, now time.Time, out []Event) []Event {
 	return append(out, e)
 }
 
-// flush ends the waiting half, if any, as a rename with no other record:
-// the file left its name.
+// hold keeps r until the next record or movePairWindow.
+func (t *fsTranslator) hold(r fsRecord, now time.Time) {
+	t.held, t.waiting, t.expires = r, true, now.Add(movePairWindow)
+}
+
+// flush decides the held record, if any, with no record that goes with it.
 func (t *fsTranslator) flush(out []Event) []Event {
 	if !t.waiting {
 		return out
 	}
 	t.waiting = false
-	r := t.half
+	r := t.held
+	if r.holds() {
+		// A renamed file is read: it may have been moved in, and reading
+		// an unchanged file stores nothing.
+		return append(out, Event{Op: OpCloseWrite, Path: r.Path})
+	}
+	// The file left its name.
 	e := Event{Op: OpDelete, Path: r.Path, Dir: r.dir()}
 	if r.Flags&fsRemoved == 0 {
 		t.cookie++
@@ -169,9 +194,9 @@ func (t *fsTranslator) flush(out []Event) []Event {
 	return out
 }
 
-// expire ends the rename half whose pair did not come within
-// movePairWindow. The caller hands over every delivery already received
-// before it calls this.
+// expire decides the held record once movePairWindow has passed. The
+// caller hands over every delivery already received before it calls this,
+// and waits for it before it answers a barrier.
 func (t *fsTranslator) expire(now time.Time) []Event {
 	if !t.waiting || now.Before(t.expires) {
 		return nil
@@ -185,6 +210,12 @@ func (t *fsTranslator) deadline() time.Time {
 		return time.Time{}
 	}
 	return t.expires
+}
+
+// replacedBy reports that r is the record of the file that the rename of
+// moved replaced.
+func (r fsRecord) replacedBy(moved fsRecord) bool {
+	return r.Path == moved.Path && r.ID == moved.ID+1 && r.Inode != moved.Inode
 }
 
 // holds reports that the record's file is at its path.
