@@ -22,7 +22,7 @@ func outsideGroup() {
 	vol := mkdir(base, "vol")
 	run("hdiutil", "create", "-size", "200m", "-fs", "APFS", "-volname", "s7ws", img)
 	run("hdiutil", "attach", "-nobrowse", "-mountpoint", vol, img)
-	defer run("hdiutil", "detach", "-force", vol)
+	defer detach(vol)
 	n := 0
 	for _, place := range []struct{ name, dir string }{{"data volume", base}, {"APFS disk image", vol}} {
 		for _, kind := range []string{"inside the root", "private folder in $TMPDIR, same stream", "folder next to the root, same stream", "private folder in $TMPDIR, second stream on the same queue"} {

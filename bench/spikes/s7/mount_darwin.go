@@ -26,7 +26,7 @@ func mountGroup() {
 	img := filepath.Join(base, "img.dmg")
 	run("hdiutil", "create", "-size", "40m", "-fs", "APFS", "-volname", "s7vol", img)
 	attach := func() { run("hdiutil", "attach", "-nobrowse", "-mountpoint", mnt, img) }
-	detach := func() { run("hdiutil", "detach", "-force", mnt) }
+	unmount := func() { detach(mnt) }
 	show := func(s *Stream, title string, f func()) {
 		mark := s.Len()
 		f()
@@ -52,10 +52,10 @@ func mountGroup() {
 		write(filepath.Join(mnt, "later"), "x")
 		check(os.Remove(filepath.Join(mnt, "dir", "f")))
 	})
-	show(s, "unmount", detach)
+	show(s, "unmount", unmount)
 	s.Close()
 	attach()
-	defer detach()
+	defer detach(mnt)
 	// Is the parent's stream ordered across the two volumes? A cookie on the
 	// parent volume after a write on the mounted one.
 	table("cookie on the parent volume, writes on the mounted volume: stream latency", "rounds", "misses when the cookie arrived", "of them flagged MustScanSubDirs", "never arrived")
@@ -101,6 +101,19 @@ func mountGroup() {
 	s.Flush()
 	s.Quiet(1500*time.Millisecond, 10*time.Second)
 	dump(root, s.From(mark), time.Time{})
+}
+
+// detach ejects the image mounted at dir; a volume just written is often busy.
+func detach(dir string) {
+	var out []byte
+	var err error
+	for range 20 {
+		if out, err = exec.Command("hdiutil", "detach", "-force", dir).CombinedOutput(); err == nil {
+			return
+		}
+		time.Sleep(time.Second)
+	}
+	fmt.Printf("\ncould not detach %s: %v: %s\n", filepath.Base(dir), err, out)
 }
 
 func output(name string, args ...string) string {

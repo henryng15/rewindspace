@@ -40,8 +40,8 @@ type trace struct {
 	Machine  string       `json:"machine"`
 	Latency  float64      `json:"stream_latency_s"`
 	Flags    uint32       `json:"create_flags"`
-	Ops      []traceOp    `json:"ops"`
 	Omitted  int          `json:"events_omitted,omitempty"`
+	Ops      []traceOp    `json:"ops"`
 	Events   []traceEvent `json:"events"`
 }
 
@@ -57,7 +57,8 @@ func (r *recorder) rel(p string) string {
 	}
 	rel, ok := strings.CutPrefix(p, r.root+"/")
 	if !ok {
-		return "(outside)/" + filepath.Base(p)
+		// The outside folder is a sibling of the root.
+		return "(outside)/" + strings.TrimPrefix(p, filepath.Dir(r.root)+"/outside/")
 	}
 	return rel
 }
@@ -151,6 +152,9 @@ func record(name string, setup func(root, outside string), f func(r *recorder, s
 	lines("ops", len(t.Ops), func(i int) any { return t.Ops[i] })
 	lines("events", len(t.Events), func(i int) any { return t.Events[i] })
 	b.WriteString("}\n")
+	if !json.Valid([]byte(b.String())) {
+		panic("invalid trace " + name)
+	}
 	check(os.WriteFile(filepath.Join(traceDir, name+".json"), []byte(b.String()), 0o644))
 	row(name, len(t.Ops), len(t.Events), t.Omitted, b.Len())
 }
