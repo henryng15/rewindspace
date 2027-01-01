@@ -3,9 +3,9 @@
 | | |
 |---|---|
 | **Goal** | The Phase 1 protection of Linux works on macOS, and every place where macOS gives a weaker promise is written in the spec and shown to the user |
-| **Status** | **Proposed.** No port code before the owner approves this plan and answers section 3 |
+| **Status** | **Approved** by the owner on 2027-01-01 (in chat), with every row of section 3 |
 | **First release** | Pre-release VSIX `darwin-arm64`, macOS 15 or later, workspace on APFS |
-| **Contract** | [01-protection-guarantees.md](../01-protection-guarantees.md), with the changes of section 3 once approved |
+| **Contract** | [01-protection-guarantees.md](../01-protection-guarantees.md), with the changes of section 3 |
 | **Evidence** | Spikes [S7](../spikes/S7.md) (file watching) and [S8](../spikes/S8.md) (filesystem primitives), measured on GitHub macOS runners |
 | **Decision record** | [ADR 0007](../adr/0007-macos-port.md) |
 
@@ -62,7 +62,7 @@ macOS asks the user before a program reads `~/Documents`, `~/Desktop`, `~/Downlo
 
 ## 3. Owner decisions on the guarantees
 
-Each row changes [the spec](../01-protection-guarantees.md) for macOS only. Nothing in the port may rely on a row before the owner accepts it.
+Each row changes [the spec](../01-protection-guarantees.md) for macOS only. Nothing in the port may rely on a row before the owner accepts it. The owner accepted every row, G1 to G11, on 2027-01-01 (in chat).
 
 | # | Spec | On macOS | Against Linux | Proposal |
 |---|---|---|---|---|

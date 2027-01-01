@@ -55,7 +55,7 @@ git ───────┘                         │                        
 
 | Component | Responsibility | Key decisions |
 |---|---|---|
-| **Watcher** | OS notifications (inotify first) | One watch per directory; handles `ENOSPC` and `IN_Q_OVERFLOW` by degrading to scans |
+| **Watcher** | OS notifications (inotify on Linux; FSEvents planned for macOS) | Per-system files, no interface ([ADR 0007](adr/0007-macos-port.md)). Linux: one watch per directory; handles `ENOSPC` and `IN_Q_OVERFLOW` by degrading to scans |
 | **Reconcile Scanner** | Full or subtree stat scan comparing `(mode, size, mtime_ns, ctime_ns, inode)` with the Path State Table (phase 1 section 5.4) | Used for initial ingest, overflow recovery, unwatched subtrees (every 30 s, retrying their watches first), barriers |
 | **Path State Table** | In-memory map path → last known stat, last durable version, capture state, settle deadline, time of the last event of the change that the last durable read went out for (phase 1 section 5.2) | Rebuilt from SQLite on start; bounded memory (paths interned as a component tree) |
 | **Ingest Queue** | Priority queue of paths to capture (the scheduler, phase 1 section 5.4) | Priority: deletions-pending first (tombstones, renames and missed markers: none to read), then reconcile scans, then live changes (events and scan candidates), then during initial ingest untracked/ignored-but-in-scope files, modified tracked files and clean tracked files |
@@ -561,7 +561,7 @@ rewindspace/
 | Compression | zstd | Speed/ratio balance | - |
 | Chunking | FastCDC | Dedup across versions of large files | - |
 | Concurrency | goroutines, bounded worker pool for filesystem work | Blocking syscalls are cheap in Go; the pool bounds IO and memory | - |
-| Watcher | inotify directly (via `golang.org/x/sys/unix`) behind an interface | Need exact control over overflow and `ENOSPC`; `fsnotify` hides some of it | - |
+| Watcher | inotify directly (via `golang.org/x/sys/unix`); FSEvents through cgo planned for macOS; per-system files, no interface | Need exact control over overflow and `ENOSPC`; `fsnotify` hides some of it | [0007](adr/0007-macos-port.md) |
 | Extension bundling | esbuild | Fast, standard for VS Code extensions | - |
 
 ## 8. Configuration

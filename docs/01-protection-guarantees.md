@@ -4,6 +4,8 @@ This document is the **contract** between Rewindspace and its users. Code, UI te
 
 Keywords **MUST**, **SHOULD**, **MAY** follow RFC 2119.
 
+Text marked **macOS** applies only on macOS, where it takes precedence over the Linux wording around it. It follows the [macOS plan](phases/phase-1-macos.md); the port is planned and not released (section 6.4).
+
 ## 1. Scope of protection
 
 ### 1.1 What is protected
@@ -23,6 +25,8 @@ Directories are not versioned on their own. Their existence is derived from the 
 - Network filesystems, FUSE mounts other than test harnesses, WSL paths under `/mnt/<drive>`, and every other filesystem type that is not on the allow-list of section 6.1 (section 6.3), including a folder inside a registered workspace that is the root of a mount of such a type (an unsupported subtree, section 6.3).
 - State that is not a file: databases (except their files, if in scope), processes, environment variables, Git remotes, cloud resources.
 - File metadata other than: size, mode bits (permissions, executable flag), modification time. Ownership, xattrs and ACLs are not restored.
+
+**macOS** (owner decision of 2027-01-01 (in chat), G9 of the macOS plan): iCloud Drive and other cloud folders are refused (section 6.3). Files that are not downloaded are not protected.
 
 ### 1.3 Default excludes
 
@@ -53,6 +57,8 @@ Files matching secret patterns (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `
 - On first registration, the extension MUST ask once: "Protect secret files? They are stored encrypted on this machine only."
 - If the user does not answer, they stay excluded and the status shows "secret files not protected".
 - If opted in, their diffs are **redacted by default** in the UI and they are never included in any export, trace or MCP response.
+
+**macOS** (owner decision of 2027-01-01 (in chat), G8 of the macOS plan): secret file patterns ignore case.
 
 ### 1.5 Git directory protection (Phase 1 SHOULD)
 
@@ -92,6 +98,11 @@ When a version is known to be missed (an event arrived but the content was gone 
 
 Several writes in place to a file that is still waiting for its read (its settle delay or the queue) are one change. The read captures the content after the last of them, and the earlier contents are neither versions nor missed markers, because the events of one write and of several look alike. A file deleted or renamed over while it waits is not such a write: its unread change gets a marker (owner decision of 2026-12-27, in chat, T1.2.24).
 
+**macOS** (owner decision of 2027-01-01 (in chat), G2 and G3 of the macOS plan). These are weaker than on Linux:
+
+- **A file that stays open** sends no event until it is closed. A write to it is found by the periodic scan or the next barrier, and until then the workspace stays **Protected**. The periodic scan runs every 30 s or 100 times the duration of the last scan, whichever is longer, and at most 5 minutes apart. Versions in between are lost without a marker. If the file is deleted before the write is found, what was written while it was open is lost too: an undo brings back the older content, with a missed marker only when a second read of a young file (section 8) was still pending.
+- **One delivery:** a file created and deleted, or a version replaced, within one delivery of events (usually 10 to 40 ms) gets no missed marker.
+
 ### 2.2 The barrier (L2)
 
 A barrier is a synchronous call `checkpoint.barrier(workspace, timeout)`:
@@ -120,6 +131,15 @@ A folder that the user excludes by a rule (`rewindspace.exclude`, P1-FR-03, or `
 
 **Target:** barrier p95 ≤ 150 ms, p99 ≤ 1 s on an idle-to-moderately-busy workspace of 100k files.
 
+**macOS barrier** (owner decision of 2027-01-01 (in chat), G2, G3 and G4 of the macOS plan). Steps 1 to 3 differ; steps 4 and 5 and the failure policy are the same.
+
+- Step 1 does not rely on the notifications already delivered: the barrier creates a sync file in a private folder outside the workspace, on the same event stream as the workspace, and waits for the event of that file. No event of the sync file before the timeout ends is a `timeout` gap.
+- Step 2 scans the whole workspace, on every barrier. This is slower than on Linux and more complete.
+- Step 3 waits for every pending young-file second read (section 8), because every path counts as exposed on macOS: a file that stays open sends no event. So a barrier never returns `barrier_ok = true` on a read taken during a write. When APFS moves `ctime` and `mtime` during a long write is not measured yet (task T1.9.11 of the [macOS plan](phases/phase-1-macos.md)), and this point follows the result.
+- A drop flag of the event stream is an overflow (section 6.2): what this section says about `IN_Q_OVERFLOW` applies to it.
+- **What it guarantees:** every in-scope change that happened before step 1 started, and that is visible to a stat scan of the workspace, is L3 when the call returns with `barrier_ok = true`. It does **not** cover a write that moved no timestamp (section 8), nor content that was already gone without the daemon being able to tell: written to a file held open and deleted before it was found, or created and deleted, or replaced, within one delivery of events (section 2.1). A barrier can return `barrier_ok = true` after such a loss.
+- **Target**, in place of the one above: p95 at most 1 s with 100,000 files. It is our own target for now, not measured for a barrier yet (T1.11.3 confirms or revises it).
+
 ## 3. Durability definition
 
 A version is **durable (L3)** only when all of these completed, in this order:
@@ -129,6 +149,8 @@ A version is **durable (L3)** only when all of these completed, in this order:
 3. The metadata transaction that references the object (version row, object index row) committed in SQLite with `journal_mode=WAL` and `synchronous=FULL`.
 
 A version that passed step 1 but not step 3 is invisible and is reclaimed by GC. A metadata row MUST never reference bytes that are not durable.
+
+**macOS** (owner decision of 2027-01-01 (in chat), G1 of the macOS plan): plain `fsync` there reaches only the cache of the drive ([S8](spikes/S8.md)), so every `fsync` of a file or a directory that this section and section 4 require is `F_FULLFSYNC`, and SQLite also runs with `fullfsync` and `checkpoint_fullfsync`. This rests on Apple's description of `F_FULLFSYNC`: no power-loss run covers it, and whether the call reports a writeback error is not verified.
 
 **Verification:**
 
@@ -171,6 +193,8 @@ POSIX has no atomic multi-file replace, so multi-file restores are **journaled**
 
 A target path inside an unsupported subtree (section 6.3) is never written: the plan lists it as not restorable, and only a restore to a copy elsewhere is offered for it.
 
+**macOS** (owner decision of 2027-01-01 (in chat), G7 of the macOS plan): a restore skips and reports targets whose names differ only by case or Unicode form, so it never writes two targets that macOS treats as one file. This is weaker than on Linux. Names are stored as on disk and looked up by exact name, so a rename from `a.txt` to `A.txt` leaves a tombstone. macOS has no `syncfs`, so step 3 syncs each temporary file and each touched directory, with `F_FULLFSYNC` (section 3). The redo rule of step 3 needs a sync that reports writeback errors, and whether `F_FULLFSYNC` does is not verified.
+
 The restore's writes are captured as versions like any change, so the newest version of each path matches the disk (sections 2.1, 2.2 and 4.2). The Timeline shows them as the restore's one `restore` action, with its pre-restore copies, never as another source's change, and the restore's temporary files are not captured while the restore runs and until the capture has caught up after it, or for at most a minute. Known limits: a write by another writer of exactly the content the restore wrote at that path, before the capture has caught up with the end of the restore, counts as the restore's; the writes of a committed restore that the capture had not read before a crash show up at the next start as another source's change; the capture waits at most a minute to catch up after a restore ends, so a write of the restore it has not read by then shows up as another source's change; and a temporary file of the restore is captured as a file when one is left: one of the resume or rollback that daemon start runs, one in a folder moved during the apply, or one found after the capture has caught up, such as one the apply could not remove. (Owner decision of 2026-12-27, in chat.)
 
 ## 5. Resource guarantees
@@ -179,6 +203,8 @@ The restore's writes are captured as versions like any change, so the newest ver
 - **GC never deletes** the latest durable version of a path that still exists, or the last durable version before a deletion that is younger than the retention period (default 7 days). GC does not trust a wall clock that looks wrong (owner decision of 2026-12-26). It never compares with a time later than the trusted one: the wall clock at the last check where it agreed within a minute with the time elapsed on a clock that counts suspend, plus the time elapsed on that clock since. So a clock stepped forward, by any amount, removes nothing that is younger by the trusted time, and a suspend is no step. GC does not run while a version was captured more than a minute after the current time, so a clock set back keeps GC off until the clock passes the newest capture time again. A clock change made while the daemon did not run is not detected.
 - **CPU and IO budgets:** initial ingest runs at low priority (`nice 10`, `ioprio idle` on Linux); initial ingest, compaction and the scrubber are rate-limited (default 50 MiB/s read). Compaction and the scrubber stay rate-limited but run at normal priority, and so do the parts of an ingest read that hold the store lock (the pack append, the pack sync and the commit, the group commit), because capture writes wait for that lock, so a starved low-priority thread would stall capture (owner decision of 2026-12-26 (in chat), T1.5.4). The ingest rate limit is lifted only for a workspace that a barrier is waiting on or that is stopping: while its barrier or its stop's drain runs, no ingest read of that workspace is paced, including reads that start during it, and reads already running keep their low priority. The ingest of every other workspace stays paced. Steady-state capture is not rate-limited, but is bounded by backpressure: when the queue exceeds its limit, the daemon switches the affected subtrees to scan mode and records a gap.
 - **Memory:** the daemon MUST respect an RSS ceiling of 256 MiB. In Phase 1 the ceiling is fixed; a setting for it comes in a later task (T2.11.1; owner decision of 2026-12-26 (in chat)). Target idle RSS for a 100k-file workspace: ≤ 150 MiB.
+
+**macOS** (owner decision of 2027-01-01 (in chat), G11 of the macOS plan): background thread priority replaces `nice` and `ionice`.
 
 ## 6. Platform support
 
@@ -191,8 +217,11 @@ This table is the **allow-list**: registration accepts a workspace only when its
 | ext4 | Linux x86_64, kernel ≥ 5.10; WSL2 (Linux side), ext4 in the WSL virtual disk | inotify | [Evidence run](spikes/filesystem-evidence.md) (T1.8.9): every suite passes on REF-WSL, and every suite but power loss (not run there) on the GitHub runner (2026-12-31); approved by the owner on 2026-12-31 (in chat). Observations, not evidence runs: [S1](spikes/S1.md), every change on WSL ext4 reaches inotify, from WSL and from Windows through `\\wsl.localhost\...`; [devcontainer filesystems](spikes/devcontainer-filesystems.md), a bind mount of a WSL ext4 folder and a named volume both show ext4, and every change reaches inotify | Primary target. On WSL2 the workspace must be on the Linux filesystem |
 | btrfs | Linux x86_64, kernel ≥ 5.10 | inotify | [Evidence run](spikes/filesystem-evidence.md) (T1.8.9): every suite passes on REF-WSL, and every suite but power loss (not run there) on the GitHub runner (2026-12-31); approved by the owner on 2026-12-31 (in chat); kept on the list by the owner decision of issue #48 | |
 | xfs | Linux x86_64, kernel ≥ 5.10 | inotify | [Evidence run](spikes/filesystem-evidence.md) (T1.8.9): every suite passes on REF-WSL, and every suite but power loss (not run there) on the GitHub runner (2026-12-31); approved by the owner on 2026-12-31 (in chat); kept on the list by the owner decision of issue #48 | |
+| APFS (**macOS**, pending) | macOS 15 or later, Apple silicon (`darwin-arm64`). No darwin build is released | FSEvents | **Pending:** evidence run not done (T1.11.2 of the [macOS plan](phases/phase-1-macos.md)). Observations, not evidence runs: [S7](spikes/S7.md), [S8](spikes/S8.md), on virtual machines | See **macOS** below |
 
 **Evidence rule:** a filesystem type joins this table only with recorded evidence in `docs/spikes/` and the owner's approval. ext4, btrfs and xfs are on the table by the owner decision of issue #48, before their evidence; their evidence run is T1.8.9, before the beta, approved by the owner on 2026-12-31 (in chat) for all three, and a type whose run fails leaves the table unless the owner decides otherwise. Every type added later needs its evidence first. Evidence is a recorded run on that type of the watcher fault tests (T1.2.3), the reconcile tests (T1.2.4), the scenario subset that touches capture (Phase 1 section 8.2) and, where it applies, the power-loss suite (T1.8.2). The row of the type links its evidence. Candidates for later: overlay as a container root, zfs, f2fs, bcachefs.
+
+**macOS** (owner decision of 2027-01-01 (in chat), G1 of the macOS plan): APFS joins the allow-list as **pending** until its evidence run (T1.11.2) is approved by the owner. That evidence has no power-loss run, because LazyFS is Linux only, so it is weaker than for the Linux types. Until the approval only darwin builds accept APFS, and none is released. Durability on APFS rests on Apple's description of `F_FULLFSYNC` (section 3); whether that call reports a writeback error is not verified.
 
 **Containers:** inside a container, registration checks the type that the container sees for the workspace, as anywhere else. No devcontainer setup is claimed as supported. What was observed, and what is not verified, is in [devcontainer filesystems](spikes/devcontainer-filesystems.md).
 
@@ -205,6 +234,8 @@ inotify needs one watch per directory. If `inotify_add_watch` fails with `ENOSPC
 - Barriers always scan unwatched subtrees (section 2.2).
 
 If the kernel reports `IN_Q_OVERFLOW`, events were lost: the daemon MUST run a full reconcile scan of the workspace and record a gap for the overflow period. A scan that fails, or cannot read a directory, MUST be retried, and the gap stays open (as scan mode, section 5) until a scan of that folder succeeds.
+
+**macOS** (owner decision of 2027-01-01 (in chat), G5 of the macOS plan): there is no watch limit, so no subtree is unwatched for that reason. Events can be dropped: a drop flag on any path of the stream is an overflow, handled as `IN_Q_OVERFLOW` above (a gap and a full reconcile scan). Bursts of about 10,000 files or more can cause such a gap and scan; 100 new files a second for 30 s lost nothing ([S7](spikes/S7.md), on virtual machines).
 
 ### 6.3 Unsupported, detected and refused
 
@@ -225,9 +256,11 @@ Registration MUST refuse a workspace whose root is on any filesystem type that i
 - A restore never writes into an unsupported subtree: `restore.plan` lists each target path there under `not_restorable` with reason `unsupported_filesystem`, and it can be restored to a copy elsewhere (P1-FR-64 in the [Phase 1 plan](phases/phase-1-workspace-protection.md)).
 - If the workspace root itself becomes a mount of a refused type after registration, the workspace is Unprotected with cause `unsupported_fs`, as a refused registration would be, until the mount goes away. If a change of the mount table leaves the root out of reach (a mount above it goes away), the workspace is Unprotected until the root is back; capture then starts again.
 
+**macOS** (owner decision of 2027-01-01 (in chat), G9 of the macOS plan): registration MUST also refuse iCloud Drive and other cloud folders, although they can be on APFS. Which folders count as cloud folders is not listed yet (task T1.10.5 of the [macOS plan](phases/phase-1-macos.md)), and reading or skipping a file that is not downloaded is not verified ([S8](spikes/S8.md)); such files are not protected. The mount table is read with `getfsstat`, not from `/proc/self/mountinfo`.
+
 ### 6.4 Later
 
-- macOS (APFS, FSEvents) after the Linux beta. FSEvents can coalesce events; the reconcile scan design already handles that.
+- macOS (APFS, FSEvents) is a planned port ([macOS plan](phases/phase-1-macos.md), [ADR 0007](adr/0007-macos-port.md)). Text marked **macOS** in this document says what it promises. No darwin build is released.
 - Windows native (NTFS and ReFS Dev Drive, ReadDirectoryChangesW). ReFS block cloning is an optimization for Phase 4 drafts, not a requirement.
 
 ## 7. Honest status
@@ -241,6 +274,8 @@ The extension MUST show one of these states, computed by the daemon:
 | **Degraded** | Unwatched subtrees, unsupported subtrees (section 6.3), queue backpressure or a scan that failed or could not read a folder, capture running behind (below), budget near limit (store at or above 90% of the disk quota), or stored copies failed verification (found by the scrubber, `rws fsck` or when the store opens) |
 | **Paused** | User paused protection (see below) |
 | **Unprotected** | Daemon down, unsupported filesystem, budget exhausted, a write to the store failed (section 8), the folder was unregistered with its history kept (cause `unregistered`), or protection is turned off for it (cause `disabled`, below) |
+
+**macOS** (owner decision of 2027-01-01 (in chat), G10 of the macOS plan): a new cause, `folder_access_denied`, for a folder that macOS does not let the daemon read (its folder permissions, TCC). A denied folder is never shown as protected: registration lists the root first, with a time limit, and a later denial makes the workspace **Unprotected** with this cause. An update of Rewindspace may lose the folder permission. The permission prompts are not verified on a real Mac yet (T1.11.4).
 
 **Capture running behind** (`capture_slow`, owner decision of 2026-12-25, issue #106) is a live warning over the last 60 s. A sample is the time from the last event a durable read covers to its commit, or, for a file with a change not yet durable, its age since the first event no durable version covers. The state is Degraded exactly while the p99 of the samples is over 1 s and at least 3 samples are over 1 s, or one such file has waited over 10 s (the 3 and the 10 s are provisional). It does not replace, and is not evidence for, the target of section 2.1 or P1-NFR-03, which the benchmark measures from the last write.
 
@@ -287,6 +322,11 @@ Every period that was not **Protected** is stored as a **gap** with start, end a
 - **No endless re-reads:** a racy read counts toward the 3 tries of a torn read, and the next try after the settle delay (50 ms or more, longer than a tick) is not racy unless the file changed again. A file that keeps changing becomes `unstable`, as any torn read. A ctime more than 1 s after the sample means the wall clock stepped back: the rule is skipped for that read, so a clock step cannot keep a file unread.
 - **Limits that remain:** a change that does not update ctime is not seen: a write through a shared memory map until the kernel updates the timestamps, a writer that opens the file with `O_NOCMTIME` (owner or `CAP_FOWNER` only), or a change in the same tick after the wall clock stepped back by more than 1 s. On every kernel, 6.13 and later included, a write of the same size in place that started before the reader's stat and is still copying data during the read is not seen either: the kernel sets ctime when such a write starts, so the stats before and after the read are equal and the read is not racy, and the reader stores mixed old and new bytes (reproduced in the PR #72 review on REF-WSL, 6.18, ext4, with one 11 s write of 512 MiB: 282 of 284 reads). The ctime does not change when such a write ends, so the stat of the final content equals the stat the mixed read recorded. Two things read the file again. The `IN_MODIFY` event that ends the write: on a watched path the scheduler reads the file once more, and the final content is captured too, with the mixed version kept in history. And the **young-file second read** (T1.2.12, owner decision of 2026-12-25 on issue #74, option (b)): a read of a file whose ctime is less than N (provisional 2 s) before the read started is followed, in every mode, by one more read N after it, and content with another object id becomes a new version. So a write in place that is open across such a read and ends within N after it is captured in its final form, also where no event is seen (`TestCaptureYoungFileSecondRead`, in an unwatched subtree, is the evidence). A file deleted before its second read runs keeps the content of its first read as its last version, with no missed marker, when it was on a watched path, outside scan mode and the overflow gap, from that first read to the delete and no event came after the first read, whether the delete is seen before the second read ends or after it: no write can have ended unseen there, so the undo of the delete restores that version. Otherwise it gets a missed marker as before (owner decision of 2026-12-29, in chat, T1.2.25; found by scenario S-01 in CI, where a marker dated when the second read went out fell in an earlier action and the undo of `rm -rf` refused 64 of 305 files). More generally, on a watched path, outside scan mode and the overflow gap from the first read on, and with no event after the first read, a second read that finds the file gone or replaced records nothing: no version, no tombstone and no missed marker. Replaced is another inode, or the same inode with a birth time (statx, where the filesystem gives one) after the ctime the first read recorded and not after its own ctime. The first read's content stays the last version, and the delete, create and rename events of that change record it, dated when they are handled, as for any other change. A second read that finds the file changing while it is read (a racy or torn read) is read again, as any such read is; if the file is then deleted, renamed over or found gone or replaced before an event or a scan finds a change, that read again counts as the second read, and one that finds the file gone or replaced records nothing: no missed marker dated before the delete, which records the change. A second read that finds the same file with another content still stores it as a new version; with no birth time, or a ctime before its birth time (the clock stepped back), a new file that got the inode number of the old one counts as the same file. On an exposed path the rules above stay: what the second read finds gone gets its tombstone and marker, and another file that it finds is read and stored (owner decision of 2026-12-31, issue #197; found by scenario S-02 in CI, where second reads raced the unlinks and creates of `git reset --hard`: a missed marker, a tombstone or the reset's content, dated when the second read ran, fell before the Git operation, and its undo refused a file, deleted `.git/index` or restored the reset's content). Where the event is not seen and the second read does not cover the write, the mixed version stays the latest version until the file changes again, and a barrier there returns `barrier_ok = true` with it. That is a write that ends more than N after the first read, or whose last ctime change was N or more before it (one long write call that started that early), in an unwatched subtree (section 6.2), a folder in scan mode (section 5) or while the overflow gap of `IN_Q_OVERFLOW` is open (section 6.2); and a write that ends while the daemon is not running, unless the latest version of the file was read while young and no second read has confirmed it: the next start reads that file once more (T1.2.8, owner decision of 2026-12-25 on PR #113). Nothing here claims that every torn read is detected; only the cases above are, and the reproduction tests of T1.2.7 are the evidence.
 - **Evidence so far:** REF-WSL (6.18), the CI runner (`ubuntu-26.04`) and the `ubuntu-24.04` filesystem evidence runner (7.0) have multigrain timestamps: 0 of 2000 second writes left the stat equal. The T1.2.7 test that simulates a coarse kernel covers the case before 6.13, and the check on the running kernel (`TestRacyRuleOnThisKernel`, which fails if any stat-equal second write is not flagged) ran on a kernel before 6.13 in T1.8.9: on `ubuntu-22.04` (6.8.0-1077-azure, run 53036514864 of 2026-12-31) 1999 of 2000 second writes left the stat equal and every one was flagged racy ([filesystem evidence](spikes/filesystem-evidence.md)).
+
+**macOS** (owner decision of 2027-01-01 (in chat), G2 and G6 of the macOS plan):
+
+- **Shared memory maps:** a write through `mmap` can be readable while neither `mtime` nor `ctime` moves, until the file is unmapped ([S8](spikes/S8.md): still unchanged after 40 s, on virtual machines). Scans, barriers and the torn-read check miss it until then. This is weaker than the same limit on Linux: WSL ext4 moved both timestamps at the write.
+- **Every path counts as exposed** in the young-file second read above, because a file that stays open sends no event: a file deleted before its second read gets a missed marker, and the second read records what it finds gone or replaced.
 
 ## 9. What the UI is allowed to say
 
