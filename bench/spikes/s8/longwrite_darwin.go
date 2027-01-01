@@ -214,7 +214,7 @@ func oneWrite(dir string, size int, nocache, extend bool, rep int) {
 // smallWrites writes 4 KiB many times to one descriptor and stats after each.
 func smallWrites(dir, label string) {
 	fmt.Printf("\n### 1000 writes of 4 KiB to a file held open, %s\n\n", label)
-	fmt.Println("\"same\" counts calls after which the stamp equals the one before the call. \"outside\" counts calls whose new ctime is not between the clock reads around the call (1 µs slack).")
+	fmt.Println("\"same\" counts calls after which the stamp equals the one before the call. \"outside\" counts calls whose new ctime or mtime is not between the clock reads around the call (1 µs slack).")
 	fmt.Println()
 	fmt.Println("| case | gap | calls | same ctime | same mtime | same size | outside | close moved ctime / mtime |")
 	fmt.Println("|---|---|---|---|---|---|---|---|")
@@ -244,7 +244,9 @@ func smallWrites(dir, label string) {
 				k.n++
 				if s.ctime == prev.ctime {
 					k.sameC++
-				} else if s.ctime < before-1000 || s.ctime > after+1000 {
+				}
+				out := func(t int64) bool { return t < before-1000 || t > after+1000 }
+				if (s.ctime != prev.ctime && out(s.ctime)) || (s.mtime != prev.mtime && out(s.mtime)) {
 					k.outside++
 				}
 				if s.mtime == prev.mtime {

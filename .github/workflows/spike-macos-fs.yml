@@ -21,7 +21,7 @@ jobs:
       matrix:
         os: [macos-15, macos-26, macos-26-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
         with:
@@ -51,11 +51,28 @@ jobs:
             echo "- os.File.Sync on darwin: $(grep -o 'F_FULLFSYNC, 0' "$(go env GOROOT)/src/internal/poll/fd_fsync_darwin.go")"
           } >> "$f"
           failed=0
-          for g in facts resolve handle rename durability time mounts names meta socket proc keychain longwrite; do
+          for g in facts resolve handle rename durability time mounts names meta socket proc keychain; do
             "$RUNNER_TEMP/s8" -group "$g" 2>&1 | sed "s|$HOME|\$HOME|g" | tee -a "$f" || { echo "group $g failed"; failed=1; }
           done
-          cat "$f" >> "$GITHUB_STEP_SUMMARY"
           exit $failed
+
+      # Its own step and timeout: one slow write must not lose the results.
+      - name: probe long writes
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          f="$RUNNER_TEMP/results/probe-${{ matrix.os }}.md"
+          failed=0
+          for g in longwrite lateread; do
+            "$RUNNER_TEMP/s8" -group "$g" 2>&1 | sed "s|$HOME|\$HOME|g" | tee -a "$f" || { echo "group $g failed"; failed=1; }
+          done
+          exit $failed
+
+      - name: summary
+        if: always()
+        shell: bash
+        run: cat "$RUNNER_TEMP/results/probe-${{ matrix.os }}.md" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v7
         if: always()
