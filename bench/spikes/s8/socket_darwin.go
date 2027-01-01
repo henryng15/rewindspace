@@ -108,7 +108,7 @@ func socket(dir string) {
 		_ = unix.Close(c)
 	}
 	// Another user: folder and socket permissions.
-	say("other user connect, socket 0600 in a 0700 folder: %s", out("sudo", "-n", "-u", "nobody", "nc", "-v", "-U", "-w", "1", dir+"/peer.sock"))
+	otherUser()
 
 	say("dirhelper job: %s", strings.Join(strings.Fields(out("plutil", "-p", "/System/Library/LaunchDaemons/com.apple.bsd.dirhelper.plist")), " "))
 	say("periodic daily scripts: %q", out("ls", "/etc/periodic/daily"))
@@ -134,4 +134,20 @@ func peer(fd int) {
 	say("getpeereid: euid %d egid %d %s", uid, gid, en(err))
 	sdk := out("xcrun", "--show-sdk-path")
 	say("sys/un.h options: %s", fmt.Sprint(strings.Fields(out("sh", "-c", "grep -o '#define[[:space:]]*LOCAL_[A-Z]*' "+sdk+"/usr/include/sys/un.h | awk '{print $2}'"))))
+}
+
+// otherUser connects as nobody to sockets in /tmp with various modes.
+func otherUser() {
+	const py = "import socket,sys\ns=socket.socket(socket.AF_UNIX)\ntry:\n s.connect(sys.argv[1]); print('ok')\nexcept OSError as e:\n print(e.strerror)"
+	for _, c := range []struct{ folder, sock os.FileMode }{{0o700, 0o777}, {0o755, 0o600}, {0o755, 0o700}, {0o755, 0o777}} {
+		d, err := os.MkdirTemp("/tmp", "s8-")
+		must(err)
+		fd, err := bindAt(d + "/s")
+		must(err)
+		must(os.Chmod(d+"/s", c.sock))
+		must(os.Chmod(d, c.folder))
+		say("nobody connects, folder %#o socket %#o: %s", c.folder, c.sock, out("sudo", "-n", "-u", "nobody", "/usr/bin/python3", "-c", py, d+"/s"))
+		_ = unix.Close(fd)
+		must(os.RemoveAll(d))
+	}
 }

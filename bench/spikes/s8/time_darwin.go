@@ -195,7 +195,6 @@ func mmapStamps(dir string) {
 	// when does a stamp move while the mapping stays open?
 	m, err = unix.Mmap(fd, 0, 4, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 	must(err)
-	defer func() { _ = unix.Munmap(m) }()
 	m[0] = 'a'
 	must(unix.Msync(m, unix.MS_SYNC))
 	time.Sleep(20 * time.Millisecond)
@@ -208,4 +207,11 @@ func mmapStamps(dir string) {
 	time.Sleep(40 * time.Second)
 	m7, c7 := stamps()
 	say("40 s later, still no msync: mtime changed %v, ctime changed %v", m7 != m5, c7 != c5)
+	must(unix.Munmap(m))
+	m8, c8 := stamps()
+	say("after munmap: mtime changed %v, ctime changed %v", m8 != m5, c8 != c5)
+	unix.Sync()
+	time.Sleep(2 * time.Second)
+	m9, c9 := stamps()
+	say("after sync(2): mtime changed %v, ctime changed %v", m9 != m5, c9 != c5)
 }
