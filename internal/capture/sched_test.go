@@ -4133,19 +4133,41 @@ func TestSchedBarrierScanGoneBeforeMark(t *testing.T) {
 			}
 		}
 	}
+	// removeDir deletes p and its folder: with no folder to date it, the
+	// loss is told even before the mark.
+	removeDir := func(h *sched, p string) {
+		if err := os.RemoveAll(filepath.Join(h.root, path.Dir(p))); err != nil {
+			h.t.Fatal(err)
+		}
+		h.ev(OpDelete, p)
+	}
+	// denied makes p unreadable: with no ctime to date it, the loss is
+	// told even before the mark.
+	denied := func(h *sched, p string) {
+		h.s.lstat = func(rel string) (Stat, error) {
+			if rel == p {
+				return Stat{}, unix.EACCES
+			}
+			return h.s.lstatBeneath(rel)
+		}
+	}
 	realNow := coarseNow
 	t.Cleanup(func() { coarseNow = realNow })
 	for _, c := range []struct {
-		name     string
-		path     string
-		act      func(h *sched, p string)
-		inFlight bool // a read of the file is out when the scan reports
+		name       string
+		path       string
+		act        func(h *sched, p string)
+		inFlight   bool // a read of the file is out when the scan reports
+		lostBefore bool // the loss is told even before the mark
 	}{
-		{"deleted", "a", remove, false},
-		{"replaced", "a", replace, false},
-		{"replaced, read out", "a", replace, true},
-		{"replaced in a busy folder", "d/a", replaceThenBusy, false},
-		{"folder above swapped", "x/d/a", swap, false},
+		{"deleted", "a", remove, false, false},
+		{"deleted in a folder", "d/a", remove, false, false},
+		{"folder removed", "d/a", removeDir, false, true},
+		{"unreadable", "d/a", denied, false, true},
+		{"replaced", "a", replace, false, false},
+		{"replaced, read out", "a", replace, true, false},
+		{"replaced in a busy folder", "d/a", replaceThenBusy, false, false},
+		{"folder above swapped", "x/d/a", swap, false, false},
 	} {
 		for _, before := range []bool{true, false} {
 			name := c.name + ", after the mark"
@@ -4184,7 +4206,7 @@ func TestSchedBarrierScanGoneBeforeMark(t *testing.T) {
 					h.want(read(c.path))
 				}
 				h.s.Scanned(w, ScanResult{Changes: []Change{{Kind: ChangeCreated, Path: c.path, Stat: walk}}}, nil)
-				h.wantLost(mark, !before)
+				h.wantLost(mark, !before || c.lostBefore)
 			})
 		}
 	}
