@@ -26,8 +26,9 @@ jobs:
           - { name: events, groups: latency coalesce rename paths ops mount }
           - { name: barrier, groups: barrier }
           - { name: volume, groups: loss history kqueue }
-          - { name: sync, groups: outside traces }
-          - { name: misc, groups: history2 idle }
+          - { name: sync, groups: outside }
+          - { name: history, groups: history2 }
+          - { name: misc, groups: idle traces }
     name: ${{ matrix.os }} ${{ matrix.shard.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
