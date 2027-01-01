@@ -298,6 +298,7 @@ var groups = map[string]func(){
 	"idle":     idleGroup,
 	"outside":  outsideGroup,
 	"traces":   tracesGroup,
+	"history2": history2Group,
 }
 
 func main() {

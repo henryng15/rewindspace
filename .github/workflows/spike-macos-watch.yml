@@ -23,7 +23,7 @@ jobs:
         # Each shard is its own runner, so the groups of one never disturb
         # another; inside a shard they run one after the other.
         shard:
-          - { name: sync, groups: outside traces }
+          - { name: history2, groups: history2 }
     name: ${{ matrix.os }} ${{ matrix.shard.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
