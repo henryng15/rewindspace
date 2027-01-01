@@ -142,8 +142,10 @@ func TestStreamCloseRace(t *testing.T) {
 		writer.Wait()
 	}()
 
-	before := runtime.NumGoroutine()
-	for i := range 100 {
+	// Counted after the first stream: the runtime may start goroutines of its
+	// own for the first callbacks from C.
+	var before int
+	for i := range 101 {
 		s, err := Open([]string{root}, 0, 8)
 		if err != nil {
 			t.Fatal(err)
@@ -185,11 +187,15 @@ func TestStreamCloseRace(t *testing.T) {
 		if !deleted(s) {
 			t.Fatal("the cgo handle outlived Close")
 		}
+		if i == 0 {
+			before = runtime.NumGoroutine()
+		}
 	}
 	// A goroutine that has just finished may still be counted.
 	for deadline := time.Now().Add(5 * time.Second); runtime.NumGoroutine() > before; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatalf("%d goroutines, %d before", runtime.NumGoroutine(), before)
+			stacks := make([]byte, 1<<16)
+			t.Fatalf("%d goroutines, %d before:\n%s", runtime.NumGoroutine(), before, stacks[:runtime.Stack(stacks, true)])
 		}
 	}
 }
