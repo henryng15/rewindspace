@@ -1,0 +1,153 @@
+# Spike S8 (docs/spikes/S8.md): macOS filesystem and process facts, measured
+# on the hosted runners. Not part of ci.
+name: spike-macos-fs
+
+on:
+  push:
+    branches: [chore/spike-s8-macos-fs]
+    paths:
+      - bench/spikes/s8/**
+      - .github/workflows/spike-macos-fs.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: probe ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: bench/spikes/go.sum
+
+      - name: build (cgo off)
+        working-directory: bench/spikes
+        run: CGO_ENABLED=0 go build -o "$RUNNER_TEMP/s8" ./s8
+
+      - name: probe
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          f="$RUNNER_TEMP/results/probe-${{ matrix.os }}.md"
+          echo "# ${{ matrix.os }}" > "$f"
+          {
+            echo
+            echo "## go runtime"
+            echo
+            echo "- $(go version)"
+            echo "- os.File.Sync on darwin: $(grep -o 'F_FULLFSYNC, 0' "$(go env GOROOT)/src/internal/poll/fd_fsync_darwin.go")"
+          } >> "$f"
+          failed=0
+          for g in facts resolve handle rename durability time mounts names meta socket proc keychain; do
+            "$RUNNER_TEMP/s8" -group "$g" 2>&1 | sed "s|$HOME|\$HOME|g" | tee -a "$f" || { echo "group $g failed"; failed=1; }
+          done
+          cat "$f" >> "$GITHUB_STEP_SUMMARY"
+          exit $failed
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: probe-${{ matrix.os }}
+          path: ${{ runner.temp }}/results/
+
+  baseline-go:
+    name: go baseline ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: build and test per package
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          bench/spikes/s8/baseline.sh | tee "$RUNNER_TEMP/results/baseline-${{ matrix.os }}.md"
+          cat "$RUNNER_TEMP/results/baseline-${{ matrix.os }}.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: baseline-go-${{ matrix.os }}
+          path: ${{ runner.temp }}/results/
+
+  baseline-extension:
+    name: extension baseline ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+
+      - name: npm ci
+        working-directory: extension
+        run: npm ci
+
+      - name: build
+        if: ${{ !cancelled() }}
+        working-directory: extension
+        run: npm run build
+
+      - name: lint
+        if: ${{ !cancelled() }}
+        working-directory: extension
+        run: npm run lint
+
+      - name: unit tests
+        if: ${{ !cancelled() }}
+        working-directory: extension
+        run: npm test
+
+      - name: VS Code starts without a display tool
+        if: ${{ !cancelled() }}
+        working-directory: extension
+        env:
+          NODE_PATH: ${{ github.workspace }}/extension/node_modules
+        run: node ../bench/spikes/s8/electron/run.js
+
+      # Expected to fail until the daemon builds on darwin; the log says where.
+      - name: repo e2e harness
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        working-directory: extension
+        timeout-minutes: 8
+        run: npm run test:e2e
