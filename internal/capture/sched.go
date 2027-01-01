@@ -626,6 +626,9 @@ type Scheduler struct {
 	notes      []note
 	scans      []scanReq
 	halves     map[uint32]*half
+	// aways holds, by source path, the tombstone of a stored rename that
+	// waits renameAwayGrace for a new file there (renamedAway).
+	aways map[string]away
 	// reconciling counts the items of prioLive that are scan candidates.
 	reconciling int
 	// kept counts the items of prioLive that back-pressure keeps: not
@@ -748,6 +751,7 @@ func newScheduler(root string, scope *Scope, table *Table, worker Worker, now fu
 		pending:      map[string]*item{},
 		flights:      map[string]*flight{},
 		halves:       map[uint32]*half{},
+		aways:        map[string]away{},
 		modes:        map[string]*modeDir{},
 		unstored:     map[string]storeFail{},
 		quotaRefused: map[string]time.Time{},
@@ -780,6 +784,23 @@ func (s *Scheduler) Event(e Event) {
 		return
 	}
 	now := s.now()
+	held, made := s.aways[e.Path]
+	made = made && !e.Dir && e.Op == OpCreate
+	if made {
+		delete(s.aways, e.Path)
+	}
+	switch {
+	case len(s.aways) == 0:
+	case e.Path == "" || e.Op == OpOverflow || e.Op == OpRootGone:
+		s.awayEnds(all)
+	case e.Dir:
+		s.awayEnds(func(p string) bool { return inSubtree(p, e.Path) })
+	default:
+		if a, ok := s.aways[e.Path]; ok {
+			delete(s.aways, e.Path)
+			s.notes = slices.Insert(s.notes, 0, a.n)
+		}
+	}
 	switch {
 	case e.Op == OpOverflow:
 		// The gap is the status engine's (T1.2.12).
@@ -841,6 +862,9 @@ func (s *Scheduler) Event(e Event) {
 			s.dirty(e.Path, now, settleDelay)
 		}
 	}
+	if made {
+		s.awayMade(e.Path, held)
+	}
 	s.pump(now)
 }
 
@@ -872,6 +896,7 @@ func (s *Scheduler) Scanned(w Work, res ScanResult, err error) {
 	if s.closed {
 		return
 	}
+	s.awayEnds(all) // a scan may find the new file: its read comes after
 	now := s.now()
 	// subtree: the scan of a folder below the root that an event on it
 	// asked for, or a scan-mode scan, whose finds count as events'
@@ -1093,6 +1118,7 @@ func (s *Scheduler) Ingest(path string, class IngestClass, st Stat) bool {
 	if s.closed {
 		return false
 	}
+	s.awayEnds(func(p string) bool { return p == path }) // its read comes after
 	now := s.now()
 	_, known := s.table.Lookup(path)
 	if !known && s.flights[path] == nil && s.inScope(path, false) {
@@ -1254,6 +1280,13 @@ const renameAwayGrace = 100 * time.Millisecond
 // the next one after the rename. In every other case the source gets its
 // tombstone, ahead of that work, as in renameLost, with the time at of
 // the rename's version.
+//
+// With nothing heard of at the source yet, the tombstone waits
+// renameAwayGrace for the IN_CREATE of a new file there (issue #218): the
+// rename may commit before the editor makes the file, or before its event
+// is handled. It goes out when the time is up, at a barrier's Begin, at
+// Close, or at any other event, scan or scope change that may concern
+// the path (awayEnds); an IN_CREATE in time goes on as above (awayMade).
 func (s *Scheduler) renamedAway(w Work, gen int64, at time.Time) {
 	later := slices.ContainsFunc(s.notes, func(n note) bool { return n.w.Path == w.From || n.w.From == w.From })
 	e, known := s.table.Lookup(w.From)
@@ -1261,7 +1294,56 @@ func (s *Scheduler) renamedAway(w Work, gen int64, at time.Time) {
 		_ = s.table.Upsert(w.From, func(e *Entry) { e.Version, e.Earlier = w.Version, true })
 		return
 	}
-	s.notes = slices.Insert(s.notes, 0, note{w: Work{Kind: WorkTombstone, Path: w.From, Version: w.Version, LastEvent: at}, gen: gen})
+	n := note{w: Work{Kind: WorkTombstone, Path: w.From, Version: w.Version, LastEvent: at}, gen: gen}
+	if !later && !known && s.debts[w.From] == nil && !s.closed && !s.owed(gen) {
+		s.aways[w.From] = away{n: n, due: s.clock(s.now()) + renameAwayGrace}
+		return
+	}
+	s.notes = slices.Insert(s.notes, 0, n)
+}
+
+// away is the tombstone n of the source of a stored rename, held until
+// the clock reaches due (renamedAway).
+type away struct {
+	n   note
+	due time.Duration
+}
+
+// awayEnds sends out the held tombstones whose paths match, ahead of
+// the later work on them.
+func (s *Scheduler) awayEnds(match func(p string) bool) {
+	var ps []string
+	for p := range s.aways {
+		if match(p) {
+			ps = append(ps, p)
+		}
+	}
+	if len(ps) == 0 {
+		return
+	}
+	slices.Sort(ps)
+	out := make([]note, 0, len(ps)+len(s.notes))
+	for _, p := range ps {
+		out = append(out, s.aways[p].n)
+		delete(s.aways, p)
+	}
+	s.notes = append(out, s.notes...)
+}
+
+func all(string) bool { return true }
+
+// awayMade handles the IN_CREATE of the file p, handled by now, whose
+// tombstone was held: the new file goes on with the history of p, as in
+// renamedAway, if it owes a change of the rename's generation or older.
+// Otherwise the tombstone goes out.
+func (s *Scheduler) awayMade(p string, a away) {
+	if d := s.debts[p]; d != nil && d.unread != 0 && d.unread <= a.n.gen {
+		if _, known := s.table.Lookup(p); known {
+			_ = s.table.Upsert(p, func(e *Entry) { e.Version, e.Earlier = a.n.w.Version, true })
+			return
+		}
+	}
+	s.notes = slices.Insert(s.notes, 0, a.n)
 }
 
 // renameLost handles the rename w with the placeholder ph that was not
@@ -1727,6 +1809,7 @@ func (s *Scheduler) Advance() {
 	for _, h := range expired {
 		s.unpaired(h)
 	}
+	s.awayEnds(func(p string) bool { return s.aways[p].due <= s.clock(now) })
 	s.pump(now)
 }
 
@@ -1742,7 +1825,8 @@ func (s *Scheduler) Kick() {
 
 // NextDeadline returns the next time Advance has something to do: a
 // settle deadline, the end of a pairing window, quiet period or delete
-// grace, or the retry of a failed scan. It is in the past when that fell
+// grace, the end of a rename's wait for a new file at its source, or the
+// retry of a failed scan. It is in the past when that fell
 // due and no call has acted on it yet. ok is false when nothing waits
 // for a time. While work that is due waits because the worker refused
 // it, the deadline is at most 10 ms away, so the work is offered again
@@ -1781,6 +1865,9 @@ func (s *Scheduler) NextDeadline() (t time.Time, ok bool) {
 	for _, h := range s.halves {
 		earliest(h.expire)
 	}
+	for _, a := range s.aways {
+		earliest(a.due)
+	}
 	for _, r := range s.scans {
 		consider(r.due)
 	}
@@ -1809,6 +1896,7 @@ func (s *Scheduler) NextDeadline() (t time.Time, ok bool) {
 func (s *Scheduler) SetScope(scope *Scope) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.awayEnds(all)
 	s.scope = scope
 	for p, it := range s.pending {
 		if s.inScope(p, false) {
@@ -1901,6 +1989,7 @@ func (s *Scheduler) Close() []string {
 	defer s.mu.Unlock()
 	if !s.closed {
 		s.closed = true
+		s.awayEnds(all)
 		halves := slices.SortedFunc(maps.Values(s.halves), func(a, b *half) int {
 			if c := cmp.Compare(a.expire, b.expire); c != 0 {
 				return c

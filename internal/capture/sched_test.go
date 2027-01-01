@@ -1835,7 +1835,9 @@ func TestSchedRenameDirty(t *testing.T) {
 		h.after(150 * time.Millisecond)
 		h.want()
 		h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
-		h.want(tomb("a.txt", 7), read("b.txt"))
+		h.want(read("b.txt"))
+		h.after(renameAwayGrace) // a.txt waited for a new file (issue #218)
+		h.want(tomb("a.txt", 7))
 	})
 	t.Run("target", func(t *testing.T) {
 		h := newSched(t)
@@ -1929,6 +1931,8 @@ func TestSchedRenameAway(t *testing.T) {
 		h.mv("a.txt", "b.txt", 5)
 		h.want(renamed("a.txt", "b.txt", 7))
 		h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
+		h.want()
+		h.after(renameAwayGrace) // no new file came (issue #218)
 		h.want(tomb("a.txt", 7))
 	})
 }
@@ -2415,7 +2419,9 @@ func TestSchedRenameThenDelete(t *testing.T) {
 	h.ev(OpDelete, "b.txt")
 	h.want()
 	h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
-	h.want(tomb("a.txt", 7), tomb("b.txt", 8))
+	h.want(tomb("b.txt", 8))
+	h.after(renameAwayGrace) // a.txt waited for a new file (issue #218)
+	h.want(tomb("a.txt", 7))
 }
 
 // TestSchedAtomicSaveTempRead is the regression test of PR 57 review
@@ -2492,7 +2498,9 @@ func TestSchedRenamedFolderGoneBeforeCommit(t *testing.T) {
 		h.s.Scanned(scanOf(dir), res, nil)
 	}
 	h.s.Complete(renamed("e/c", "d/c", 5), Result{Outcome: OutcomeDurable, Version: 6, At: h.clock.now()})
-	h.want(tomb("e/c", 5), Work{Kind: WorkTombstone, Path: "d/c", Version: 6, Reconcile: true})
+	h.want(Work{Kind: WorkTombstone, Path: "d/c", Version: 6, Reconcile: true})
+	h.after(renameAwayGrace) // e/c waited for a new file (issue #218)
+	h.want(tomb("e/c", 5))
 }
 
 // TestSchedRenameOrder is the regression test of the second review of
@@ -2512,7 +2520,9 @@ func TestSchedRenameOrder(t *testing.T) {
 		h.mv("c.txt", "b.txt", 2)
 		h.want()
 		h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
-		h.want(tomb("a.txt", 7), tomb("b.txt", 8), renamed("c.txt", "b.txt", 9))
+		h.want(tomb("b.txt", 8), renamed("c.txt", "b.txt", 9))
+		h.after(renameAwayGrace) // a.txt waited for a new file (issue #218)
+		h.want(tomb("a.txt", 7))
 	})
 	t.Run("mv a b; mv b c; mv d b", func(t *testing.T) {
 		h := newSched(t)
@@ -2526,9 +2536,11 @@ func TestSchedRenameOrder(t *testing.T) {
 		h.mv("d.txt", "b.txt", 3)
 		h.want()
 		h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
-		h.want(tomb("a.txt", 7), renamed("b.txt", "c.txt", 8))
+		h.want(renamed("b.txt", "c.txt", 8))
 		h.s.Complete(renamed("b.txt", "c.txt", 8), durableResult(Stat{}, 9))
 		h.want(tomb("b.txt", 8), renamed("d.txt", "b.txt", 20))
+		h.after(renameAwayGrace) // a.txt waited for a new file (issue #218)
+		h.want(tomb("a.txt", 7))
 	})
 	t.Run("mv a b; mv b c; rm c", func(t *testing.T) {
 		h := newSched(t)
@@ -2540,9 +2552,11 @@ func TestSchedRenameOrder(t *testing.T) {
 		h.rm("c.txt")
 		h.want()
 		h.s.Complete(renamed("a.txt", "b.txt", 7), durableResult(Stat{}, 8))
-		h.want(tomb("a.txt", 7), renamed("b.txt", "c.txt", 8))
+		h.want(renamed("b.txt", "c.txt", 8))
 		h.s.Complete(renamed("b.txt", "c.txt", 8), durableResult(Stat{}, 9))
-		h.want(tomb("b.txt", 8), tomb("c.txt", 9))
+		h.want(tomb("c.txt", 9))
+		h.after(renameAwayGrace) // a.txt and b.txt waited for new files (issue #218)
+		h.want(tomb("a.txt", 7), tomb("b.txt", 8))
 	})
 }
 
