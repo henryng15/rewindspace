@@ -11,13 +11,22 @@ for p in $(GOFLAGS=-e go list ./... 2>/dev/null); do
   n="${p#github.com/henryng15/rewindspace/}"
   f="$log/$(echo "$n" | tr / _)"
   b=ok; v=ok; t=ok
-  CGO_ENABLED=0 go build "$p" >"$f.build" 2>&1 || b=FAIL
+  if [ -n "$(go list -e -f '{{join .GoFiles " "}}' "$p")" ]; then
+    CGO_ENABLED=0 go build "$p" >"$f.build" 2>&1 || b=FAIL
+  else
+    b="test files only"
+  fi
   go vet "$p" >"$f.vet" 2>&1 || v=FAIL
   go test -timeout 5m "$p" >"$f.test" 2>&1 || t=FAIL
   echo "| $n | $b | $v | $t |"
 done
 echo
-for f in "$log"/*; do
+echo "### every compile error of internal/capture (go build -gcflags=-e)"
+echo '```'
+CGO_ENABLED=0 go build -gcflags=-e ./internal/capture 2>&1 | head -80
+echo '```'
+# The .build and .vet logs repeat the same compile errors.
+for f in "$log"/*.test; do
   grep -qE '^(FAIL|--- FAIL|panic:|#)|FAIL' "$f" || continue
   echo "### $(basename "$f")"
   echo '```'

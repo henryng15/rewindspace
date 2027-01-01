@@ -154,7 +154,7 @@ func timestamps(dir string) {
 		}
 	}
 	say("create+delete %d files: inode numbers reused %d, not increasing %d, first %d, last %d, nonzero st_gen %d", n, reused, lower, first, prevIno, gens)
-	say("volume supports 64-bit ids and persistent ids: %s", volCaps(dir))
+	say("volume: %s", volCaps(dir))
 }
 
 func volCaps(dir string) string {
@@ -190,4 +190,22 @@ func mmapStamps(dir string) {
 	must(unix.Munmap(m))
 	m4, c4 := stamps()
 	say("third store + munmap, no msync: mtime changed %v, ctime changed %v", m4 != m3, c4 != c3)
+
+	// A store that is never msynced, on a page already dirtied and cleaned:
+	// when does a stamp move while the mapping stays open?
+	m, err = unix.Mmap(fd, 0, 4, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	must(err)
+	defer func() { _ = unix.Munmap(m) }()
+	m[0] = 'a'
+	must(unix.Msync(m, unix.MS_SYNC))
+	time.Sleep(20 * time.Millisecond)
+	m5, c5 := stamps()
+	m[0] = 'b'
+	b, err := os.ReadFile(p)
+	must(err)
+	m6, c6 := stamps()
+	say("store on an open mapping: read(2) sees it %v, mtime changed %v, ctime changed %v", b[0] == 'b', m6 != m5, c6 != c5)
+	time.Sleep(40 * time.Second)
+	m7, c7 := stamps()
+	say("40 s later, still no msync: mtime changed %v, ctime changed %v", m7 != m5, c7 != c5)
 }

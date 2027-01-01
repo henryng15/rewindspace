@@ -37,13 +37,13 @@ func full(path string) string {
 		st.Mode&0o7777, st.Uid, st.Gid, st.Flags, xattrs(path), rsrc, acl, st.Mtim.Sec, st.Btim.Sec, st.Nlink)
 }
 
-func decorate(p string) {
+func decorate(p, acl string) {
 	write(p, "original")
 	must(os.Chmod(p, 0o750))
 	must(unix.Setxattr(p, "user.test", []byte("v"), 0))
 	must(unix.Setxattr(p, "com.apple.quarantine", []byte("0083;00000000;s8;"), 0))
 	must(os.WriteFile(p+"/..namedfork/rsrc", []byte("resource"), 0o644))
-	say("chmod +a: %q", out("chmod", "+a", "everyone deny delete", p))
+	say("chmod +a: %q", out("chmod", "+a", acl, p))
 	must(unix.Chflags(p, unix.UF_HIDDEN|unix.UF_NODUMP))
 }
 
@@ -55,7 +55,7 @@ func meta(dir string) {
 	say("echo from /bin/sh: %s xattrs %v", out("sh", "-c", "echo x > '"+dir+"/shfile'"), xattrs(dir+"/shfile"))
 
 	p := dir + "/f"
-	decorate(p)
+	decorate(p, "everyone deny delete")
 	say("original: %s", full(p))
 
 	// Write a temp file and rename it over the original, as the restore does.
@@ -66,11 +66,22 @@ func meta(dir string) {
 	say("rename temp over it (ACL deny delete set): %s", en(err))
 	say("after: %s", full(p))
 
+	// The same without the deny entry, so that the rename succeeds.
+	a := dir + "/a"
+	decorate(a, "everyone allow read")
+	say("original with an allow ACL: %s", full(a))
+	write(a+".tmp", "restored")
+	say("rename temp over it: %s", en(os.Rename(a+".tmp", a)))
+	say("after write + rename: %s", full(a))
+
 	// Clone keeps metadata, so a restore could clone the target's metadata.
 	q := dir + "/g"
-	decorate(q)
+	decorate(q, "everyone deny delete")
 	must(unix.Clonefile(q, dir+"/g.clone", 0))
 	say("clonefile of the original: %s", full(dir+"/g.clone"))
+
+	must(unix.Clonefile(q, dir+"/g.clone-acl", 4 /* CLONE_ACL */))
+	say("clonefile with CLONE_ACL: %s", full(dir+"/g.clone-acl"))
 
 	// RENAME_SWAP keeps metadata with its inode.
 	write(dir+"/other", "other")

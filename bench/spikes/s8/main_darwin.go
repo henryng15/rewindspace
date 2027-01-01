@@ -88,6 +88,9 @@ func en(err error) string {
 	}
 	var e syscall.Errno
 	if errors.As(err, &e) {
+		if e == 107 {
+			return "ENOTCAPABLE" // sys/errno.h; x/sys has no name for it
+		}
 		if n := unix.ErrnoName(e); n != "" {
 			return n
 		}
@@ -106,9 +109,6 @@ func out(name string, args ...string) string {
 	return s
 }
 
-// block prints text as a fenced block.
-func block(s string) { fmt.Printf("\n```\n%s\n```\n\n", s) }
-
 func write(path, content string) {
 	must(os.WriteFile(path, []byte(content), 0o644))
 }
@@ -116,6 +116,7 @@ func write(path, content string) {
 func fdPath(fd int) (string, error) {
 	var buf [1024]byte
 	// F_GETPATH takes a pointer, which FcntlInt cannot pass safely.
+	//lint:ignore SA1019 a probe; x/sys has no F_GETPATH wrapper
 	if _, _, errno := unix.Syscall(unix.SYS_FCNTL, uintptr(fd), unix.F_GETPATH, uintptr(ptr(&buf[0]))); errno != 0 {
 		return "", errno
 	}
@@ -141,6 +142,7 @@ func facts(dir string) {
 	must(unix.Statfs(dir, &st))
 	say("work folder filesystem: %s on %s from %s, flags %s", cstr(st.Fstypename[:]), cstr(st.Mntonname[:]), cstr(st.Mntfromname[:]), mntFlags(st.Flags))
 	say("uid %d (root: %v)", os.Getuid(), os.Getuid() == 0)
+	say("errno 107 in the SDK: %s", out("sh", "-c", "grep -w 107 \"$(xcrun --show-sdk-path)/usr/include/sys/errno.h\" | head -2"))
 }
 
 func cstr(b []byte) string { return unix.ByteSliceToString(b) }

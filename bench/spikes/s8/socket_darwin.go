@@ -108,7 +108,7 @@ func socket(dir string) {
 		_ = unix.Close(c)
 	}
 	// Another user: folder and socket permissions.
-	say("other user connect, socket 0600 in a 0700 folder: %s", out("sudo", "-n", "-u", "nobody", "nc", "-U", "-w", "1", dir+"/peer.sock"))
+	say("other user connect, socket 0600 in a 0700 folder: %s", out("sudo", "-n", "-u", "nobody", "nc", "-v", "-U", "-w", "1", dir+"/peer.sock"))
 
 	say("dirhelper job: %s", strings.Join(strings.Fields(out("plutil", "-p", "/System/Library/LaunchDaemons/com.apple.bsd.dirhelper.plist")), " "))
 	say("periodic daily scripts: %q", out("ls", "/etc/periodic/daily"))

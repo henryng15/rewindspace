@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -228,5 +229,7 @@ func handle(dir string) {
 	buf := make([]byte, 100)
 	n, err := unix.Readlinkat(lfd, "", buf)
 	say("readlinkat(symlink handle, \"\"): %s %q", en(err), buf[:max(n, 0)])
+	n, err = call(freadlinkAddr, uintptr(lfd), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	say("freadlink(symlink handle): %s %q", en(err), buf[:max(n, 0)])
 	_ = unix.Close(lfd)
 }

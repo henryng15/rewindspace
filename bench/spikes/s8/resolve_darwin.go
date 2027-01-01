@@ -165,12 +165,19 @@ func resolve(dir string) {
 		{"SYMLINK below a linked dir", unix.O_SYMLINK, "in/f"},
 		{"BENEATH|SYMLINK on an escaping link", beneath | unix.O_SYMLINK, "out"},
 		{"NOFOLLOW_ANY absolute via /tmp", nfa, "/tmp"},
+		{"BENEATH|NOFOLLOW_ANY|SYMLINK on a link", beneath | nfa | unix.O_SYMLINK, "flink"},
+		{"BENEATH|NOFOLLOW_ANY|SYMLINK on an escaping link", beneath | nfa | unix.O_SYMLINK, "out"},
+		{"BENEATH|NOFOLLOW_ANY|SYMLINK below a linked dir", beneath | nfa | unix.O_SYMLINK, "in/f"},
 	} {
 		fd, err := unix.Openat(rootFD, c.path, unix.O_RDONLY|unix.O_NONBLOCK|c.flags, 0)
-		say("%s (%s): %s", c.name, c.path, en(err))
+		got := en(err)
 		if err == nil {
+			var st unix.Stat_t
+			must(unix.Fstat(fd, &st))
+			got += ", fd is a " + typeName(st.Mode)
 			_ = unix.Close(fd)
 		}
+		say("%s (%s): %s", c.name, c.path, got)
 	}
 
 	// Path-based calls that stand in for the *at calls on an O_PATH handle.

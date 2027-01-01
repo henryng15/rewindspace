@@ -32,3 +32,8 @@ TEXT libc_getpeereid_trampoline<>(SB),NOSPLIT,$0-0
 	JMP	libc_getpeereid(SB)
 GLOBL	·getpeereidAddr(SB), RODATA, $8
 DATA	·getpeereidAddr(SB)/8, $libc_getpeereid_trampoline<>(SB)
+
+TEXT libc_freadlink_trampoline<>(SB),NOSPLIT,$0-0
+	JMP	libc_freadlink(SB)
+GLOBL	·freadlinkAddr(SB), RODATA, $8
+DATA	·freadlinkAddr(SB)/8, $libc_freadlink_trampoline<>(SB)

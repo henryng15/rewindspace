@@ -199,7 +199,7 @@ func nfs(dir string) {
 		say("nfsd: %s", strings.ReplaceAll(s, "\n", "; "))
 	}
 	time.Sleep(3 * time.Second)
-	s := out("sudo", "-n", "mount_nfs", "-o", "vers=3,resvport,soft,timeo=10,retrans=2", "localhost:"+src, mnt)
+	s := out("sudo", "-n", "mount_nfs", "-o", "vers=3,resvport,nolocks,soft,timeo=10,retrans=2", "localhost:"+src, mnt)
 	if s != "" {
 		say("mount_nfs: %s", s)
 		return
