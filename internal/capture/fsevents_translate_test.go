@@ -411,38 +411,68 @@ func TestTranslateRenameOverMissed(t *testing.T) {
 
 // Scenario S-07 on macOS (T1.10.6): vim with backupcopy=no renames
 // notes.txt to notes.txt~, writes a new notes.txt and deletes the backup.
-// The translator reports the new file at the old name as made there, as
-// inotify does with IN_CREATE, so the path keeps its history, also when the
-// rename is stored before the new file's record comes: no tombstone
-// between the saves.
+// The records are those of one save on macos-15: the backup's rename comes
+// only in the record of its removal, 16 ids after the old name, with the
+// new file's record in between. They still make a rename, and the new file
+// is made at the old name, as inotify reports them, so the path keeps its
+// history: no tombstone between the saves.
 func TestTranslateRenameAwaySave(t *testing.T) {
-	const isFile = 0x00010000
+	const (
+		isFile = 0x00010000
+		meta   = 0x00000400 | 0x00004000 // InodeMetaMod, ChangeOwner
+	)
 	want := []string{"moved_from notes.txt #1", "moved_to notes.txt~ #1", "create notes.txt", "close_write notes.txt", "delete notes.txt~"}
-	// recs are the records of one save: the old name, the backup, the new
-	// file (the flags of a path add up) and the deleted backup. made says
-	// that lstat finds the new file at the old name.
-	recs := func(old, inode uint64, made bool) []fsRecord {
-		var at fsStat
-		if made {
-			at = fsStat{Exists: true, Inode: inode}
-		}
+	// save returns the records of one save of the file with inode old,
+	// whose new file has inode inode.
+	save := func(old, inode uint64) []fsRecord {
+		made := fsStat{Exists: true, Inode: inode}
 		return []fsRecord{
-			{Path: "notes.txt", Flags: isFile | fsRenamed, ID: 10, Inode: old, Now: at},
-			{Path: "notes.txt~", Flags: isFile | fsRenamed, ID: 11, Inode: old, Now: fsStat{Exists: !made, Inode: old}},
-			{Path: "notes.txt", Flags: isFile | fsCreated | fsRenamed | fsModified, ID: 12, Inode: inode, Now: fsStat{Exists: true, Inode: inode}},
-			{Path: "notes.txt~", Flags: isFile | fsRenamed | fsRemoved, ID: 13, Inode: old},
+			{Path: "notes.txt", Flags: isFile | fsCreated | fsRenamed | fsModified, ID: 33314197, Inode: old, Now: made},
+			{Path: "notes.txt", Flags: isFile | fsCreated | fsModified | meta, ID: 33314210, Inode: inode, Now: made},
+			{Path: "notes.txt~", Flags: isFile | fsRenamed | fsRemoved, ID: 33314213, Inode: old},
 		}
 	}
-	t.Run("one delivery", func(t *testing.T) {
+	t.Run("events", func(t *testing.T) {
 		tr := newFSTranslator(7)
 		now := time.Unix(100, 0)
-		out, _ := tr.translate(recs(1, 2, true), now)
+		out, _ := tr.translate(save(3590814, 3590852), now)
 		out = append(out, tr.expire(now.Add(movePairWindow))...)
 		if g := show(out); !slices.Equal(g, want) {
 			t.Errorf("events:\n got %q\nwant %q", g, want)
 		}
 	})
-	t.Run("rename stored before the new file", func(t *testing.T) {
+	t.Run("history", func(t *testing.T) {
+		h := newSched(t)
+		put(t, h.root, "notes.txt", "v1")
+		h.durable("notes.txt", 7)
+		old := diskStat(t, h.root, "notes.txt").Inode
+		if err := os.Rename(filepath.Join(h.root, "notes.txt"), filepath.Join(h.root, "notes.txt~")); err != nil {
+			t.Fatal(err)
+		}
+		put(t, h.root, "notes.txt", "v1 and v2")
+		if err := os.Remove(filepath.Join(h.root, "notes.txt~")); err != nil {
+			t.Fatal(err)
+		}
+		tr := newFSTranslator(7)
+		out, _ := tr.translate(save(old, diskStat(t, h.root, "notes.txt").Inode), h.clock.now())
+		for _, e := range append(out, tr.expire(h.clock.now().Add(movePairWindow))...) {
+			h.s.Event(e)
+		}
+		h.want(renamed("notes.txt", "notes.txt~", 7))
+		at := h.clock.now()
+		h.s.Complete(renamed("notes.txt", "notes.txt~", 7), durableResult(Stat{}, 8))
+		// The backup was gone when its events were handled, which gives
+		// it a missed marker as on Linux.
+		h.want(missed("notes.txt~", at), tomb("notes.txt~", 8))
+		if e, _ := h.tab.Lookup("notes.txt"); e.Version != 7 {
+			t.Errorf("entry of the new notes.txt %+v, want the version 7 of the earlier file", e)
+		}
+		h.after(time.Second)
+		h.want(read("notes.txt"))
+	})
+	// The rename is stored before the scheduler hears of the new file: the
+	// source's tombstone waits for an IN_CREATE (issue #218).
+	t.Run("new file in a later delivery", func(t *testing.T) {
 		h := newSched(t)
 		put(t, h.root, "notes.txt", "v1")
 		h.durable("notes.txt", 7)
@@ -458,10 +488,10 @@ func TestTranslateRenameAwaySave(t *testing.T) {
 				h.s.Event(e)
 			}
 		}
-		// The first delivery holds the rename only: lstat finds no file at
-		// the old name yet.
-		r := recs(old, 0, false)
-		out, _ := tr.translate(r[:2], h.clock.now())
+		out, _ := tr.translate([]fsRecord{
+			{Path: "notes.txt", Flags: isFile | fsRenamed, ID: 10, Inode: old},
+			{Path: "notes.txt~", Flags: isFile | fsRenamed, ID: 11, Inode: old, Now: fsStat{Exists: true, Inode: old}},
+		}, h.clock.now())
 		feed(out)
 		h.want(renamed("notes.txt", "notes.txt~", 7))
 		h.s.Complete(renamed("notes.txt", "notes.txt~", 7), durableResult(Stat{}, 8))
@@ -472,8 +502,11 @@ func TestTranslateRenameAwaySave(t *testing.T) {
 		if err := os.Remove(filepath.Join(h.root, "notes.txt~")); err != nil {
 			t.Fatal(err)
 		}
-		r = recs(old, diskStat(t, h.root, "notes.txt").Inode, true)
-		out, _ = tr.translate(r[2:], h.clock.now())
+		inode := diskStat(t, h.root, "notes.txt").Inode
+		out, _ = tr.translate([]fsRecord{
+			{Path: "notes.txt", Flags: isFile | fsCreated | fsModified | meta, ID: 24, Inode: inode, Now: fsStat{Exists: true, Inode: inode}},
+			{Path: "notes.txt~", Flags: isFile | fsRenamed | fsRemoved, ID: 27, Inode: old},
+		}, h.clock.now())
 		feed(out)
 		feed(tr.expire(h.clock.now().Add(movePairWindow)))
 		if g := show(got); !slices.Equal(g, want) {

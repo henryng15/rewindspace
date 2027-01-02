@@ -68,6 +68,9 @@ type fsTranslator struct {
 	// left is the old name of the last pair. inotify reports a file made
 	// there with IN_CREATE, which a rename-away save needs (S-07).
 	left fsRecord
+	// paired holds the ids of the records of the delivery that are the
+	// new names of renames already reported (partner).
+	paired map[uint64]bool
 }
 
 // newFSTranslator returns a translator for the stream of the root
@@ -84,7 +87,8 @@ func newFSTranslator(rootInode uint64) *fsTranslator {
 // The flags of a record add up over the life of a file, so they only say
 // where to look; the lstat result and the inode say what is there.
 func (t *fsTranslator) translate(recs []fsRecord, now time.Time) (out []Event, mounts bool) {
-	for _, r := range recs {
+	defer clear(t.paired)
+	for i, r := range recs {
 		switch {
 		case r.Flags&(fsMustScanSubDirs|fsUserDropped|fsKernelDropped) != 0:
 			// A held record stays: the one that decides it can still come.
@@ -97,16 +101,17 @@ func (t *fsTranslator) translate(recs []fsRecord, now time.Time) (out []Event, m
 		case r.Flags&(fsMount|fsUnmount) != 0:
 			mounts = true
 		case r.Path != ".":
-			out = t.file(r, now, out)
+			out = t.file(r, recs[i+1:], now, out)
 		}
 	}
 	return out, mounts
 }
 
-// file translates a record of an entry below the root. A held record is
-// paired or decided by r however long ago it came: the ids are stronger
-// than the time r is handled at.
-func (t *fsTranslator) file(r fsRecord, now time.Time, out []Event) []Event {
+// file translates a record of an entry below the root, with rest the
+// records of the delivery after it. A held record is paired or decided by r
+// however long ago it came: the ids are stronger than the time r is handled
+// at.
+func (t *fsTranslator) file(r fsRecord, rest []fsRecord, now time.Time, out []Event) []Event {
 	holds := r.holds()
 	renamed := r.Flags&fsRenamed != 0
 	// The two records of a rename follow each other, old name first, with
@@ -134,6 +139,22 @@ func (t *fsTranslator) file(r fsRecord, now time.Time, out []Event) []Event {
 		return append(out, Event{Op: OpMovedTo, Path: t.held.Path, Cookie: t.cookie})
 	}
 	out = t.flush(out)
+	if t.paired[r.ID] {
+		// The new name of a rename reported at its old name.
+		delete(t.paired, r.ID)
+		t.landed = r
+		switch {
+		case !holds:
+			out = append(out, Event{Op: OpDelete, Path: r.Path, Dir: r.dir()})
+			if r.Now.Exists {
+				out = append(out, Event{Op: OpCreate, Path: r.Path, Dir: r.Now.Dir})
+			}
+		case !r.Now.Dir && r.Flags&fsModified != 0:
+			// Its flags may tell of a write after the rename.
+			out = append(out, Event{Op: OpCloseWrite, Path: r.Path})
+		}
+		return out
+	}
 	if r.replacedBy(t.landed) {
 		return out // the move to its name said so
 	}
@@ -141,13 +162,24 @@ func (t *fsTranslator) file(r fsRecord, now time.Time, out []Event) []Event {
 	// was made there after the rename.
 	made := false
 	if r.Path == t.left.Path {
-		made = r.holds() && r.Now.Inode != t.left.Inode
+		made = r.Now.Exists && r.Now.Inode != t.left.Inode
 		t.left = fsRecord{}
 	}
 	if made {
 		out = append(out, Event{Op: OpCreate, Path: r.Path, Dir: r.Now.Dir})
 	}
 	if renamed && !holds {
+		if p, ok := partner(r, rest); ok {
+			t.cookie++
+			dir := p.dir()
+			if t.paired == nil {
+				t.paired = map[uint64]bool{}
+			}
+			t.paired[p.ID], t.left = true, r
+			return append(out,
+				Event{Op: OpMovedFrom, Path: r.Path, Dir: dir, Cookie: t.cookie},
+				Event{Op: OpMovedTo, Path: p.Path, Dir: dir, Cookie: t.cookie})
+		}
 		t.hold(r, now)
 		return out
 	}
@@ -177,6 +209,28 @@ func (t *fsTranslator) file(r fsRecord, now time.Time, out []Event) []Event {
 		e.Op = OpCreate
 	}
 	return append(out, e)
+}
+
+// partner returns the record of rest that is the new name of the rename
+// whose old name r is, when it does not follow r as the two records of a
+// rename do. FSEvents then reports the new name only in a later record of
+// that path, with the changes after the rename: vim's backup, renamed and
+// then removed, comes 16 ids after the old name (S-07 on macos-15). It is
+// the first record of another path with the Renamed flag and r's inode.
+func partner(r fsRecord, rest []fsRecord) (fsRecord, bool) {
+	if r.Inode == 0 {
+		return fsRecord{}, false
+	}
+	for i, p := range rest {
+		if p.Flags&fsRenamed == 0 || p.Inode != r.Inode || p.ID <= r.ID || p.Path == r.Path || p.Path == "" || p.Path == "." {
+			continue
+		}
+		if i == 0 && p.ID-r.ID <= pairIDGap {
+			return fsRecord{}, false // the next record pairs it
+		}
+		return p, true
+	}
+	return fsRecord{}, false
 }
 
 // hold keeps r until the next record or movePairWindow.
