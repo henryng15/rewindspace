@@ -124,8 +124,9 @@ func (t *fsTranslator) file(r fsRecord, now time.Time, out []Event) []Event {
 	// A rename over a file also reports the replaced file at the new name,
 	// right after the moved one. The moved file may have left that name
 	// again before the lstat (replaced once more): the later records say
-	// so, and the replaced file, being gone, carries the renamed flag.
-	if t.waiting && r.replacedBy(t.held) && (t.held.holds() || renamed && !holds) {
+	// so, and the replaced file, being gone, carries the renamed flag. A
+	// folder that left is a move away: its files get their tombstones.
+	if t.waiting && r.replacedBy(t.held) && (t.held.holds() || renamed && !holds && !t.held.dir()) {
 		// The moved file has no old name here, and the scheduler has to
 		// hear of the replacement: an unread change of the old file is lost.
 		t.waiting = false
