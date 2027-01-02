@@ -181,7 +181,12 @@ func TestPeriodicScanStaysProtected(t *testing.T) {
 // The sync folders that a crash left in the state folder are removed at the
 // start of the daemon, which holds the lock.
 func TestRunRemovesStaleSyncFolders(t *testing.T) {
-	dir := realTemp(t)
+	// A short path: a socket's is at most 104 bytes on macOS.
+	dir, err := os.MkdirTemp("", "r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	p := Paths{StateDir: filepath.Join(dir, "run"), LogDir: filepath.Join(dir, "logs"), DataDir: filepath.Join(dir, "data")}
 	stale, other := filepath.Join(p.StateDir, "sync-123"), filepath.Join(p.StateDir, "other")
 	writeFile(t, filepath.Join(stale, "1"), "x")
