@@ -1,5 +1,7 @@
 package capture
 
+import "golang.org/x/sys/unix"
+
 // LstatBorn is the lstat of rel beneath root, with no link followed, and
 // its birth time in ns, 0 when the filesystem does not give one. The
 // worker asks it for a second read that found another content, to tell
@@ -11,5 +13,15 @@ package capture
 // so a moved one never does that, and APFS gives no inode number twice
 // (S8), so another file has another inode.
 func LstatBorn(root, rel string) (Stat, int64, error) {
-	return Stat{}, 0, nil // not implemented
+	var st Stat
+	var birth int64
+	err := beneath(root, rel, func(dirFD int, name string) error {
+		var x unix.Stat_t
+		if err := unix.Fstatat(dirFD, name, &x, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return err
+		}
+		st, birth = statOf(&x), x.Btim.Nano()
+		return nil
+	})
+	return st, birth, err
 }
