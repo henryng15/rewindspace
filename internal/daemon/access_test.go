@@ -1,0 +1,164 @@
+package daemon
+
+// Denied and cloud folders (T1.10.5), with the checks of macOS injected.
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/henryng15/rewindspace/internal/mounts"
+	"github.com/henryng15/rewindspace/internal/proto"
+)
+
+// fastListing shortens the time limit of a listing of a root.
+func fastListing(t *testing.T) {
+	t.Helper()
+	d := listTimeout
+	listTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { listTimeout = d })
+}
+
+// checkedRegistry is a started registry on dataDir whose listing of a root
+// is list.
+func checkedRegistry(t *testing.T, dataDir string, kc *memKeychain, list func(string) error) *registry {
+	t.Helper()
+	r := newRegistry(dataDir, kc, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	r.readMounts = func() ([]mounts.Mount, error) { return rootExt4, nil }
+	r.fakeMountIDs = true
+	r.listRoot = list
+	r.start(context.Background())
+	t.Cleanup(r.stop)
+	return r
+}
+
+func wantDenied(t *testing.T, what, root string, rerr *rpcError) {
+	t.Helper()
+	if rerr == nil || rerr.Code != proto.CodeFolderAccessDenied || rerr.Data != (proto.FolderAccessDeniedData{Root: root}) {
+		t.Fatalf("%s = %+v, want folder_access_denied for %s", what, rerr, root)
+	}
+}
+
+func deniedStatus(res proto.WorkspaceStatusResult) bool {
+	return res.State == proto.StateUnprotected && slices.Contains(causes(res), "folder_access_denied")
+}
+
+func TestRootDeniedUnprotected(t *testing.T) {
+	for _, how := range []string{"EPERM", "blocked open"} {
+		t.Run(how, func(t *testing.T) {
+			fastStatus(t)
+			fastListing(t)
+			var deny atomic.Bool
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			var allowed atomic.Pointer[chan struct{}]
+			ch := make(chan struct{})
+			allowed.Store(&ch)
+			list := func(dir string) error {
+				if !deny.Load() {
+					return nil
+				}
+				if how == "EPERM" {
+					return &os.PathError{Op: "open", Path: dir, Err: syscall.EPERM}
+				}
+				select { // the user does not answer the prompt
+				case <-*allowed.Load():
+				case <-release:
+				}
+				return nil
+			}
+			allow := func() {
+				deny.Store(false)
+				close(*allowed.Load())
+			}
+			dataDir, kc := filepath.Join(t.TempDir(), "data"), &memKeychain{items: map[string]string{}}
+			root := realTemp(t)
+			ctx := context.Background()
+			params := proto.WorkspaceRegisterParams{Root: root}
+
+			// A denied folder is not registered.
+			r := checkedRegistry(t, dataDir, kc, list)
+			deny.Store(true)
+			start := time.Now()
+			_, rerr := r.probe(ctx, proto.WorkspaceProbeParams{Root: root})
+			wantDenied(t, "probe", root, rerr)
+			_, rerr = r.register(ctx, params)
+			wantDenied(t, "register", root, rerr)
+			if d := time.Since(start); d > 5*time.Second {
+				t.Fatalf("probe and register took %v", d)
+			}
+			if len(r.roots) != 0 {
+				t.Fatalf("roots = %v, want none", r.roots)
+			}
+
+			// A later denial makes the workspace Unprotected.
+			allow()
+			res, rerr := r.register(ctx, params)
+			if rerr != nil {
+				t.Fatalf("register: %+v", rerr)
+			}
+			id := res.WorkspaceID
+			waitStatus(t, r, id, inState(proto.StateProtected))
+			next := make(chan struct{})
+			allowed.Store(&next)
+			deny.Store(true)
+			waitStatus(t, r, id, deniedStatus)
+			if gaps := gapsOf(t, r, id); !hasGap(gaps, "folder_access_denied", "", true) {
+				t.Errorf("gaps = %+v, want an open folder_access_denied gap", gaps)
+			}
+			b, rerr := r.barrier(ctx, proto.CheckpointBarrierParams{WorkspaceID: id, TimeoutMS: 5000})
+			if rerr != nil || b.BarrierOK || !slices.Contains(b.Gaps, proto.BarrierGap{Path: ".", Reason: proto.BarrierPermissionDenied}) {
+				t.Errorf("barrier = %+v, %+v; want not ok with permission_denied", b, rerr)
+			}
+			allow()
+			waitStatus(t, r, id, inState(proto.StateProtected))
+
+			// A daemon that starts while the folder is denied does not
+			// capture it, keeps the id, and starts once it may read it.
+			r.stop()
+			next = make(chan struct{})
+			allowed.Store(&next)
+			deny.Store(true)
+			r = checkedRegistry(t, dataDir, kc, list)
+			res, rerr = r.register(ctx, params)
+			if rerr != nil || res.WorkspaceID != id {
+				t.Fatalf("register of a registered denied root = %+v, %+v; want %s", res, rerr, id)
+			}
+			if st := statusOf(t, r, id); !deniedStatus(st) {
+				t.Fatalf("status = %+v, want unprotected with folder_access_denied", st)
+			}
+			allow()
+			waitStatus(t, r, id, inState(proto.StateProtected))
+		})
+	}
+}
+
+func TestCloudRootRefused(t *testing.T) {
+	r := testRegistry(t, rootExt4)
+	root := realTemp(t)
+	r.cloudRoot = func(p string) bool { return p == root }
+	r.listRoot = func(dir string) error {
+		t.Errorf("a cloud folder was listed: %s", dir)
+		return nil
+	}
+	ctx := context.Background()
+	pr, rerr := r.probe(ctx, proto.WorkspaceProbeParams{Root: root})
+	if rerr != nil || pr.Supported || pr.Reason != mounts.CloudReason || pr.Estimate != nil {
+		t.Errorf("probe = %+v, %+v; want unsupported with the cloud copy", pr, rerr)
+	}
+	_, rerr = r.register(ctx, proto.WorkspaceRegisterParams{Root: root})
+	want := proto.UnsupportedFilesystemData{Root: root, FSType: "ext4", Reason: mounts.CloudReason}
+	if rerr == nil || rerr.Code != proto.CodeUnsupportedFilesystem || rerr.Data != want {
+		t.Errorf("register = %+v, want unsupported_filesystem with %+v", rerr, want)
+	}
+	if len(r.roots) != 0 {
+		t.Errorf("roots = %v, want none", r.roots)
+	}
+}

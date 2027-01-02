@@ -64,6 +64,7 @@ describe("reasonText (EXPERIENCE status reasons)", () => {
         reason("store_permissions"),
         "The history store is not used: a folder or file in it is open to other users or cannot be checked",
       ],
+      [reason("folder_access_denied"), "macOS does not let Rewindspace read this folder. New changes are not captured"],
       [reason("store_disk_full"), "The disk holding the history is full"],
       [reason("store_deleted"), "The history store was deleted. Earlier history is gone"],
       [

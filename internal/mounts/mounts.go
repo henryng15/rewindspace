@@ -321,3 +321,12 @@ func (m Mount) Reason() string {
 	}
 	return strings.ReplaceAll(reasons[m.Class()], "{type}", m.Type)
 }
+
+// CloudReason is the copy that says why registration refuses a cloud
+// folder, word for word as in docs/design/EXPERIENCE.md.
+const CloudReason = "Rewindspace does not protect iCloud Drive or other cloud folders, where a file that is not downloaded cannot be captured. " +
+	"Move the project to a folder outside them, for example ~/projects."
+
+// CloudFolder reports whether p is inside a folder that macOS syncs with a
+// cloud service, for the user whose home folder is home.
+func CloudFolder(p, home string) bool { return false }

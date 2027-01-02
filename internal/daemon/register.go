@@ -69,7 +69,12 @@ type registry struct {
 	// count, and the uid and pid whose watches count.
 	readMounts func() ([]mounts.Mount, error)
 	procFS     fs.FS
-	uid, pid   int
+	// listRoot lists a root, to see that the daemon may read it, and
+	// cloudRoot says that a root is in a cloud folder. Both are set on
+	// macOS only (spec 6.3 and 7), and are seams for tests.
+	listRoot  func(string) error
+	cloudRoot func(string) bool
+	uid, pid  int
 
 	// mu makes registrations run one at a time, so two calls for one
 	// root get one id. It guards loaded, roots, refused, unreadable and
