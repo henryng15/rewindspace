@@ -312,7 +312,7 @@ func fdinfoWatch(t *testing.T, wd int, path string) string {
 		t.Fatal(err)
 	}
 	st := fi.Sys().(*syscall.Stat_t)
-	sdev := unix.Major(st.Dev)<<20 | unix.Minor(st.Dev)
+	sdev := unix.Major(uint64(st.Dev))<<20 | unix.Minor(uint64(st.Dev))
 	return fmt.Sprintf("inotify wd:%x ino:%x sdev:%x mask:4000fc6 ignored_mask:0\n", wd, st.Ino, sdev)
 }
 
