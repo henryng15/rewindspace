@@ -217,6 +217,7 @@ const DOWNTIME_LIMITS =
 const PLAIN_CAUSES: readonly StatusCause[] = [
   "capture_slow",
   "memory_ceiling",
+  "folder_access_denied",
   "store_permissions",
   "store_disk_full",
   "store_deleted",

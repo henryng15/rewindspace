@@ -58,6 +58,7 @@ const (
 	causeWorkspaceUnreadable = "workspace_unreadable"
 	causeUnregistered        = "unregistered" // T1.2.17
 	causeDisabled            = "disabled"     // T1.2.23, rewindspace.enabled false
+	causeFolderAccess        = "folder_access_denied"
 )
 
 // Gap reasons that are not cause ids.
@@ -119,6 +120,7 @@ type statusInput struct {
 	unsupportedFS                                   bool
 	unregistered                                    bool // T1.2.17
 	disabled                                        bool // T1.2.23
+	folderDenied                                    bool // T1.10.5
 }
 
 // quotaCount is the count of quota_reached: none while all content is
@@ -160,6 +162,7 @@ func evaluate(in statusInput) (string, []proto.StatusReason, proto.UnprotectedCo
 		add(in.storeDeleted, causeStoreDeleted, 0),
 		add(in.storeDamaged, causeStoreDamaged, 0),
 		add(in.unsupportedFS, causeUnsupportedFS, 0),
+		add(in.folderDenied, causeFolderAccess, 0),
 		add(in.quotaReached > 0 || in.quotaAll, causeQuotaReached, quotaCount(in)),
 		add(in.unregistered, causeUnregistered, 0),
 		add(in.disabled, causeDisabled, 0),
@@ -378,10 +381,25 @@ func (c *wsCapture) closeGaps(keys []gapKey, to int64) {
 	}
 }
 
+// checkAccess notes whether the daemon may still read the root, without
+// waiting for the answer. Once it may again, a scan finds what changed
+// meanwhile.
+func (c *wsCapture) checkAccess() {
+	list := c.reg.listRoot
+	if list == nil {
+		return
+	}
+	denied, known := c.reg.access.poll(list, c.root)
+	if known && c.denied.Swap(denied) && !denied {
+		c.request(nil, true)
+	}
+}
+
 // refresh evaluates the status of the capture, records the gaps it calls
 // for and sends status.changed when the state, the reasons or paused_at
 // changed.
 func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
+	c.checkAccess()
 	st := &c.status
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -459,8 +477,10 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 	if st.slowAt.IsZero() || now.Sub(st.slowAt) >= statusSlow || c.stale.Swap(false) {
 		refreshed = true
 		st.slowAt = now
-		st.excluded = excludedFolders(c.root, scope, protectGitDir)
-		c.checkOverSize(scope)
+		if !c.denied.Load() { // a walk would hang or count nothing
+			st.excluded = excludedFolders(c.root, scope, protectGitDir)
+			c.checkOverSize(scope)
+		}
 		st.storeBytes = measureStore(c.dir)
 		c.trustedNow(wallClock(), bootClock()) // moves the trusted point of the clocks
 		if n, err := c.meta.CorruptObjects(context.Background()); err == nil {
@@ -500,8 +520,9 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 		writeFailed:  c.writeFailed.Load() || stats.StoreFailed > 0,
 		quotaReached: c.quotaFiles(), quotaAll: c.refuseAt.Load() == 0, retentionDays: c.shortened.Load(),
 		unwatched: c.watcher.UnwatchedDirs(), unsupportedFS: st.unsupportedFS,
-		unsupported:   unsupportedSubtrees(scope, protectGitDir),
+		unsupported:   unsupportedSubtrees(c.root, scope, protectGitDir),
 		captureSlow:   stats.Slow,
+		folderDenied:  c.denied.Load(),
 		memoryCeiling: c.reg.res.over.Load() && c.ingesting.Load() && !c.idle && c.pausedAt.Load() == 0,
 	}
 	for _, p := range open {
@@ -550,7 +571,7 @@ func (c *wsCapture) refresh() proto.WorkspaceStatusResult {
 			for _, d := range topmost(onceUnwatched(in)) {
 				want[gapKey{gapScope(d), r.Cause}] = ms
 			}
-		case causeStorePermissions, causeStoreDiskFull, causeStoreDeleted, causeStoreDamaged, causeUnsupportedFS,
+		case causeFolderAccess, causeStorePermissions, causeStoreDiskFull, causeStoreDeleted, causeStoreDamaged, causeUnsupportedFS,
 			causeQuotaReached, causeScrubCorrupt, causeQuotaNear, causeMemoryCeiling, causeCaptureSlow:
 			want[gapKey{reason: r.Cause}] = ms
 		}
@@ -768,6 +789,7 @@ func (r *registry) statusLocked(wsID string) (proto.WorkspaceStatusResult, *rpcE
 	err := r.captureErrs[wsID]
 	in.storePermissions = r.refused != nil || errors.Is(err, store.ErrKeyPermissions)
 	in.diskFull = errors.Is(err, syscall.ENOSPC)
+	in.folderDenied = errors.Is(err, errFolderDenied)
 	state, reasons, counts := evaluate(in)
 	return proto.WorkspaceStatusResult{State: state, Reasons: reasons, Unprotected: counts}, nil
 }

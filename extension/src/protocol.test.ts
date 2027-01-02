@@ -34,6 +34,7 @@ import {
   type StatusResult,
   type StoreDamagedData,
   type StorePermissionsData,
+  type FolderAccessDeniedData,
   type TimelineListParams,
   type TimelineAction,
   type TimelineListResult,
@@ -202,6 +203,9 @@ const samples: Record<string, unknown> = {
     daemon_protocol: 1,
     client_protocol: 2,
   } satisfies DeepRequired<ProtocolMismatchData>,
+  "error.folder_access_denied.data.json": {
+    root: "/Users/dev/Documents/app",
+  } satisfies DeepRequired<FolderAccessDeniedData>,
   "error.unsupported_filesystem.data.json": {
     root: "/mnt/c/work/app",
     fs_type: "9p",
@@ -590,6 +594,7 @@ describe("protocol constants", () => {
       UnsupportedFilesystem: -32004,
       StoreDamaged: -32005,
       StorePermissions: -32006,
+      FolderAccessDenied: -32010,
       RestoreInProgress: -32007,
       GCInProgress: -32008,
       CaptureNotRunning: -32009,

@@ -94,6 +94,7 @@ var goldens = []struct {
 	{"error.unsupported_filesystem.data.json", func() any { return new(UnsupportedFilesystemData) }},
 	{"error.store_damaged.data.json", func() any { return new(StoreDamagedData) }},
 	{"error.store_permissions.data.json", func() any { return new(StorePermissionsData) }},
+	{"error.folder_access_denied.data.json", func() any { return new(FolderAccessDeniedData) }},
 	{"error.workspace_paused.data.json", func() any { return new(WorkspacePausedData) }},
 	{"error.restore_applying.data.json", func() any { return new(RestoreApplyingData) }},
 	{"error.restore_in_progress.data.json", func() any { return new(RestoreInProgressData) }},

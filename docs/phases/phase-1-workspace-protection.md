@@ -758,6 +758,7 @@ Error codes added in Phase 1 (Rewindspace range `-32000..-32099`, [Phase 0 secti
 | `-32007` | `restore_in_progress` | `restore.apply` and `restore.undo` while a restore of the workspace runs; `workspace.pause`, `workspace.unregister`, `history.purge` and `storage.gc` (T1.5.9) from the claim of `restore.apply` until its restore is recorded (T1.4.6, section 5.7.9; provisional decision of 2026-12-26, the owner can override it) | `{workspace_id}` |
 | `-32008` | `gc_in_progress` | `storage.gc` while a run of `storage.gc` for the workspace goes on (T1.5.9; provisional decision of 2026-12-27, the owner can override it) | `{workspace_id}` |
 | `-32009` | `capture_not_running` | `storage.gc` on a registered workspace whose capture does not run, as it failed to start; `workspace.status` says why (T1.5.9; provisional decision of 2026-12-27, the owner can override it) | `{workspace_id}` |
+| `-32010` | `folder_access_denied` | macOS only (T1.10.5 of the [macOS plan](phase-1-macos.md), spec section 7): `workspace.probe`, and `workspace.register` for a root that is not registered, on a folder the daemon may not read or does not answer about within 5 s. A registered root is not refused: `workspace.status` gives the cause `folder_access_denied` | `{root}`, the resolved path |
 
 ## 7. Milestones and tasks
 

@@ -144,6 +144,12 @@ describe("causeNote (EXPERIENCE status reasons)", () => {
       labels: ["Why"],
       section: "status",
     });
+    expect(urow({ cause: "folder_access_denied" })).toEqual({
+      severity: "error",
+      message: `Rewindspace is not capturing changes in ${ROOT}: macOS does not let it read this folder. Allow access in System Settings, Privacy & Security.`,
+      labels: ["Why"],
+      section: "status",
+    });
     expect(urow({ cause: "store_disk_full" })).toEqual({
       severity: "error",
       message:

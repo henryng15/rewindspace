@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,7 +70,18 @@ type registry struct {
 	// count, and the uid and pid whose watches count.
 	readMounts func() ([]mounts.Mount, error)
 	procFS     fs.FS
-	uid, pid   int
+	// listRoot lists a root, to see that the daemon may read it, and
+	// cloudDirs are the cloud folders, which are not registered and which
+	// no capture enters. Both are set on macOS only (spec 6.3 and 7), and
+	// are seams for tests.
+	listRoot  func(string) error
+	cloudDirs []string
+	access    folderAccess
+	// awaiting holds the workspaces awaitAccess waits for, and stopping is
+	// set when the daemon stops; both guarded by mu.
+	awaiting map[string]bool
+	stopping bool
+	uid, pid int
 
 	// mu makes registrations run one at a time, so two calls for one
 	// root get one id. It guards loaded, roots, refused, unreadable and
@@ -194,6 +206,8 @@ func newRegistry(dataDir string, kc store.Keychain, log *slog.Logger) *registry 
 		readMounts: readMountTable,
 		mountPoke:  make(chan struct{}, 1),
 		procFS:     os.DirFS("/"),
+		listRoot:   listRootCheck,
+		cloudDirs:  userCloudDirs(),
 		uid:        os.Geteuid(),
 		pid:        os.Getpid(),
 		res:        newResources(log),
@@ -238,6 +252,7 @@ func (r *registry) start(ctx context.Context) {
 			return
 		}
 		r.starting = true
+		r.startListings()
 		for _, id := range r.roots {
 			r.captureRegistered(ctx, id)
 		}
@@ -251,7 +266,7 @@ func internalError(err error) *rpcError {
 
 func (r *registry) register(ctx context.Context, p proto.WorkspaceRegisterParams) (proto.WorkspaceRegisterResult, *rpcError) {
 	var none proto.WorkspaceRegisterResult
-	root, rerr := resolveRoot(p.Root)
+	root, cloud, denied, rerr := r.resolveAccess(p.Root)
 	if rerr != nil {
 		return none, rerr
 	}
@@ -259,11 +274,11 @@ func (r *registry) register(ctx context.Context, p proto.WorkspaceRegisterParams
 	if rerr != nil {
 		return none, rerr
 	}
-	if m.Class().Refused() {
+	if reason := refusal(m, cloud); reason != "" {
 		return none, &rpcError{
 			Code:    proto.CodeUnsupportedFilesystem,
 			Message: "unsupported_filesystem",
-			Data:    proto.UnsupportedFilesystemData{Root: root, FSType: m.Type, Reason: m.Reason()},
+			Data:    proto.UnsupportedFilesystemData{Root: root, FSType: m.Type, Reason: reason},
 		}
 	}
 
@@ -312,6 +327,7 @@ func (r *registry) register(ctx context.Context, p proto.WorkspaceRegisterParams
 	if !wasLoaded || wasRefused {
 		// The store opens as at daemon start: every registered
 		// workspace is captured.
+		r.startListings()
 		for _, id := range r.roots {
 			r.captureRegistered(ctx, id)
 		}
@@ -337,6 +353,11 @@ func (r *registry) register(ctx context.Context, p proto.WorkspaceRegisterParams
 		r.stopCapture(id)
 		delete(r.roots, root)
 	}
+	// A registered root that is denied now was answered above: its status
+	// says so.
+	if denied {
+		return none, folderAccessError(root)
+	}
 	if len(r.unreadable) > 0 {
 		// One of them may hold this root: a new id would be a second one.
 		r.log.Warn("registration refused: a workspace database cannot be read or gives no root", "root", root, "unreadable", r.unreadable)
@@ -360,7 +381,7 @@ func (r *registry) failed(what string, err error) *rpcError {
 }
 
 func (r *registry) probe(ctx context.Context, p proto.WorkspaceProbeParams) (proto.WorkspaceProbeResult, *rpcError) {
-	root, rerr := resolveRoot(p.Root)
+	root, cloud, denied, rerr := r.resolveAccess(p.Root)
 	if rerr != nil {
 		return proto.WorkspaceProbeResult{}, rerr
 	}
@@ -368,12 +389,19 @@ func (r *registry) probe(ctx context.Context, p proto.WorkspaceProbeParams) (pro
 	if rerr != nil {
 		return proto.WorkspaceProbeResult{}, rerr
 	}
-	res := proto.WorkspaceProbeResult{FSType: m.Type, Supported: !m.Class().Refused()}
+	reason := refusal(m, cloud)
+	res := proto.WorkspaceProbeResult{FSType: m.Type, Supported: reason == "", Reason: reason}
 	if !res.Supported {
-		res.Reason = m.Reason()
 		return res, nil
 	}
-	est, ids := estimate(root, list, probeBudget)
+	if denied {
+		return proto.WorkspaceProbeResult{}, folderAccessError(root)
+	}
+	var cloudBelow []string
+	for _, rel := range r.cloudBelow(root) {
+		cloudBelow = append(cloudBelow, filepath.Join(root, rel))
+	}
+	est, ids := estimate(root, list, probeBudget, cloudBelow...)
 	res.Estimate = &est
 
 	b, err := doctor.UserBudget(r.procFS, r.uid, r.pid)
@@ -393,6 +421,18 @@ func (r *registry) probe(ctx context.Context, p proto.WorkspaceProbeParams) (pro
 	return res, nil
 }
 
+// refusal is the copy that says why registration refuses a root on m, or ""
+// when it does not (spec 6.3).
+func refusal(m mounts.Mount, cloud bool) string {
+	switch {
+	case m.Class().Refused():
+		return m.Reason()
+	case cloud:
+		return mounts.CloudReason
+	}
+	return ""
+}
+
 // realPath is a var so tests can see where resolveRoot runs.
 var realPath = mounts.RealPath
 
@@ -400,19 +440,32 @@ var realPath = mounts.RealPath
 // they are on disk: it is the key of the workspace. A path that is not
 // absolute or not an existing directory is invalid params.
 func resolveRoot(root string) (string, *rpcError) {
+	return resolveRootIf(root, func(string) bool { return true })
+}
+
+// resolveRootIf is resolveRoot, which reads the names on disk only when
+// open says that the folder may be opened. A root that cannot even be
+// resolved for lack of permission is given to open as it is.
+func resolveRootIf(root string, open func(string) bool) (string, *rpcError) {
 	if !filepath.IsAbs(root) {
 		return "", invalidParams(fmt.Errorf("root %q is not an absolute path", root))
 	}
 	real, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return "", invalidParams(fmt.Errorf("root: %w", err))
+	var fi fs.FileInfo
+	if err == nil {
+		fi, err = os.Stat(real)
 	}
-	fi, err := os.Stat(real)
 	if err != nil {
+		if errors.Is(err, fs.ErrPermission) && !open(filepath.Clean(root)) {
+			return filepath.Clean(root), nil
+		}
 		return "", invalidParams(fmt.Errorf("root: %w", err))
 	}
 	if !fi.IsDir() {
 		return "", invalidParams(fmt.Errorf("root %s is not a directory", real))
+	}
+	if !open(real) {
+		return real, nil
 	}
 	if real, err = realPath(real); err != nil {
 		return "", invalidParams(fmt.Errorf("root: %w", err))
@@ -441,7 +494,7 @@ func (r *registry) mountFor(root string) (mounts.Mount, []mounts.Mount, *rpcErro
 // the budget. Partial is set when it stops at the budget, skips a mount
 // or cannot read a directory. ids are the identities of the directories
 // it counted, where known.
-func estimate(root string, list []mounts.Mount, budget time.Duration) (est proto.ProbeEstimate, ids []doctor.Watch) {
+func estimate(root string, list []mounts.Mount, budget time.Duration, skip ...string) (est proto.ProbeEstimate, ids []doctor.Watch) {
 	deadline := probeNow().Add(budget)
 	nested := map[string]bool{}
 	for _, m := range list {
@@ -483,7 +536,7 @@ func estimate(root string, list []mounts.Mount, budget time.Duration) (est proto
 				rel := path.Join(dir, d.Name())
 				switch {
 				case d.IsDir():
-					if scope.Decide(rel, true).Class != capture.InScope {
+					if scope.Decide(rel, true).Class != capture.InScope || slices.Contains(skip, filepath.Join(root, rel)) {
 						continue
 					}
 					if nested[filepath.Join(root, filepath.FromSlash(rel))] {

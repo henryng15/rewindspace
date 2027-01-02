@@ -306,6 +306,21 @@ describe("Registrar", () => {
     expect(calls(request, Method.WorkspaceRegister)).toEqual([]);
   });
 
+  it("says why a denied folder cannot be checked, and probes it again at the next sync (spec 7)", async () => {
+    const { deps, request, registrar } = setup({ answers: protectNo });
+    request.mockRejectedValue(new RpcError(ErrorCode.FolderAccessDenied, "folder_access_denied", { root: app.path }));
+    const r = registrar();
+    await r.sync();
+    await r.sync();
+
+    expect(calls(request, Method.WorkspaceProbe)).toHaveLength(2);
+    expect(deps.warn).toHaveBeenCalledTimes(1);
+    expect(deps.warn).toHaveBeenCalledWith(
+      `Rewindspace cannot protect ${app.path}: macOS does not let it read this folder. Allow access in System Settings, Privacy & Security.`,
+    );
+    expect(deps.error).not.toHaveBeenCalled();
+  });
+
   it("asks for each root of a multi-root workspace in turn, naming the folder", async () => {
     const { deps, request, registrar } = setup({ folders: [app, api], answers: protectNo });
     await registrar().sync();
@@ -346,6 +361,11 @@ describe("Registrar", () => {
       new RpcError(ErrorCode.StorePermissions, "refused", { path: "/home/dev/.local/share/rewindspace/workspaces" }),
       "error",
       "Rewindspace refused its history store: /home/dev/.local/share/rewindspace/workspaces is open to other users or cannot be checked. Nothing in it was changed.",
+    ],
+    [
+      new RpcError(ErrorCode.FolderAccessDenied, "folder_access_denied", { root: "/Users/dev/Documents/app" }),
+      "warn",
+      "Rewindspace cannot protect /Users/dev/Documents/app: macOS does not let it read this folder. Allow access in System Settings, Privacy & Security.",
     ],
     [new RpcError(ErrorCode.InternalError, "disk write failed"), "error", "Rewindspace could not protect app: disk write failed"],
   ] as const)("shows a refused registration once per session (%#)", async (err, kind, message) => {

@@ -68,6 +68,8 @@ export const ErrorCode = {
   StoreDamaged: -32005,
   /** The store is open to other users and not used (P1-FR-81); error data is a StorePermissionsData. */
   StorePermissions: -32006,
+  /** A folder that macOS does not let the daemon read; error data is a FolderAccessDeniedData. */
+  FolderAccessDenied: -32010,
   /** restore.apply or restore.undo while a restore of the workspace runs; error data is a RestoreInProgressData. */
   RestoreInProgress: -32007,
   /** storage.gc while a run for the workspace goes on; error data is a GCInProgressData. */
@@ -215,6 +217,11 @@ export interface StorePermissionsData {
   path: string;
 }
 
+/** Error data of ErrorCode.FolderAccessDenied. */
+export interface FolderAccessDeniedData {
+  root: string;
+}
+
 export interface WorkspaceStatusParams {
   /** 32 lowercase hex digits. */
   workspace_id: string;
@@ -244,7 +251,8 @@ export type StatusCause =
   | "unsupported_subtree"
   | "unsupported_fs"
   | "unregistered"
-  | "disabled";
+  | "disabled"
+  | "folder_access_denied";
 
 /** A folder a status reason names. */
 export interface StatusItem {

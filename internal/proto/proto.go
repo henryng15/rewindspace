@@ -82,6 +82,12 @@ const (
 	// and by settings.set, workspace.pause and workspace.resume while the
 	// store is refused. The error data is a StorePermissionsData.
 	CodeStorePermissions = -32006
+	// CodeFolderAccessDenied: workspace.probe or workspace.register on a
+	// folder that macOS does not let the daemon read, or does not answer
+	// about within the time limit (spec section 7, TCC). The error data is
+	// a FolderAccessDeniedData. A registered root is not refused: its
+	// status says folder_access_denied.
+	CodeFolderAccessDenied = -32010
 )
 
 // Reasons of StoreDamagedData.
@@ -1241,4 +1247,9 @@ type CheckpointCreateResult struct {
 	// lists what it does not cover, as checkpoint.barrier gives them.
 	BarrierOK bool         `json:"barrier_ok"`
 	Gaps      []BarrierGap `json:"gaps"` // empty, not null, when BarrierOK
+}
+
+// FolderAccessDeniedData is the error data of CodeFolderAccessDenied.
+type FolderAccessDeniedData struct {
+	Root string `json:"root"`
 }

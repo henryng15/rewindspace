@@ -15,6 +15,7 @@ import (
 	"io"
 	"path"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -320,4 +321,44 @@ func (m Mount) Reason() string {
 		return caseSensitiveAPFS
 	}
 	return strings.ReplaceAll(reasons[m.Class()], "{type}", m.Type)
+}
+
+// CloudReason is the copy that says why registration refuses a cloud
+// folder, word for word as in docs/design/EXPERIENCE.md.
+const CloudReason = "Rewindspace does not protect iCloud Drive or other cloud folders, where a file that is not downloaded cannot be captured. " +
+	"Move the project to a folder outside them, for example ~/projects."
+
+// CloudDirs returns the cloud folders of the user whose home folder is home.
+// They are Library/Mobile Documents (iCloud Drive) and Library/CloudStorage
+// (File Provider extensions such as Dropbox or OneDrive): the locations
+// Apple documents. No runner has a cloud account, so they are not verified
+// (T1.11.4), and iCloud sync of Desktop and Documents, which stay where they
+// are, is not detected.
+func CloudDirs(home string) []string {
+	if home == "" {
+		return nil
+	}
+	return []string{path.Join(home, "Library/Mobile Documents"), path.Join(home, "Library/CloudStorage")}
+}
+
+// CloudFolder reports whether p is, or is inside, a cloud folder of the user
+// whose home folder is home (CloudDirs).
+func CloudFolder(p, home string) bool {
+	return slices.ContainsFunc(CloudDirs(home), func(dir string) bool {
+		_, ok := Below(p, dir)
+		return ok
+	})
+}
+
+// Below returns p relative to dir, "" for dir itself, and whether p is dir
+// or inside it. Names are compared without case, as the default APFS does.
+func Below(p, dir string) (string, bool) {
+	p, dir = path.Clean(p), strings.TrimSuffix(path.Clean(dir), "/")
+	if strings.EqualFold(p, dir) {
+		return "", true
+	}
+	if len(p) <= len(dir) || p[len(dir)] != '/' || !strings.EqualFold(p[:len(dir)], dir) {
+		return "", false
+	}
+	return p[len(dir)+1:], true
 }

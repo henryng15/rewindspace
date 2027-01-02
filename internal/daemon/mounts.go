@@ -61,6 +61,13 @@ func mountsIn(root string, list []mounts.Mount) (capture.Mounts, map[string]moun
 // registry says they are not those of the kernel.
 func (c *wsCapture) mountsIn(list []mounts.Mount) (capture.Mounts, map[string]mounts.Mount) {
 	m, tops := mountsIn(c.root, list)
+	// A cloud folder inside the workspace is not entered, as a mount of a
+	// refused type is not, whether it exists yet or not.
+	for _, rel := range c.reg.cloudBelow(c.root) {
+		m.Unsupported[rel] = cloudFolderType
+		delete(m.Supported, rel)
+		delete(m.IDs, rel)
+	}
 	if c.reg.fakeMountIDs {
 		m.IDs = nil
 	}
@@ -73,13 +80,18 @@ func (c *wsCapture) mountsIn(list []mounts.Mount) (capture.Mounts, map[string]mo
 // unsupported_filesystem (spec 6.3). Of nested ones only the topmost is
 // named. The root is not one of them: it makes the workspace
 // Unprotected instead (unsupported_fs). Folders under .git/ count only
-// while protectGitDir is true.
-func unsupportedSubtrees(scope *capture.Scope, protectGitDir bool) []proto.StatusItem {
+// while protectGitDir is true, and a cloud folder only once it exists.
+func unsupportedSubtrees(root string, scope *capture.Scope, protectGitDir bool) []proto.StatusItem {
 	m := scope.Mounts()
 	var dirs []string
 	for rel := range m.Unsupported {
 		if rel == "." || !protectGitDir && inGitDir(rel) || scope.Decide(rel, true).Class != capture.Unsupported {
 			continue
+		}
+		if m.Unsupported[rel] == cloudFolderType {
+			if _, err := os.Lstat(filepath.Join(root, rel)); errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
 		}
 		dirs = append(dirs, rel)
 	}
@@ -567,6 +579,9 @@ func (r *registry) pollMounts(stop chan struct{}) {
 					retry[id] = true
 				}
 			}
+		}
+		if len(retry) > 0 {
+			r.startListings()
 		}
 		for id := range retry {
 			if r.captures[id] == nil && slices.Contains(slices.Collect(maps.Values(r.roots)), id) {
