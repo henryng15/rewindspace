@@ -441,6 +441,46 @@ func TestTranslateRenameAwaySave(t *testing.T) {
 			t.Errorf("events:\n got %q\nwant %q", g, want)
 		}
 	})
+	// Two saves on macos-26, each in two deliveries: the backup's record
+	// comes in the second one.
+	t.Run("two deliveries", func(t *testing.T) {
+		const old, inode = 3109852, 3109865
+		made := fsStat{Exists: true, Inode: inode}
+		for name, deliveries := range map[string][][]fsRecord{
+			"first save": {
+				{
+					{Path: "notes.txt", Flags: isFile | fsRenamed, ID: 30146439, Inode: old, Now: made},
+					{Path: "notes.txt~", Flags: isFile | fsRenamed, ID: 30146440, Inode: old, Now: fsStat{Exists: true, Inode: old}},
+					{Path: "notes.txt", Flags: isFile | fsCreated | 0x400, ID: 30146446, Inode: inode, Now: made},
+				},
+				{
+					{Path: "notes.txt", Flags: isFile | fsCreated | fsModified | meta, ID: 30146452, Inode: inode, Now: made},
+					{Path: "notes.txt~", Flags: isFile | fsRenamed | fsRemoved, ID: 30146455, Inode: old},
+				},
+			},
+			"second save": {
+				{
+					{Path: "notes.txt", Flags: isFile | fsCreated | fsRenamed | fsModified | meta, ID: 30147076, Inode: old, Now: made},
+					{Path: "notes.txt", Flags: isFile | fsCreated | fsModified | meta, ID: 30147089, Inode: inode, Now: made},
+				},
+				{
+					{Path: "notes.txt~", Flags: isFile | fsRenamed | fsRemoved, ID: 30147092, Inode: old},
+				},
+			},
+		} {
+			tr := newFSTranslator(7)
+			now := time.Unix(100, 0)
+			var got []Event
+			for _, d := range deliveries {
+				out, _ := tr.translate(d, now)
+				got = append(got, out...)
+			}
+			got = append(got, tr.expire(now.Add(movePairWindow))...)
+			if g := show(got); !slices.Equal(g, want) {
+				t.Errorf("%s: events:\n got %q\nwant %q", name, g, want)
+			}
+		}
+	})
 	t.Run("history", func(t *testing.T) {
 		h := newSched(t)
 		put(t, h.root, "notes.txt", "v1")

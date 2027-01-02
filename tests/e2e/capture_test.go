@@ -34,7 +34,7 @@ func TestS07AtomicSaves(t *testing.T) {
 	e.settle()
 	before := len(e.history("notes.txt").Versions)
 	var want []string
-	for i := 1; i <= 4; i++ {
+	for i := 1; i <= 20; i++ {
 		t.Logf("save %d at %s", i, time.Now().Format("15:04:05.000000"))
 		ino := e.inode("notes.txt")
 		e.run("vim", "-u", "NONE", "-i", "NONE", "-N", "-n", "-es",
