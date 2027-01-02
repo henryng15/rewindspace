@@ -696,6 +696,11 @@ func (r *run) writeTemp(ctx context.Context, fd int, name string, v Version) (er
 		if err := unix.UtimesNanoAt(fd, name, times(v.MtimeNS), unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			return err
 		}
+		if r.syncEach() {
+			if err := r.syncLink(fd, name); err != nil {
+				return err
+			}
+		}
 		if r.single {
 			return syncFD(fd)
 		}
@@ -976,10 +981,27 @@ func (r *run) replace(ctx context.Context, i int, devs map[dirID]int, temps map[
 	return Applied, "", nil
 }
 
+// syncLink syncs the symlink name in fd itself, where the system can open
+// one.
+func (r *run) syncLink(fd int, name string) error {
+	l, ok, err := openSymlink(fd, name)
+	if !ok {
+		return err
+	}
+	defer unix.Close(l)
+	return syncFD(l)
+}
+
 // setMeta sets the mode and mtime of a path that already holds its target.
 func (r *run) setMeta(fd int, name string, v Version) error {
 	if v.Symlink {
-		return unix.UtimesNanoAt(fd, name, times(v.MtimeNS), unix.AT_SYMLINK_NOFOLLOW)
+		if err := unix.UtimesNanoAt(fd, name, times(v.MtimeNS), unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return err
+		}
+		if r.syncEach() {
+			return r.syncLink(fd, name)
+		}
+		return nil
 	}
 	f, err := unix.Openat(fd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {

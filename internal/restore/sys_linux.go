@@ -12,6 +12,12 @@ const utimeOmit = unix.UTIME_OMIT
 // statx is unix.Statx; tests replace it.
 var statx = unix.Statx
 
+// openSymlink opens nothing: Linux has no descriptor of a symlink that can
+// be synced, and syncfs or the sync of its folder covers it.
+func openSymlink(int, string) (fd int, ok bool, err error) {
+	return -1, false, nil
+}
+
 // mountID returns the id of the mount that holds fd. ok is false where
 // statx is refused (ENOSYS, EPERM from a seccomp filter) or does not
 // report it (Linux before 5.8): then there is no check. The device number
