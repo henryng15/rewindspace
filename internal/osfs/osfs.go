@@ -1,7 +1,10 @@
 // Package osfs holds the filesystem calls that differ between Linux and
-// macOS (docs/phases/phase-1-macos.md section 2.3): opens, stats, links and
-// renames below a folder that follow no symlink, atomic exchange and the
-// sync calls. Errors are the errnos of the calls, unwrapped.
+// macOS (docs/phases/phase-1-macos.md section 2.3). OpenBeneath, StatBeneath
+// and OpenNoSymlinks follow no symlink on the way. Link, RenameNoReplace and
+// Exchange take names of one component in a folder the caller has opened,
+// and resolve no path. Besides those, the package holds the sync calls.
+// Errors other than ErrEscape and ErrLinkMismatch are the errnos of the
+// calls, unwrapped.
 package osfs
 
 import (
@@ -12,10 +15,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// ErrEscape is the error of a name that may lead out of its folder: an
-// absolute one, or one with an empty, "." or ".." part ("." alone names the
-// folder). It is also the error of macOS 26 for a resolution that left the
-// folder. It matches unix.EXDEV, which openat2 gives on Linux.
+// ErrEscape is the error of a name that may lead out of its folder: for
+// OpenBeneath and StatBeneath an absolute one, or one with an empty, "." or
+// ".." part ("." alone names the folder); for Link and the renames also one
+// with a "/", and ".". It is also the error of a resolution that the kernel
+// saw leave the folder, except on macOS 15, which says EACCES. It matches
+// unix.EXDEV.
 var ErrEscape = fmt.Errorf("osfs: path may leave the folder: %w", unix.EXDEV)
 
 // ErrLinkMismatch is the error of Link when the new name was not the open
@@ -30,6 +35,17 @@ func checkName(rel string) error {
 	}
 	for part := range strings.SplitSeq(rel, "/") {
 		if part == "" || part == "." || part == ".." {
+			return ErrEscape
+		}
+	}
+	return nil
+}
+
+// checkComponents returns ErrEscape unless each name is one entry of a
+// folder, which the calls that resolve no path take.
+func checkComponents(names ...string) error {
+	for _, name := range names {
+		if name == "." || strings.Contains(name, "/") || checkName(name) != nil {
 			return ErrEscape
 		}
 	}

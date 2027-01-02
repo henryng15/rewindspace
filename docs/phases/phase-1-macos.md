@@ -47,7 +47,7 @@ FSEvents is a hint, not a record (S7): one stream covers the whole tree, flags a
 | Linux | macOS | Note |
 |---|---|---|
 | `openat2` beneath, no symlinks | `openat` with `O_RESOLVE_BENEATH` and `O_NOFOLLOW_ANY` | 0 escapes under attack (S8). `..` inside the root and mounts are still crossed: the name is checked first, and the filesystem id after the open |
-| `O_PATH` handle, `statx` | `fstatat` with `AT_SYMLINK_NOFOLLOW_ANY` | Opens nothing. macOS has no handle free of side effects, so a file is checked to be regular before it is opened, and again after |
+| `O_PATH` handle, `statx` | The parent folder is opened beneath the root, then `fstatat` without following links | The file itself is not opened. macOS has no handle free of side effects, so a file is checked to be regular before it is opened, and again after. An open that macOS 15 refuses as an escape gives `EACCES`, which is left unmapped because a denied open gives it too |
 | Birth time as file identity | Birth time, but setting an older mtime moves it back | A restore sets mtime, so the identity check must expect the change (T1.9.4, T1.9.5) |
 | `linkat` from `/proc/self/fd` (Git objects) | `linkat` by name, then compare device and inode, remove on a mismatch | `/dev/fd` links fail |
 | `renameat2` exchange, no-replace | `renameatx_np` swap, exclusive | |

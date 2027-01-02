@@ -217,6 +217,25 @@ func TestOpenBeneathSymlinks(t *testing.T) {
 	}
 }
 
+// The kernel must refuse to leave the folder without the check of the name:
+// a flag it does not know may be ignored in silence (S8).
+func TestKernelStaysBeneath(t *testing.T) {
+	base := tempDir(t)
+	write(t, filepath.Join(base, "x"), "outside")
+	write(t, filepath.Join(base, "root", "f"), "inside")
+	fd := openDir(t, filepath.Join(base, "root"))
+	for _, rel := range []string{"../x", filepath.Join(base, "x")} {
+		f, err := openBeneath(fd, rel, readFlags)
+		if err == nil {
+			unix.Close(f)
+		}
+		// macOS 15 says EACCES, which stays as it is.
+		if !errors.Is(err, ErrEscape) && (runtime.GOOS != "darwin" || !errors.Is(err, unix.EACCES)) {
+			t.Errorf("openBeneath(%q) = %v, want a refusal of the escape", rel, err)
+		}
+	}
+}
+
 // A denied open must not look like an escape: macOS 15 gives EACCES for both.
 func TestOpenBeneathDenied(t *testing.T) {
 	if os.Geteuid() == 0 {

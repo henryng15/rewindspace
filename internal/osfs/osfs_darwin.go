@@ -23,6 +23,12 @@ func OpenBeneath(dir int, rel string, flags int) (int, error) {
 	if err := checkName(rel); err != nil {
 		return -1, err
 	}
+	return openBeneath(dir, rel, flags)
+}
+
+// openBeneath is OpenBeneath without the check of the name, so that a test
+// can show that the kernel refuses to leave dir by itself.
+func openBeneath(dir int, rel string, flags int) (int, error) {
 	// O_NOFOLLOW together with O_NOFOLLOW_ANY is EINVAL.
 	fd, err := unix.Openat(dir, rel, flags&^unix.O_NOFOLLOW|unix.O_NOFOLLOW_ANY|oResolveBeneath, 0)
 	// macOS 15 says EACCES for a resolution that left the folder, which a
@@ -60,6 +66,9 @@ func StatBeneath(dir int, rel string) (unix.Stat_t, error) {
 // name, then compares device and inode with fd, and on a mismatch removes
 // the new link and returns ErrLinkMismatch.
 func Link(fd, srcDir int, srcName string, dstDir int, dstName string) error {
+	if err := checkComponents(srcName, dstName); err != nil {
+		return err
+	}
 	// Without AT_SYMLINK_FOLLOW a symlink at srcName is linked itself, and
 	// fails the check.
 	if err := unix.Linkat(srcDir, srcName, dstDir, dstName, 0); err != nil {
@@ -83,11 +92,17 @@ func Link(fd, srcDir int, srcName string, dstDir int, dstName string) error {
 // is there. On a case-insensitive volume a rename that only changes the case
 // of a name passes.
 func RenameNoReplace(dir int, from, to string) error {
+	if err := checkComponents(from, to); err != nil {
+		return err
+	}
 	return unix.RenameatxNp(dir, from, dir, to, unix.RENAME_EXCL)
 }
 
 // Exchange atomically swaps a in dirA with b in dirB.
 func Exchange(dirA int, a string, dirB int, b string) error {
+	if err := checkComponents(a, b); err != nil {
+		return err
+	}
 	return unix.RenameatxNp(dirA, a, dirB, b, unix.RENAME_SWAP)
 }
 

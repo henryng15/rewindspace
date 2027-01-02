@@ -17,10 +17,20 @@ func OpenBeneath(dir int, rel string, flags int) (int, error) {
 	if err := checkName(rel); err != nil {
 		return -1, err
 	}
-	return unix.Openat2(dir, rel, &unix.OpenHow{
+	return openBeneath(dir, rel, flags)
+}
+
+// openBeneath is OpenBeneath without the check of the name, so that a test
+// can show that the kernel refuses to leave dir by itself.
+func openBeneath(dir int, rel string, flags int) (int, error) {
+	fd, err := unix.Openat2(dir, rel, &unix.OpenHow{
 		Flags:   uint64(flags),
 		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
 	})
+	if err == unix.EXDEV {
+		return -1, ErrEscape
+	}
+	return fd, err
 }
 
 // OpenNoSymlinks opens path with no symlink followed anywhere in it.
@@ -47,6 +57,9 @@ func StatBeneath(dir int, rel string) (unix.Stat_t, error) {
 // opened as srcName in srcDir. Linux links the descriptor itself and does
 // not use the source name.
 func Link(fd, srcDir int, srcName string, dstDir int, dstName string) error {
+	if err := checkComponents(srcName, dstName); err != nil {
+		return err
+	}
 	// Through /proc, which needs no capability, unlike AT_EMPTY_PATH.
 	return unix.Linkat(unix.AT_FDCWD, "/proc/self/fd/"+strconv.Itoa(fd), dstDir, dstName, unix.AT_SYMLINK_FOLLOW)
 }
@@ -54,11 +67,17 @@ func Link(fd, srcDir int, srcName string, dstDir int, dstName string) error {
 // RenameNoReplace renames from to to in dir and fails with EEXIST when to
 // is there.
 func RenameNoReplace(dir int, from, to string) error {
+	if err := checkComponents(from, to); err != nil {
+		return err
+	}
 	return unix.Renameat2(dir, from, dir, to, unix.RENAME_NOREPLACE)
 }
 
 // Exchange atomically swaps a in dirA with b in dirB.
 func Exchange(dirA int, a string, dirB int, b string) error {
+	if err := checkComponents(a, b); err != nil {
+		return err
+	}
 	return unix.Renameat2(dirA, a, dirB, b, unix.RENAME_EXCHANGE)
 }
 
