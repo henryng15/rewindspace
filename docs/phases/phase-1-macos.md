@@ -99,6 +99,7 @@ The preview also keeps the key in the existing 0600 file instead of the Keychain
 | T1.9.9 | `internal/macos`: FSEvents stream, stub without cgo | `internal/macos/` | `TestStreamDelivers`, and `TestStreamCloseRace` with `-race`, on macOS | T1.9.1 |
 | T1.9.10 **H** | FSEvents translator | `internal/capture/fsevents_translate.go` | `TestTranslateTraces` on Linux for every S7 trace | T1.9.1 |
 | T1.9.11 | Measure when APFS moves `ctime` and `mtime` during one long write in place, and during writes to a file that stays open (S8 addendum); G2 and T1.10.2 follow the result | `bench/spikes/s8/`, `docs/spikes/S8.md` | Numbers for macOS 15 and 26 in S8 | - |
+| T1.9.12 | `prerestore.go` stats through `osfs.StatBeneath` | `internal/daemon/prerestore.go` | `TestPreRestoreStatBeneath` green on Linux and macOS; `internal/daemon` vets for darwin except the watcher | T1.9.3 |
 
 ### M1.10 - Working protection
 
@@ -127,7 +128,7 @@ The preview also keeps the key in the existing 0600 file instead of the Keychain
 |---|---|
 | 0 | T1.9.1, T1.9.2 |
 | 1 | T1.9.3, T1.9.7, T1.9.8, T1.9.9, T1.9.10, T1.9.11 |
-| 2 | T1.9.4, T1.9.5, T1.9.6 |
+| 2 | T1.9.4, T1.9.5, T1.9.6, T1.9.12 |
 | 3 | T1.10.1 - T1.10.5 |
 | 4 | T1.10.6, T1.11.1 |
 | 5 | T1.11.2, T1.11.3, T1.11.4, then T1.11.5 |

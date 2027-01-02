@@ -13,14 +13,14 @@ import (
 	"io/fs"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/henryng15/rewindspace/internal/capture"
 	"github.com/henryng15/rewindspace/internal/proto"
@@ -341,8 +341,8 @@ func TestCaptureReadAgainSameFile(t *testing.T) {
 				if err := os.Chmod(p, 0o644); err != nil {
 					t.Fatal(err)
 				}
-				var st syscall.Stat_t
-				if err := syscall.Lstat(p, &st); err != nil {
+				var st unix.Stat_t
+				if err := unix.Lstat(p, &st); err != nil {
 					t.Fatal(err)
 				}
 				if st.Ctim.Nano() == e.Stat.CtimeNs {
@@ -697,35 +697,6 @@ func youngFileChild(t *testing.T, root string) {
 		t.Errorf("final content captured %v after the first read: by the unwatched loop, not the second read", since)
 	}
 	t.Logf("versions of u/f.txt: %v", vs)
-}
-
-// runInUserNS runs the test named test again in a child process in a new
-// user namespace, where the child is root and may set the namespace's own
-// inotify limits. The child finds root in the environment variable env.
-// It skips where unprivileged user namespaces are refused, and fails if
-// the child fails.
-func runInUserNS(t *testing.T, test, env, root string) {
-	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run=^"+test+"$", "-test.v", "-test.count=1")
-	cmd.Env = append(os.Environ(), env+"="+root)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Cloneflags:  syscall.CLONE_NEWUSER,
-		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
-		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
-	}
-	out, err := cmd.CombinedOutput()
-	var exit *exec.ExitError
-	switch {
-	case err != nil && !errors.As(err, &exit):
-		t.Skipf("cannot start a process in a new user namespace: %v", err)
-	case err != nil:
-		t.Fatalf("child: %v\n%s", err, out)
-	case strings.Contains(string(out), "--- SKIP"):
-		t.Skipf("child skipped:\n%s", out)
-	case !strings.Contains(string(out), "--- PASS: "+test):
-		t.Fatalf("child did not run the test:\n%s", out)
-	}
-	t.Logf("child:\n%s", out)
 }
 
 // gained lists the subtrees that hold what a new scope brings in, as

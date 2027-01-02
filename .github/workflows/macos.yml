@@ -52,6 +52,11 @@ jobs:
         shell: bash
         run: CGO_ENABLED=1 go test -v -race -timeout 30m $(grep -v '^#' scripts/darwin-packages.txt) 2>&1 | tee "$RUNNER_TEMP/test-race.log"
 
+      # T1.9.12: one daemon test, until ./internal/daemon joins
+      # scripts/darwin-packages.txt; until then ci.yml vets it for darwin.
+      - name: go test (pre-restore stat)
+        run: CGO_ENABLED=1 go test -v -race -count=1 -run 'TestPreRestoreStatBeneath' ./internal/daemon/
+
       - name: time a scan of 100,000 files
         run: RWS_SCAN_FILES=100000 go test -v -run '^TestScanLargeTree$' ./internal/capture/
 

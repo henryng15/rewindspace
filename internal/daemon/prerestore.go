@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/henryng15/rewindspace/internal/capture"
+	"github.com/henryng15/rewindspace/internal/osfs"
 	"github.com/henryng15/rewindspace/internal/restore"
 	"github.com/henryng15/rewindspace/internal/store"
 )
@@ -233,21 +234,12 @@ func (c *wsCapture) snapshotOne(ctx context.Context, scope *capture.Scope, maxSi
 // statBeneath is the lstat of rel below the workspace root, with no link
 // followed above it.
 func (c *wsCapture) statBeneath(rel string) (unix.Stat_t, error) {
-	var st unix.Stat_t
-	root, err := unix.Open(c.root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	root, err := unix.Open(c.root, osfs.DirFlags, 0)
 	if err != nil {
-		return st, err
+		return unix.Stat_t{}, err
 	}
 	defer unix.Close(root)
-	fd, err := unix.Openat2(root, rel, &unix.OpenHow{
-		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
-	})
-	if err != nil {
-		return st, err
-	}
-	defer unix.Close(fd)
-	return st, unix.Fstat(fd, &st)
+	return osfs.StatBeneath(root, rel)
 }
 
 // applier is the apply engine of the workspace, with its pre-restore

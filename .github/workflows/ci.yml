@@ -73,6 +73,9 @@ jobs:
           go install "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}"
           pkgs="$(grep -v '^#' scripts/darwin-packages.txt)"
           GOOS=darwin CGO_ENABLED=0 go vet $pkgs
+          # Not in the list yet (its tests are not all run on macOS), but it
+          # must keep building for darwin, tests included (T1.9.12).
+          GOOS=darwin CGO_ENABLED=0 go vet ./internal/daemon/
           GOOS=darwin CGO_ENABLED=0 "$(go env GOPATH)/bin/staticcheck" $pkgs
 
       # Ubuntu runners restrict unprivileged user namespaces through

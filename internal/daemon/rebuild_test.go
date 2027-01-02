@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/henryng15/rewindspace/internal/capture"
 	"github.com/henryng15/rewindspace/internal/store"
 )
@@ -126,8 +128,8 @@ func TestRebuildAfterRestart(t *testing.T) {
 	waitLatest(t, r, id, "link", version{kind: store.VersionSymlink, content: "same.txt"})
 	waitConfirmed(t, r, id)
 
-	var st syscall.Stat_t
-	if err := syscall.Lstat(filepath.Join(root, "same.txt"), &st); err != nil {
+	var st unix.Stat_t
+	if err := unix.Lstat(filepath.Join(root, "same.txt"), &st); err != nil {
 		t.Fatal(err)
 	}
 	var ctime, inode int64
@@ -343,12 +345,12 @@ func TestRebuildMakesUpSecondRead(t *testing.T) {
 			before := rowsOf(t, r, id, "a.txt")
 			r.stop()
 
-			var st, after syscall.Stat_t
-			if err := syscall.Lstat(name, &st); err != nil {
+			var st, after unix.Stat_t
+			if err := unix.Lstat(name, &st); err != nil {
 				t.Fatal(err)
 			}
 			copy(m, final)
-			if err := syscall.Lstat(name, &after); err != nil {
+			if err := unix.Lstat(name, &after); err != nil {
 				t.Fatal(err)
 			}
 			if after.Ctim != st.Ctim || after.Mtim != st.Mtim {
