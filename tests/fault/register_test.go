@@ -28,6 +28,7 @@ import (
 	"github.com/henryng15/rewindspace/internal/mounts"
 	"github.com/henryng15/rewindspace/internal/proto"
 	"github.com/henryng15/rewindspace/internal/store"
+	"github.com/henryng15/rewindspace/tests/internal/host"
 )
 
 var (
@@ -82,6 +83,12 @@ func newRegEnv(t *testing.T) regEnv {
 
 func (e regEnv) dataDir() string { return filepath.Join(e.root, "data", "rewindspace") }
 func (e regEnv) sock() string    { return filepath.Join(e.root, "run", "rewindspace", "daemon.sock") }
+
+// replyWithin bounds the wait for a registration and for the crash it
+// leads to. A first registration on a macOS runner takes over 30 s: the
+// keychain of a temporary HOME does not answer, and the daemon gives up
+// on it after 30 s.
+const replyWithin = time.Minute
 
 // daemonProc is a running daemon.
 type daemonProc struct {
@@ -145,8 +152,8 @@ func (p *daemonProc) killed(t *testing.T) {
 	t.Helper()
 	select {
 	case <-p.done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("daemon still running 10 s after its failpoint")
+	case <-time.After(replyWithin):
+		t.Fatal("daemon still running 1 min after its failpoint")
 	}
 	var ee *exec.ExitError
 	if !errors.As(p.err, &ee) {
@@ -177,7 +184,7 @@ func registerCall(t *testing.T, e regEnv, root string) (regReply, error) {
 	defer c.Close()
 	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": proto.MethodWorkspaceRegister,
 		"params": proto.WorkspaceRegisterParams{Root: root}})
-	c.SetDeadline(time.Now().Add(10 * time.Second))
+	c.SetDeadline(time.Now().Add(replyWithin))
 	if _, err := c.Write(append(b, '\n')); err != nil {
 		t.Fatal(err)
 	}
@@ -218,17 +225,12 @@ func regWorkspace(t *testing.T) string {
 	if dir, err = filepath.EvalSymlinks(dir); err != nil {
 		t.Fatal(err)
 	}
-	f, err := os.Open("/proc/self/mounts")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	list, err := mounts.Parse(f)
+	list, err := host.Mounts()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if m, ok := mounts.For(list, dir); !ok || m.Class().Refused() {
-		t.Skipf("registration test skipped: the temp directory %s is on %q, which registration refuses; set TMPDIR to an ext4, btrfs or xfs folder", dir, m.Type)
+		t.Skipf("registration test skipped: the temp directory %s is on %q, which registration refuses; set TMPDIR to a folder on a supported filesystem", dir, m.Type)
 	}
 	return dir
 }

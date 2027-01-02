@@ -35,6 +35,7 @@ import (
 	"github.com/henryng15/rewindspace/internal/mounts"
 	"github.com/henryng15/rewindspace/internal/proto"
 	"github.com/henryng15/rewindspace/internal/store"
+	"github.com/henryng15/rewindspace/tests/internal/host"
 )
 
 // waitLong bounds every wait of the suite for the daemon: long, so that a
@@ -136,6 +137,9 @@ type opts struct {
 	// dataOutside: the store is not readable from the test (S-12), so no
 	// database or key is opened.
 	dataOutside bool
+	// prepare, when set, runs after the folders are made and before the
+	// daemon starts.
+	prepare func(*env)
 }
 
 // env is one daemon with one registered workspace.
@@ -185,6 +189,9 @@ func newEnv(t *testing.T, o opts) *env {
 			t.Fatal(err)
 		}
 	}
+	if o.prepare != nil {
+		o.prepare(e)
+	}
 	e.start()
 	t.Cleanup(e.stop)
 	if !o.noRegister {
@@ -223,17 +230,12 @@ func (e *env) getenv(key string) string {
 // registration refuses (issue #48).
 func skipRefused(t *testing.T, dir string) {
 	t.Helper()
-	f, err := os.Open("/proc/self/mounts")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	list, err := mounts.Parse(f)
+	list, err := host.Mounts()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if m, ok := mounts.For(list, dir); !ok || m.Class().Refused() {
-		t.Skipf("skipped: the temp directory %s is on %q, which registration refuses; set TMPDIR to an ext4, btrfs or xfs folder", dir, m.Type)
+		t.Skipf("skipped: the temp directory %s is on %q, which registration refuses; set TMPDIR to a folder on a supported filesystem", dir, m.Type)
 	}
 }
 
@@ -253,7 +255,7 @@ func (e *env) start() {
 	argv := append(append([]string{}, e.o.wrap...), daemonBinary(e.t, e.o.tags))
 	cmd := exec.Command(argv[0], argv[1:]...)
 	// The daemon dies with the test process, also when it is killed.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	host.DieWithParent(cmd)
 	cmd.Env = os.Environ()
 	for _, k := range []string{"HOME", "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "XDG_DATA_HOME", "DBUS_SESSION_BUS_ADDRESS"} {
 		cmd.Env = append(cmd.Env, k+"="+e.getenv(k))

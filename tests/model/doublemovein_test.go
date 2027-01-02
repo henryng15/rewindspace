@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -53,7 +54,13 @@ func TestDoubleMoveIn(t *testing.T) {
 		}
 		return k
 	}
-	if hist := run(true); markers(hist) < 1 || markers(hist) > 2 || hist[len(hist)-1].kind != store.VersionTombstone {
+	// macOS (G3): y, moved in and deleted within one delivery, may have no
+	// marker either.
+	need := 1
+	if runtime.GOOS == "darwin" {
+		need = 0
+	}
+	if hist := run(true); markers(hist) < need || markers(hist) > 2 || hist[len(hist)-1].kind != store.VersionTombstone {
 		t.Errorf("x and y moved in, then deleted: history %v, want a missed marker for y (x may have one too) and a tombstone last", hist)
 	}
 	id := e.objectID([]byte("y"))

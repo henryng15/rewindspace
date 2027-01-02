@@ -9,8 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -21,13 +24,25 @@ import (
 // S-12: the store's filesystem fills up during churn: the history stored
 // before stays intact, the status is Unprotected with store_disk_full,
 // and once space is freed the status recovers and every file is stored.
-// The store is a small tmpfs that the daemon mounts in a user and mount
-// namespace of its own, with a filler file the test removes through
-// /proc/<pid>/root to free space; no root is needed.
+// A filler file takes most of a small filesystem, and the test removes it
+// to free space; no root is needed. On Linux the filesystem is a tmpfs
+// that the daemon mounts in a user and mount namespace of its own, and the
+// filler is removed through /proc/<pid>/root. macOS has no such
+// namespaces: the store is on a small APFS disk image.
 func TestS12StoreDiskFull(t *testing.T) {
-	userNS(t, []string{"--mount"}, `d=$(mktemp -d) && mount -t tmpfs -o size=1m rws "$d"`)
-	mount := `mount -t tmpfs -o size=64m,mode=0700 rws "$XDG_DATA_HOME" && head -c 40M /dev/zero > "$XDG_DATA_HOME/filler" && exec "$0"`
-	e := newEnv(t, opts{dataOutside: true, wrap: []string{"unshare", "--user", "--map-root-user", "--mount", "--", "sh", "-c", mount}})
+	var e *env
+	var filler func() string
+	if runtime.GOOS == "darwin" {
+		e = newEnv(t, opts{prepare: smallDisk})
+		filler = func() string { return filepath.Join(e.getenv("XDG_DATA_HOME"), "filler") }
+	} else {
+		userNS(t, []string{"--mount"}, `d=$(mktemp -d) && mount -t tmpfs -o size=1m rws "$d"`)
+		mount := `mount -t tmpfs -o size=64m,mode=0700 rws "$XDG_DATA_HOME" && head -c 40M /dev/zero > "$XDG_DATA_HOME/filler" && exec "$0"`
+		e = newEnv(t, opts{dataOutside: true, wrap: []string{"unshare", "--user", "--map-root-user", "--mount", "--", "sh", "-c", mount}})
+		filler = func() string {
+			return fmt.Sprintf("/proc/%d/root%s/filler", e.proc.Process.Pid, e.getenv("XDG_DATA_HOME"))
+		}
+	}
 	// The default quota, 10% of the free space at registration, would
 	// refuse content long before the disk is full.
 	e.setting("quotaGiB", 1)
@@ -59,8 +74,7 @@ func TestS12StoreDiskFull(t *testing.T) {
 		}
 	}
 
-	filler := fmt.Sprintf("/proc/%d/root%s/filler", e.proc.Process.Pid, e.getenv("XDG_DATA_HOME"))
-	e.must(os.Remove(filler))
+	e.must(os.Remove(filler()))
 	e.waitStatus("recovered", func(st proto.WorkspaceStatusResult) bool {
 		return st.State != proto.StateUnprotected && !hasCause(st, "store_disk_full")
 	})
@@ -80,9 +94,44 @@ func TestS12StoreDiskFull(t *testing.T) {
 	}
 }
 
+// smallDisk mounts a new 128 MiB APFS disk image on the data folder of e,
+// before its daemon starts, and fills it until 24 MiB are free, as the
+// tmpfs of Linux has.
+func smallDisk(e *env) {
+	t := e.t
+	t.Helper()
+	image, dir := filepath.Join(e.base, "disk.dmg"), e.getenv("XDG_DATA_HOME")
+	hdiutil := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("hdiutil", args...).CombinedOutput(); err != nil {
+			t.Fatalf("hdiutil %q: %v\n%s", args, err, out)
+		}
+	}
+	hdiutil("create", "-size", "128m", "-fs", "APFS", "-volname", "rws", image)
+	hdiutil("attach", "-nobrowse", "-mountpoint", dir, image)
+	t.Cleanup(func() { hdiutil("detach", "-force", dir) })
+	var st syscall.Statfs_t
+	e.must(syscall.Statfs(dir, &st))
+	fill := int64(st.Bavail)*int64(st.Bsize) - 24<<20
+	if fill <= 0 {
+		t.Fatalf("only %d blocks of %d bytes free on the disk image", st.Bavail, st.Bsize)
+	}
+	f, err := os.Create(filepath.Join(dir, "filler"))
+	e.must(err)
+	block := make([]byte, 1<<20)
+	for ; fill > 0; fill -= int64(len(block)) {
+		_, err := f.Write(block[:min(fill, int64(len(block)))])
+		e.must(err)
+	}
+	e.must(f.Close())
+}
+
 // S-15: registering a folder under /mnt/c is refused with the drvfs
 // explanation, and creates no store.
 func TestS15RegisterDrvfs(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("skipped: S-15 is a Windows drive (drvfs) under WSL")
+	}
 	f, err := os.Open("/proc/self/mounts")
 	if err != nil {
 		t.Fatal(err)
