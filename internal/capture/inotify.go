@@ -1,3 +1,5 @@
+//go:build linux
+
 // This file holds the inotify watcher (T1.2.3, phase 1 section 5.4): one
 // inotify instance per workspace, one watch per in-scope directory, and
 // the ENOSPC and IN_Q_OVERFLOW handling of spec section 6.2. It turns raw

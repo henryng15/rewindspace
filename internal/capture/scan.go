@@ -1,3 +1,5 @@
+//go:build linux
+
 // This file holds the reconcile scanner (T1.2.4, phase 1 sections 5.3 and
 // 5.4, architecture section 3.1): a stat scan of the whole workspace or of
 // one subtree that compares what is on disk with the last known state and
@@ -19,19 +21,6 @@ import (
 
 	"golang.org/x/sys/unix"
 )
-
-// Stat is the stat tuple the scanner compares for a file or symlink:
-// architecture section 3.1 names (size, mtime_ns, ctime_ns, inode), and
-// Mode adds the file type and permission bits, which versions store.
-// Two tuples are the same state only when every field is equal.
-type Stat struct {
-	// Mode is st_mode as lstat returns it: file type and permission bits.
-	Mode    uint32
-	Size    int64
-	MtimeNs int64
-	CtimeNs int64
-	Inode   uint64
-}
 
 // ChangeKind is the kind of a Change.
 type ChangeKind uint8
@@ -208,17 +197,6 @@ type scanner struct {
 	walked []string
 }
 
-// gone reports whether err says that an entry vanished or was replaced
-// (by a file or a link) between two steps of the scan.
-func gone(err error) bool {
-	return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP)
-}
-
-// denied reports whether err is a permission error.
-func denied(err error) bool {
-	return errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM)
-}
-
 // start walks dir: the root itself, or the ancestors of dir one openat at
 // a time and then dir as an entry of its parent.
 func (w *scanner) start(rootDir *os.File, dir string) error {
@@ -393,17 +371,6 @@ func (w *scanner) visit(parent *os.File, parentRel, name string) error {
 		return w.walk(d, rel)
 	}
 	return nil
-}
-
-// statOf converts an lstat result to the tuple.
-func statOf(st *unix.Stat_t) Stat {
-	return Stat{
-		Mode:    st.Mode,
-		Size:    st.Size,
-		MtimeNs: st.Mtim.Nano(),
-		CtimeNs: st.Ctim.Nano(),
-		Inode:   st.Ino,
-	}
 }
 
 // inSubtree reports whether rel is dir or below it.

@@ -325,6 +325,7 @@ Every period that was not **Protected** is stored as a **gap** with start, end a
 
 **macOS** (owner decision of 2027-01-01 (in chat), G2 and G6 of the macOS plan):
 
+- **Racy rule clock:** the reader samples `CLOCK_REALTIME` for the racy timestamp rule above ([S8](spikes/S8.md)).
 - **Shared memory maps:** a write through `mmap` can be readable while neither `mtime` nor `ctime` moves, until the file is unmapped ([S8](spikes/S8.md): still unchanged after 40 s, on virtual machines). Scans, barriers and the torn-read check miss it until then. This is weaker than the same limit on Linux: WSL ext4 moved both timestamps at the write.
 - **Every path counts as exposed** in the young-file second read above, because a file that stays open sends no event: a file deleted before its second read gets a missed marker, and the second read records what it finds gone or replaced. So on macOS a file deleted, renamed over or replaced within N of its last change gets a missed marker or the later content, whether it was held open or not, and the undo of a command or Git operation that touches such files can refuse them (`missed_version`) or restore the wrong content, as on an exposed Linux path (T1.2.25, T1.2.26). This is accepted for now (owner decision of 2027-01-01 (in chat), G2 of the [macOS plan](phases/phase-1-macos.md)); issue #231 tracks narrowing it.
 

@@ -9,9 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/henryng15/rewindspace/internal/osfs"
 )
 
 // ReadStatus says how ReadFile ended.
@@ -73,10 +74,9 @@ var (
 // ReadFile reads the regular file rel, relative to root, and hands its
 // content to put, which stores it and returns its object id
 // (store.ObjectStore.PutReader). No link is followed, at rel or above it,
-// and rel never resolves outside root (openat2 with RESOLVE_BENEATH and
-// RESOLVE_NO_SYMLINKS); a path that is not a regular file is not opened
-// for reading, so a FIFO or a device is never waited on: it ends
-// ReadNotRegular with its stat.
+// and rel never resolves outside root (osfs.OpenBeneath); a path that is
+// not a regular file is not opened for reading, so a FIFO or a device is
+// never waited on: it ends ReadNotRegular with its stat.
 //
 // The stat of the open file before the read is compared, when the read
 // reaches the end, with the stat of rel at that moment and with the stat
@@ -92,41 +92,43 @@ var (
 // on the file. Any other error of the file, an error of put, and a put
 // that returns without reading to the end are errors.
 func ReadFile(root, rel string, put func(io.Reader) ([32]byte, error)) (ReadResult, error) {
-	return (*Scope)(nil).ReadFile(root, rel, put)
-}
-
-// ReadFile is the package's ReadFile, which also ends ReadHidden, with
-// nothing handed to put, when rel is on a mount that is not one of
-// Mounts.IDs on its path: a mount made since the mount table of s was
-// read (issue #71). So does a path that is not read and whose deepest
-// part that is there is on such a mount: the file is hidden, not gone.
-func (s *Scope) ReadFile(root, rel string, put func(io.Reader) ([32]byte, error)) (ReadResult, error) {
-	res, err := s.readFile(root, rel, put)
-	if err == nil && res.Status != ReadDone && res.Status != ReadHidden && s.OnUnknownMount(root, rel) {
-		return ReadResult{Status: ReadHidden}, nil
-	}
-	return res, err
-}
-
-func (s *Scope) readFile(root, rel string, put func(io.Reader) ([32]byte, error)) (ReadResult, error) {
-	rootFD, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	dir, err := openRoot(root)
 	if err != nil {
-		return ReadResult{}, fmt.Errorf("open root %s: %w", root, err)
+		return ReadResult{}, err
 	}
-	defer unix.Close(rootFD)
+	defer unix.Close(dir)
+	return ReadFileAt(dir, rel, put)
+}
 
-	// The type comes first, from a descriptor that opens nothing, so a
-	// FIFO or a device is not opened for reading.
-	st, err := statBeneath(rootFD, rel)
+// openRoot opens the folder root that ReadFile and ReadLink read below.
+func openRoot(root string) (int, error) {
+	fd, err := unix.Open(root, osfs.DirFlags, 0)
+	if err != nil {
+		return -1, fmt.Errorf("open root %s: %w", root, err)
+	}
+	return fd, nil
+}
+
+// ReadFileAt is ReadFile below the open folder dir (osfs.DirFlags or any
+// other descriptor of a folder): rel is relative to it and never resolves
+// outside it. An escaping rel is an error (osfs.ErrEscape). It does not
+// check for unknown mounts (Scope.ReadFile).
+func ReadFileAt(dir int, rel string, put func(io.Reader) ([32]byte, error)) (ReadResult, error) {
+	return readFileAt(dir, rel, put, nil)
+}
+
+// readFileAt is ReadFileAt. hidden, if not nil, says that the open file is
+// on a mount the scope does not know: the read ends ReadHidden.
+func readFileAt(dir int, rel string, put func(io.Reader) ([32]byte, error), hidden func(fd int, rel string) bool) (ReadResult, error) {
+	// The type comes first, from a stat that opens nothing, so a FIFO or a
+	// device is not opened for reading.
+	st, err := statBeneath(dir, rel)
 	if err == nil && st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return ReadResult{Status: ReadNotRegular, Stat: st}, nil
 	}
 	fd := -1
 	if err == nil {
-		fd, err = unix.Openat2(rootFD, rel, &unix.OpenHow{
-			Flags:   unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC,
-			Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
-		})
+		fd, err = osfs.OpenBeneath(dir, rel, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC)
 	}
 	if res, ok := fileEnd(err); ok {
 		return res, nil
@@ -135,7 +137,7 @@ func (s *Scope) readFile(root, rel string, put func(io.Reader) ([32]byte, error)
 		return ReadResult{}, fmt.Errorf("open %s: %w", rel, err)
 	}
 	defer unix.Close(fd)
-	if s.unknownMount(fd, rel) {
+	if hidden != nil && hidden(fd, rel) {
 		return ReadResult{Status: ReadHidden}, nil
 	}
 	// The clock is read before the stat: a write after the stat gets a
@@ -155,7 +157,7 @@ func (s *Scope) readFile(root, rel string, put func(io.Reader) ([32]byte, error)
 		return ReadResult{Status: ReadRacy}, nil
 	}
 
-	r := &tornReader{fd: fd, rootFD: rootFD, rel: rel, before: before, left: before.Size}
+	r := &tornReader{fd: fd, dir: dir, rel: rel, before: before, left: before.Size}
 	id, err := put(r)
 	if r.failed != nil {
 		if res, ok := fileEnd(r.failed); ok {
@@ -181,28 +183,23 @@ func (s *Scope) readFile(root, rel string, put func(io.Reader) ([32]byte, error)
 // is gone or not a symlink; ReadDenied for EACCES or EPERM. Other errors
 // are errors.
 func ReadLink(root, rel string) (string, ReadResult, error) {
-	return (*Scope)(nil).ReadLink(root, rel)
-}
-
-// ReadLink is the package's ReadLink with the check of Scope.ReadFile.
-func (s *Scope) ReadLink(root, rel string) (string, ReadResult, error) {
-	target, res, err := s.readLink(root, rel)
-	if err == nil && res.Status != ReadDone && res.Status != ReadHidden && s.OnUnknownMount(root, rel) {
-		return "", ReadResult{Status: ReadHidden}, nil
-	}
-	return target, res, err
-}
-
-func (s *Scope) readLink(root, rel string) (string, ReadResult, error) {
-	rootFD, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	dir, err := openRoot(root)
 	if err != nil {
-		return "", ReadResult{}, fmt.Errorf("open root %s: %w", root, err)
+		return "", ReadResult{}, err
 	}
-	defer unix.Close(rootFD)
-	fd, err := unix.Openat2(rootFD, rel, &unix.OpenHow{
-		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
-	})
+	defer unix.Close(dir)
+	return ReadLinkAt(dir, rel)
+}
+
+// ReadLinkAt is ReadLink below the open folder dir, as ReadFileAt is
+// ReadFile below it.
+func ReadLinkAt(dir int, rel string) (string, ReadResult, error) {
+	return readLinkAt(dir, rel, nil)
+}
+
+// readLinkAt is ReadLinkAt with the hidden check of readFileAt.
+func readLinkAt(dir int, rel string, hidden func(fd int, rel string) bool) (string, ReadResult, error) {
+	fd, name, ust, err := openLink(dir, rel)
 	if res, ok := fileEnd(err); ok {
 		return "", res, nil
 	}
@@ -210,12 +207,8 @@ func (s *Scope) readLink(root, rel string) (string, ReadResult, error) {
 		return "", ReadResult{}, fmt.Errorf("open %s: %w", rel, err)
 	}
 	defer unix.Close(fd)
-	if s.unknownMount(fd, rel) {
+	if hidden != nil && hidden(fd, rel) {
 		return "", ReadResult{Status: ReadHidden}, nil
-	}
-	var ust unix.Stat_t
-	if err := unix.Fstat(fd, &ust); err != nil {
-		return "", ReadResult{}, fmt.Errorf("stat %s: %w", rel, err)
 	}
 	before := readStat(&ust)
 	if before.Mode&unix.S_IFMT != unix.S_IFLNK {
@@ -224,14 +217,14 @@ func (s *Scope) readLink(root, rel string) (string, ReadResult, error) {
 	// One byte more than the size: a target that fills the buffer is
 	// longer than the stat said, so the link changed.
 	buf := make([]byte, before.Size+1)
-	n, err := unix.Readlinkat(fd, "", buf)
+	n, err := unix.Readlinkat(fd, name, buf)
 	if res, ok := fileEnd(err); ok {
 		return "", res, nil
 	}
 	if err != nil {
 		return "", ReadResult{}, fmt.Errorf("readlink %s: %w", rel, err)
 	}
-	after, err := statBeneath(rootFD, rel)
+	after, err := statBeneath(dir, rel)
 	if res, ok := fileEnd(err); ok {
 		return "", res, nil
 	}
@@ -244,68 +237,8 @@ func (s *Scope) readLink(root, rel string) (string, ReadResult, error) {
 	return string(buf[:n]), ReadResult{Status: ReadDone, Stat: before}, nil
 }
 
-// OnUnknownMount reports whether rel, or where it is not there the deepest folder
-// above it that is, is on a mount made since the mount table of s was read
-// (Mounts.IDs). Links are not followed. A path that cannot be checked is
-// not hidden.
-func (s *Scope) OnUnknownMount(root, rel string) bool {
-	if s == nil || s.mounts.IDs["."] == 0 {
-		return false
-	}
-	rootFD, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return false
-	}
-	defer unix.Close(rootFD)
-	for ; rel != "."; rel = path.Dir(rel) {
-		fd, err := unix.Openat2(rootFD, rel, &unix.OpenHow{
-			Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
-			Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
-		})
-		if err == nil {
-			defer unix.Close(fd)
-			return s.unknownMount(fd, rel)
-		}
-	}
-	return s.unknownMount(rootFD, ".")
-}
-
-// unknownMount reports whether the mount of fd, open at rel, is not one of
-// Mounts.IDs at "." or at a mount point on the way to rel. Any mount on the
-// way counts, not only the deepest, since a later mount above may cover
-// it. Where statx is refused (ENOSYS, EPERM from a seccomp filter) or
-// reports no mount id (Linux before 5.8), nothing is unknown, as for
-// mountRoot. st_dev is no substitute: a btrfs subvolume has its own on the
-// same mount.
-func (s *Scope) unknownMount(fd int, rel string) bool {
-	if s == nil || s.mounts.IDs["."] == 0 {
-		return false
-	}
-	var stx unix.Statx_t
-	err := statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW, unix.STATX_MNT_ID, &stx)
-	if err != nil || stx.Mask&unix.STATX_MNT_ID == 0 {
-		return false
-	}
-	for ; ; rel = path.Dir(rel) {
-		if id, ok := s.mounts.IDs[rel]; ok && uint64(id) == stx.Mnt_id {
-			return false
-		}
-		if rel == "." {
-			return true
-		}
-	}
-}
-
-// coarseNow is CLOCK_REALTIME_COARSE in nanoseconds, the clock that
-// file timestamps come from before Linux 6.13. A variable so a test can
-// simulate a coarse kernel.
-var coarseNow = func() int64 {
-	var ts unix.Timespec
-	_ = unix.ClockGettime(unix.CLOCK_REALTIME_COARSE, &ts)
-	return ts.Nano()
-}
-
-// CoarseNow is CLOCK_REALTIME_COARSE in nanoseconds, which Begin takes.
+// CoarseNow is the clock of the racy rule (coarseNow) in nanoseconds,
+// which Begin takes.
 func CoarseNow() int64 { return coarseNow() }
 
 // readStatHook, when set by a test, changes every stat the reader takes,
@@ -346,20 +279,12 @@ func fileEnd(err error) (ReadResult, bool) {
 	return ReadResult{}, false
 }
 
-// statBeneath returns the stat of rel below the directory rootFD without
+// statBeneath returns the stat of rel below the folder dir without
 // following a link (lstat): a link at rel is returned as a link, and a
 // link above it is ELOOP.
-func statBeneath(rootFD int, rel string) (Stat, error) {
-	fd, err := unix.Openat2(rootFD, rel, &unix.OpenHow{
-		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
-	})
+func statBeneath(dir int, rel string) (Stat, error) {
+	st, err := osfs.StatBeneath(dir, rel)
 	if err != nil {
-		return Stat{}, err
-	}
-	defer unix.Close(fd)
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
 		return Stat{}, err
 	}
 	return readStat(&st), nil
@@ -369,12 +294,12 @@ func statBeneath(rootFD int, rel string) (Stat, error) {
 // when the read was not torn (ReadFile). Once it fails it keeps failing
 // with the same error, kept in failed.
 type tornReader struct {
-	fd, rootFD int
-	rel        string
-	before     Stat
-	left       int64 // bytes of the size not read yet
-	done       bool  // reached the end, stat unchanged
-	failed     error
+	fd, dir int
+	rel     string
+	before  Stat
+	left    int64 // bytes of the size not read yet
+	done    bool  // reached the end, stat unchanged
+	failed  error
 }
 
 func (r *tornReader) Read(p []byte) (int, error) {
@@ -421,7 +346,7 @@ func (r *tornReader) fail(err error) error {
 // before the read. rel comes first: a file deleted or renamed over also
 // changes the open file's ctime, but it vanished.
 func (r *tornReader) check() error {
-	now, err := statBeneath(r.rootFD, r.rel)
+	now, err := statBeneath(r.dir, r.rel)
 	switch {
 	case err != nil:
 		return err

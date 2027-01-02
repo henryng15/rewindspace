@@ -232,10 +232,6 @@ func (s *Scope) HidesKnown(rel string, version int64) bool {
 	return version != 0 && len(s.hiders(rel, version)) > 0
 }
 
-// mountPoint reports whether rel is the folder of a supported mount that
-// a scan may enter.
-func (s *Scope) mountPoint(rel string) bool { return s.mounts.Supported[rel] }
-
 // Mounts returns the mount points of s.
 func (s *Scope) Mounts() Mounts { return s.mounts }
 
@@ -328,16 +324,6 @@ func (s *Scope) decideOne(segs []string, isDir bool) Decision {
 		return Decision{Class: Unsupported, Rule: fsType}
 	}
 	return Decision{Rule: secret, Secret: secret != ""}
-}
-
-// gitContentOut reports whether segs is the root .git/ or below it while
-// protectGitDir is false: no file there is in scope, so a scan does not
-// enter the .git/ folder and status does not count its folders as
-// unreadable or unwatched (spec 1.5 and 2.2), though the watcher still
-// watches and retries it for git_op. A .git that is a file stays in
-// scope: callers test it only for folders.
-func (s *Scope) gitContentOut(segs []string) bool {
-	return !s.protectGitDir && segs[0] == ".git"
 }
 
 // gitObject returns the rule that sends the file segs, under the root
