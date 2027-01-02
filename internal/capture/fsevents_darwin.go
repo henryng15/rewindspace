@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,12 +50,17 @@ type Watcher struct {
 	done      chan struct{} // closed by Close
 	exited    chan struct{} // closed when run returns
 	closeOnce sync.Once
+	closeErr  error
+	// files is held while a sync file is written, and while Close removes
+	// the sync folder: no Sync makes it again after that.
+	files sync.Mutex
 
 	// tr belongs to run.
 	tr *fsTranslator
 
 	mu     sync.Mutex
 	closed bool
+	err    error
 	scope  *Scope
 	syncs  map[string]uint32 // Sync ids by the name of their sync file
 	syncN  uint64
@@ -154,12 +160,16 @@ func (w *Watcher) Events() <-chan Event { return w.events }
 
 // Sync asks for an OpSync event with id after every event of a change made
 // before this call, so that a barrier drains them (spec 2.2 step 1). It
-// writes a sync file, whose record FSEvents delivers after them. No answer
-// comes when the file cannot be written or its record is dropped, which an
-// OpOverflow reports: the barrier times out.
+// writes a sync file, whose record FSEvents delivers after them, and makes
+// the sync folder again when it was removed. No answer comes when the record
+// is dropped, which an OpOverflow reports, or the disk is full: the barrier
+// times out. A sync folder that cannot be written otherwise ends the watcher,
+// and Err says why.
 func (w *Watcher) Sync(id uint32) {
+	w.files.Lock()
+	defer w.files.Unlock()
 	w.mu.Lock()
-	if w.closed {
+	if w.closed || w.err != nil {
 		w.mu.Unlock()
 		return
 	}
@@ -168,7 +178,23 @@ func (w *Watcher) Sync(id uint32) {
 	w.syncs[name] = id
 	w.mu.Unlock()
 	// Registered first: the record can come before WriteFile returns.
-	_ = os.WriteFile(filepath.Join(w.syncDir, name), []byte{'\n'}, 0o600)
+	file := filepath.Join(w.syncDir, name)
+	write := func() error { return os.WriteFile(file, []byte{'\n'}, 0o600) }
+	if write() == nil {
+		return
+	}
+	// The stream watches the path, so a folder made again is still watched.
+	err := os.MkdirAll(w.syncDir, 0o700)
+	if err == nil {
+		err = write()
+	}
+	if err != nil && !errors.Is(err, unix.ENOSPC) && !errors.Is(err, unix.EDQUOT) {
+		w.mu.Lock()
+		w.err = fmt.Errorf("capture: sync folder: %w", err)
+		w.mu.Unlock()
+		// Ends run, which closes the events.
+		_ = w.stream.Close()
+	}
 }
 
 // Watched reports whether rel is a folder that scope keeps in scope: the
@@ -201,13 +227,17 @@ func (w *Watcher) currentScope() *Scope {
 	return w.scope
 }
 
-// Err returns nil: the stream ends only with Close.
-func (w *Watcher) Err() error { return nil }
+// Err returns the error of the sync folder that ended the event stream, if
+// any.
+func (w *Watcher) Err() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.err
+}
 
 // Close stops the stream and removes the sync folder. It waits for the
 // events channel to be closed. Calling it again returns the first result.
 func (w *Watcher) Close() error {
-	var err error
 	w.closeOnce.Do(func() {
 		w.mu.Lock()
 		w.closed = true
@@ -215,9 +245,11 @@ func (w *Watcher) Close() error {
 		close(w.done)
 		_ = w.stream.Close()
 		<-w.exited
-		err = os.RemoveAll(w.syncDir)
+		w.files.Lock()
+		defer w.files.Unlock()
+		w.closeErr = os.RemoveAll(w.syncDir)
 	})
-	return err
+	return w.closeErr
 }
 
 // run translates the deliveries of the stream until Close.
@@ -309,17 +341,12 @@ func (w *Watcher) handle(recs []macos.Record) []Event {
 			continue
 		}
 		if name, ok := below(w.syncDir, m.Path); ok {
-			w.mu.Lock()
-			id, asked := w.syncs[name]
-			delete(w.syncs, name)
-			w.mu.Unlock()
-			if asked {
+			if done := w.answered(name); len(done) > 0 {
 				// Every record of a change made before Sync came before this
 				// one, so a held record has no partner still to come.
 				translate()
 				out = w.tr.flush(out)
-				out = append(out, Event{Op: OpSync, Cookie: id})
-				_ = os.Remove(m.Path)
+				out = append(out, done...)
 			}
 			continue
 		}
@@ -331,6 +358,10 @@ func (w *Watcher) handle(recs []macos.Record) []Event {
 		case m.Flags&(macos.Mount|macos.Unmount) != 0:
 			r.Path = "."
 		default:
+			// No such record is known (none came on the runners): the paths
+			// may not be compared right, so nothing is taken as seen.
+			r.Flags |= fsMustScanSubDirs
+			batch = append(batch, r)
 			continue
 		}
 		r.Now = w.lstat(r, names)
@@ -338,6 +369,33 @@ func (w *Watcher) handle(recs []macos.Record) []Event {
 	}
 	translate()
 	return w.inScope(out)
+}
+
+// answered returns the OpSync events that the record of the sync file name
+// answers, and removes their files: that sync and the earlier ones, whose
+// records were dropped. Their changes came before its record too.
+func (w *Watcher) answered(name string) []Event {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, asked := w.syncs[name]; !asked {
+		return nil
+	}
+	last, _ := strconv.ParseUint(name, 10, 64)
+	var names []uint64
+	for other := range w.syncs {
+		if n, _ := strconv.ParseUint(other, 10, 64); n <= last {
+			names = append(names, n)
+		}
+	}
+	slices.Sort(names)
+	out := make([]Event, 0, len(names))
+	for _, n := range names {
+		other := strconv.FormatUint(n, 10)
+		out = append(out, Event{Op: OpSync, Cookie: w.syncs[other]})
+		delete(w.syncs, other)
+		_ = os.Remove(filepath.Join(w.syncDir, other))
+	}
+	return out
 }
 
 // inScope drops the events of what lies in an excluded folder, as the
