@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -418,7 +419,12 @@ func (s *Scope) identified(segs []string, r defaultRule) bool {
 }
 
 // secretPattern returns the first secret pattern that matches name, or "".
+// On macOS the patterns, all in lower case, ignore the case of name (spec
+// 1.4).
 func secretPattern(name string) string {
+	if runtime.GOOS == "darwin" {
+		name = strings.ToLower(name)
+	}
 	for _, p := range secretPatterns {
 		if ok, _ := path.Match(p, name); ok {
 			return p

@@ -16,6 +16,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/henryng15/rewindspace/internal/osfs"
 )
 
 // ChangeKind is the kind of a Change.
@@ -170,8 +172,13 @@ func ScanContext(ctx context.Context, root string, scope *Scope, dir string, kno
 	defer rootDir.Close()
 
 	w := &scanner{ctx: ctx, scope: scope, state: map[string]Stat{}}
-	if err := w.start(rootDir, dir); err != nil {
-		return ScanResult{}, fmt.Errorf("capture: scan %s: %w", root, err)
+	// The walk takes its names from the folders. The names of dir are the
+	// caller's: nothing is at dir when a folder stores one otherwise. The
+	// walk meets any other error again.
+	if !gone(osfs.ExactName(fd, dir)) {
+		if err := w.start(rootDir, dir); err != nil {
+			return ScanResult{}, fmt.Errorf("capture: scan %s: %w", root, err)
+		}
 	}
 	if known == nil {
 		known = KnownMap(nil)

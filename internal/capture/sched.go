@@ -3438,7 +3438,11 @@ func beneath(root, rel string, stat func(dirFD int, name string) error) error {
 		}
 		defer unix.Close(dirFD)
 	}
-	return stat(dirFD, path.Base(rel))
+	if err := stat(dirFD, path.Base(rel)); err != nil {
+		return err
+	}
+	// On macOS the stat also finds a file stored under another case.
+	return osfs.ExactName(rootFD, rel)
 }
 
 // lstatBorn is lstatBeneath with the birth time of rel in ns, 0 when the
