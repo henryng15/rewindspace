@@ -101,7 +101,8 @@ type ScanResult struct {
 	// scan did not enter, which keep their known tuple.
 	State map[string]Stat
 	// Unreadable lists, sorted, the directories that could not be opened
-	// or whose entries could not be stat'ed (EACCES, EPERM). Known paths
+	// or whose entries could not be stat'ed (EACCES, EPERM), and those not
+	// downloaded, which are not listed. Known paths
 	// below them are neither deleted nor changed: the scan cannot tell.
 	Unreadable []string
 	// Hidden lists the folders not entered because each is the root of a
@@ -170,6 +171,11 @@ func ScanContext(ctx context.Context, root string, scope *Scope, dir string, kno
 	}
 	rootDir := os.NewFile(uintptr(fd), root)
 	defer rootDir.Close()
+	// A root that is not downloaded is not listed: the daemon may not read
+	// it.
+	if DatalessFD(fd) {
+		return ScanResult{}, fmt.Errorf("capture: scan %s: %w: %w", root, fs.ErrPermission, ErrDataless)
+	}
 
 	w := &scanner{ctx: ctx, scope: scope, state: map[string]Stat{}}
 	// The walk takes its names from the folders. The names of dir are the
@@ -249,10 +255,22 @@ var mountCheck = mountRoot
 // open opens the directory name in parent without following a link. It
 // returns nil and no error when the directory is gone or not readable,
 // or is the root of a mount that the scope does not know as a supported
-// mount point; the latter two are recorded.
+// mount point, or is not downloaded; the latter three are recorded.
 func (w *scanner) open(parent *os.File, name, rel string) (*os.File, error) {
 	scanHook("open", rel)
-	fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	// Listing a folder that is not downloaded would download it.
+	if err == nil {
+		var st unix.Stat_t
+		if serr := unix.Fstat(fd, &st); serr != nil || IsDataless(&st) {
+			unix.Close(fd)
+			if serr != nil {
+				return nil, fmt.Errorf("stat %s: %w", rel, serr)
+			}
+			w.unreadable = append(w.unreadable, rel)
+			return nil, nil
+		}
+	}
 	switch {
 	case err == nil && !w.scope.mountPoint(rel):
 		scanHook("mount", rel)
@@ -275,7 +293,7 @@ func (w *scanner) open(parent *os.File, name, rel string) (*os.File, error) {
 		return os.NewFile(uintptr(fd), rel), nil
 	case gone(err):
 		return nil, nil
-	case denied(err):
+	case denied(err), Refused(err):
 		w.unreadable = append(w.unreadable, rel)
 		return nil, nil
 	}
@@ -288,13 +306,22 @@ func (w *scanner) walk(d *os.File, rel string) error {
 	if err := w.ctx.Err(); err != nil {
 		return err
 	}
-	names, err := d.Readdirnames(-1)
+	names, err := readdirnames(d, -1)
 	if err != nil {
 		// A directory removed after it was opened fails getdents with
 		// ENOENT: it counts as absent, like one gone before openat. Only
 		// the root, which must exist, is an error.
 		if gone(err) && rel != "." {
 			return nil
+		}
+		// A folder evicted since open checked its flag. For the root it
+		// is a permission error, as for a folder the daemon may not read.
+		if Refused(err) {
+			if rel != "." {
+				w.unreadable = append(w.unreadable, rel)
+				return nil
+			}
+			err = fmt.Errorf("%w: %w", fs.ErrPermission, err)
 		}
 		return fmt.Errorf("list %s: %w", rel, err)
 	}

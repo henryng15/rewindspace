@@ -52,3 +52,15 @@ func wantLow(t *testing.T, p priority) {
 		t.Errorf("low priority thread has %+v, want the background state and IOPOL_THROTTLE", p)
 	}
 }
+
+// T1.10.7: setiopolicy_np turns off the materialization of dataless files
+// for the process (IOPOL_MATERIALIZE_DATALESS_FILES_OFF, 1), and
+// getiopolicy_np reads the value back.
+func TestMaterializeOff(t *testing.T) {
+	if err := MaterializeOff(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := materializePolicy(); err != nil || got != 1 {
+		t.Errorf("materialization policy = %d, %v, want 1 (off)", got, err)
+	}
+}

@@ -73,3 +73,6 @@ func Stat(info fs.FileInfo) FileStat {
 	}
 	return FileStat{Mode: st.Mode, Size: st.Size, MtimeNs: st.Mtim.Nano(), CtimeNs: st.Ctim.Nano(), Inode: st.Ino}
 }
+
+// MaterializeOff does nothing: Linux has no dataless files.
+func MaterializeOff() error { return nil }

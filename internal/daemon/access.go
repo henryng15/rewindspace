@@ -7,6 +7,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/henryng15/rewindspace/internal/capture"
 	"github.com/henryng15/rewindspace/internal/mounts"
 	"github.com/henryng15/rewindspace/internal/proto"
 )
@@ -31,14 +33,27 @@ var startListTimeout = time.Second
 // its root.
 var errFolderDenied = errors.New("the daemon may not read the folder")
 
-// listDir reads one name of the folder dir.
-func listDir(dir string) error {
+// listNames is a variable so a test can replace it.
+var listNames = (*os.File).Readdirnames
+
+// listDir reads one name of the folder dir. A folder that is not
+// downloaded, which is not listed, and a listing that the materialization
+// policy refuses are permission errors (T1.10.7).
+func listDir(dir string) (err error) {
+	defer func() {
+		if capture.Refused(err) {
+			err = fmt.Errorf("%w: %w", fs.ErrPermission, err)
+		}
+	}()
 	f, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	if _, err := f.Readdirnames(1); err != nil && !errors.Is(err, io.EOF) {
+	if capture.DatalessFD(int(f.Fd())) {
+		return fmt.Errorf("%w: %w", fs.ErrPermission, capture.ErrDataless)
+	}
+	if _, err := listNames(f, 1); err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
 	return nil

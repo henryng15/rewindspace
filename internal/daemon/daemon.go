@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/henryng15/rewindspace/internal/daemon/platform"
 	"github.com/henryng15/rewindspace/internal/proto"
 	"github.com/henryng15/rewindspace/internal/store"
 )
@@ -85,6 +86,9 @@ func (e *AlreadyRunningError) Error() string {
 	return fmt.Sprintf("already running (pid %d)", e.PID)
 }
 
+// materializeOff is a variable so a test can replace it.
+var materializeOff = platform.MaterializeOff
+
 // Run starts the daemon and serves until ctx is done or a client sends
 // daemon.shutdown. On return the socket is removed and the lock released.
 func Run(ctx context.Context, p Paths, version string) error {
@@ -105,6 +109,11 @@ func Run(ctx context.Context, p Paths, version string) error {
 	}
 	defer logFile.Close()
 	log := slog.New(slog.NewJSONHandler(logFile, nil))
+	// Before any file of a workspace is read (T1.10.7). On failure a file
+	// marked as not downloaded is still not opened.
+	if err := materializeOff(); err != nil {
+		log.Error("cannot turn off the download of cloud files", "err", err)
+	}
 
 	reg := newRegistry(p.DataDir, store.OSKeychain{}, log)
 	reg.tmpDir = filepath.Join(p.StateDir, objectTempDirName)

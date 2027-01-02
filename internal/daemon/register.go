@@ -525,6 +525,11 @@ func estimate(root string, list []mounts.Mount, budget time.Duration, skip ...st
 			est.Partial = true // an unreadable folder: its content is not counted
 			continue
 		}
+		if capture.DatalessFD(int(f.Fd())) { // not downloaded: not listed
+			f.Close()
+			est.Partial = true
+			continue
+		}
 		for {
 			if probeNow().After(deadline) {
 				f.Close()
