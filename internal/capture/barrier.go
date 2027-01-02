@@ -132,7 +132,7 @@ func (s *Scheduler) owe(p string) *debt {
 // take moves what the file at p owes into the read that goes out now.
 func (s *Scheduler) take(p string) *debt {
 	d := s.debtOf(p)
-	d.exposed = d.exposed || s.allExposed || s.inScanMode(p) || s.overflowOpen()
+	d.exposed = d.exposed || s.inScanMode(p) || s.overflowOpen()
 	d.out = d.unread
 	if d.exposed {
 		d.out = older(d.out, d.young)

@@ -457,7 +457,11 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		c.wg.Add(1)
 		go func() {
 			defer c.wg.Done()
-			capture.NewFullScanLoop(c.fullScan).Run(c.ctx)
+			loop := capture.NewFullScanLoop(c.fullScan)
+			if r.fullScanAfter != nil {
+				loop.After = r.fullScanAfter
+			}
+			loop.Run(c.ctx)
 		}()
 	}
 	go func() {
@@ -1700,17 +1704,22 @@ func (r *registry) stopCaptures() []string {
 
 // fullScan is one periodic scan of the whole workspace, which finds what
 // was written to files that stay open (T1.10.2). It is no reconcile: the
-// state stays Protected. While the initial ingest runs, the files it has
-// not stored yet are left to it.
+// state stays Protected. While the walk of the initial ingest is not queued
+// yet, the new files are left to it.
 func (c *wsCapture) fullScan() {
 	if c.stopped() {
 		return
 	}
 	scope := c.currentScope()
+	// Read before the walk: once the ingest is queued, the table has its
+	// files, and a file new to it was made since the ingest's walk.
+	c.mu.Lock()
+	queued := c.ingestFed
+	c.mu.Unlock()
 	w := c.sched.TrackScan(".")
 	res, err := capture.Scan(c.root, scope, ".", c.table)
 	c.noteShown(scope, res)
-	if c.ingesting.Load() {
+	if c.ingesting.Load() && !queued {
 		res.Changes = slices.DeleteFunc(res.Changes, func(ch capture.Change) bool { return ch.Kind == capture.ChangeCreated })
 	}
 	if c.reg.holdFullScan != nil {

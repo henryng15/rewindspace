@@ -222,7 +222,7 @@ func TestWatcherSyncFolder(t *testing.T) {
 	for _, e := range syncedEvents(t, w, 1) {
 		t.Errorf("event %+v with no change in the workspace", e)
 	}
-	folders, err := filepath.Glob(filepath.Join(state, "rewindspace", "sync-*"))
+	folders, err := filepath.Glob(filepath.Join(state, "rewindspace", SyncDirPrefix+"*"))
 	must(t, err)
 	if len(folders) != 1 {
 		t.Fatalf("sync folders %v, want one", folders)

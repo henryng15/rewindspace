@@ -34,13 +34,13 @@ func FullScanDelay(last time.Duration) time.Duration {
 type FullScanLoop struct {
 	scan func()
 	now  func() time.Time
-	// after is time.After. Tests replace it so they do not wait.
-	after func(time.Duration) <-chan time.Time
+	// After is time.After. Tests replace it so they do not wait.
+	After func(time.Duration) <-chan time.Time
 }
 
 // NewFullScanLoop returns the loop that runs scan.
 func NewFullScanLoop(scan func()) *FullScanLoop {
-	return &FullScanLoop{scan: scan, now: time.Now, after: time.After}
+	return &FullScanLoop{scan: scan, now: time.Now, After: time.After}
 }
 
 // Run runs the scan periodically until ctx is done, the first time after
@@ -52,7 +52,7 @@ func (l *FullScanLoop) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-l.after(wait):
+		case <-l.After(wait):
 		}
 		if ctx.Err() != nil { // both were ready
 			return

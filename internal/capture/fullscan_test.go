@@ -37,7 +37,7 @@ func TestFullScanPacing(t *testing.T) {
 		}
 	})
 	l.now = func() time.Time { return now }
-	l.after = func(d time.Duration) <-chan time.Time {
+	l.After = func(d time.Duration) <-chan time.Time {
 		waits = append(waits, d)
 		c := make(chan time.Time, 1)
 		if ctx.Err() == nil {

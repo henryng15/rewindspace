@@ -113,18 +113,12 @@ func newWatcher(root string, scope *Scope, queueLen int) (*Watcher, error) {
 }
 
 // newSyncDir makes a private folder for the sync files of one watcher, in
-// the state folder of the daemon (the StateDir of its DefaultPaths), which
+// the state folder of the daemon (StateDir), which
 // macOS does not clean up as it does $TMPDIR. A workspace that holds the
 // state folder, such as a home folder, gets it in $TMPDIR.
 func newSyncDir(root string) (string, error) {
-	var state string
-	if d := os.Getenv("XDG_RUNTIME_DIR"); filepath.IsAbs(d) {
-		state = filepath.Join(d, "rewindspace")
-	} else if home := os.Getenv("HOME"); filepath.IsAbs(home) {
-		state = filepath.Join(home, ".local", "state", "rewindspace", "run")
-	}
 	var errs error
-	for _, parent := range []string{state, os.TempDir()} {
+	for _, parent := range []string{StateDir(os.Getenv), os.TempDir()} {
 		if parent == "" {
 			continue
 		}
@@ -141,7 +135,7 @@ func newSyncDir(root string) (string, error) {
 			errs = errors.Join(errs, fmt.Errorf("%s is inside the workspace", real))
 			continue
 		}
-		return os.MkdirTemp(real, "sync-*")
+		return os.MkdirTemp(real, SyncDirPrefix+"*")
 	}
 	return "", errs
 }
