@@ -167,11 +167,13 @@ func (s *Scheduler) SetSilentWrites(silent bool) {
 
 // youngGone records the missed marker of the file at p, whose record is d,
 // as it is deleted, replaced or moved away before its pending second read,
-// where every path counts as exposed (spec 2.1, macOS): it may have been
-// written while open with no event. A change that was seen (d.unread) and a
-// second read that is out get their marker elsewhere.
+// if it was exposed at some time since its first read: it may have been
+// written with no event (spec 8; on macOS every path is, spec 2.1). Not
+// s.exposedNow(p): a deleted folder leaves p unwatched, which is no gap
+// before the delete. A change that was seen (d.unread) and a second read
+// that is out get their marker elsewhere.
 func (s *Scheduler) youngGone(p string, d *debt) {
-	if f := s.flights[p]; !s.allExposed || d.young == 0 || d.unread != 0 || f != nil && f.d == d {
+	if f := s.flights[p]; !d.exposed || d.young == 0 || d.unread != 0 || f != nil && f.d == d {
 		return
 	}
 	s.note(Work{Kind: WorkMissed, Path: p, LastEvent: s.now()})
