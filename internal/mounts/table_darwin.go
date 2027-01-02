@@ -7,9 +7,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// pcCaseSensitive is _PC_CASE_SENSITIVE of <unistd.h>.
+const pcCaseSensitive = 11
+
 // Table returns the mounted filesystems from getfsstat, without waiting
-// for a server that does not answer. Options holds "ro" or "rw", and
-// "local" for MNT_LOCAL.
+// for a server that does not answer. Options holds "ro" or "rw", "local"
+// for MNT_LOCAL, and "caseinsensitive" for a local APFS volume that is.
 func Table() ([]Mount, error) {
 	n, err := unix.Getfsstat(nil, unix.MNT_NOWAIT)
 	if err != nil {
@@ -34,6 +37,13 @@ func Table() ([]Mount, error) {
 		}
 		if st.Flags&unix.MNT_LOCAL != 0 {
 			opts = append(opts, "local")
+		}
+		// Only a local volume is asked: pathconf could hang on a server.
+		// A volume that gives no answer is not accepted.
+		if st.Flags&unix.MNT_LOCAL != 0 && unix.ByteSliceToString(st.Fstypename[:]) == "apfs" {
+			if v, err := unix.Pathconf(unix.ByteSliceToString(st.Mntonname[:]), pcCaseSensitive); err == nil && v == 0 {
+				opts = append(opts, "caseinsensitive")
+			}
 		}
 		dev := uint64(st.Fsid.Val[0]) // the st_dev of the files on it
 		list[i] = Mount{

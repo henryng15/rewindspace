@@ -132,24 +132,28 @@ var fsidOf = statfsID
 // When one directory is mounted more than once, the later line is the
 // mount on top.
 //
-// For a list of Table on macOS the kernel says which mount holds p: the
-// longest prefix is wrong through a firmlink, since /Users is on
-// /System/Volumes/Data, not on the system volume at "/" (S8 section 6).
+// For a list of Table on macOS the longest prefix is wrong through a
+// firmlink: /Users is on /System/Volumes/Data, not on the system volume at
+// "/" (S8 section 6). Firmlinks start on that volume only, so the kernel
+// is asked about p only when the prefix says "/": statfs below another
+// mount point could block on a server that stopped answering.
 func For(mounts []Mount, p string) (Mount, bool) {
 	p = path.Clean(p)
-	if id, ok := fsidOf(p); ok {
-		for _, m := range mounts {
-			if m.fsid == id {
-				return m, true
-			}
-		}
-	}
 	best, found := Mount{}, false
 	for _, m := range mounts {
 		dir := path.Clean(m.Dir)
 		inside := dir == "/" || p == dir || strings.HasPrefix(p, dir+"/")
 		if inside && (!found || len(dir) >= len(path.Clean(best.Dir))) {
 			best, found = m, true
+		}
+	}
+	if found && path.Clean(best.Dir) == "/" {
+		if id, ok := fsidOf(p); ok {
+			for _, m := range mounts {
+				if m.fsid == id {
+					return m, true
+				}
+			}
 		}
 	}
 	return best, found
@@ -238,10 +242,11 @@ var types = map[string]Class{
 //
 // macOS (G1, approved 2027-01-01): APFS is pending its evidence run
 // (T1.11.2), and until then only darwin builds accept it, none of them
-// released. Of a mount from Table only local APFS is supported.
+// released. Of a mount from Table only local APFS that is not
+// case-sensitive is supported.
 func (m Mount) Class() Class {
 	if runtime.GOOS == "darwin" {
-		if m.Type == "apfs" && m.option("local") {
+		if m.Type == "apfs" && m.option("local") && m.option("caseinsensitive") {
 			return Supported
 		}
 		if m.fsid != [2]int32{} && types[m.Type] == Supported {
@@ -289,6 +294,11 @@ func (c Class) Refused() bool { return c != Supported }
 
 const local = " Move the project to a local disk, for example ~/projects."
 
+// caseSensitiveAPFS is the untested copy of a case-sensitive APFS volume,
+// word for word as in docs/design/EXPERIENCE.md.
+const caseSensitiveAPFS = "Rewindspace has not been tested on case-sensitive APFS and cannot promise that it sees every change there. " +
+	"Move the project to a volume that is not case-sensitive, for example ~/projects."
+
 // reasons holds the copy of every refused class, word for word as in
 // docs/design/EXPERIENCE.md. Reason fills in {type}.
 var reasons = map[Class]string{
@@ -306,5 +316,8 @@ var reasons = map[Class]string{
 // to do: the copy of its class, with the type of m in the untested copy.
 // It is "" when m is supported.
 func (m Mount) Reason() string {
+	if runtime.GOOS == "darwin" && m.Type == "apfs" && m.option("local") && m.Class().Refused() {
+		return caseSensitiveAPFS
+	}
 	return strings.ReplaceAll(reasons[m.Class()], "{type}", m.Type)
 }

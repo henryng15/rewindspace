@@ -139,6 +139,10 @@ func Collect(fsys fs.FS, p string) []Item {
 
 	addKernel(fsys, add)
 
+	// The name on disk, which registration uses (macOS ignores case).
+	if real, err := mounts.RealPath(p); err == nil {
+		p = real
+	}
 	add("path", p, false)
 	// The shared classifier decides, as registration does (T1.2.2): every
 	// type but ext4, btrfs and xfs is refused (issue #48). The copy goes
