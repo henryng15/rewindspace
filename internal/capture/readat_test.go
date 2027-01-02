@@ -220,3 +220,40 @@ func TestReadLinkAt(t *testing.T) {
 		t.Errorf("changed: target %q, status %d, error %v, want ReadChanged", target, res.Status, err)
 	}
 }
+
+// A file or a link that is removed, with its folder, between its open and
+// the stat of the open descriptor is gone, never an error of the read. The
+// mount check runs at that point.
+func TestReadRemovedAfterOpen(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "d/f", "content")
+	put(t, root, "e/x", "x")
+	if err := os.Symlink("x", filepath.Join(root, "e/l")); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := openRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(dir)
+	waitCoarsePast(t, diskStat(t, root, "d/f").CtimeNs)
+	remove := func(name string) func(int, string) bool {
+		return func(int, string) bool {
+			if err := os.RemoveAll(filepath.Join(root, name)); err != nil {
+				t.Fatal(err)
+			}
+			// Past the ctime that the unlink set: the read is not racy.
+			waitCoarsePast(t, coarseNow())
+			return false
+		}
+	}
+	var got collect
+	res, err := readFileAt(dir, "d/f", got.put, remove("d"))
+	if err != nil || res.Status != ReadVanished {
+		t.Errorf("readFileAt = %d, %v, want vanished", res.Status, err)
+	}
+	_, res, err = readLinkAt(dir, "e/l", remove("e"))
+	if err != nil || res.Status != ReadVanished {
+		t.Errorf("readLinkAt = %d, %v, want vanished", res.Status, err)
+	}
+}

@@ -636,6 +636,13 @@ func TestScanRaces(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, []string{"deleted d/x.txt", "deleted e/y.txt"}},
+		// APFS gives ENOENT for a stat of a removed folder that is still
+		// open; Linux does not.
+		{"dir removed before mount check", "mount", "e", func(t *testing.T, name string) {
+			if err := os.RemoveAll(name); err != nil {
+				t.Fatal(err)
+			}
+		}, []string{"deleted d/x.txt", "deleted e/y.txt"}},
 		{"dir replaced by link before open", "open", "e", func(t *testing.T, name string) {
 			if err := os.RemoveAll(name); err != nil {
 				t.Fatal(err)
