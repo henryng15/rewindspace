@@ -253,6 +253,9 @@ func (w *scanner) open(parent *os.File, name, rel string) (*os.File, error) {
 		if err != nil || root {
 			unix.Close(fd)
 		}
+		if gone(err) {
+			return nil, nil // removed since it was opened
+		}
 		if err != nil {
 			return nil, fmt.Errorf("mount check %s: %w", rel, err)
 		}
