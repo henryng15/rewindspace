@@ -100,7 +100,7 @@ Several writes in place to a file that is still waiting for its read (its settle
 
 **macOS** (owner decision of 2027-01-01 (in chat), G2 and G3 of the macOS plan). These are weaker than on Linux:
 
-- **A file that stays open** sends no event until it is closed. A write to it is found by the periodic scan or the next barrier, and until then the workspace stays **Protected**. The periodic scan runs every 30 s or 100 times the duration of the last scan, whichever is longer, and at most 5 minutes apart. Versions in between are lost without a marker. If the file is deleted before the write is found, what was written while it was open is lost too: an undo brings back the older content, with a missed marker only when a second read of a young file (section 8) was still pending.
+- **A file that stays open** sends no event until it is closed. A write to it is found by the periodic scan or the next barrier, and until then the workspace stays **Protected**. The periodic scan runs every 30 s or 100 times the duration of the last scan, whichever is longer, and at most 5 minutes apart. Versions in between are lost without a marker. If the file is deleted before the write is found, what was written while it was open is lost too: an undo brings back the older content with no marker. **macOS:** when a second read of a young file (section 8) was still pending, the file gets a missed marker instead, and the undo of the delete does not restore it.
 - **One delivery:** a file created and deleted, or a version replaced, within one delivery of events (usually 10 to 40 ms) gets no missed marker.
 
 ### 2.2 The barrier (L2)
@@ -326,7 +326,7 @@ Every period that was not **Protected** is stored as a **gap** with start, end a
 **macOS** (owner decision of 2027-01-01 (in chat), G2 and G6 of the macOS plan):
 
 - **Shared memory maps:** a write through `mmap` can be readable while neither `mtime` nor `ctime` moves, until the file is unmapped ([S8](spikes/S8.md): still unchanged after 40 s, on virtual machines). Scans, barriers and the torn-read check miss it until then. This is weaker than the same limit on Linux: WSL ext4 moved both timestamps at the write.
-- **Every path counts as exposed** in the young-file second read above, because a file that stays open sends no event: a file deleted before its second read gets a missed marker, and the second read records what it finds gone or replaced.
+- **Every path counts as exposed** in the young-file second read above, because a file that stays open sends no event: a file deleted before its second read gets a missed marker, and the second read records what it finds gone or replaced. So on macOS a file deleted, renamed over or replaced within N of its last change gets a missed marker or the later content, whether it was held open or not, and the undo of a command or Git operation that touches such files can refuse them (`missed_version`) or restore the wrong content, as on an exposed Linux path (T1.2.25, T1.2.26). This is accepted for now (owner decision of 2027-01-01 (in chat), G2 of the [macOS plan](phases/phase-1-macos.md)); issue #231 tracks narrowing it.
 
 ## 9. What the UI is allowed to say
 
