@@ -3,6 +3,7 @@ package osfs
 import (
 	"encoding/binary"
 	"errors"
+	"io"
 	"os"
 	"path"
 	"slices"
@@ -184,14 +185,18 @@ func exactEntry(dir int, name string) error {
 	}
 	f := os.NewFile(uintptr(fd), ".")
 	defer f.Close()
-	names, err := f.Readdirnames(-1)
-	if err != nil {
-		return err
+	// In batches, to stop at the name.
+	for {
+		names, err := f.Readdirnames(256)
+		switch {
+		case slices.Contains(names, name):
+			return nil
+		case err == io.EOF:
+			return unix.ENOENT
+		case err != nil:
+			return err
+		}
 	}
-	if !slices.Contains(names, name) {
-		return unix.ENOENT
-	}
-	return nil
 }
 
 // storedName is ATTR_CMN_NAME of the entry name of dir, a symlink
