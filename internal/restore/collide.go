@@ -119,9 +119,11 @@ func (d dirNames) respelled(root, rel string) (bool, error) {
 	if !foldsNames {
 		return false, nil
 	}
-	fd, err := osfs.OpenNoSymlinks(root, osfs.DirFlags)
+	// Links in the root are followed, as by the checks of the planner; the
+	// apply refuses them in openParent.
+	fd, err := unix.Open(root, osfs.DirFlags, 0)
 	if err != nil {
-		// As in openParent: no fault of one path.
+		// No fault of one path.
 		return false, fmt.Errorf("%w %s: %v", errRoot, root, err)
 	}
 	defer func() { unix.Close(fd) }()
