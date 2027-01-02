@@ -280,6 +280,22 @@ func TestTranslate(t *testing.T) {
 			want: []string{"moved_to b #1", "moved_to b #2"},
 		},
 		{
+			// Review of PR 252, should-fix 1: a folder moved away and then
+			// something else that passed through its name are two moves
+			// away, so the folder's files get their tombstones.
+			name:       "folder moved away, then another passed through",
+			deliveries: one(rec("d", fsIsDir|fsRenamed, 10, 5, gone), rec("d", fsIsDir|fsRenamed, 11, 6, gone)),
+			want:       []string{"moved_from d/ #1", "moved_from d/ #2"},
+		},
+		{
+			// Review of PR 252, nit 2: a file moved away, then another file
+			// that passed through its name, is read as the replaced file of
+			// a move-in: a file passed through unread.
+			name:       "file moved away, then another passed through",
+			deliveries: one(rec("a", isFile|fsRenamed, 10, 5, gone), rec("a", isFile|fsRenamed, 11, 6, gone)),
+			want:       []string{"moved_to a #1"},
+		},
+		{
 			name:       "moved away, a file made there",
 			deliveries: one(rec("a", isFile|fsRenamed, 10, 1, file(3)), rec("a", isFile|fsCreated, 11, 2, gone)),
 			want:       []string{"moved_from a #1", "create a", "delete a"},
