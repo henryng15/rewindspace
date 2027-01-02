@@ -1,6 +1,10 @@
 package restore
 
-import "golang.org/x/sys/unix"
+import (
+	"golang.org/x/sys/unix"
+
+	"github.com/henryng15/rewindspace/internal/mounts"
+)
 
 // utimeOmit leaves a time of a file as it is: UTIME_OMIT of <sys/stat.h>,
 // which is not in x/sys/unix.
@@ -22,4 +26,12 @@ func mountID(fd int) (id uint64, ok bool, err error) {
 	}
 	// Sign-extended, as mounts.Mount.ID is.
 	return uint64(st.Dev), true, nil
+}
+
+// ignoresCase reports whether the volume of root takes two cases of a name
+// as one. A volume that cannot be read counts as one that does.
+func ignoresCase(root string) bool {
+	list, err := mounts.Table()
+	m, ok := mounts.For(list, root)
+	return err != nil || !ok || m.CaseInsensitive()
 }

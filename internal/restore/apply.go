@@ -191,9 +191,13 @@ type run struct {
 	single    bool // one item: fsync, no syncfs (spec section 4.1)
 	// redo is set during a batch that a resume writes again in full after
 	// a sync error: an item already done is written or unlinked again.
-	redo    bool
-	id      int64
-	results []Result
+	redo bool
+	// collides are the items that are one file with another one; names
+	// are the folders read to find the ones stored otherwise.
+	collides map[string]bool
+	names    dirNames
+	id       int64
+	results  []Result
 }
 
 // Apply restores the items of plan and reports each one. It stops at the
@@ -246,7 +250,12 @@ func (a *Applier) Apply(ctx context.Context, plan Plan, policy ConflictPolicy) (
 // pre-restore checkpoint pre.
 func (a *Applier) newRun(plan Plan, policy ConflictPolicy, pre []Snapshot) *run {
 	r := &run{a: a, items: plan.Items, pre: pre, uncovered: map[string]bool{}, overwrite: policy == PolicyOverwrite,
-		single: len(plan.Items) == 1, results: make([]Result, len(plan.Items))}
+		single: len(plan.Items) == 1, results: make([]Result, len(plan.Items)), names: dirNames{}}
+	paths := make([]string, len(plan.Items))
+	for i, it := range plan.Items {
+		paths[i] = it.Path
+	}
+	r.collides = collisions(a.Root, paths)
 	for _, e := range plan.Uncovered {
 		r.uncovered[e.Path] = true
 	}
@@ -323,6 +332,30 @@ func (r *run) result(i int, o Outcome, why Reason) {
 	}
 }
 
+// writable reports whether item i is at a path that a restore may write.
+func (r *run) writable(i int) bool {
+	rel := r.items[i].Path
+	return fs.ValidPath(rel) && rel != "." &&
+		!slices.ContainsFunc(r.a.Unsupported, func(dir string) bool { return under(rel, dir) })
+}
+
+// collision says why item i cannot be changed when its name and another one
+// are one file (G7).
+func (r *run) collision(i int) (Reason, error) {
+	rel := r.items[i].Path
+	if r.collides[rel] {
+		return NameCollision, nil
+	}
+	other, err := r.names.respelled(r.a.Root, rel)
+	if err != nil {
+		return skipOrStop(err)
+	}
+	if other {
+		return NameCollision, nil
+	}
+	return "", nil
+}
+
 // blocked says why item i, shown as covered, must not be changed: it has
 // no pre-restore copy (spec section 4.3 step 1).
 func (r *run) blocked(i int) Reason {
@@ -354,7 +387,24 @@ func (r *run) batch(ctx context.Context, start, end int) (err error) {
 			unix.Close(fd)
 		}
 	}()
+	// Names first: the temporary files change the folders, which would have
+	// each one read again for every item.
 	for i := start; i < end; i++ {
+		if !r.writable(i) {
+			continue // prepare says why
+		}
+		why, err := r.collision(i)
+		if err != nil {
+			return err
+		}
+		if why != "" {
+			r.result(i, Skipped, why)
+		}
+	}
+	for i := start; i < end; i++ {
+		if r.results[i].Outcome != "" {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -900,8 +950,10 @@ func (r *run) replace(ctx context.Context, i int, devs map[dirID]int, temps map[
 			if err != nil || outcome == Applied {
 				return
 			}
+			removal := r.names.writing(fd)
 			removed := temps[i] && unix.Unlinkat(fd, r.tempName(i), 0) == nil
 			if removed {
+				removal(r.tempName(i), false)
 				delete(temps, i)
 			}
 			if r.single && (removed || outcome == Done) {
@@ -912,6 +964,12 @@ func (r *run) replace(ctx context.Context, i int, devs map[dirID]int, temps map[
 		}()
 		if err := addDev(devs, fd); err != nil {
 			return "", "", err
+		}
+		// The disk may have changed since the first phase.
+		if why, err = r.collision(i); err != nil {
+			return "", "", err
+		} else if why != "" {
+			return Skipped, why, nil
 		}
 		if cur, why, err = r.current(ctx, fd, name); err != nil {
 			return "", "", err
@@ -951,6 +1009,10 @@ func (r *run) replace(ctx context.Context, i int, devs map[dirID]int, temps map[
 	if err := failpoint.Inject("restore.replace"); err != nil {
 		return "", "", err
 	}
+	wrote := func(string, bool) {}
+	if fd >= 0 {
+		wrote = r.names.writing(fd)
+	}
 	switch {
 	case it.Target == nil:
 		err = unlinkat(fd, name, 0)
@@ -973,6 +1035,7 @@ func (r *run) replace(ctx context.Context, i int, devs map[dirID]int, temps map[
 		_ = unix.Unlinkat(fd, r.tempName(i), 0)
 	}
 	delete(temps, i)
+	wrote(name, it.Target != nil)
 	if r.single {
 		if err := syncFD(fd); err != nil {
 			return "", "", err

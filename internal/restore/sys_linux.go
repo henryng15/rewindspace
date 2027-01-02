@@ -33,3 +33,6 @@ func mountID(fd int) (id uint64, ok bool, err error) {
 	}
 	return stx.Mnt_id, stx.Mask&unix.STATX_MNT_ID != 0, nil
 }
+
+// ignoresCase is never asked on Linux (foldsNames).
+func ignoresCase(string) bool { return false }

@@ -189,6 +189,10 @@ func (m Mount) option(opt string) bool {
 	return false
 }
 
+// CaseInsensitive reports whether m, a mount of Table on macOS, is a local
+// APFS volume that ignores the case of a name.
+func (m Mount) CaseInsensitive() bool { return m.option("caseinsensitive") }
+
 // Class is what the protection guarantees say about the filesystem of a
 // mount. Only Supported is accepted (spec 6.1, issue #48); every other
 // class is refused. Its String is the id of its copy in

@@ -34,6 +34,7 @@ The budgets that the language must meet:
 | Property and model-based tests | `pgregory.net/rapid` | T1.1.x |
 | Failpoints | a tiny in-house package enabled by a build tag; no code rewriting tool | T1.1.9 |
 | Logging | `log/slog` (standard library) | T0.4 |
+| Unicode normalization and case folding (names that macOS treats as one) | `golang.org/x/text` (`unicode/norm`, `cases`) | T1.10.4 |
 | Keychain | `github.com/zalando/go-keyring` (Secret Service) | T1.1.7 |
 | Shell parsing (Phase 2) | `mvdan.cc/sh/v3/syntax` | T2.6.1 |
 | MCP server (Phase 3) | official Go SDK `github.com/modelcontextprotocol/go-sdk` | T3.5.1 |
