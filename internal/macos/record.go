@@ -9,12 +9,13 @@ var ErrClosed = errors.New("macos: stream closed")
 // Record is one FSEvents event.
 type Record struct {
 	// Path is the path as FSEvents delivered it (resolved, not the form given
-	// to Open). It is empty when events were lost in this process: Flags then
-	// has MustScanSubDirs and UserDropped, and every watched path must be
-	// scanned.
+	// to Open). An empty Path marks a lost record, because the queue was full
+	// or FSEvents gave a path that could not be read: Flags then has
+	// MustScanSubDirs and UserDropped, and every watched path must be scanned.
 	Path  string
 	Flags uint32
-	// ID is the FSEvents event id, 0 for RootChanged and for a lost record.
+	// ID is the FSEvents event id, 0 for RootChanged. A lost record has 0,
+	// except that one for an unreadable path keeps the event's ID and Inode.
 	ID uint64
 	// Inode is the file id from the extended data, 0 if FSEvents gave none.
 	Inode uint64

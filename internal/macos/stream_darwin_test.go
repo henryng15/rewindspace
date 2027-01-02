@@ -42,6 +42,7 @@ func TestStreamDelivers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = s.Close() }) // also when a wait below fails
 	records := make(chan Record, 1024)
 	done := make(chan error, 1)
 	go func() {
