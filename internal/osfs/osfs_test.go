@@ -349,7 +349,8 @@ func TestExchange(t *testing.T) {
 	root := tempDir(t)
 	write(t, filepath.Join(root, "a", "f"), "a")
 	write(t, filepath.Join(root, "p", "b", "f"), "b")
-	if err := Exchange(unix.AT_FDCWD, filepath.Join(root, "a"), openDir(t, filepath.Join(root, "p")), "b"); err != nil {
+	fd, sub := openDir(t, root), openDir(t, filepath.Join(root, "p"))
+	if err := Exchange(fd, "a", sub, "b"); err != nil {
 		t.Fatal(err)
 	}
 	for name, want := range map[string]string{"a/f": "b", "p/b/f": "a"} {
@@ -357,8 +358,45 @@ func TestExchange(t *testing.T) {
 			t.Errorf("%s = %q, %v, want %q", name, got, err, want)
 		}
 	}
-	if err := Exchange(unix.AT_FDCWD, filepath.Join(root, "a"), unix.AT_FDCWD, filepath.Join(root, "gone")); !errors.Is(err, unix.ENOENT) {
+	if err := Exchange(fd, "a", fd, "gone"); !errors.Is(err, unix.ENOENT) {
 		t.Errorf("with a missing name: %v, want ENOENT", err)
+	}
+}
+
+// Link and the renames take one name in a folder: a path would follow a
+// symlink on the way and leave the folder (review of PR #227).
+func TestNamesAreOneComponent(t *testing.T) {
+	base := tempDir(t)
+	root, outside := filepath.Join(base, "root"), filepath.Join(base, "outside")
+	write(t, filepath.Join(root, "a"), "a")
+	write(t, filepath.Join(outside, "f"), "outside")
+	symlink(t, outside, filepath.Join(root, "x"))
+	fd := openDir(t, root)
+	f, err := OpenBeneath(fd, "a", readFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(f)
+	for _, name := range []string{"x/f", "x/new", "", ".", "..", filepath.Join(outside, "new")} {
+		for call, err := range map[string]error{
+			"Link source":          Link(f, fd, name, fd, "linked"),
+			"Link destination":     Link(f, fd, "a", fd, name),
+			"RenameNoReplace from": RenameNoReplace(fd, name, "moved"),
+			"RenameNoReplace to":   RenameNoReplace(fd, "a", name),
+			"Exchange first name":  Exchange(fd, name, fd, "a"),
+			"Exchange second name": Exchange(fd, "a", fd, name),
+		} {
+			if !errors.Is(err, ErrEscape) {
+				t.Errorf("%s %q = %v, want ErrEscape", call, name, err)
+			}
+		}
+	}
+	entries, err := os.ReadDir(outside)
+	if err != nil || len(entries) != 1 {
+		t.Errorf("outside the root: %v, %v, want f alone", entries, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(outside, "f")); err != nil || string(got) != "outside" {
+		t.Errorf("outside/f = %q, %v", got, err)
 	}
 }
 
