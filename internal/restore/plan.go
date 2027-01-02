@@ -250,7 +250,8 @@ func (b *builder) check(rel string) (fi fs.FileInfo, refused, uncovered Reason) 
 		fi, err = os.Lstat(full)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
-			return nil, "", ""
+			// A folder above it may be there under another name.
+			return nil, b.nameReason(rel), ""
 		case err != nil:
 			return nil, CannotCheck, ""
 		case i < len(segs)-1 && !fi.IsDir():
@@ -258,11 +259,8 @@ func (b *builder) check(rel string) (fi fs.FileInfo, refused, uncovered Reason) 
 			return nil, ParentNotDirectory, ""
 		}
 	}
-	switch other, err := b.names.respelled(b.root, rel); {
-	case err != nil:
-		return fi, CannotCheck, ""
-	case other:
-		return fi, NameCollision, ""
+	if why := b.nameReason(rel); why != "" {
+		return fi, why, ""
 	}
 	switch mode := fi.Mode(); {
 	case mode.IsDir():
@@ -289,6 +287,18 @@ func (b *builder) check(rel string) (fi fs.FileInfo, refused, uncovered Reason) 
 		}
 	}
 	return fi, "", ""
+}
+
+// nameReason says why rel cannot be written for how its name, or that of a
+// folder above it, is stored.
+func (b *builder) nameReason(rel string) Reason {
+	switch other, err := b.names.respelled(b.root, rel); {
+	case err != nil:
+		return CannotCheck
+	case other:
+		return NameCollision
+	}
+	return ""
 }
 
 // diskState is the state of what is at rel now, a file or a link.

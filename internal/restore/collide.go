@@ -99,12 +99,20 @@ func (d dirNames) other(fd int, name string) (bool, error) {
 	return !l.names[name], nil
 }
 
-// wrote records a change of the apply itself, which made or removed name in
-// the folder fd, so that the folder is not read again for it.
-func (d dirNames) wrote(fd int, name string, present bool) {
-	id, stamp, err := dirStamp(fd)
-	if l := d[id]; err == nil && l != nil {
-		l.stamp = stamp
+// writing is called before the apply makes or removes a name in the folder
+// fd, and what it returns after that: the names read stay in use when the
+// folder had not changed before the write, and are dropped otherwise.
+func (d dirNames) writing(fd int) func(name string, present bool) {
+	id, before, errBefore := dirStamp(fd)
+	l := d[id]
+	current := errBefore == nil && l != nil && l.stamp == before
+	return func(name string, present bool) {
+		_, after, err := dirStamp(fd)
+		if !current || err != nil {
+			delete(d, id)
+			return
+		}
+		l.stamp = after
 		if present {
 			l.names[name] = true
 		} else {
@@ -113,14 +121,9 @@ func (d dirNames) wrote(fd int, name string, present bool) {
 	}
 }
 
-// writing is called before the apply makes or removes a name in the folder
-// fd, and what it returns after that.
-func (d dirNames) writing(fd int) func(name string, present bool) {
-	return func(name string, present bool) { d.wrote(fd, name, present) }
-}
-
-// respelled reports whether rel is there on disk below root with the name of
-// the file, or of a folder above it, stored otherwise.
+// respelled reports whether the name of the file rel, or of a folder above
+// it, is stored otherwise on disk below root. The folders that are there are
+// checked, up to the first that is missing.
 func (d dirNames) respelled(root, rel string) (bool, error) {
 	if !foldsNames {
 		return false, nil
@@ -133,11 +136,6 @@ func (d dirNames) respelled(root, rel string) (bool, error) {
 		return false, fmt.Errorf("%w %s: %v", errRoot, root, err)
 	}
 	defer func() { unix.Close(fd) }()
-	// Only a path that is there has a file that a restore of it would change.
-	var st unix.Stat_t
-	if err := unix.Fstatat(fd, rel, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return false, ignoreAbsent(err)
-	}
 	dir := path.Dir(rel)
 	if dir != "." {
 		for _, seg := range strings.Split(dir, "/") {

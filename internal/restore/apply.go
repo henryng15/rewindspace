@@ -332,6 +332,13 @@ func (r *run) result(i int, o Outcome, why Reason) {
 	}
 }
 
+// writable reports whether item i is at a path that a restore may write.
+func (r *run) writable(i int) bool {
+	rel := r.items[i].Path
+	return fs.ValidPath(rel) && rel != "." &&
+		!slices.ContainsFunc(r.a.Unsupported, func(dir string) bool { return under(rel, dir) })
+}
+
 // collision says why item i cannot be changed when its name and another one
 // are one file (G7).
 func (r *run) collision(i int) (Reason, error) {
@@ -380,7 +387,24 @@ func (r *run) batch(ctx context.Context, start, end int) (err error) {
 			unix.Close(fd)
 		}
 	}()
+	// Names first: the temporary files change the folders, which would have
+	// each one read again for every item.
 	for i := start; i < end; i++ {
+		if !r.writable(i) {
+			continue // prepare says why
+		}
+		why, err := r.collision(i)
+		if err != nil {
+			return err
+		}
+		if why != "" {
+			r.result(i, Skipped, why)
+		}
+	}
+	for i := start; i < end; i++ {
+		if r.results[i].Outcome != "" {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -639,9 +663,6 @@ func (r *run) prepare(ctx context.Context, i int, devs map[dirID]int, temps map[
 	if slices.ContainsFunc(r.a.Unsupported, func(dir string) bool { return under(it.Path, dir) }) {
 		return UnsupportedFilesystem, nil
 	}
-	if why, err := r.collision(i); why != "" || err != nil {
-		return why, err
-	}
 	write := it.Target != nil && r.blocked(i) == ""
 	fd, err := r.openParent(it.Path, write)
 	if err != nil {
@@ -686,7 +707,6 @@ func (r *run) prepare(ctx context.Context, i int, devs map[dirID]int, temps map[
 		return skipOrStop(err)
 	}
 	temps[i] = true
-	r.names.wrote(fd, r.tempName(i), true)
 	return "", nil
 }
 
@@ -930,9 +950,10 @@ func (r *run) replace(ctx context.Context, i int, devs map[dirID]int, temps map[
 			if err != nil || outcome == Applied {
 				return
 			}
+			removal := r.names.writing(fd)
 			removed := temps[i] && unix.Unlinkat(fd, r.tempName(i), 0) == nil
 			if removed {
-				r.names.wrote(fd, r.tempName(i), false)
+				removal(r.tempName(i), false)
 				delete(temps, i)
 			}
 			if r.single && (removed || outcome == Done) {
@@ -988,6 +1009,10 @@ func (r *run) replace(ctx context.Context, i int, devs map[dirID]int, temps map[
 	if err := failpoint.Inject("restore.replace"); err != nil {
 		return "", "", err
 	}
+	wrote := func(string, bool) {}
+	if fd >= 0 {
+		wrote = r.names.writing(fd)
+	}
 	switch {
 	case it.Target == nil:
 		err = unlinkat(fd, name, 0)
@@ -1010,8 +1035,7 @@ func (r *run) replace(ctx context.Context, i int, devs map[dirID]int, temps map[
 		_ = unix.Unlinkat(fd, r.tempName(i), 0)
 	}
 	delete(temps, i)
-	r.names.wrote(fd, r.tempName(i), false)
-	r.names.wrote(fd, name, it.Target != nil)
+	wrote(name, it.Target != nil)
 	if r.single {
 		if err := syncFD(fd); err != nil {
 			return "", "", err
