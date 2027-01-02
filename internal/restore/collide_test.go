@@ -68,7 +68,12 @@ func undoRename(t *testing.T, from, to string) {
 	}
 }
 
-func TestUndoCaseRenameKeepsFile(t *testing.T) { undoRename(t, "a.txt", "A.txt") }
+// Items are applied in byte order, so both directions: the delete first, and
+// the write first.
+func TestUndoCaseRenameKeepsFile(t *testing.T) {
+	t.Run("a to A", func(t *testing.T) { undoRename(t, "a.txt", "A.txt") })
+	t.Run("A to a", func(t *testing.T) { undoRename(t, "A.txt", "a.txt") })
+}
 
 func TestUndoUnicodeRenameKeepsFile(t *testing.T) { undoRename(t, "\u00e9.txt", "e\u0301.txt") }
 
