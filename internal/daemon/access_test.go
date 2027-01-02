@@ -190,3 +190,68 @@ func TestListDir(t *testing.T) {
 		t.Errorf("closed folder: %v", err)
 	}
 }
+
+// Review of PR 237, nit 1: the wait for a denied folder ends when its
+// workspace is unregistered.
+func TestAwaitAccessEndsWithWorkspace(t *testing.T) {
+	fastStatus(t)
+	var deny atomic.Bool
+	var listed atomic.Int64
+	list := func(dir string) error {
+		listed.Add(1)
+		if deny.Load() {
+			return &os.PathError{Op: "open", Path: dir, Err: syscall.EPERM}
+		}
+		return nil
+	}
+	dataDir, kc := filepath.Join(t.TempDir(), "data"), &memKeychain{items: map[string]string{}}
+	root := realTemp(t)
+	ctx := context.Background()
+	r := checkedRegistry(t, dataDir, kc, list)
+	id := register(t, r, root, false)
+	r.stop()
+	deny.Store(true)
+	r = checkedRegistry(t, dataDir, kc, list)
+	keep := false
+	if _, rerr := r.unregister(ctx, proto.WorkspaceUnregisterParams{WorkspaceID: id, KeepHistory: &keep}); rerr != nil {
+		t.Fatalf("unregister: %+v", rerr)
+	}
+	within(t, 5*time.Second, "the wait for the folder ended", func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.awaiting) == 0
+	})
+	n := listed.Load()
+	time.Sleep(5 * statusTick)
+	if got := listed.Load(); got != n {
+		t.Errorf("the folder was listed %d times after the wait ended", got-n)
+	}
+}
+
+// Review of PR 237, nit 2: a finished listing of a folder that is not
+// registered is not kept.
+func TestFinishedListingsDropped(t *testing.T) {
+	fastListing(t)
+	release := make(chan struct{})
+	held := realTemp(t)
+	denied := realTemp(t)
+	r := testRegistry(t, rootExt4)
+	r.listRoot = func(dir string) error {
+		switch dir {
+		case denied:
+			return &os.PathError{Op: "open", Path: dir, Err: syscall.EPERM}
+		case held:
+			<-release
+		}
+		return nil
+	}
+	for _, root := range []string{realTemp(t), denied, held} {
+		r.probe(context.Background(), proto.WorkspaceProbeParams{Root: root})
+	}
+	close(release)
+	within(t, 5*time.Second, "no listing kept", func() bool {
+		r.access.mu.Lock()
+		defer r.access.mu.Unlock()
+		return len(r.access.last) == 0
+	})
+}
