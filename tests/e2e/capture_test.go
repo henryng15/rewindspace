@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -151,6 +152,9 @@ func userNS(t *testing.T, flags []string, script string) {
 // in a user namespace whose own watch limit is lowered, so no root and no
 // global sysctl are needed.
 func TestS13WatchLimit(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("skipped: S-13 is the inotify watch limit; one FSEvents stream has no watch limit (G5)")
+	}
 	const limit = "/proc/sys/user/max_inotify_watches"
 	userNS(t, nil, "echo 8 > "+limit)
 	e := newEnv(t, opts{wrap: []string{"unshare", "--user", "--map-root-user", "--",
@@ -214,21 +218,31 @@ func (e *env) captured(rel string, want []byte) bool {
 // SIGSTOP while more events than max_queued_events queue up, so the
 // kernel overflows its queue without a lowered sysctl. An overflow gap is
 // recorded and the reconcile scan captures every final state.
+//
+// On macOS the burst is also 20,000 new files, which FSEvents drops for a
+// stopped daemon (S7: about 9,000 of 10,000 files dropped for a slow one),
+// so the watcher reports an overflow.
 func TestS14QueueOverflow(t *testing.T) {
-	b, err := os.ReadFile("/proc/sys/fs/inotify/max_queued_events")
-	if err != nil {
-		t.Skipf("skipped: %v", err)
+	// flood is the number of new files in the burst: none on Linux, where
+	// the appends alone fill the queue.
+	queue, flood := 0, 0
+	if runtime.GOOS == "darwin" {
+		flood = 20_000
+	} else {
+		b, err := os.ReadFile("/proc/sys/fs/inotify/max_queued_events")
+		if err != nil {
+			t.Skipf("skipped: %v", err)
+		}
+		if queue, err = strconv.Atoi(strings.TrimSpace(string(b))); err != nil || queue > 100_000 {
+			t.Skipf("skipped: max_queued_events %q is too large for a burst", b)
+		}
 	}
-	queue, err := strconv.Atoi(strings.TrimSpace(string(b)))
-	if err != nil || queue > 100_000 {
-		t.Skipf("skipped: max_queued_events %q is too large for a burst", b)
-	}
-	// Each append queues IN_MODIFY and IN_CLOSE_WRITE, and the appends
-	// take the files in turn, so the kernel merges no event with the one
-	// before it.
 	const n = 1000
 	rounds := (queue+4000)/(2*n) + 1
 	e := newEnv(t, opts{})
+	// The scan after the overflow stores the flood too.
+	wait := waitLong * time.Duration(1+flood/2_000)
+	e.settleWait = wait
 	files := names(n, "burst/f%04d")
 	final := make([][]byte, n)
 	for i, f := range files {
@@ -256,11 +270,17 @@ func TestS14QueueOverflow(t *testing.T) {
 	for i := range 100 {
 		e.write(fmt.Sprintf("burst/new%03d", i), content("new", i))
 	}
+	if flood > 0 {
+		e.must(os.Mkdir(e.path("burst/flood"), 0o755))
+	}
+	for i := range flood {
+		e.write(fmt.Sprintf("burst/flood/f%05d", i), content("flood", i))
+	}
 	e.must(e.proc.Process.Signal(syscall.SIGCONT))
 
 	// A barrier during the reconcile scan may report what the overflow
 	// dropped; the one after it is ok.
-	until(t, "a barrier ok after the overflow", func() bool {
+	untilWithin(t, wait, "a barrier ok after the overflow", func() bool {
 		var res proto.CheckpointBarrierResult
 		e.call(proto.MethodCheckpointBarrier, proto.CheckpointBarrierParams{WorkspaceID: e.id, TimeoutMS: waitLong.Milliseconds()}, &res)
 		return res.BarrierOK
@@ -293,8 +313,11 @@ func TestS14QueueOverflow(t *testing.T) {
 	for i := range 100 {
 		check(fmt.Sprintf("burst/new%03d", i), e.objectID(content("new", i)))
 	}
+	for i := range flood {
+		check(fmt.Sprintf("burst/flood/f%05d", i), e.objectID(content("flood", i)))
+	}
 	if wrong > 0 {
-		t.Fatalf("%d of %d paths do not hold their final state", wrong, n+100)
+		t.Fatalf("%d of %d paths do not hold their final state", wrong, n+100+flood)
 	}
 }
 

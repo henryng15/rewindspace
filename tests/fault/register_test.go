@@ -28,6 +28,7 @@ import (
 	"github.com/henryng15/rewindspace/internal/mounts"
 	"github.com/henryng15/rewindspace/internal/proto"
 	"github.com/henryng15/rewindspace/internal/store"
+	"github.com/henryng15/rewindspace/tests/internal/host"
 )
 
 var (
@@ -218,17 +219,12 @@ func regWorkspace(t *testing.T) string {
 	if dir, err = filepath.EvalSymlinks(dir); err != nil {
 		t.Fatal(err)
 	}
-	f, err := os.Open("/proc/self/mounts")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	list, err := mounts.Parse(f)
+	list, err := host.Mounts()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if m, ok := mounts.For(list, dir); !ok || m.Class().Refused() {
-		t.Skipf("registration test skipped: the temp directory %s is on %q, which registration refuses; set TMPDIR to an ext4, btrfs or xfs folder", dir, m.Type)
+		t.Skipf("registration test skipped: the temp directory %s is on %q, which registration refuses; set TMPDIR to a folder on a supported filesystem", dir, m.Type)
 	}
 	return dir
 }

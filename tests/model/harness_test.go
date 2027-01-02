@@ -30,6 +30,7 @@ import (
 	"github.com/henryng15/rewindspace/internal/mounts"
 	"github.com/henryng15/rewindspace/internal/proto"
 	"github.com/henryng15/rewindspace/internal/store"
+	"github.com/henryng15/rewindspace/tests/internal/host"
 )
 
 // barrierTimeout is the timeout of each barrier: long, so that a slow
@@ -192,17 +193,12 @@ func (e *env) openDB(t fataler) {
 // registration refuses (issue #48).
 func skipRefused(t *testing.T, dir string) {
 	t.Helper()
-	f, err := os.Open("/proc/self/mounts")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	list, err := mounts.Parse(f)
+	list, err := host.Mounts()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if m, ok := mounts.For(list, dir); !ok || m.Class().Refused() {
-		t.Skipf("model test skipped: the temp directory %s is on %q, which registration refuses; set TMPDIR to an ext4, btrfs or xfs folder", dir, m.Type)
+		t.Skipf("model test skipped: the temp directory %s is on %q, which registration refuses; set TMPDIR to a folder on a supported filesystem", dir, m.Type)
 	}
 }
 
@@ -214,7 +210,7 @@ func (e *env) start(t fataler) {
 	}
 	cmd := exec.Command(daemonBinary(t))
 	// The daemon dies with the test process, also when it is killed.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	host.DieWithParent(cmd)
 	cmd.Env = os.Environ()
 	for _, k := range []string{"HOME", "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "XDG_DATA_HOME", "DBUS_SESSION_BUS_ADDRESS"} {
 		cmd.Env = append(cmd.Env, k+"="+e.getenv(k))

@@ -12,6 +12,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -221,7 +222,11 @@ func TestS04SedBurst(t *testing.T) {
 		e.write(n, foo(i))
 	}
 	e.settle()
-	e.run("sed", append([]string{"-i", "s/foo/bar/g"}, files...)...)
+	inPlace := []string{"-i"}
+	if runtime.GOOS == "darwin" {
+		inPlace = []string{"-i", ""} // BSD sed takes the backup suffix
+	}
+	e.run("sed", append(append(inPlace, "s/foo/bar/g"), files...)...)
 	e.wantFiles(files, func(i int) []byte { return bytes.ReplaceAll(foo(i), []byte("foo"), []byte("bar")) })
 
 	a := e.waitAction("the burst of sed", func(a proto.TimelineAction) bool { return a.Modified > 0 })

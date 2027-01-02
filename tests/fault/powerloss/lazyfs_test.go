@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -21,6 +22,9 @@ const lazyfsEnv = "RWS_LAZYFS"
 // cannot run here.
 func lazyfsBin(t *testing.T) string {
 	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("no power-loss run on macOS (G1): LazyFS is Linux only")
+	}
 	bin := os.Getenv(lazyfsEnv)
 	if bin == "" {
 		t.Skipf("power-loss tests need LazyFS: set %s to the lazyfs binary (tests/fault/powerloss/build-lazyfs.sh builds one, docs/spikes/S6.md)", lazyfsEnv)

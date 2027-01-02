@@ -52,11 +52,6 @@ jobs:
         shell: bash
         run: CGO_ENABLED=1 go test -v -race -timeout 30m $(grep -v '^#' scripts/darwin-packages.txt) 2>&1 | tee "$RUNNER_TEMP/test-race.log"
 
-      # T1.9.12 and T1.10.2: some daemon tests, until ./internal/daemon joins
-      # scripts/darwin-packages.txt; until then ci.yml vets it for darwin.
-      - name: go test (daemon tests that run on darwin)
-        run: CGO_ENABLED=1 go test -v -race -count=1 -run '^(TestPreRestoreStatBeneath|TestBarrierFindsHeldOpenWrite|TestBarrierWaitsSecondReadHeldOpen|TestHeldOpenDeleteMarker|TestBarrierAfterLongWrite|TestPeriodicScanStaysProtected|TestPeriodicScanRuns|TestRunRemovesStaleSyncFolders|TestCaseRenameOverSize)$' ./internal/daemon/
-
       - name: time a scan of 100,000 files
         run: RWS_SCAN_FILES=100000 go test -v -run '^TestScanLargeTree$' ./internal/capture/
 
@@ -69,3 +64,73 @@ jobs:
             echo "== ${log##*/}: $(grep -cE -- '--- SKIP' "$log") skipped"
             grep -E -B1 -- '--- SKIP' "$log" || true
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # The suites that run a real daemon (T1.10.6), in jobs of their own so
+  # that each stays well within its time limit.
+  scenarios:
+    name: scenarios and faults
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["macos-15"]' || '["macos-15", "macos-26"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: scenario suite (race, cgo on)
+        shell: bash
+        run: CGO_ENABLED=1 go test -v -race -timeout 30m ./tests/e2e/ 2>&1 | tee "$RUNNER_TEMP/test-e2e.log"
+
+      # S-11 of the scenario suite, and S-18 at its full size with its time
+      # budget, as in ci.yml.
+      - name: scenarios S-11 and S-18 (failpoint tag, no race)
+        if: success() || failure()
+        shell: bash
+        run: CGO_ENABLED=1 go test -v -tags failpoint -run 'TestS11|TestS18' -timeout 30m ./tests/e2e/ 2>&1 | tee "$RUNNER_TEMP/test-failpoint-e2e.log"
+
+      - name: fault tests (failpoint tag)
+        if: success() || failure()
+        shell: bash
+        run: CGO_ENABLED=1 go test -v -tags failpoint -timeout 30m ./internal/failpoint/... ./tests/fault/... ./internal/daemon/... ./internal/restore/... 2>&1 | tee "$RUNNER_TEMP/test-failpoint.log"
+
+      - name: list skipped Go tests
+        if: always()
+        run: |
+          for log in "$RUNNER_TEMP"/test-*.log; do
+            [ -f "$log" ] || continue
+            echo "== ${log##*/}: $(grep -cE -- '--- SKIP' "$log") skipped"
+            grep -E -B1 -- '--- SKIP' "$log" || true
+          done | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # 1,000 model sequences, in four shards: on macOS a barrier waits for
+  # every pending second read, so a sequence takes far longer than on Linux.
+  model:
+    name: model
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["macos-15"]' || '["macos-15", "macos-26"]') }}
+        shard: [1, 2, 3, 4]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # Each shard draws its own random sequences.
+      - name: model suite, 250 sequences (race, cgo on)
+        run: CGO_ENABLED=1 go test -v -race -timeout 80m ./tests/model/ -rapid.checks=250
