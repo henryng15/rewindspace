@@ -40,10 +40,6 @@ type fsRecord struct {
 	Now   fsStat
 }
 
-// pairIDGap is how far apart the event ids of the two records of one
-// rename are at most: 1 in spike S7, 2 in its case-only rename trace.
-const pairIDGap = 2
-
 // fsTranslator keeps what one stream's records leave for later ones. The
 // records of the workspace go through one translator, in delivery order.
 //
@@ -56,15 +52,21 @@ type fsTranslator struct {
 	rootInode uint64
 	rootGone  bool
 	cookie    uint32
-	// held is a renamed record that the next record decides. Its path
-	// either no longer holds its file, so it is the old name of a rename
-	// whose other record has not come yet, or holds it, so it is a file
-	// that a rename brought there, possibly over another one.
+	// held is a renamed record that the next record of another path
+	// decides. Its path either no longer holds its file, so it is the old
+	// name of a rename whose other record has not come yet, or holds it, so
+	// it is a file that a rename brought there, possibly over another one.
 	held    fsRecord
 	waiting bool // held is set
 	expires time.Time
+	// queued are the records of the old name held that came after it, in
+	// order: they are translated once held is decided (S-07).
+	queued []fsRecord
 	// landed is the last pair or folder record whose path holds its file.
 	landed fsRecord
+	// left is the old name of the last pair. inotify reports a file made
+	// there with IN_CREATE, which a rename-away save needs (S-07).
+	left fsRecord
 }
 
 // newFSTranslator returns a translator for the stream of the root
@@ -106,19 +108,29 @@ func (t *fsTranslator) translate(recs []fsRecord, now time.Time) (out []Event, m
 func (t *fsTranslator) file(r fsRecord, now time.Time, out []Event) []Event {
 	holds := r.holds()
 	renamed := r.Flags&fsRenamed != 0
-	// The two records of a rename follow each other, old name first, with
-	// the same inode.
-	if t.waiting && !t.held.holds() && renamed && r.Inode == t.held.Inode && r.ID > t.held.ID && r.ID-t.held.ID <= pairIDGap {
+	// The two records of a rename come old name first, with the same
+	// inode. The new name can come only in a later record of its path,
+	// with the changes after the rename, after the record of a file made at
+	// the old name and in a later delivery: vim's backup, renamed and then
+	// removed, 16 ids after the old name (S-07 on macos-15 and macos-26).
+	if t.waiting && !t.held.holds() && renamed && r.Inode == t.held.Inode && r.ID > t.held.ID && r.Path != t.held.Path {
 		t.waiting = false
 		t.cookie++
 		dir := r.dir()
 		out = append(out,
 			Event{Op: OpMovedFrom, Path: t.held.Path, Dir: dir, Cookie: t.cookie},
 			Event{Op: OpMovedTo, Path: r.Path, Dir: dir, Cookie: t.cookie})
+		t.left = t.held
+		out = t.replay(out, now)
 		t.landed = r
 		if !r.Now.Exists && r.Flags&fsRemoved != 0 {
 			out = append(out, Event{Op: OpDelete, Path: r.Path, Dir: dir})
 		}
+		return out
+	}
+	if t.waiting && !t.held.holds() && r.Path == t.held.Path {
+		// Of a file made at the old name: it comes after the rename.
+		t.queued = append(t.queued, r)
 		return out
 	}
 	// A rename over a file also reports the replaced file at the new name,
@@ -130,9 +142,19 @@ func (t *fsTranslator) file(r fsRecord, now time.Time, out []Event) []Event {
 		t.cookie++
 		return append(out, Event{Op: OpMovedTo, Path: t.held.Path, Cookie: t.cookie})
 	}
-	out = t.flush(out)
+	out = t.decide(out, now)
 	if r.replacedBy(t.landed) {
 		return out // the move to its name said so
+	}
+	// A file at the old name of the last pair that is not the moved one
+	// was made there after the rename.
+	made := false
+	if r.Path == t.left.Path {
+		made = r.Now.Exists && r.Now.Inode != t.left.Inode
+		t.left = fsRecord{}
+	}
+	if made {
+		out = append(out, Event{Op: OpCreate, Path: r.Path, Dir: r.Now.Dir})
 	}
 	if renamed && !holds {
 		t.hold(r, now)
@@ -158,6 +180,9 @@ func (t *fsTranslator) file(r fsRecord, now time.Time, out []Event) []Event {
 	case !e.Dir && r.Flags&fsModified != 0:
 		e.Op = OpCloseWrite
 	case r.Flags&fsCreated != 0:
+		if made {
+			return out
+		}
 		e.Op = OpCreate
 	}
 	return append(out, e)
@@ -168,11 +193,37 @@ func (t *fsTranslator) hold(r fsRecord, now time.Time) {
 	t.held, t.waiting, t.expires = r, true, now.Add(movePairWindow)
 }
 
-// flush decides the held record, if any, with no record that goes with it.
+// replay translates the queued records, at now.
+func (t *fsTranslator) replay(out []Event, now time.Time) []Event {
+	q := t.queued
+	t.queued = nil
+	for _, r := range q {
+		out = t.file(r, now, out)
+	}
+	return out
+}
+
+// flush decides the held record, and one that a queued record leaves, with
+// no record that goes with them: none is still to come.
 func (t *fsTranslator) flush(out []Event) []Event {
+	for t.waiting {
+		out = t.decide(out, t.expires)
+	}
+	return out
+}
+
+// decide decides the held record, if any, with no record that goes with
+// it, then translates the queued records at now.
+func (t *fsTranslator) decide(out []Event, now time.Time) []Event {
 	if !t.waiting {
 		return out
 	}
+	out = t.decideHeld(out)
+	return t.replay(out, now)
+}
+
+// decideHeld decides the held record alone.
+func (t *fsTranslator) decideHeld(out []Event) []Event {
 	t.waiting = false
 	r := t.held
 	if r.holds() {
@@ -201,7 +252,7 @@ func (t *fsTranslator) expire(now time.Time) []Event {
 	if !t.waiting || now.Before(t.expires) {
 		return nil
 	}
-	return t.flush(nil)
+	return t.decide(nil, now)
 }
 
 // deadline is when expire has work, zero for never.

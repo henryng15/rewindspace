@@ -560,3 +560,24 @@ func TestTranslateRenameAwaySave(t *testing.T) {
 		h.want(read("notes.txt"))
 	})
 }
+
+// TestTranslateFlushQueued: at a sync no record is still to come, so flush
+// decides the old name of a rename and the records queued behind it, and
+// leaves nothing held.
+func TestTranslateFlushQueued(t *testing.T) {
+	tr := newFSTranslator(7)
+	out, _ := tr.translate([]fsRecord{
+		{Path: "a", Flags: fsRenamed, ID: 10, Inode: 1, Now: fsStat{Exists: true, Inode: 2}},
+		{Path: "a", Flags: fsCreated | fsModified, ID: 12, Inode: 2, Now: fsStat{Exists: true, Inode: 2}},
+	}, time.Unix(100, 0))
+	if len(out) != 0 {
+		t.Fatalf("events before the sync: %q", show(out))
+	}
+	want := []string{"moved_from a #1", "create a", "close_write a"}
+	if g := show(tr.flush(nil)); !slices.Equal(g, want) {
+		t.Errorf("events:\n got %q\nwant %q", g, want)
+	}
+	if !tr.deadline().IsZero() {
+		t.Errorf("deadline after the flush: %v", tr.deadline())
+	}
+}
