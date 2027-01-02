@@ -253,11 +253,11 @@ var mountCheck = mountRoot
 // mount point, or is not downloaded; the latter three are recorded.
 func (w *scanner) open(parent *os.File, name, rel string) (*os.File, error) {
 	scanHook("open", rel)
-	fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	// Listing a folder that is not downloaded would download it.
 	if err == nil {
 		var st unix.Stat_t
-		if serr := unix.Fstat(fd, &st); serr != nil || dataless(&st) {
+		if serr := unix.Fstat(fd, &st); serr != nil || IsDataless(&st) {
 			unix.Close(fd)
 			if serr != nil {
 				return nil, fmt.Errorf("stat %s: %w", rel, serr)
@@ -288,7 +288,7 @@ func (w *scanner) open(parent *os.File, name, rel string) (*os.File, error) {
 		return os.NewFile(uintptr(fd), rel), nil
 	case gone(err):
 		return nil, nil
-	case denied(err), refused(err):
+	case denied(err), Refused(err):
 		w.unreadable = append(w.unreadable, rel)
 		return nil, nil
 	}
@@ -301,7 +301,7 @@ func (w *scanner) walk(d *os.File, rel string) error {
 	if err := w.ctx.Err(); err != nil {
 		return err
 	}
-	names, err := d.Readdirnames(-1)
+	names, err := readdirnames(d, -1)
 	if err != nil {
 		// A directory removed after it was opened fails getdents with
 		// ENOENT: it counts as absent, like one gone before openat. Only

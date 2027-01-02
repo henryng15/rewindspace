@@ -3,6 +3,7 @@ package capture
 import (
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -52,8 +53,8 @@ func TestDatalessNotRead(t *testing.T) {
 	time.Sleep(50 * time.Millisecond) // past the tick of the writes: not racy
 	file, dir, late := inode(t, filepath.Join(root, "a.txt")), inode(t, filepath.Join(root, "d")), inode(t, filepath.Join(root, "late.txt"))
 	lateStats := 0
-	defer func(old func(*unix.Stat_t) bool) { dataless = old }(dataless)
-	dataless = func(st *unix.Stat_t) bool {
+	defer func(old func(*unix.Stat_t) bool) { IsDataless = old }(IsDataless)
+	IsDataless = func(st *unix.Stat_t) bool {
 		if uint64(st.Ino) == late {
 			lateStats++
 			return lateStats > 1 // evicted between the stat and the open
@@ -90,12 +91,101 @@ func TestMaterializeOff(t *testing.T) {
 	root := t.TempDir()
 	put(t, root, "a.txt", "a")
 	time.Sleep(50 * time.Millisecond)
-	defer func(e error, r func(int, []byte) (int, error)) { refusedErrno, readFD = e, r }(refusedErrno, readFD)
-	refusedErrno = unix.EDEADLK
+	defer func(e error, r func(int, []byte) (int, error)) { RefusedErrno, readFD = e, r }(RefusedErrno, readFD)
+	RefusedErrno = unix.EDEADLK
 	readFD = func(int, []byte) (int, error) { return -1, unix.EDEADLK }
 
 	res := datalessRead(t, root, "a.txt")
 	if res.Status != ReadDenied || !errors.Is(res.Err, ErrDataless) {
 		t.Errorf("ReadFile = %d, %v, want denied, not downloaded", res.Status, res.Err)
+	}
+}
+
+// refuse sets the errno of a refused read, which Linux does not have.
+func refuse(t *testing.T) {
+	old := RefusedErrno
+	RefusedErrno = unix.EDEADLK
+	t.Cleanup(func() { RefusedErrno = old })
+}
+
+// T1.10.7: a folder that becomes dataless between the check of its flag and
+// its listing is unreadable; it does not end the scan.
+func TestListingRefused(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "a.txt", "a")
+	put(t, root, "d/b.txt", "b")
+	refuse(t)
+	defer func(old func(*os.File, int) ([]string, error)) { readdirnames = old }(readdirnames)
+	list := readdirnames
+	readdirnames = func(f *os.File, n int) ([]string, error) {
+		if f.Name() == "d" {
+			return nil, &os.PathError{Op: "readdirent", Path: "d", Err: unix.EDEADLK}
+		}
+		return list(f, n)
+	}
+	known := KnownMap{"d/b.txt": Stat{Size: 1}}
+	for _, dir := range []string{".", "d"} {
+		res, err := Scan(root, scopeFor(t, root), dir, known)
+		if err != nil {
+			t.Fatalf("Scan(%s): %v", dir, err)
+		}
+		if !slices.Equal(res.Unreadable, []string{"d"}) || res.State["d/b.txt"] != known["d/b.txt"] {
+			t.Errorf("Scan(%s): unreadable %v, state %v", dir, res.Unreadable, res.State)
+		}
+	}
+}
+
+// T1.10.7: a workspace root that is not downloaded, or whose listing is
+// refused, is a permission error of the scan (a permission_denied gap), and
+// it is not listed.
+func TestDatalessRoot(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "d/b.txt", "b")
+	refuse(t)
+	top := inode(t, root)
+	defer func(old func(*unix.Stat_t) bool, list func(*os.File, int) ([]string, error)) {
+		IsDataless, readdirnames = old, list
+	}(IsDataless, readdirnames)
+	listed := false
+	readdirnames = func(*os.File, int) ([]string, error) {
+		listed = true
+		return nil, unix.EDEADLK
+	}
+
+	if _, err := Scan(root, scopeFor(t, root), ".", nil); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("refused listing of the root: %v, want a permission error", err)
+	}
+	listed = false
+	IsDataless = func(st *unix.Stat_t) bool { return uint64(st.Ino) == top }
+	for _, dir := range []string{".", "d"} {
+		if _, err := Scan(root, scopeFor(t, root), dir, nil); !errors.Is(err, fs.ErrPermission) || !errors.Is(err, ErrDataless) {
+			t.Errorf("Scan(%s) of a dataless root: %v, want a permission error", dir, err)
+		}
+	}
+	if listed {
+		t.Error("a dataless root was listed")
+	}
+}
+
+// T1.10.7: an open that the policy refuses, of a folder or of a file.
+func TestOpenRefused(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "a.txt", "a")
+	put(t, root, "d/b.txt", "b")
+	time.Sleep(50 * time.Millisecond)
+	refuse(t)
+	defer func(a func(int, string, int, uint32) (int, error), b func(int, string, int) (int, error)) {
+		openat, openBeneath = a, b
+	}(openat, openBeneath)
+	openat = func(int, string, int, uint32) (int, error) { return -1, unix.EDEADLK }
+	openBeneath = func(int, string, int) (int, error) { return -1, unix.EDEADLK }
+
+	res := datalessRead(t, root, "a.txt")
+	if res.Status != ReadDenied || !errors.Is(res.Err, ErrDataless) {
+		t.Errorf("ReadFile = %d, %v, want denied, not downloaded", res.Status, res.Err)
+	}
+	scan, err := Scan(root, scopeFor(t, root), ".", nil)
+	if err != nil || !slices.Equal(scan.Unreadable, []string{"d"}) {
+		t.Errorf("Scan: unreadable %v, %v", scan.Unreadable, err)
 	}
 }

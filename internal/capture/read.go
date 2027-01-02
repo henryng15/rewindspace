@@ -128,13 +128,13 @@ func readFileAt(dir int, rel string, put func(io.Reader) ([32]byte, error), hidd
 		if st := readStat(&ust); st.Mode&unix.S_IFMT != unix.S_IFREG {
 			return ReadResult{Status: ReadNotRegular, Stat: st}, nil
 		}
-		if dataless(&ust) {
+		if IsDataless(&ust) {
 			err = ErrDataless
 		}
 	}
 	fd := -1
 	if err == nil {
-		fd, err = osfs.OpenBeneath(dir, rel, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC)
+		fd, err = openBeneath(dir, rel, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC)
 	}
 	if res, ok := fileEnd(err); ok {
 		return res, nil
@@ -158,7 +158,7 @@ func readFileAt(dir int, rel string, put func(io.Reader) ([32]byte, error), hidd
 		// a socket, a device or a directory.
 		return ReadResult{Status: ReadNotRegular, Stat: before}, nil
 	}
-	if dataless(&ust) { // evicted since the first stat
+	if IsDataless(&ust) { // evicted since the first stat
 		return ReadResult{Status: ReadDenied, Err: ErrDataless}, nil
 	}
 	if racy(before.CtimeNs, sample) {
@@ -283,7 +283,7 @@ func fileEnd(err error) (ReadResult, bool) {
 		return ReadResult{Status: ReadVanished}, true
 	case denied(err), errors.Is(err, ErrDataless):
 		return ReadResult{Status: ReadDenied, Err: err}, true
-	case refused(err):
+	case Refused(err):
 		return ReadResult{Status: ReadDenied, Err: fmt.Errorf("%w: %w", ErrDataless, err)}, true
 	}
 	return ReadResult{}, false

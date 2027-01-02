@@ -31,6 +31,9 @@ var startListTimeout = time.Second
 // its root.
 var errFolderDenied = errors.New("the daemon may not read the folder")
 
+// listNames is a variable so a test can replace it.
+var listNames = (*os.File).Readdirnames
+
 // listDir reads one name of the folder dir.
 func listDir(dir string) error {
 	f, err := os.Open(dir)
@@ -38,7 +41,7 @@ func listDir(dir string) error {
 		return err
 	}
 	defer f.Close()
-	if _, err := f.Readdirnames(1); err != nil && !errors.Is(err, io.EOF) {
+	if _, err := listNames(f, 1); err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
 	return nil
