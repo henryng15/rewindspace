@@ -342,7 +342,11 @@ func TestResumeRedoesAGitObjectItem(t *testing.T) {
 		{Path: ".git/objects/ab/cd", Target: e.linkTarget(".git/objects/ab/cd"), Expected: State{Absent: true}},
 		e.write("a", "old", "new"),
 	}
-	undo := failSyncfsAt(2)
+	after := 2 // the first syncfs after the renames
+	if noSyncfs {
+		after = 3 // each sync point calls it for both folders
+	}
+	undo := failSyncfsAt(after)
 	_, err := a.Apply(ctx, Plan{Items: items}, PolicySkip)
 	undo()
 	var be *BatchError
