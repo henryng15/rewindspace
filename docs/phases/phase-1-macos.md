@@ -109,7 +109,7 @@ The preview also keeps the key in the existing 0600 file instead of the Keychain
 | T1.10.3 **H** | Exact-name lookups; secret patterns ignore case | `internal/osfs/`, `internal/capture/scope*` | `TestCaseRenameTombstone`, `TestSecretCase` | T1.9.4 |
 | T1.10.4 **H** | Restore targets that collide by case or Unicode form | `internal/restore/` | `TestUndoCaseRenameKeepsFile` | T1.9.5 |
 | T1.10.5 | Denied folders, cloud folders, the new cause, extension copy | `internal/daemon/{register,status}*`, `internal/proto`, `testdata/protocol`, `extension/src` | `TestRootDeniedUnprotected` (injected `EPERM` and a blocked open), `TestCloudRootRefused`, golden files in both languages | T1.9.7 |
-| T1.10.6 **H** | End-to-end, model and fault suites on macOS | `tests/` | All scenarios except S-13 and S-15 (S-14 forces an FSEvents drop with a burst instead of a lowered inotify queue), and 1,000 model sequences, green on the runner; each skip states its reason. `TestUndoDeleteDuringSecondRead` (young files deleted with no barrier first: the undo lists each file with a pending second read as `missed_version` and restores none of them wrongly, as G2 states) | T1.10.1 - T1.10.5 |
+| T1.10.6 **H** | End-to-end, model and fault suites on macOS | `tests/` | All scenarios except S-13 and S-15 (S-14 forces an FSEvents drop with a burst instead of a lowered inotify queue), and 1,000 model sequences, green on the runner; each skip states its reason. `TestUndoDeleteDuringSecondRead` (young files deleted with no barrier first: the undo lists each file whose second read was still pending as `missed_version`, as G2 states, and restores the others) | T1.10.1 - T1.10.5 |
 
 ### M1.11 - Preview release
 
