@@ -250,6 +250,11 @@ func TestS14QueueOverflow(t *testing.T) {
 		e.write(f, final[i])
 	}
 	e.settle()
+	// A gap keeps the reason it began with: on a slow runner the scan of
+	// the registration may still run, and the overflow would join it.
+	untilWithin(t, wait, "no open gap", func() bool {
+		return !slices.ContainsFunc(e.report().Gaps, func(g proto.ReportGap) bool { return g.ToMS == 0 })
+	}, func() string { return fmt.Sprintf("gaps %+v", e.report().Gaps) })
 
 	stopped := time.Now()
 	e.must(e.proc.Process.Signal(syscall.SIGSTOP))

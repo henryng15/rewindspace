@@ -99,6 +99,11 @@ func startDaemon(t *testing.T, e regEnv, fp string) *daemonProc {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(daemonBinary(t))
+	// HOME must exist: on macOS the keychain call of a daemon with a
+	// missing HOME does not fail, it hangs.
+	if err := os.MkdirAll(filepath.Join(e.root, "home"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	cmd.Env = append(os.Environ(),
 		"HOME="+filepath.Join(e.root, "home"),
 		"XDG_RUNTIME_DIR="+filepath.Join(e.root, "run"),

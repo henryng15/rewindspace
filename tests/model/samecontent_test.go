@@ -3,6 +3,7 @@ package model
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -101,7 +102,9 @@ func TestLostThenSameContent(t *testing.T) {
 		if len(hist) == 0 || hist[len(hist)-1].kind != d.kind || string(hist[len(hist)-1].object) != string(d.id[:]) {
 			t.Errorf("%s: history %v, want the content made again (%x) last", d.rel, hist, d.id[:4])
 		}
-		if got := d.match(hist, map[int64]bool{}); got == "" {
+		// macOS (G3): the content lived within one delivery, so it may
+		// have no row of its own.
+		if got := d.match(hist, map[int64]bool{}); got == "" && runtime.GOOS != "darwin" {
 			t.Errorf("%s: history %v has no row for the content lost at %d (there since %d), apart from the same content made again at %d",
 				d.rel, hist, d.at, d.born, d.until)
 		}

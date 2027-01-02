@@ -51,6 +51,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -79,6 +80,9 @@ func TestCaptureModel(t *testing.T) {
 	t.Logf("%d sequences, %d operations, %d crashes, %d barriers (%d retried); %d checks of a final file, %d of a gone path; %d deaths checked: %d stored before, %d missed markers, %d below a new folder, %d covered by a gap, %d excused as a kernel merge",
 		st.sequences, st.ops, st.crashes, st.barriers, st.retried, st.files, st.gone,
 		st.deaths, st.diedStored, st.diedMissed, st.excusedFresh, st.excusedGap, st.excusedMerge)
+	if delivery > 0 {
+		t.Logf("%d deaths excused as within one delivery of %v (G3)", st.excusedDelivery, delivery)
+	}
 	if len(st.gapReasons) > 0 {
 		t.Logf("gaps of the barriers retried: %v", st.gapReasons)
 	}
@@ -90,8 +94,20 @@ type stats struct {
 	files, gone                                int
 	deaths, diedStored, diedMissed             int
 	excusedFresh, excusedGap, excusedMerge     int
+	excusedDelivery                            int            // macOS only, see delivery
 	gapReasons                                 map[string]int // of the barriers retried
 }
+
+// delivery bounds, on macOS, "one delivery" of FSEvents (spec 2.2, G3):
+// a content that lived no longer may be lost with no version and no missed
+// marker. A delivery usually takes 10 to 40 ms; the rest is room for a
+// loaded runner with the race detector. It is 0 on Linux.
+var delivery = func() time.Duration {
+	if runtime.GOOS == "darwin" {
+		return 100 * time.Millisecond
+	}
+	return 0
+}()
 
 type kind int
 
@@ -820,6 +836,10 @@ func (m *model) checkDeaths(rt *rapid.T) {
 			continue
 		case "missed":
 			m.st.diedMissed++
+			continue
+		}
+		if delivery > 0 && d.at-d.born <= delivery.Milliseconds() {
+			m.st.excusedDelivery++
 			continue
 		}
 		if d.merge {

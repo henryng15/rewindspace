@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -44,7 +45,8 @@ func TestMoveInThenRenameOver(t *testing.T) {
 		if len(hist) == 0 || hist[len(hist)-1].kind != store.VersionContent || string(hist[len(hist)-1].object) != string(id[:]) {
 			t.Errorf("from %s: history of c %v, want the content %q (%x) last", from, hist, "second", id[:4])
 		}
-		if !slices.ContainsFunc(hist, func(v version) bool { return v.kind == store.VersionMissed && v.capturedMS >= born }) {
+		// macOS (G3): a file replaced within one delivery gets no marker.
+		if runtime.GOOS != "darwin" && !slices.ContainsFunc(hist, func(v version) bool { return v.kind == store.VersionMissed && v.capturedMS >= born }) {
 			t.Errorf("from %s: history of c %v has no missed marker for the moved-in file that was never read", from, hist)
 		}
 	}

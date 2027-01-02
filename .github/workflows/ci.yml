@@ -73,9 +73,12 @@ jobs:
           go install "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}"
           pkgs="$(grep -v '^#' scripts/darwin-packages.txt)"
           GOOS=darwin CGO_ENABLED=0 go vet $pkgs
+          # Not in the list yet (its tests are not all run on macOS), but it
+          # must keep building for darwin, tests included (T1.9.12).
+          GOOS=darwin CGO_ENABLED=0 go vet ./internal/daemon/
           # The daemon suites run in their own jobs of macos.yml (T1.10.6).
           GOOS=darwin CGO_ENABLED=0 go vet ./tests/...
-          GOOS=darwin CGO_ENABLED=0 go vet -tags failpoint ./tests/... ./internal/failpoint/... ./internal/daemon ./internal/restore/...
+          GOOS=darwin CGO_ENABLED=0 go vet -tags failpoint ./tests/... ./internal/failpoint/... ./internal/daemon/ ./internal/restore/...
           GOOS=darwin CGO_ENABLED=0 "$(go env GOPATH)/bin/staticcheck" $pkgs
 
       # Ubuntu runners restrict unprivileged user namespaces through
