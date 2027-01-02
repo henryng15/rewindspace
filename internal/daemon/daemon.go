@@ -99,6 +99,8 @@ func Run(ctx context.Context, p Paths, version string) error {
 	// Closing the file releases the flock. The lock file itself stays:
 	// deleting it would let two daemons lock two different files.
 	defer lock.Close()
+	// Under the lock no other daemon of this state folder has a watcher.
+	staleErr := removeStaleSync(p.StateDir)
 
 	if err := privateDir(p.LogDir); err != nil {
 		return err
@@ -113,6 +115,9 @@ func Run(ctx context.Context, p Paths, version string) error {
 	// marked as not downloaded is still not opened.
 	if err := materializeOff(); err != nil {
 		log.Error("cannot turn off the download of cloud files", "err", err)
+	}
+	if staleErr != nil {
+		log.Warn("removing old sync folders failed", "err", staleErr)
 	}
 
 	reg := newRegistry(p.DataDir, store.OSKeychain{}, log)
@@ -137,6 +142,22 @@ func Run(ctx context.Context, p Paths, version string) error {
 	reason := newServer(version, log, reg).serve(ctx, ln)
 	log.Info("daemon stopped", "reason", reason)
 	return nil
+}
+
+// removeStaleSync removes the sync folders that the watchers of macOS
+// (capture.NewWatcher) left in stateDir when a daemon crashed.
+func removeStaleSync(stateDir string) error {
+	entries, err := os.ReadDir(stateDir)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "sync-") {
+			errs = append(errs, os.RemoveAll(filepath.Join(stateDir, e.Name())))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Lock takes the daemon lock, $STATE_DIR/daemon.lock in stateDir, as the

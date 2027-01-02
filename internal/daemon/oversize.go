@@ -8,10 +8,7 @@ package daemon
 import (
 	"errors"
 	"io"
-	"io/fs"
 	"maps"
-	"os"
-	"path/filepath"
 	"sync"
 	"syscall"
 
@@ -46,8 +43,8 @@ type overSize struct {
 
 // over reports whether fi, the lstat of rel, is a regular file over the
 // limit, and records the answer for the status.
-func (c *wsCapture) over(rel string, fi fs.FileInfo) bool {
-	over := fi != nil && fi.Mode().IsRegular() && fi.Size() > c.maxBytes.Load()
+func (c *wsCapture) over(rel string, st capture.Stat) bool {
+	over := st.Mode&syscall.S_IFMT == syscall.S_IFREG && st.Size > c.maxBytes.Load()
 	c.noteOverSize(rel, over)
 	return over
 }
@@ -92,8 +89,9 @@ func (c *wsCapture) checkOverSize(scope *capture.Scope) {
 		}
 	}
 	for p := range found {
-		fi, err := os.Lstat(filepath.Join(c.root, filepath.FromSlash(p)))
-		over := err == nil && fi.Mode().IsRegular() && fi.Size() > limit &&
+		// The exact name: os.Lstat ignores case on APFS (issue #243).
+		st, _, err := capture.LstatBorn(c.root, p)
+		over := err == nil && st.Mode&syscall.S_IFMT == syscall.S_IFREG && st.Size > limit &&
 			scope.Decide(p, false).Class == capture.InScope
 		c.noteOverSize(p, over)
 	}

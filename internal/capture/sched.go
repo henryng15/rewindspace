@@ -693,6 +693,8 @@ type Scheduler struct {
 	denied map[string]time.Time
 	// watched says whether a folder has a live watch; nil for all.
 	watched func(dir string) bool
+	// allExposed says every path counts as exposed (SetSilentWrites).
+	allExposed bool
 }
 
 // lagSample is the lag of one read, which ended at at.
@@ -1543,7 +1545,7 @@ func (s *Scheduler) finish(p string, f *flight, r Result, now time.Time) {
 	// (no unwatched subtree, scan mode or overflow gap; not s.exposedNow,
 	// see T1.2.25 below), with no event since the first read: on such a
 	// path a later change has events of its own (T1.2.25, T1.2.26).
-	trusted := (f.recheck || f.stored) && !f.dirtied && !exposed && !s.inScanMode(p) && !s.overflowOpen()
+	trusted := (f.recheck || f.stored) && !f.dirtied && !exposed && !s.allExposed && !s.inScanMode(p) && !s.overflowOpen()
 	// A second read of a young file is for content the first read stored:
 	// a rename over its path loses nothing, unless a write may have ended
 	// with no event. A change since has its own marker (f.missed). So is
