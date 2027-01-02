@@ -171,6 +171,11 @@ func ScanContext(ctx context.Context, root string, scope *Scope, dir string, kno
 	}
 	rootDir := os.NewFile(uintptr(fd), root)
 	defer rootDir.Close()
+	// A root that is not downloaded is not listed: the daemon may not read
+	// it.
+	if DatalessFD(fd) {
+		return ScanResult{}, fmt.Errorf("capture: scan %s: %w: %w", root, fs.ErrPermission, ErrDataless)
+	}
 
 	w := &scanner{ctx: ctx, scope: scope, state: map[string]Stat{}}
 	// The walk takes its names from the folders. The names of dir are the
@@ -308,6 +313,15 @@ func (w *scanner) walk(d *os.File, rel string) error {
 		// the root, which must exist, is an error.
 		if gone(err) && rel != "." {
 			return nil
+		}
+		// A folder evicted since open checked its flag. For the root it
+		// is a permission error, as for a folder the daemon may not read.
+		if Refused(err) {
+			if rel != "." {
+				w.unreadable = append(w.unreadable, rel)
+				return nil
+			}
+			err = fmt.Errorf("%w: %w", fs.ErrPermission, err)
 		}
 		return fmt.Errorf("list %s: %w", rel, err)
 	}

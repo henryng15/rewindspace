@@ -30,7 +30,10 @@ var (
 )
 
 // DatalessFD is IsDataless of the open file fd.
-func DatalessFD(fd int) bool { return false }
+func DatalessFD(fd int) bool {
+	var st unix.Stat_t
+	return unix.Fstat(fd, &st) == nil && IsDataless(&st)
+}
 
 // Refused reports whether err says that the materialization policy refused
 // to download a file.
