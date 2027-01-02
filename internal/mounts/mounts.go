@@ -328,5 +328,22 @@ const CloudReason = "Rewindspace does not protect iCloud Drive or other cloud fo
 	"Move the project to a folder outside them, for example ~/projects."
 
 // CloudFolder reports whether p is inside a folder that macOS syncs with a
-// cloud service, for the user whose home folder is home.
-func CloudFolder(p, home string) bool { return false }
+// cloud service, for the user whose home folder is home: Library/Mobile
+// Documents (iCloud Drive) and Library/CloudStorage (File Provider
+// extensions such as Dropbox or OneDrive). Names are compared without case,
+// as the default APFS does. These are the locations Apple documents; no
+// runner has a cloud account, so they are not verified (T1.11.4), and iCloud
+// sync of Desktop and Documents, which stay where they are, is not detected.
+func CloudFolder(p, home string) bool {
+	if home == "" {
+		return false
+	}
+	p = strings.ToLower(path.Clean(p))
+	for _, dir := range []string{"Library/Mobile Documents", "Library/CloudStorage"} {
+		dir = strings.ToLower(path.Join(home, dir))
+		if p == dir || strings.HasPrefix(p, dir+"/") {
+			return true
+		}
+	}
+	return false
+}

@@ -124,7 +124,10 @@ export class Registrar {
     } catch (err) {
       // Not offered yet: the next sync probes again.
       if (this.lostConnection(err)) return;
-      this.once("error", `Rewindspace could not check ${folder.name}: ${message(err)}`);
+      // A denied folder says why (spec section 7).
+      const refusal = registrationRefusal(err, folder.path);
+      if (refusal !== undefined) this.once(refusal.kind, refusal.text);
+      else this.once("error", `Rewindspace could not check ${folder.name}: ${message(err)}`);
       return;
     }
     this.offered.add(folder.path);
@@ -224,6 +227,11 @@ export function registrationRefusal(err: unknown, root: string): { kind: "warn" 
             kind: "error",
             text: "Rewindspace is not capturing changes: its history store is damaged (store.toml is missing or not valid). Nothing in it was changed.",
           };
+    case ErrorCode.FolderAccessDenied:
+      return {
+        kind: "warn",
+        text: `Rewindspace cannot protect ${data.root ?? root}: macOS does not let it read this folder. Allow access in System Settings, Privacy & Security.`,
+      };
     case ErrorCode.StorePermissions:
       return {
         kind: "error",

@@ -117,6 +117,13 @@ export function causeNote(r: StatusReason, s: WorkspaceStatusResult, root: strin
       else message = `Rewindspace history reached its ${q} quota. New changes to the ${count(n)} largest files are not captured.`;
       return error(c, message, OPEN_STORAGE, "storage");
     }
+    case "folder_access_denied":
+      return error(
+        c,
+        `Rewindspace is not capturing changes in ${root}: macOS does not let it read this folder. Allow access in System Settings, Privacy & Security.`,
+        WHY,
+        "status",
+      );
     case "store_permissions":
       return error(
         c,

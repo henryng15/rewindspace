@@ -156,6 +156,8 @@ type wsCapture struct {
 	rootGone     atomic.Bool
 	// ingesting says the initial ingest of the workspace is not done.
 	ingesting atomic.Bool
+	// denied says the daemon may not read the root any more (T1.10.5).
+	denied atomic.Bool
 	// watcherFailed says the watcher stopped while the capture runs.
 	watcherFailed atomic.Bool
 	// The quota policy (quota.go): refuseAt is the content size from
@@ -1586,10 +1588,21 @@ func (r *registry) captureRegistered(ctx context.Context, id string) {
 		}
 		return
 	}
-	c, err := r.startCapture(ctx, id, st)
 	if r.captureErrs == nil {
 		r.captureErrs = map[string]error{}
 	}
+	// A capture of a denied folder would see nothing, or hang on an open.
+	limit := listTimeout
+	if r.starting {
+		limit = startListTimeout
+	}
+	if r.listRoot != nil && r.access.denied(r.listRoot, st.root, limit) {
+		r.captureErrs[id] = errFolderDenied
+		r.log.Warn("capture not started: the folder cannot be read", "workspace_id", id, "root", st.root)
+		r.awaitAccess(id, st.root)
+		return
+	}
+	c, err := r.startCapture(ctx, id, st)
 	r.captureErrs[id] = err
 	if err != nil {
 		r.log.Error("capture not started", "workspace_id", id, "root", st.root, "err", err)
@@ -1648,6 +1661,7 @@ func (r *registry) stopCapture(id string) {
 // stop at once, so one drain bound covers them all.
 func (r *registry) stop() {
 	r.mu.Lock()
+	r.stopping = true
 	r.stopMounts()
 	r.stopCaptures()
 	r.mu.Unlock()

@@ -4,7 +4,9 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -101,6 +103,11 @@ func TestRootDeniedUnprotected(t *testing.T) {
 			// A later denial makes the workspace Unprotected.
 			allow()
 			res, rerr := r.register(ctx, params)
+			// A held listing answers a moment after the user does.
+			for end := time.Now().Add(captureTimeout); rerr != nil && time.Now().Before(end); {
+				time.Sleep(10 * time.Millisecond)
+				res, rerr = r.register(ctx, params)
+			}
 			if rerr != nil {
 				t.Fatalf("register: %+v", rerr)
 			}
@@ -160,5 +167,26 @@ func TestCloudRootRefused(t *testing.T) {
 	}
 	if len(r.roots) != 0 {
 		t.Errorf("roots = %v, want none", r.roots)
+	}
+}
+
+// listDir is the listing of macOS: it needs only the permission to read.
+func TestListDir(t *testing.T) {
+	dir := t.TempDir()
+	if err := listDir(dir); err != nil {
+		t.Errorf("empty folder: %v", err)
+	}
+	if err := listDir(filepath.Join(dir, "missing")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missing folder: %v", err)
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every folder")
+	}
+	closed := filepath.Join(dir, "closed")
+	if err := os.Mkdir(closed, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := listDir(closed); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("closed folder: %v", err)
 	}
 }

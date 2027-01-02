@@ -80,6 +80,7 @@ const CAUSE_STATE: Partial<Record<StatusCause, "degraded" | "unprotected">> = {
   memory_ceiling: "degraded",
   unsupported_subtree: "degraded",
   quota_reached: "unprotected",
+  folder_access_denied: "unprotected",
   store_permissions: "unprotected",
   store_disk_full: "unprotected",
   store_deleted: "unprotected",
@@ -125,6 +126,8 @@ export function reasonText(r: StatusReason, s: WorkspaceStatusResult): string | 
         ? `History quota reached (${q}), new changes to the largest file are not captured`
         : `History quota reached (${q}), new changes to the ${count(n)} largest files are not captured`;
     }
+    case "folder_access_denied":
+      return "macOS does not let Rewindspace read this folder. New changes are not captured";
     case "store_permissions":
       return "The history store is not used: a folder or file in it is open to other users or cannot be checked";
     case "store_disk_full":

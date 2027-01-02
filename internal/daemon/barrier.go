@@ -246,6 +246,9 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 	}
 	linked := c.links.target()
 	c.unsupportedMounts(gaps)
+	if c.denied.Load() {
+		gaps[proto.BarrierGap{Path: ".", Reason: proto.BarrierPermissionDenied}] = true
+	}
 
 	scanned := map[string]bool{}
 	// covered says that d or a folder above it was scanned: the scan of
