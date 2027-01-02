@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -740,6 +741,9 @@ func TestMetaDSN(t *testing.T) {
 		"_synchronous":  {"FULL"},
 		"_foreign_keys": {"1"},
 		"_txlock":       {"immediate"},
+	}
+	if runtime.GOOS == "darwin" {
+		want["_pragma"] = []string{"fullfsync(1)", "checkpoint_fullfsync(1)"}
 	}
 	got := u.Query()
 	if !maps.EqualFunc(got, want, slices.Equal) {
