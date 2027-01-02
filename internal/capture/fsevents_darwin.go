@@ -290,7 +290,13 @@ func (w *Watcher) run() {
 				}
 			default:
 			}
-			if !w.send(w.inScope(w.tr.expire(time.Now()))) {
+			exp := w.tr.expire(time.Now())
+			if os.Getenv("RWS_DEBUG_FSEVENTS") != "" {
+				for _, e := range exp {
+					fmt.Fprintf(os.Stderr, "DBG %s expire-ev %s %s\n", time.Now().Format("15:04:05.000000"), e.Op, e.Path)
+				}
+			}
+			if !w.send(w.inScope(exp)) {
 				return
 			}
 		}
@@ -359,9 +365,17 @@ func (w *Watcher) handle(recs []macos.Record) []Event {
 			continue
 		}
 		r.Now = w.lstat(r, names)
+		if os.Getenv("RWS_DEBUG_FSEVENTS") != "" {
+			fmt.Fprintf(os.Stderr, "DBG %s rec %s flags=%#x id=%d ino=%d now=%+v\n", time.Now().Format("15:04:05.000000"), r.Path, r.Flags, r.ID, r.Inode, r.Now)
+		}
 		batch = append(batch, r)
 	}
 	translate()
+	if os.Getenv("RWS_DEBUG_FSEVENTS") != "" {
+		for _, e := range out {
+			fmt.Fprintf(os.Stderr, "DBG %s ev %s %s dir=%v cookie=%d\n", time.Now().Format("15:04:05.000000"), e.Op, e.Path, e.Dir, e.Cookie)
+		}
+	}
 	return w.inScope(out)
 }
 

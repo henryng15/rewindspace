@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"os"
 	"path"
 	"slices"
 	"strings"
@@ -790,6 +791,9 @@ func (s *Scheduler) Event(e Event) {
 	}
 	now := s.now()
 	held, made := s.aways[e.Path]
+	if os.Getenv("RWS_DEBUG_FSEVENTS") != "" && len(s.aways) > 0 {
+		fmt.Fprintf(os.Stderr, "DBG %s sched-ev %s %s held=%v aways=%d\n", time.Now().Format("15:04:05.000000"), e.Op, e.Path, made, len(s.aways))
+	}
 	made = made && !e.Dir && e.Op == OpCreate
 	if made {
 		delete(s.aways, e.Path)
@@ -1295,6 +1299,9 @@ const renameAwayGrace = 100 * time.Millisecond
 func (s *Scheduler) renamedAway(w Work, gen int64, at time.Time) {
 	later := slices.ContainsFunc(s.notes, func(n note) bool { return n.w.Path == w.From || n.w.From == w.From })
 	e, known := s.table.Lookup(w.From)
+	if os.Getenv("RWS_DEBUG_FSEVENTS") != "" {
+		fmt.Fprintf(os.Stderr, "DBG %s renamedAway %s later=%v known=%v entry=%+v debt=%+v gen=%d closed=%v owed=%v\n", time.Now().Format("15:04:05.000000"), w.From, later, known, e, s.debts[w.From], gen, s.closed, s.owed(gen))
+	}
 	if d := s.debts[w.From]; known && !later && e.Version == 0 && d != nil && d.unread != 0 && d.unread <= gen {
 		_ = s.table.Upsert(w.From, func(e *Entry) { e.Version, e.Earlier = w.Version, true })
 		return

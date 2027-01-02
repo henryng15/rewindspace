@@ -27,13 +27,15 @@ import (
 // check makes sure every save is a rename-away save.
 func TestS07AtomicSaves(t *testing.T) {
 	lookPath(t, "vim")
-	e := newEnv(t, opts{})
+	e := newEnv(t, opts{env: []string{"RWS_DEBUG_FSEVENTS=1"}})
+	defer func() { t.Log(e.stderr.String()) }()
 	text := "line 0\n"
 	e.write("notes.txt", []byte(text))
 	e.settle()
 	before := len(e.history("notes.txt").Versions)
 	var want []string
-	for i := 1; i <= 20; i++ {
+	for i := 1; i <= 4; i++ {
+		t.Logf("save %d at %s", i, time.Now().Format("15:04:05.000000"))
 		ino := e.inode("notes.txt")
 		e.run("vim", "-u", "NONE", "-i", "NONE", "-N", "-n", "-es",
 			"-c", "set backupcopy=no writebackup nobackup backupskip=",

@@ -15,8 +15,10 @@
 package capture
 
 import (
+	"fmt"
 	"maps"
 	"math"
+	"os"
 	"path"
 	"slices"
 	"time"
@@ -472,6 +474,9 @@ func (s *Scheduler) Begin(since int64) (mark int64, modes []string) {
 	defer s.mu.Unlock()
 	now := s.now()
 	t := s.clock(now)
+	if os.Getenv("RWS_DEBUG_FSEVENTS") != "" {
+		fmt.Fprintf(os.Stderr, "DBG %s Begin aways=%d\n", time.Now().Format("15:04:05.000000"), len(s.aways))
+	}
 	s.awayEnds(all) // the barrier saw the path absent: it waits for them
 	s.gen++
 	s.runs[s.gen] = &run{since: since, marked: coarseNow()}
