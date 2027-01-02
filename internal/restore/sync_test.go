@@ -3,6 +3,7 @@ package restore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
@@ -163,12 +165,30 @@ func TestApplyFallbackTempSyncError(t *testing.T) {
 	e.noTemps()
 }
 
-// A name too long for a temporary name is cut; APFS takes only UTF-8.
+// A name too long for a temporary name is cut between two characters: APFS
+// takes only UTF-8.
+func TestTempNameKeepsCharactersWhole(t *testing.T) {
+	long := strings.Repeat("\u00e9", 127)
+	r := &run{id: 10, items: []Item{{Path: "d/" + long}}}
+	if name := r.tempName(0); !utf8.ValidString(name) || len(name) > 255 {
+		t.Errorf("temporary name %q: %d bytes, valid UTF-8 %v", name, len(name), utf8.ValidString(name))
+	}
+}
+
+// The long name is item 10, so that its temporary name is cut at an odd
+// byte, inside a character if the cut does not look.
 func TestApplyLongNonASCIIName(t *testing.T) {
 	e := newEnv(t)
 	a, _ := e.applier()
 	long := strings.Repeat("\u00e9", 127)
-	wantOutcomes(t, e.apply(a, PolicySkip, e.write(long, "old", "new")), map[string]string{long: "applied"})
+	var items []Item
+	want := map[string]string{long: "applied"}
+	for i := range 10 {
+		name := fmt.Sprintf("a%d", i)
+		items = append(items, e.write(name, "old", "new"))
+		want[name] = "applied"
+	}
+	wantOutcomes(t, e.apply(a, PolicySkip, append(items, e.write(long, "old", "new"))...), want)
 	if e.read(long) != "new" {
 		t.Error("wrong content")
 	}
