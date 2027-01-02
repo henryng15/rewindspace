@@ -124,3 +124,6 @@ func Sync(fd int) error {
 func SyncFS(fd int) error {
 	return Sync(fd)
 }
+
+// ExactName is not written yet.
+func ExactName(dir int, rel string) error { panic("not implemented") }

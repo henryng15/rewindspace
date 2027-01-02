@@ -90,3 +90,7 @@ func Sync(fd int) error {
 func SyncFS(fd int) error {
 	return unix.Syncfs(fd)
 }
+
+// ExactName does nothing on Linux, where a lookup takes only the name as the
+// folder stores it.
+func ExactName(dir int, rel string) error { return nil }
