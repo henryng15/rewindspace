@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"syscall"
 	"time"
@@ -678,7 +679,8 @@ const keychainTimeout = 30 * time.Second
 
 // OSKeychain is the OS keychain: Secret Service over the D-Bus session bus,
 // through go-keyring. Without a session bus address it fails at once, so
-// D-Bus never autolaunches a bus (it would start dbus-launch).
+// D-Bus never autolaunches a bus (it would start dbus-launch). On macOS
+// it always fails at once: the Keychain is not used (phase-1-macos.md).
 type OSKeychain struct{}
 
 // Get implements Keychain.
@@ -727,7 +729,13 @@ func (OSKeychain) Probe() error {
 	return err
 }
 
+// sessionBus is the gate of every OSKeychain call. go-keyring uses no
+// D-Bus on macOS, so the bus address says nothing there: it would call
+// /usr/bin/security, which hangs while the Keychain is locked (S8).
 func sessionBus() error {
+	if runtime.GOOS == "darwin" {
+		return errors.New("not used on macOS")
+	}
 	if !haveSessionBus(os.Getenv, "/run/user/"+strconv.Itoa(os.Getuid())) {
 		return errors.New("no D-Bus session bus")
 	}

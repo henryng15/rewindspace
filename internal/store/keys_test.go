@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -530,6 +531,9 @@ func TestDerivedAEADKeyOpensCodec(t *testing.T) {
 // OSKeychain maps go-keyring results. go-keyring's mock replaces the
 // Secret Service, and the bus address only has to look present.
 func TestOSKeychainWithMock(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("macOS does not use the Keychain: TestOSKeychainNotUsedOnMacOS")
+	}
 	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/rewindspace-test-bus")
 	keyring.MockInit()
 	t.Cleanup(keyring.MockRestore)
