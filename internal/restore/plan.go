@@ -641,8 +641,12 @@ func (b *builder) linkVersion(rel, name string) (*Version, error) {
 	if err != nil {
 		return nil, err
 	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok || !fi.Mode().IsRegular() {
+	// unix.Stat_t, whose mtime has one name on Linux and macOS.
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("restore plan: Git link %s is not a file", rel)
 	}
 	id, err := b.p.Objects.ObjectID(cancelable{b.ctx, f})
