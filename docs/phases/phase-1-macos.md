@@ -3,9 +3,9 @@
 | | |
 |---|---|
 | **Goal** | The Phase 1 protection of Linux works on macOS, and every place where macOS gives a weaker promise is written in the spec and shown to the user |
-| **Status** | **Proposed.** No port code before the owner approves this plan and answers section 3 |
+| **Status** | **Approved** by the owner on 2027-01-01 (in chat), with every row of section 3 |
 | **First release** | Pre-release VSIX `darwin-arm64`, macOS 15 or later, workspace on APFS |
-| **Contract** | [01-protection-guarantees.md](../01-protection-guarantees.md), with the changes of section 3 once approved |
+| **Contract** | [01-protection-guarantees.md](../01-protection-guarantees.md), with the changes of section 3 |
 | **Evidence** | Spikes [S7](../spikes/S7.md) (file watching) and [S8](../spikes/S8.md) (filesystem primitives), measured on GitHub macOS runners |
 | **Decision record** | [ADR 0007](../adr/0007-macos-port.md) |
 
@@ -62,12 +62,12 @@ macOS asks the user before a program reads `~/Documents`, `~/Desktop`, `~/Downlo
 
 ## 3. Owner decisions on the guarantees
 
-Each row changes [the spec](../01-protection-guarantees.md) for macOS only. Nothing in the port may rely on a row before the owner accepts it.
+Each row changes [the spec](../01-protection-guarantees.md) for macOS only. Nothing in the port may rely on a row before the owner accepts it. The owner accepted every row, G1 to G11, on 2027-01-01 (in chat).
 
 | # | Spec | On macOS | Against Linux | Proposal |
 |---|---|---|---|---|
-| G1 | 6.1 | APFS joins the allow-list as **pending** until its evidence run (T1.11.2) is approved, and with no power-loss run in that evidence (LazyFS is Linux only). Until then only darwin builds accept it, and none is released. It rests on Apple's description of `F_FULLFSYNC`; whether that call reports a writeback error is not verified | Weaker evidence; the evidence rule of 6.1 is kept for the order | Accept and state it |
-| G2 | 2.1, 2.2 | A write to a file that stays open sends no event until the file is closed. It is found by the periodic scan (30 s to 5 min) or the next barrier, and until then the workspace stays Protected. Versions in between are lost without a marker. If the file is deleted before it is found, what was written while it was open is lost too: an undo brings back the older content, with a missed marker only when a second read of a young file was still pending. A barrier still waits for every pending second read, so it never returns ok on a read taken during a write | Weaker | Accept |
+| G1 | 6.1 | APFS joins the allow-list as **pending** until its evidence run (T1.11.2) is approved, and with no power-loss run in that evidence (LazyFS is Linux only). Only darwin builds accept it; until then, none is released. It rests on Apple's description of `F_FULLFSYNC`; whether that call reports a writeback error is not verified | Weaker evidence; the evidence rule of 6.1 is kept for the order | Accept and state it |
+| G2 | 2.1, 2.2 | A write to a file that stays open sends no event until the file is closed. It is found by the periodic scan (30 s to 5 min) or the next barrier, and until then the workspace stays Protected. Versions in between are lost without a marker. If the file is deleted before it is found, what was written while it was open is lost too: an undo brings back the older content with no marker; when a second read of a young file was still pending, the file gets a missed marker instead, and the undo of the delete does not restore it. As every path counts as exposed, this holds for any file deleted, renamed over or replaced within N = 2 s of its last change, held open or not: the undo of a command or Git operation that touches such files can refuse them or restore the wrong content, as on an exposed Linux path (T1.2.25, T1.2.26); issue #231 tracks narrowing it. A barrier still waits for every pending second read. A read that lies entirely inside one long write call can store mixed old and new bytes, and a barrier can return ok with that version, as on Linux (spec section 8): APFS moves the timestamps only near the end of the call ([S8](../spikes/S8.md#timestamps-during-a-long-write)). The next close event, scan or barrier after that stores the final content | Weaker | Accept (wording corrected by the owner on 2027-01-01 after T1.9.11, undo limit accepted the same day) |
 | G3 | 2.1, 2.2 | A file created and deleted, or a version replaced, within one delivery (usually 10 to 40 ms) gets no missed marker | Weaker | Accept |
 | G4 | 2.2 | Every barrier scans the workspace. Own target, for now p95 at most 1 s with 100,000 files | Slower, more complete | Accept |
 | G5 | 6.2 | No watch limit, but bursts of about 10,000 files or more can cause an overflow gap and a scan; 100 writes a second lost nothing (S7) | Different | Accept, publish the numbers |
@@ -105,11 +105,11 @@ The preview also keeps the key in the existing 0600 file instead of the Keychain
 | Id | Task | Output | Done when | Needs |
 |---|---|---|---|---|
 | T1.10.1 **H** | FSEvents watcher and its sync file | `internal/capture/fsevents_darwin.go` | `TestWatcherContract`; `TestSyncNoMiss` (1,000 rounds) and `TestDropIsOverflow`, both on the two-path stream and with a burst that sets a drop flag | T1.9.4, T1.9.9, T1.9.10 |
-| T1.10.2 **H** | Barrier scan and periodic scan; every path counts as exposed on macOS (section 2.1) | `internal/daemon/barrier.go`, `internal/daemon/capture.go`, `internal/capture/fullscan.go`, `internal/capture/barrier.go`, `internal/capture/sched.go` | `TestBarrierFindsHeldOpenWrite`, `TestBarrierWaitsSecondReadHeldOpen` (a read during a long write of a file that stays open never gives `barrier_ok = true`), `TestHeldOpenDeleteMarker` (a young file written again while open and deleted before its second read gets a missed marker), `TestFullScanPacing`; the state stays Protected during a periodic scan | T1.9.4, T1.9.11 |
+| T1.10.2 **H** | Barrier scan and periodic scan; every path counts as exposed on macOS (section 2.1) | `internal/daemon/barrier.go`, `internal/daemon/capture.go`, `internal/capture/fullscan.go`, `internal/capture/barrier.go`, `internal/capture/sched.go` | `TestBarrierFindsHeldOpenWrite`, `TestBarrierWaitsSecondReadHeldOpen` (a barrier waits for the pending second read of a young file that stays open), `TestBarrierAfterLongWrite` (after one `pwrite` of 256 MiB or more in place to a file that stays open returns, the next barrier stores the final content as the latest version, whatever reads ran during the write), `TestHeldOpenDeleteMarker` (a young file written again while open and deleted before its second read gets a missed marker), `TestFullScanPacing`; the state stays Protected during a periodic scan | T1.9.4, T1.9.11 |
 | T1.10.3 **H** | Exact-name lookups; secret patterns ignore case | `internal/osfs/`, `internal/capture/scope*` | `TestCaseRenameTombstone`, `TestSecretCase` | T1.9.4 |
 | T1.10.4 **H** | Restore targets that collide by case or Unicode form | `internal/restore/` | `TestUndoCaseRenameKeepsFile` | T1.9.5 |
 | T1.10.5 | Denied folders, cloud folders, the new cause, extension copy | `internal/daemon/{register,status}*`, `internal/proto`, `testdata/protocol`, `extension/src` | `TestRootDeniedUnprotected` (injected `EPERM` and a blocked open), `TestCloudRootRefused`, golden files in both languages | T1.9.7 |
-| T1.10.6 **H** | End-to-end, model and fault suites on macOS | `tests/` | All scenarios except S-13 and S-15 (S-14 forces an FSEvents drop with a burst instead of a lowered inotify queue), and 1,000 model sequences, green on the runner; each skip states its reason | T1.10.1 - T1.10.5 |
+| T1.10.6 **H** | End-to-end, model and fault suites on macOS | `tests/` | All scenarios except S-13 and S-15 (S-14 forces an FSEvents drop with a burst instead of a lowered inotify queue), and 1,000 model sequences, green on the runner; each skip states its reason. `TestUndoDeleteDuringSecondRead` (young files deleted with no barrier first: the undo lists each file whose second read was still pending as `missed_version`, as G2 states, and restores the others) | T1.10.1 - T1.10.5 |
 
 ### M1.11 - Preview release
 

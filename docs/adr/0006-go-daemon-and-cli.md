@@ -2,6 +2,7 @@
 
 - **Status:** accepted, supersedes the language choice in [ADR 0001](0001-rust-daemon-typescript-extension.md)
 - **Date:** 2026-12-24
+- **Amended by:** [ADR 0007](0007-macos-port.md) (cgo in `internal/macos` only, so darwin binaries are built with cgo; Linux binaries stay `CGO_ENABLED=0`)
 
 ## Context
 

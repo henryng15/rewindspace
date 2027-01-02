@@ -1,6 +1,6 @@
 # ADR 0007 - macOS port: FSEvents, cgo in one package, arm64 first
 
-- **Status:** proposed; amends [ADR 0004](0004-linux-wsl2-first.md) (platform traits) and [ADR 0006](0006-go-daemon-and-cli.md) (no cgo)
+- **Status:** accepted (owner approval of 2027-01-01, in chat); amends [ADR 0004](0004-linux-wsl2-first.md) (platform traits) and [ADR 0006](0006-go-daemon-and-cli.md) (no cgo)
 - **Date:** 2027-01-01
 
 ## Context

@@ -2,6 +2,7 @@
 
 - **Status:** accepted
 - **Date:** 2026-12-23
+- **Amended by:** [ADR 0007](0007-macos-port.md) (per-system files replace the platform traits)
 
 ## Context
 
