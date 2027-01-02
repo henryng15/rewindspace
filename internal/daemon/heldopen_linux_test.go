@@ -27,3 +27,6 @@ func heldWrite(t *testing.T, p, s string) {
 	})
 	copy(m, s)
 }
+
+// heldMounts is the fake mount table of these tests: a supported root.
+var heldMounts = rootExt4

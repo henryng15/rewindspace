@@ -25,7 +25,7 @@ import (
 func silent(t *testing.T) (r *registry, id, root string) {
 	t.Helper()
 	fastStatus(t)
-	r = testRegistry(t, rootExt4)
+	r = testRegistry(t, heldMounts)
 	r.silentWrites = true
 	// The 256 MiB test leaves the process over the memory ceiling.
 	r.res.ceiling.Store(1 << 40)

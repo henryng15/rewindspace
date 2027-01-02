@@ -3,7 +3,12 @@ package daemon
 import (
 	"os"
 	"testing"
+
+	"github.com/henryng15/rewindspace/internal/mounts"
 )
+
+// heldMounts is the fake mount table of these tests: a supported root.
+var heldMounts = []mounts.Mount{{Device: "/dev/disk3s5", Dir: "/", Type: "apfs", Options: "rw,local,caseinsensitive"}}
 
 // heldWrite writes s over the start of the file at p, which stays open
 // until the test ends: macOS sends no event before the close (S7). A
