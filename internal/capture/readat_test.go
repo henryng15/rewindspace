@@ -129,6 +129,25 @@ func TestReadFileAt(t *testing.T) {
 		})
 	}
 
+	// Spec section 8: a ctime not older than the clock sample is racy and
+	// nothing is read; one 1 s after it means the clock stepped back.
+	t.Run("racy", func(t *testing.T) {
+		root, dir := atRoot(t, content)
+		ctime := atStat(t, root, "d/f").CtimeNs
+		old := coarseNow
+		t.Cleanup(func() { coarseNow = old })
+		coarseNow = func() int64 { return ctime }
+		res, got, err := read(t, dir, "d/f", nil)
+		if err != nil || res.Status != ReadRacy || len(got) != 0 {
+			t.Fatalf("status %d, %d bytes, error %v, want ReadRacy and nothing read", res.Status, len(got), err)
+		}
+		coarseNow = func() int64 { return ctime - int64(time.Second) }
+		res, got, err = read(t, dir, "d/f", nil)
+		if err != nil || res.Status != ReadDone || !bytes.Equal(got, content) {
+			t.Fatalf("1 s behind: status %d, %d bytes, error %v, want ReadDone", res.Status, len(got), err)
+		}
+	})
+
 	root, dir := atRoot(t, content)
 	for rel, want := range map[string]ReadStatus{
 		"d/link":    ReadNotRegular,

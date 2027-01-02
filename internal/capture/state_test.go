@@ -691,3 +691,10 @@ func TestTableNilKnown(t *testing.T) {
 	}
 	wantChanges(t, res, "created a.txt")
 }
+
+// nodesInUse returns the number of nodes in use, the root included.
+func (t *Table) nodesInUse() int {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.indexed + 1
+}

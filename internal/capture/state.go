@@ -448,13 +448,6 @@ func (t *Table) Bytes() int64 {
 		int64(len(t.blocks))*blockSize + int64(cap(t.names)) + int64(cap(t.index))*4
 }
 
-// nodesInUse returns the number of nodes in use, the root included.
-func (t *Table) nodesInUse() int {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return t.indexed + 1
-}
-
 // add creates the child name of parent and returns it.
 func (t *Table) add(parent uint32, name string) uint32 {
 	var id uint32

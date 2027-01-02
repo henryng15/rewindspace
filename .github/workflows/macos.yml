@@ -48,11 +48,9 @@ jobs:
 
       # -v so that a skipped test is named in the log; the last step lists
       # them. The runner's bash is 3.2, which has no mapfile.
-      # internal/capture is not in the list until all of it builds on darwin
-      # (T1.9.4); the files that do, the reader's among them, are tested.
       - name: go test (race, cgo on)
         shell: bash
-        run: CGO_ENABLED=1 go test -v -race -timeout 30m ./internal/capture $(grep -v '^#' scripts/darwin-packages.txt) 2>&1 | tee "$RUNNER_TEMP/test-race.log"
+        run: CGO_ENABLED=1 go test -v -race -timeout 30m $(grep -v '^#' scripts/darwin-packages.txt) 2>&1 | tee "$RUNNER_TEMP/test-race.log"
 
       - name: list skipped Go tests
         if: always()
