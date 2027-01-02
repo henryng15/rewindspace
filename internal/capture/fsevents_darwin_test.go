@@ -58,7 +58,7 @@ func TestSyncNoMiss(t *testing.T) {
 	const rounds, burstEvery, burstFiles = 1000, 100, 10_000
 	root := t.TempDir()
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	w, err := newWatcher(root, scopeFor(t, root), 4096)
+	w, err := newWatcher(root, scopeFor(t, root), 1024)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,10 +138,11 @@ func TestDropIsOverflow(t *testing.T) {
 	w := contractWatcher(t, root)
 	var got []Event
 	for n := 0; !overflowed(got); n++ {
-		if n == 20 {
-			t.Fatal("no overflow after 200,000 files")
+		if n == 3 {
+			t.Fatal("no overflow after 300,000 files")
 		}
-		burst(t, filepath.Join(root, fmt.Sprintf("b%02d", n)), 10_000)
+		// More than the stream's queue and the event channel hold.
+		burst(t, filepath.Join(root, fmt.Sprintf("b%d", n)), 100_000)
 		// Nothing is read while the files are made. Now read what came.
 		for idle := false; !idle && !overflowed(got); {
 			select {
@@ -156,7 +157,7 @@ func TestDropIsOverflow(t *testing.T) {
 				idle = true
 			}
 		}
-		t.Logf("%d files made, overflow %v", (n+1)*10_000, overflowed(got))
+		t.Logf("%d files made, overflow %v", (n+1)*100_000, overflowed(got))
 	}
 	writeFile(t, filepath.Join(root, "after"))
 	// What is left of the burst comes first, and the sync file may be among
