@@ -4,9 +4,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/henryng15/rewindspace/internal/macos"
 )
 
 // burst makes n files in the new folder dir.
@@ -186,6 +189,7 @@ func TestDropIsOverflow(t *testing.T) {
 // case-insensitive APFS a case-only rename is a pair, and a name is told in
 // the bytes it was made with.
 func TestWatcherExactNames(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	root := t.TempDir()
 	const nfd = "cafe\u0301"
 	writeFile(t, filepath.Join(root, "a"))
@@ -229,5 +233,171 @@ func TestWatcherSyncFolder(t *testing.T) {
 	must(t, w.Close())
 	if _, err := os.Stat(folders[0]); !os.IsNotExist(err) {
 		t.Errorf("sync folder after Close: %v", err)
+	}
+}
+
+// In production the workspace and the sync folder are under /Users, behind
+// the firmlink of the Data volume: FSEvents reports them as the watcher
+// compares them.
+func TestWatcherContractHome(t *testing.T) {
+	home, err := os.UserHomeDir()
+	must(t, err)
+	root, err := os.MkdirTemp(home, "rws-contract-*")
+	must(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	watcherContract(t, root)
+}
+
+// A record that is in neither of the stream's paths must not be lost without
+// a trace: it is an overflow, which costs a gap and a scan.
+func TestUnmatchedRecordIsOverflow(t *testing.T) {
+	w := &Watcher{root: "/r", syncDir: "/s", tr: newFSTranslator(1), scope: scopeFor(t, t.TempDir()), syncs: map[string]uint32{}}
+	got := w.handle([]macos.Record{{Path: "/elsewhere/f", Flags: macos.ItemModified, ID: 2, Inode: 3}})
+	if len(got) != 1 || got[0].Op != OpOverflow {
+		t.Errorf("events %v, want one overflow", got)
+	}
+}
+
+// A sync folder removed under the watcher, as by a user who clears the state
+// folder, is made again, and its records still arrive on the stream.
+func TestSyncFolderRemoved(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	root := t.TempDir()
+	w := contractWatcher(t, root)
+	syncedEvents(t, w, 1)
+	for id, dir := range map[uint32]string{2: w.syncDir, 3: filepath.Dir(w.syncDir)} {
+		must(t, os.RemoveAll(dir))
+		name := fmt.Sprintf("after%d", id)
+		writeFile(t, filepath.Join(root, name))
+		wantEvent(t, syncedEvents(t, w, id), name, OpCloseWrite)
+	}
+}
+
+// A sync folder that cannot be made again ends the watcher with an error, so
+// that the workspace does not look protected while every barrier times out.
+func TestSyncFolderLost(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	w := contractWatcher(t, t.TempDir())
+	syncedEvents(t, w, 1)
+	must(t, os.RemoveAll(w.syncDir))
+	writeFile(t, w.syncDir) // a file in its place
+	w.Sync(2)
+	timeout := time.After(watcherWait)
+	for {
+		select {
+		case ev, ok := <-w.Events():
+			if !ok {
+				if w.Err() == nil {
+					t.Error("events closed with no error")
+				}
+				return
+			}
+			if ev.Op == OpSync {
+				t.Fatalf("answer %+v with no sync folder", ev)
+			}
+		case <-timeout:
+			t.Fatalf("events still open, Err %v", w.Err())
+		}
+	}
+}
+
+// The answer to a sync covers the earlier ones, whose records were dropped:
+// their entries and files go.
+func TestSyncClearsEarlier(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	w := contractWatcher(t, t.TempDir())
+	lost := filepath.Join(w.syncDir, "0")
+	writeFile(t, lost)
+	syncedEvents(t, w, 1)
+	w.mu.Lock()
+	w.syncs["0"] = 77 // as one whose record was dropped
+	w.mu.Unlock()
+
+	got := syncedEvents(t, w, 2)
+	if !slices.ContainsFunc(got, func(e Event) bool { return e.Op == OpSync && e.Cookie == 77 }) {
+		t.Errorf("events %v, want the answer of the earlier sync first", got)
+	}
+	w.mu.Lock()
+	n := len(w.syncs)
+	w.mu.Unlock()
+	if n != 0 {
+		t.Errorf("%d syncs still wait", n)
+	}
+	if _, err := os.Stat(lost); !os.IsNotExist(err) {
+		t.Errorf("sync file of the earlier sync: %v", err)
+	}
+}
+
+// Close returns its first result again.
+func TestWatcherCloseError(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", state)
+	w := contractWatcher(t, t.TempDir())
+	parent := filepath.Dir(w.syncDir)
+	must(t, os.Chmod(parent, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
+	first := w.Close()
+	if second := w.Close(); first == nil || second != first {
+		t.Errorf("Close = %v then %v, want the same error twice", first, second)
+	}
+}
+
+// newSyncDir without XDG_RUNTIME_DIR: the state folder under HOME, or
+// $TMPDIR when the workspace holds it, as a home folder does.
+func TestSyncFolderFromHome(t *testing.T) {
+	for _, isRoot := range []bool{false, true} {
+		t.Run(fmt.Sprintf("workspace is home=%v", isRoot), func(t *testing.T) {
+			root, home := t.TempDir(), t.TempDir()
+			if isRoot {
+				home = root
+			}
+			t.Setenv("XDG_RUNTIME_DIR", "")
+			t.Setenv("HOME", home)
+			w := contractWatcher(t, root)
+			syncedEvents(t, w, 1)
+			real := func(p string) string {
+				r, err := filepath.EvalSymlinks(p)
+				must(t, err)
+				return r
+			}
+			want := filepath.Join(real(home), ".local", "state", "rewindspace", "run")
+			if isRoot {
+				want = real(os.TempDir())
+			}
+			if got := filepath.Dir(w.syncDir); got != want {
+				t.Errorf("sync folder in %s, want in %s", got, want)
+			}
+			if _, inside := below(w.root, w.syncDir); inside {
+				t.Errorf("sync folder %s is inside the workspace", w.syncDir)
+			}
+		})
+	}
+}
+
+// One round on the production queue with a burst that the reader does not
+// keep up with: a file made before Sync is delivered before its answer,
+// unless an overflow was reported by then.
+func TestSyncNoMissProductionQueue(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	root := t.TempDir()
+	w := contractWatcher(t, root)
+	burst(t, filepath.Join(root, "b"), 200_000)
+	writeFile(t, filepath.Join(root, "last"))
+	var got []Event
+	for id := uint32(1); ; id++ {
+		w.Sync(id)
+		evs, ok := answer(t, w, id, time.Minute)
+		got = append(got, evs...)
+		if ok {
+			break
+		}
+		if !overflowed(got) || id == 3 {
+			t.Fatalf("no answer to Sync %d, overflow %v", id, overflowed(got))
+		}
+	}
+	t.Logf("%d events, overflow %v", len(got), overflowed(got))
+	if !overflowed(got) {
+		wantEvent(t, got, "last", OpCloseWrite)
 	}
 }

@@ -17,8 +17,6 @@ const watcherWait = 10 * time.Second
 // contractWatcher opens a watcher on root and closes it with the test.
 func contractWatcher(t *testing.T, root string, exclude ...string) *Watcher {
 	t.Helper()
-	// macOS keeps its sync folder in the state folder: not the user's.
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	w, err := NewWatcher(root, scopeFor(t, root, exclude...))
 	if err != nil {
 		t.Fatalf("NewWatcher(%s): %v", root, err)
@@ -85,14 +83,25 @@ func must(t *testing.T, err error) {
 }
 
 func TestWatcherContract(t *testing.T) {
-	root := t.TempDir()
+	// macOS keeps its sync folder in the state folder: not the user's.
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	watcherContract(t, t.TempDir())
+}
+
+// watcherContract runs the contract on the empty folder root.
+func watcherContract(t *testing.T, root string) {
+	t.Helper()
 	at := func(rel string) string { return filepath.Join(root, filepath.FromSlash(rel)) }
 	w := contractWatcher(t, root, "skip/")
 	var id uint32
 	sync := func() []Event {
 		t.Helper()
 		id++
-		return syncedEvents(t, w, id)
+		got := syncedEvents(t, w, id)
+		if slices.ContainsFunc(got, func(e Event) bool { return e.Op == OpOverflow }) {
+			t.Errorf("overflow with a few changes: %v", got)
+		}
+		return got
 	}
 	pair := func(got []Event, from, to string, dir bool) {
 		t.Helper()
