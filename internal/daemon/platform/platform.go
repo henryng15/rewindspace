@@ -7,8 +7,13 @@
 package platform
 
 import (
-	"io/fs"
-	"time"
+	"errors"
+	"fmt"
+	"path/filepath"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/henryng15/rewindspace/internal/osfs"
 )
 
 // FileStat is the stat tuple of a file, with the fields of capture.Stat.
@@ -23,28 +28,19 @@ type FileStat struct {
 
 // SwapDirs atomically swaps the directories a and b.
 func SwapDirs(a, b string) error {
-	panic("not implemented")
-}
-
-// Stat is the stat tuple of an lstat result, or zero when info has none.
-func Stat(info fs.FileInfo) FileStat {
-	panic("not implemented")
-}
-
-// BootClock is the time since boot, suspend included, or a negative value
-// when it cannot be read.
-func BootClock() time.Duration {
-	panic("not implemented")
-}
-
-// RSS is the resident set size of the process in bytes.
-func RSS() (int64, error) {
-	panic("not implemented")
-}
-
-// LowerPriority gives the calling thread, which the caller has locked, the
-// background priority: on Linux nice (unless it is nicer already) and the
-// idle IO class, on macOS the background and IO throttle policies.
-func LowerPriority(nice int) error {
-	panic("not implemented")
+	dirA, err := unix.Open(filepath.Dir(a), osfs.DirFlags, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dirA)
+	dirB, err := unix.Open(filepath.Dir(b), osfs.DirFlags, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dirB)
+	err = osfs.Exchange(dirA, filepath.Base(a), dirB, filepath.Base(b))
+	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.ENOTSUP) {
+		err = fmt.Errorf("the filesystem of the data directory cannot swap two directories (%s): %w", swapCall, err)
+	}
+	return err
 }

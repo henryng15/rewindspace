@@ -6,22 +6,16 @@ package daemon
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"runtime"
 	"runtime/debug"
 	"slices"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/sys/unix"
-
+	"github.com/henryng15/rewindspace/internal/daemon/platform"
 	"github.com/henryng15/rewindspace/internal/store"
 )
 
@@ -92,7 +86,7 @@ type resources struct {
 func newResources(log *slog.Logger) *resources {
 	rs := &resources{
 		log:    log,
-		rss:    readRSS,
+		rss:    platform.RSS,
 		shrink: debug.FreeOSMemory,
 		now:    time.Now,
 		limit:  newRateLimiter(readRate),
@@ -174,23 +168,6 @@ func (r *registry) checkMemory() {
 			c.sched.HoldIngest(hold)
 		}
 	}
-}
-
-// readRSS returns the resident set size of the process.
-func readRSS() (int64, error) {
-	b, err := os.ReadFile("/proc/self/statm")
-	if err != nil {
-		return 0, err
-	}
-	f := strings.Fields(string(b))
-	if len(f) < 2 {
-		return 0, fmt.Errorf("/proc/self/statm: %q", b)
-	}
-	pages, err := strconv.ParseInt(f[1], 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("/proc/self/statm: %w", err)
-	}
-	return pages * int64(os.Getpagesize()), nil
 }
 
 // stopMemory ends watchMemory and the low-priority threads.
@@ -414,7 +391,7 @@ func (p *lowPool) give(fn func()) {
 func (p *lowPool) worker() {
 	defer p.wg.Done()
 	runtime.LockOSThread()
-	if err := lowerPriority(); err != nil {
+	if err := platform.LowerPriority(lowNice); err != nil {
 		p.log.Warn("cannot lower the priority of a background thread", "err", err)
 	}
 	for {
@@ -427,26 +404,4 @@ func (p *lowPool) worker() {
 			return
 		}
 	}
-}
-
-// ioprioIdle is ioprio_set's value for the idle class, IOPRIO_CLASS_IDLE
-// shifted by IOPRIO_CLASS_SHIFT.
-const ioprioIdle = 3 << 13
-
-// lowerPriority sets the calling thread to nice lowNice, unless it is
-// lower already, and to the idle IO class.
-func lowerPriority() error {
-	tid := unix.Gettid()
-	var errs []error
-	// Raising the priority needs a privilege: a thread already nicer
-	// than lowNice keeps its value.
-	if err := unix.Setpriority(unix.PRIO_PROCESS, tid, lowNice); err != nil && !errors.Is(err, unix.EACCES) {
-		errs = append(errs, fmt.Errorf("setpriority: %w", err))
-	}
-	// ioprio_set(IOPRIO_WHO_PROCESS, tid, idle): on Linux it sets the
-	// thread, not the process.
-	if _, _, errno := unix.Syscall(unix.SYS_IOPRIO_SET, 1, uintptr(tid), ioprioIdle); errno != 0 {
-		errs = append(errs, fmt.Errorf("ioprio_set: %w", errno))
-	}
-	return errors.Join(errs...)
 }

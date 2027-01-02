@@ -17,10 +17,10 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
-	"syscall"
 	"time"
 
 	"github.com/henryng15/rewindspace/internal/capture"
+	"github.com/henryng15/rewindspace/internal/daemon/platform"
 	"github.com/henryng15/rewindspace/internal/proto"
 	"github.com/henryng15/rewindspace/internal/store"
 )
@@ -161,11 +161,7 @@ walk:
 // statFromInfo is the stat tuple of an lstat result, as the scanner takes
 // it.
 func statFromInfo(info fs.FileInfo) capture.Stat {
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return capture.Stat{}
-	}
-	return capture.Stat{Mode: st.Mode, Size: st.Size, MtimeNs: st.Mtim.Nano(), CtimeNs: st.Ctim.Nano(), Inode: st.Ino}
+	return capture.Stat(platform.Stat(info))
 }
 
 // reportInput is what the report of a running capture reads from it.

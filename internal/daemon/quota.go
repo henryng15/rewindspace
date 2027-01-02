@@ -21,9 +21,8 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/henryng15/rewindspace/internal/capture"
+	"github.com/henryng15/rewindspace/internal/daemon/platform"
 	"github.com/henryng15/rewindspace/internal/store"
 )
 
@@ -52,16 +51,9 @@ var (
 	// wallClock is the wall clock that retention compares with. A var so
 	// tests can move it.
 	wallClock = time.Now
-	// bootClock is the time since boot, suspend included
-	// (CLOCK_BOOTTIME), or a negative value when it cannot be read. A var
-	// so tests can move it.
-	bootClock = func() time.Duration {
-		var ts unix.Timespec
-		if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts); err != nil {
-			return -1
-		}
-		return time.Duration(ts.Nano())
-	}
+	// bootClock is the time since boot, suspend included, or a negative
+	// value when it cannot be read. A var so tests can move it.
+	bootClock = platform.BootClock
 	// runGC is the GC that the policy runs. A var so tests can fail it.
 	runGC = (*store.ObjectStore).GC
 	// runCompact is the compaction that the policy runs. A var so tests
@@ -362,7 +354,7 @@ type trustedClock struct {
 }
 
 // now returns the time GC compares with, for the wall clock wall and the
-// boot clock boot (CLOCK_BOOTTIME, which counts suspend): never later
+// boot clock boot (bootClock, which counts suspend): never later
 // than the trusted point plus the boot time since it, so a clock stepped
 // forward makes GC keep more, never remove more (review of T1.5.3 round
 // 2, finding 3). The trusted point moves to wall and boot when they agree
