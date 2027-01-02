@@ -551,7 +551,7 @@ rewindspace/
 
 | Need | Choice | Why | ADR |
 |---|---|---|---|
-| Daemon language | Go (pure Go, static binaries) | Fast iteration for a solo part-time build, meets the memory and latency budgets | [0006](adr/0006-go-daemon-and-cli.md), process split in [0001](adr/0001-rust-daemon-typescript-extension.md) |
+| Daemon language | Go (pure Go, static binaries on Linux; on macOS cgo only in `internal/macos` for FSEvents) | Fast iteration for a solo part-time build, meets the memory and latency budgets | [0006](adr/0006-go-daemon-and-cli.md), process split in [0001](adr/0001-rust-daemon-typescript-extension.md), macOS in [0007](adr/0007-macos-port.md) |
 | Core storage | Own content-addressed packs | Works on every filesystem incl. ext4 in WSL; reflink is an optimization | [0002](adr/0002-content-addressed-store-as-core.md) |
 | Metadata | SQLite WAL | Crash-safe, queryable, zero-ops | [0003](adr/0003-sqlite-wal-metadata-journal.md) |
 | First platform | Linux + WSL2 | Owner's machine, inotify semantics well documented | [0004](adr/0004-linux-wsl2-first.md) |
