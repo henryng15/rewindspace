@@ -107,6 +107,30 @@ func TestRSS(t *testing.T) {
 	}
 }
 
+// rssAtDepth calls RSS under depth frames, so that some depth has the stack
+// grow between RSS and the system call.
+func rssAtDepth(depth int) (int64, error) {
+	if depth == 0 {
+		return RSS()
+	}
+	return rssAtDepth(depth - 1)
+}
+
+// A stack that moves must not leave RSS with a pointer to the old one: the
+// kernel then writes there, and RSS reads zero (PR 233 review).
+func TestRSSStackMove(t *testing.T) {
+	for depth := range 401 {
+		var rss int64
+		var err error
+		var wg sync.WaitGroup
+		wg.Go(func() { rss, err = rssAtDepth(depth) })
+		wg.Wait()
+		if err != nil || rss <= 0 {
+			t.Fatalf("RSS at depth %d: %d, %v", depth, rss, err)
+		}
+	}
+}
+
 // onThread runs f on a thread of its own, which ends with it.
 func onThread(f func()) {
 	var wg sync.WaitGroup
