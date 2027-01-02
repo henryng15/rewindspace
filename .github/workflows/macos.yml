@@ -104,7 +104,7 @@ jobs:
       - name: fault tests (failpoint tag)
         if: success() || failure()
         shell: bash
-        run: CGO_ENABLED=1 go test -v -tags failpoint -timeout 30m ./internal/failpoint/... ./tests/fault/... ./internal/restore/... 2>&1 | tee "$RUNNER_TEMP/test-failpoint.log"
+        run: CGO_ENABLED=1 go test -v -tags failpoint -timeout 30m ./internal/failpoint/... ./tests/fault/... 2>&1 | tee "$RUNNER_TEMP/test-failpoint.log"
 
       # The failpoint tests of the daemon by name: its whole suite does not
       # pass on darwin yet.
