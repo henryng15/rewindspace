@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -142,10 +143,8 @@ func TestStreamCloseRace(t *testing.T) {
 		writer.Wait()
 	}()
 
-	// Counted after the first stream: the runtime may start goroutines of its
-	// own for the first callbacks from C.
-	var before int
-	for i := range 101 {
+	before, _ := goroutines()
+	for i := range 100 {
 		s, err := Open([]string{root}, 0, 8)
 		if err != nil {
 			t.Fatal(err)
@@ -187,17 +186,32 @@ func TestStreamCloseRace(t *testing.T) {
 		if !deleted(s) {
 			t.Fatal("the cgo handle outlived Close")
 		}
-		if i == 0 {
-			before = runtime.NumGoroutine()
-		}
 	}
 	// A goroutine that has just finished may still be counted.
-	for deadline := time.Now().Add(5 * time.Second); runtime.NumGoroutine() > before; time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		n, stacks := goroutines()
+		if n <= before {
+			break
+		}
 		if time.Now().After(deadline) {
-			stacks := make([]byte, 1<<16)
-			t.Fatalf("%d goroutines, %d before:\n%s", runtime.NumGoroutine(), before, stacks[:runtime.Stack(stacks, true)])
+			t.Fatalf("%d goroutines, %d before:\n%s", n, before, stacks)
 		}
 	}
+}
+
+// goroutines counts the goroutines that run or wait in Go code, and returns
+// all stacks. It leaves out the one the runtime keeps for each C thread that
+// has called into Go: dispatch brings new threads as it likes.
+func goroutines() (int, string) {
+	buf := make([]byte, 1<<20)
+	stacks := string(buf[:runtime.Stack(buf, true)])
+	n := 0
+	for g := range strings.SplitSeq(stacks, "\n\n") {
+		if !strings.Contains(g, "locked to thread]:\nruntime.goexit(") {
+			n++
+		}
+	}
+	return n, stacks
 }
 
 // deleted reports whether the stream's cgo handle was deleted.
