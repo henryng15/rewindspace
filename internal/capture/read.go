@@ -315,9 +315,9 @@ func (r *tornReader) Read(p []byte) (int, error) {
 	if int64(len(p)) > r.left+1 {
 		p = p[:r.left+1]
 	}
-	n, err := unix.Read(r.fd, p)
+	n, err := readFD(r.fd, p)
 	for errors.Is(err, unix.EINTR) {
-		n, err = unix.Read(r.fd, p)
+		n, err = readFD(r.fd, p)
 	}
 	switch {
 	case err != nil:

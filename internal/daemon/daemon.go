@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/henryng15/rewindspace/internal/daemon/platform"
 	"github.com/henryng15/rewindspace/internal/proto"
 	"github.com/henryng15/rewindspace/internal/store"
 )
@@ -84,6 +85,9 @@ func (e *AlreadyRunningError) Error() string {
 	}
 	return fmt.Sprintf("already running (pid %d)", e.PID)
 }
+
+// materializeOff is a variable so a test can replace it.
+var materializeOff = platform.MaterializeOff
 
 // Run starts the daemon and serves until ctx is done or a client sends
 // daemon.shutdown. On return the socket is removed and the lock released.

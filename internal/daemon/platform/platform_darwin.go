@@ -104,3 +104,8 @@ func Stat(info fs.FileInfo) FileStat {
 		MtimeNs: st.Mtimespec.Nano(), CtimeNs: st.Ctimespec.Nano(), Inode: st.Ino,
 	}
 }
+
+// MaterializeOff is not done yet.
+func MaterializeOff() error { return nil }
+
+func materializePolicy() (int, error) { return 0, nil }
