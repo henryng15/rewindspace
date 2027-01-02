@@ -281,6 +281,7 @@ const REASONS: Partial<Record<string, string>> = {
   changed_since: "changed and cannot be saved",
   file_folder_swap: "a file and a folder swapped",
   destination_exists: "the destination exists",
+  name_collision: "name differs only by case or Unicode form",
   // A Git objects folder while objects cannot be hard-linked (T1.4.8 review).
   git_objects_unprotected: "Git objects not protected, may not all come back",
   // Why apply skipped a file whose current state the pre-restore checkpoint could not save (T1.7.4).

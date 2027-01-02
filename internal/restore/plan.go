@@ -189,6 +189,7 @@ type builder struct {
 	// cutoffMS: a version whose successor was captured before it may have
 	// been removed by GC (section 5.8).
 	cutoffMS int64
+	names    dirNames
 }
 
 func (p *Planner) builder(ctx context.Context, kind Kind) (*builder, error) {
@@ -213,7 +214,7 @@ func (p *Planner) builder(ctx context.Context, kind Kind) (*builder, error) {
 		return nil, fmt.Errorf("restore plan: %w", err)
 	}
 	return &builder{ctx: ctx, p: p, plan: Plan{Kind: kind}, root: info.Root, scope: scope, maxSize: s.MaxFileSizeMiB << 20,
-		cutoffMS: cutoff(s)}, nil
+		cutoffMS: cutoff(s), names: dirNames{}}, nil
 }
 
 // cutoff is the capture time before which a version whose successor was
@@ -256,6 +257,12 @@ func (b *builder) check(rel string) (fi fs.FileInfo, refused, uncovered Reason) 
 			// A link here would take the write out of the workspace.
 			return nil, ParentNotDirectory, ""
 		}
+	}
+	switch other, err := b.names.respelled(b.root, rel); {
+	case err != nil:
+		return fi, CannotCheck, ""
+	case other:
+		return fi, NameCollision, ""
 	}
 	switch mode := fi.Mode(); {
 	case mode.IsDir():
@@ -380,11 +387,28 @@ func (b *builder) add(c change) {
 	}
 }
 
-// finish drops the deletes that go with a path left as it is, a file that
+// finish drops the items that are one file with another path of the plan,
+// and the deletes that go with a path left as it is, a file that
 // became a folder or the reverse: alone they would leave neither side.
 // unselected are paths of the action that the plan was not asked for, which
 // are left as they are too. It then counts the items.
 func (b *builder) finish(unselected ...string) Plan {
+	var paths []string
+	for _, it := range b.plan.Items {
+		paths = append(paths, it.Path)
+	}
+	for _, e := range b.plan.NotRestorable {
+		paths = append(paths, e.Path)
+	}
+	clash := collisions(b.root, paths)
+	dropped := map[string]bool{} // items that became not restorable
+	b.plan.Items = slices.DeleteFunc(b.plan.Items, func(it Item) bool {
+		if clash[it.Path] {
+			b.refuse(it.Path, NameCollision)
+			dropped[it.Path] = true
+		}
+		return clash[it.Path]
+	})
 	refused := slices.Clone(b.plan.NotRestorable)
 	for _, rel := range unselected {
 		refused = append(refused, Entry{Path: rel})
@@ -401,7 +425,6 @@ func (b *builder) finish(unselected ...string) Plan {
 		_, found := slices.BinarySearch(left, rel)
 		return found
 	}
-	swapped := map[string]bool{}
 	b.plan.Items = slices.DeleteFunc(b.plan.Items, func(it Item) bool {
 		if it.Target != nil {
 			return false
@@ -414,11 +437,11 @@ func (b *builder) finish(unselected ...string) Plan {
 		}
 		if swap {
 			b.refuse(it.Path, FileFolderSwap)
-			swapped[it.Path] = true
+			dropped[it.Path] = true
 		}
 		return swap
 	})
-	b.plan.Uncovered = slices.DeleteFunc(b.plan.Uncovered, func(e Entry) bool { return swapped[e.Path] })
+	b.plan.Uncovered = slices.DeleteFunc(b.plan.Uncovered, func(e Entry) bool { return dropped[e.Path] })
 	slices.SortFunc(b.plan.NotRestorable, func(x, y Entry) int { return strings.Compare(x.Path, y.Path) })
 	for _, it := range b.plan.Items {
 		if it.Target == nil {
