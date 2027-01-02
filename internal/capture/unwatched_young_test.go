@@ -37,3 +37,23 @@ func TestSchedUnwatchedYoungDeleted(t *testing.T) {
 		})
 	}
 }
+
+// Review of issue #247, should-fix 2: a young file in a folder with no
+// watch that is replaced with no event before its second read is gone as
+// well, so the scan that finds the new inode gives the old one a missed
+// marker before the new file is read.
+func TestSchedUnwatchedYoungReplaced(t *testing.T) {
+	h := exposedRecheck(t)
+	b := h.replaceSilently("a", "bb")
+	h.s.Scanned(h.s.TrackScanAt(".", 1), found("a", b), nil)
+	h.after(2 * RecheckDelay)
+	var got []WorkKind
+	for _, w := range h.w.got {
+		if w.Path == "a" {
+			got = append(got, w.Kind)
+		}
+	}
+	if !slices.Contains(got, WorkMissed) {
+		t.Errorf("offered:\n%s\nwant a missed marker for the replaced a", workList(h.w.got))
+	}
+}
