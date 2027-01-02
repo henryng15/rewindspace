@@ -25,29 +25,6 @@ import (
 // eventTimeout bounds every wait for an event; the race detector is slow.
 const eventTimeout = 10 * time.Second
 
-func mkdirs(t *testing.T, root string, dirs ...string) {
-	t.Helper()
-	for _, d := range dirs {
-		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
-func writeFile(t *testing.T, name string) {
-	t.Helper()
-	if err := os.WriteFile(name, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func rename(t *testing.T, from, to string) {
-	t.Helper()
-	if err := os.Rename(from, to); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // startWatcher watches root with the default scope plus exclude. add is
 // the add-watch function, nil for the real one.
 func startWatcher(t *testing.T, root string, exclude []string, add addWatchFunc) *Watcher {
@@ -140,13 +117,6 @@ func eventually(t *testing.T, what string, cond func() bool) {
 			t.Fatalf("%s: not true after %v", what, eventTimeout)
 		}
 		time.Sleep(5 * time.Millisecond)
-	}
-}
-
-func equal(t *testing.T, what string, got, want []string) {
-	t.Helper()
-	if !slices.Equal(got, want) {
-		t.Errorf("%s = %q, want %q", what, got, want)
 	}
 }
 
@@ -987,5 +957,12 @@ func TestInotifyMergesMovedTo(t *testing.T) {
 		t.Skipf("this kernel keeps both IN_MOVED_TO events (cookies %v): the limit does not apply", cookies)
 	default:
 		t.Fatalf("%d IN_MOVED_TO events for two renames, want 1 (merged) or 2", len(cookies))
+	}
+}
+
+func equal(t *testing.T, what string, got, want []string) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Errorf("%s = %q, want %q", what, got, want)
 	}
 }

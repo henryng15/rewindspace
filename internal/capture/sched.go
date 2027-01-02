@@ -1,5 +1,3 @@
-//go:build linux
-
 // This file holds the capture scheduler (T1.2.6, phase 1 sections 5.2,
 // 5.4 and 5.5, spec sections 2.1 and 5): it turns watcher events, scan
 // candidates and ingest paths into work items for the reader and the
@@ -21,6 +19,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/henryng15/rewindspace/internal/osfs"
 )
 
 // WorkKind is the kind of a Work item.
@@ -608,8 +608,8 @@ type Scheduler struct {
 	// zero, which the table reads as none.
 	epoch time.Time
 	lstat func(rel string) (Stat, error)
-	// born is lstat with the birth time of rel in ns (statx
-	// STATX_BTIME), 0 when the filesystem does not give one.
+	// born is lstat with the birth time of rel in ns (LstatBorn), 0 when
+	// the filesystem does not give one.
 	born func(rel string) (Stat, int64, error)
 
 	lowPaths, highPaths int
@@ -3396,7 +3396,7 @@ func (s *Scheduler) pump(now time.Time) {
 // whose ancestor is a link is gone (ELOOP). A root that cannot be opened
 // is not the absence of rel: its error is not one that gone accepts.
 //
-// It costs an open, an openat2, an fstatat and two closes, under the
+// It costs an open, an open beneath the root, an fstatat and two closes, under the
 // scheduler lock, per scan candidate and per IN_ATTRIB. That is small
 // for the candidates of an overflow or a subtree scan. A scan where
 // every file is a candidate (the rebuild of issue #54) would hold the
@@ -3425,17 +3425,14 @@ func (s *Scheduler) beneath(rel string, stat func(dirFD int, name string) error)
 
 // beneath is Scheduler.beneath for the workspace root.
 func beneath(root, rel string, stat func(dirFD int, name string) error) error {
-	rootFD, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	rootFD, err := unix.Open(root, osfs.DirFlags, 0)
 	if err != nil {
 		return fmt.Errorf("open root %s: %v", root, err)
 	}
 	defer unix.Close(rootFD)
 	dirFD := rootFD
 	if dir := path.Dir(rel); dir != "." {
-		dirFD, err = unix.Openat2(rootFD, dir, &unix.OpenHow{
-			Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
-			Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_BENEATH,
-		})
+		dirFD, err = osfs.OpenBeneath(rootFD, dir, osfs.DirFlags)
 		if err != nil {
 			return err
 		}
@@ -3451,33 +3448,6 @@ func beneath(root, rel string, stat func(dirFD int, name string) error) error {
 // is moved away (racedRead, racedMoved).
 func (s *Scheduler) lstatBorn(rel string) (Stat, int64, error) {
 	return LstatBorn(s.root, rel)
-}
-
-// LstatBorn is the lstat of rel beneath root, with no link followed, and
-// its birth time in ns, 0 when the filesystem does not give one. The
-// worker asks it for a second read that found another content, to tell
-// another file from the same one written (T1.2.26).
-func LstatBorn(root, rel string) (Stat, int64, error) {
-	var st Stat
-	var birth int64
-	err := beneath(root, rel, func(dirFD int, name string) error {
-		var x unix.Statx_t
-		if err := unix.Statx(dirFD, name, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &x); err != nil {
-			return err
-		}
-		st = Stat{
-			Mode:    uint32(x.Mode),
-			Size:    int64(x.Size),
-			MtimeNs: x.Mtime.Sec*1e9 + int64(x.Mtime.Nsec),
-			CtimeNs: x.Ctime.Sec*1e9 + int64(x.Ctime.Nsec),
-			Inode:   x.Ino,
-		}
-		if x.Mask&unix.STATX_BTIME != 0 {
-			birth = x.Btime.Sec*1e9 + int64(x.Btime.Nsec)
-		}
-		return nil
-	})
-	return st, birth, err
 }
 
 // Stats is a snapshot of the scheduler for the status engine (T1.2.12).
@@ -3718,4 +3688,11 @@ func (s *Scheduler) Unfinished() []string {
 		paths[p] = true
 	}
 	return slices.Sorted(maps.Keys(paths))
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }
