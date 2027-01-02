@@ -78,9 +78,10 @@ func TestUndoCaseRenameKeepsFile(t *testing.T) {
 func TestUndoUnicodeRenameKeepsFile(t *testing.T) { undoRename(t, "\u00e9.txt", "e\u0301.txt") }
 
 // A single target whose file is on disk under another case, of the file or of
-// a folder above it, is not restorable.
+// a folder above it, is not restorable, nor one whose folder is, when the
+// file is not there.
 func TestPlanOtherNameOnDisk(t *testing.T) {
-	for _, c := range []struct{ rel, disk string }{{"a.txt", "A.txt"}, {"dir/x", "Dir/x"}} {
+	for _, c := range []struct{ rel, disk string }{{"a.txt", "A.txt"}, {"dir/x", "Dir/x"}, {"src/old.go", "Src/other.go"}} {
 		e := newEnv(t)
 		id := e.file(c.rel, "old")
 		e.gone(c.rel)
@@ -103,6 +104,7 @@ func TestApplyNameCollision(t *testing.T) {
 	a, _ := e.applier()
 	e.disk("A.txt", "mine")
 	e.disk("Dir/x", "mine")
+	e.disk("Src/other.go", "mine")
 	write := func(rel, content string) Item { return e.write(rel, "", content) }
 	over := func(rel string) Item {
 		it := write(rel, "theirs")
@@ -112,15 +114,16 @@ func TestApplyNameCollision(t *testing.T) {
 		return it
 	}
 	items := []Item{over("a.txt"), over("dir/x"), write("b.txt", "lower"), write("B.txt", "upper"),
-		write("c", "made")}
+		write("c", "made"), write("src/old.go", "deleted")}
 	got := e.apply(a, PolicyOverwrite, items...)
 	if !folds(t, e.root) {
 		wantOutcomes(t, got, map[string]string{"B.txt": "applied", "a.txt": "applied", "b.txt": "applied",
-			"c": "applied", "dir/x": "applied"})
+			"c": "applied", "dir/x": "applied", "src/old.go": "applied"})
 		return
 	}
 	wantOutcomes(t, got, map[string]string{"B.txt": "skipped name_collision", "a.txt": "skipped name_collision",
-		"b.txt": "skipped name_collision", "c": "applied", "dir/x": "skipped name_collision"})
+		"b.txt": "skipped name_collision", "c": "applied", "dir/x": "skipped name_collision",
+		"src/old.go": "skipped name_collision"})
 	if e.read("A.txt") != "mine" || e.read("Dir/x") != "mine" || e.read("b.txt") != "-" {
 		t.Errorf("changed: %q %q %q", e.read("A.txt"), e.read("Dir/x"), e.read("b.txt"))
 	}

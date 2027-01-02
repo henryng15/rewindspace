@@ -113,6 +113,12 @@ func (d dirNames) wrote(fd int, name string, present bool) {
 	}
 }
 
+// writing is called before the apply makes or removes a name in the folder
+// fd, and what it returns after that.
+func (d dirNames) writing(fd int) func(name string, present bool) {
+	return func(name string, present bool) { d.wrote(fd, name, present) }
+}
+
 // respelled reports whether rel is there on disk below root with the name of
 // the file, or of a folder above it, stored otherwise.
 func (d dirNames) respelled(root, rel string) (bool, error) {
