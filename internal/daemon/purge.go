@@ -8,8 +8,8 @@ package daemon
 // its id and protected; the files of the folder are never touched.
 //
 // The swap is crash-safe: the empty store is made under
-// workspaces/.new-<x>, then one renameat2(RENAME_EXCHANGE) swaps it with
-// workspaces/<id>, so the old store is then .new-<x>. A crash at any
+// workspaces/.new-<x>, then one atomic exchange (platform.SwapDirs) swaps
+// it with workspaces/<id>, so the old store is then .new-<x>. A crash at any
 // point leaves workspaces/<id> with either the old history or the empty
 // one, and at most one .new-* directory, which the next start removes.
 
@@ -25,8 +25,7 @@ import (
 	"slices"
 	"time"
 
-	"golang.org/x/sys/unix"
-
+	"github.com/henryng15/rewindspace/internal/daemon/platform"
 	"github.com/henryng15/rewindspace/internal/failpoint"
 	"github.com/henryng15/rewindspace/internal/proto"
 	"github.com/henryng15/rewindspace/internal/store"
@@ -377,10 +376,7 @@ func (r *registry) purgeWorkspace(ctx context.Context, t purgeTarget) error {
 	r.stopCapture(t.id)
 	err = failpoint.Inject("purge-swap")
 	if err == nil {
-		err = unix.Renameat2(unix.AT_FDCWD, tmp, unix.AT_FDCWD, dir, unix.RENAME_EXCHANGE)
-		if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.ENOTSUP) {
-			err = fmt.Errorf("the filesystem of the data directory cannot swap two directories (renameat2 RENAME_EXCHANGE): %w", err)
-		}
+		err = platform.SwapDirs(tmp, dir)
 	}
 	if err != nil {
 		r.captureRegistered(ctx, t.id)

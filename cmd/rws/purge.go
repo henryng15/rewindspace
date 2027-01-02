@@ -26,7 +26,7 @@ import (
 var (
 	stdin      io.Reader = os.Stdin
 	isTerminal           = func() bool {
-		_, err := unix.IoctlGetTermios(int(os.Stdin.Fd()), unix.TCGETS)
+		_, err := unix.IoctlGetTermios(int(os.Stdin.Fd()), ioctlGetTermios)
 		return err == nil
 	}
 )
