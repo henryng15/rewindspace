@@ -270,6 +270,21 @@ func TestTranslate(t *testing.T) {
 			want: []string{"moved_to b #1"},
 		},
 		{
+			// TestDoubleMoveIn on macos-15: the moved file is replaced again
+			// before the lstat of its record, so it no longer holds its name.
+			name: "moved in over a file, then over it",
+			deliveries: [][]fsRecord{
+				{rec("b", isFile|fsRenamed, 10, 2, file(3)), rec("b", isFile|fsRenamed|fsCreated|fsModified, 11, 1, file(3))},
+				{rec("b", isFile|fsRenamed, 20, 3, file(3)), rec("b", isFile|fsRenamed, 21, 2, file(3))},
+			},
+			want: []string{"moved_to b #1", "moved_to b #2"},
+		},
+		{
+			name:       "moved away, a file made there",
+			deliveries: one(rec("a", isFile|fsRenamed, 10, 1, file(3)), rec("a", isFile|fsCreated, 11, 2, gone)),
+			want:       []string{"moved_from a #1", "create a", "delete a"},
+		},
+		{
 			name:       "drop inside a rename pair",
 			deliveries: [][]fsRecord{{from}, {rec(".", fsMustScanSubDirs|fsUserDropped, 20, 0, dir(rootInode))}, {to}},
 			want:       []string{"overflow", "moved_from a #1", "moved_to b #1"},
@@ -376,6 +391,57 @@ func TestTranslatePairWindow(t *testing.T) {
 		t.Errorf("deadline of the renamed file: %v", tr.deadline())
 	}
 	check("expire again", tr.expire(now.Add(2*movePairWindow)), "close_write b")
+}
+
+// TestTranslateDoubleMoveIn: two files moved in from outside the
+// workspace, one over the other, over a stored file, before the lstat of
+// the first one's record (TestDoubleMoveIn on macos-15). The first moved
+// file was never read, so it gets one missed marker, and the stored file
+// was replaced, not deleted: no tombstone (spec 2.1).
+func TestTranslateDoubleMoveIn(t *testing.T) {
+	h := newSched(t)
+	h.s.SetSilentWrites(true)
+	put(t, h.root, "a", "first")
+	first := diskStat(t, h.root, "a").Inode
+	h.durable("a", 7)
+	out := t.TempDir()
+	// So that no moved file gets the inode number of the replaced one.
+	if err := os.Link(filepath.Join(h.root, "a"), filepath.Join(out, "first")); err != nil {
+		t.Fatal(err)
+	}
+	var inodes []uint64
+	for _, name := range []string{"x", "y"} {
+		put(t, out, name, name)
+		if err := os.Rename(filepath.Join(out, name), filepath.Join(h.root, "a")); err != nil {
+			t.Fatal(err)
+		}
+		inodes = append(inodes, diskStat(t, h.root, "a").Inode)
+	}
+	x, y := inodes[0], inodes[1]
+	holds := fsStat{Exists: true, Inode: y}
+	tr := newFSTranslator(7)
+	for _, d := range [][]fsRecord{
+		{{Path: "a", Flags: fsRenamed, ID: 10, Inode: x, Now: holds}, {Path: "a", Flags: fsRenamed | fsCreated | fsModified, ID: 11, Inode: first, Now: holds}},
+		{{Path: "a", Flags: fsRenamed, ID: 20, Inode: y, Now: holds}, {Path: "a", Flags: fsRenamed, ID: 21, Inode: x, Now: holds}},
+	} {
+		out, _ := tr.translate(d, h.clock.now())
+		for _, e := range out {
+			h.s.Event(e)
+		}
+		h.after(10 * time.Millisecond)
+	}
+	for _, e := range tr.expire(h.clock.now().Add(movePairWindow)) {
+		h.s.Event(e)
+	}
+	h.after(movePairWindow)
+	h.after(time.Second)
+	var kinds []WorkKind
+	for _, w := range h.w.got {
+		kinds = append(kinds, w.Kind)
+	}
+	if !slices.Equal(kinds, []WorkKind{WorkMissed, WorkRead}) {
+		t.Errorf("offered:\n%s\nwant one missed marker, then the read", workList(h.w.got))
+	}
 }
 
 // TestTranslateRenameOverMissed: a file moved over one whose change was
