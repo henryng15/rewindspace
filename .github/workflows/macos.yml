@@ -55,7 +55,7 @@ jobs:
       # T1.9.12 and T1.10.2: some daemon tests, until ./internal/daemon joins
       # scripts/darwin-packages.txt; until then ci.yml vets it for darwin.
       - name: go test (daemon tests that run on darwin)
-        run: CGO_ENABLED=1 go test -v -race -count=1 -run '^(TestPreRestoreStatBeneath|TestBarrierFindsHeldOpenWrite|TestBarrierWaitsSecondReadHeldOpen|TestHeldOpenDeleteMarker|TestBarrierAfterLongWrite|TestPeriodicScanStaysProtected|TestRunRemovesStaleSyncFolders|TestCaseRenameOverSize)$' ./internal/daemon/
+        run: CGO_ENABLED=1 go test -v -race -count=1 -run '^(TestPreRestoreStatBeneath|TestBarrierFindsHeldOpenWrite|TestBarrierWaitsSecondReadHeldOpen|TestHeldOpenDeleteMarker|TestBarrierAfterLongWrite|TestPeriodicScanStaysProtected|TestPeriodicScanRuns|TestRunRemovesStaleSyncFolders|TestCaseRenameOverSize)$' ./internal/daemon/
 
       - name: time a scan of 100,000 files
         run: RWS_SCAN_FILES=100000 go test -v -run '^TestScanLargeTree$' ./internal/capture/

@@ -66,3 +66,55 @@ func TestSchedSilentBarrierOwesYoung(t *testing.T) {
 		t.Errorf("Owed = %+v, want the second read of a.txt", o)
 	}
 }
+
+// T1.10.2, spec section 8 (macOS): a second read that is out records what it
+// finds gone or replaced, whether the event comes before or after it ends.
+func TestSchedSilentSecondReadOutGone(t *testing.T) {
+	gone := Result{Outcome: OutcomeVanished}
+	other := Result{Outcome: OutcomeReplaced, Stat: Stat{Size: 2, Inode: 6}}
+	deleted := func(h *sched) { h.ev(OpDelete, "a.txt") }
+	renamedOver := func(h *sched) {
+		h.move(OpMovedFrom, "b.txt", false, 7)
+		h.move(OpMovedTo, "a.txt", false, 7)
+	}
+	for name, c := range map[string]struct {
+		event func(h *sched)
+		r     Result
+		// eventFirst says the event comes before the read ends.
+		eventFirst bool
+		// want is the work that records what became of the file.
+		want []WorkKind
+	}{
+		"deleted, then gone":          {deleted, gone, true, []WorkKind{WorkMissed, WorkTombstone}},
+		"gone, then deleted":          {deleted, gone, false, []WorkKind{WorkMissed, WorkTombstone}},
+		"renamed over, then replaced": {renamedOver, other, true, []WorkKind{WorkRead}},
+		"replaced, then renamed over": {renamedOver, other, false, []WorkKind{WorkRead}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := youngClean(t)
+			h.after(RecheckDelay)
+			h.want(recheck("a.txt", 1))
+			mark, _ := h.s.Begin(CoarseNow())
+			defer h.s.End(mark)
+			if c.eventFirst {
+				c.event(h)
+				h.s.Complete(recheck("a.txt", 1), c.r)
+			} else {
+				h.s.Complete(recheck("a.txt", 1), c.r)
+				c.event(h)
+			}
+			h.after(settleDelay)
+			var got []WorkKind
+			for _, w := range h.w.got {
+				if w.Path == "a.txt" {
+					got = append(got, w.Kind)
+				}
+			}
+			for _, k := range c.want {
+				if !slices.Contains(got, k) {
+					t.Errorf("offered:\n%s\nwant %v for a.txt", workList(h.w.got), c.want)
+				}
+			}
+		})
+	}
+}

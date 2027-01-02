@@ -149,6 +149,8 @@ type registry struct {
 	// tests: it runs after the walk of a periodic scan.
 	silentWrites bool
 	holdFullScan func()
+	// fullScanAfter, set by a test, is the clock of the periodic scan.
+	fullScanAfter func(time.Duration) <-chan time.Time
 	// holdMark is a seam for tests: a barrier calls it between listing
 	// the folders without a watch and taking its mark.
 	holdMark func()

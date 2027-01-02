@@ -21,14 +21,18 @@ import (
 	"github.com/henryng15/rewindspace/internal/store"
 )
 
-// silent is a registry under the rule of macOS and a workspace in it.
-func silent(t *testing.T) (r *registry, id, root string) {
+// silent is a registry under the rule of macOS and a workspace in it. set
+// changes the registry before the workspace is registered.
+func silent(t *testing.T, set ...func(*registry)) (r *registry, id, root string) {
 	t.Helper()
 	fastStatus(t)
 	r = testRegistry(t, heldMounts)
 	r.silentWrites = true
 	// The 256 MiB test leaves the process over the memory ceiling.
 	r.res.ceiling.Store(1 << 40)
+	for _, f := range set {
+		f(r)
+	}
 	root = realTemp(t)
 	writeFile(t, filepath.Join(root, "seed"), "seed")
 	id = register(t, r, root, false)
@@ -180,8 +184,20 @@ func TestPeriodicScanStaysProtected(t *testing.T) {
 	}
 }
 
-// The sync folders that a crash left in the state folder are removed at the
-// start of the daemon, which holds the lock.
+// The capture runs the periodic scan: a write to a file that stays open is
+// stored with no barrier.
+func TestPeriodicScanRuns(t *testing.T) {
+	r, id, root := silent(t, func(r *registry) {
+		r.fullScanAfter = func(time.Duration) <-chan time.Time { return time.After(50 * time.Millisecond) }
+	})
+	time.Sleep(capture.RecheckDelay + 200*time.Millisecond)
+	heldWrite(t, filepath.Join(root, "seed"), "held")
+	waitLatest(t, r, id, "seed", content("held"))
+}
+
+// The sync folders that a crash left in the state folder, or in the
+// temporary folder the watcher falls back to, are removed at the start of
+// the daemon, which holds the lock.
 func TestRunRemovesStaleSyncFolders(t *testing.T) {
 	// A short path: a socket's is at most 104 bytes on macOS.
 	dir, err := os.MkdirTemp("", "r")
@@ -190,9 +206,14 @@ func TestRunRemovesStaleSyncFolders(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	p := Paths{StateDir: filepath.Join(dir, "run"), LogDir: filepath.Join(dir, "logs"), DataDir: filepath.Join(dir, "data")}
-	stale, other := filepath.Join(p.StateDir, "sync-123"), filepath.Join(p.StateDir, "other")
-	writeFile(t, filepath.Join(stale, "1"), "x")
-	writeFile(t, filepath.Join(other, "1"), "x")
+	tmp := filepath.Join(dir, "tmp")
+	t.Setenv("TMPDIR", tmp)
+	stale := []string{filepath.Join(p.StateDir, "rewindspace-sync-123"), filepath.Join(tmp, "rewindspace-sync-45")}
+	// Another folder, also one of another program in the temporary folder.
+	other := []string{filepath.Join(p.StateDir, "other"), filepath.Join(tmp, "sync-6")}
+	for _, d := range slices.Concat(stale, other) {
+		writeFile(t, filepath.Join(d, "1"), "x")
+	}
 	if err := os.Chmod(p.StateDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -211,11 +232,15 @@ func TestRunRemovesStaleSyncFolders(t *testing.T) {
 			t.Fatal("the daemon did not start")
 		}
 	}
-	if _, err := os.Lstat(stale); !os.IsNotExist(err) {
-		t.Errorf("the stale sync folder is still there: %v", err)
+	for _, d := range stale {
+		if _, err := os.Lstat(d); !os.IsNotExist(err) {
+			t.Errorf("the stale sync folder %s is still there: %v", d, err)
+		}
 	}
-	if _, err := os.Lstat(other); err != nil {
-		t.Errorf("another folder of the state folder is gone: %v", err)
+	for _, d := range other {
+		if _, err := os.Lstat(d); err != nil {
+			t.Errorf("another folder is gone: %v", err)
+		}
 	}
 }
 
