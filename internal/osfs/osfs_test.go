@@ -439,3 +439,40 @@ func TestSync(t *testing.T) {
 		t.Errorf("Sync(-1) = %v, want EBADF", err)
 	}
 }
+
+// TestExactName: a lookup takes only the name as the folder stores it, also
+// on a case-insensitive volume, for each part of the path.
+func TestExactName(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "Dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "Dir", "A.txt"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A hard link: macOS may give either name for the file.
+	if err := os.Link(filepath.Join(root, "Dir", "A.txt"), filepath.Join(root, "Dir", "b")); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := unix.Open(root, DirFlags, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(dir)
+	for _, rel := range []string{".", "Dir", "Dir/A.txt", "Dir/b"} {
+		if err := ExactName(dir, rel); err != nil {
+			t.Errorf("ExactName(%q) = %v", rel, err)
+		}
+		if _, err := StatBeneath(dir, rel); err != nil {
+			t.Errorf("StatBeneath(%q) = %v", rel, err)
+		}
+	}
+	for _, rel := range []string{"dir", "dir/A.txt", "Dir/a.txt", "Dir/B"} {
+		if _, err := StatBeneath(dir, rel); !errors.Is(err, unix.ENOENT) {
+			t.Errorf("StatBeneath(%q) = %v, want ENOENT", rel, err)
+		}
+		if err := ExactName(dir, rel); runtime.GOOS == "darwin" && !errors.Is(err, unix.ENOENT) {
+			t.Errorf("ExactName(%q) = %v, want ENOENT", rel, err)
+		}
+	}
+}

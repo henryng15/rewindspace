@@ -1,8 +1,14 @@
 package osfs
 
 import (
+	"encoding/binary"
 	"errors"
+	"io"
+	"os"
 	"path"
+	"slices"
+	"strings"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -46,7 +52,8 @@ func OpenNoSymlinks(path string, flags int) (int, error) {
 }
 
 // StatBeneath is the lstat of rel below the folder dir, with no symlink
-// followed above it and dir never left.
+// followed above it and dir never left. A rel that is not the stored name is
+// ENOENT (ExactName).
 func StatBeneath(dir int, rel string) (unix.Stat_t, error) {
 	var st unix.Stat_t
 	if err := checkName(rel); err != nil {
@@ -58,7 +65,11 @@ func StatBeneath(dir int, rel string) (unix.Stat_t, error) {
 		return st, err
 	}
 	defer unix.Close(parent)
-	return st, unix.Fstatat(parent, path.Base(rel), &st, unix.AT_SYMLINK_NOFOLLOW)
+	if err := unix.Fstatat(parent, path.Base(rel), &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return st, err
+	}
+	// After the stat: a rename meanwhile then gives ENOENT.
+	return st, ExactName(dir, rel)
 }
 
 // Link makes dstName in dstDir a hard link of the open file fd, which was
@@ -123,4 +134,98 @@ func Sync(fd int) error {
 // it wrote (spec 4.3 step 3, the fallback).
 func SyncFS(fd int) error {
 	return Sync(fd)
+}
+
+// ExactName returns ENOENT when a part of rel below dir is stored under
+// another name than the one asked for, as a case-insensitive or
+// normalization-insensitive volume lets a lookup find it. No symlink above
+// the last part is followed. The names of the capture are those the folders
+// store, so such a path is not there.
+func ExactName(dir int, rel string) error {
+	if err := checkName(rel); err != nil || rel == "." {
+		return err
+	}
+	parts := strings.Split(rel, "/")
+	for i, name := range parts {
+		if err := exactEntry(dir, name); err != nil {
+			return err
+		}
+		if i == len(parts)-1 {
+			break
+		}
+		next, err := openBeneath(dir, name, DirFlags)
+		if err != nil {
+			return err
+		}
+		defer unix.Close(next)
+		dir = next
+	}
+	return nil
+}
+
+// exactEntry is ExactName for one name in dir. getattrlistat gives the
+// stored name at the cost of a stat. For a file with several hard links it
+// may give the name of another link, so such a file, and any other answer
+// than name, is checked against the list of dir, which needs dir to be
+// readable.
+func exactEntry(dir int, name string) error {
+	var st unix.Stat_t
+	if err := unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT == unix.S_IFDIR || st.Nlink == 1 {
+		stored, err := storedName(dir, name)
+		if err == nil && stored == name {
+			return nil
+		}
+	}
+	fd, err := unix.Openat(dir, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), ".")
+	defer f.Close()
+	// In batches, to stop at the name.
+	for {
+		names, err := f.Readdirnames(256)
+		switch {
+		case slices.Contains(names, name):
+			return nil
+		case err == io.EOF:
+			return unix.ENOENT
+		case err != nil:
+			return err
+		}
+	}
+}
+
+// storedName is ATTR_CMN_NAME of the entry name of dir, a symlink
+// unfollowed. x/sys/unix has no wrapper for getattrlistat.
+func storedName(dir int, name string) (string, error) {
+	path, err := unix.BytePtrFromString(name)
+	if err != nil {
+		return "", err
+	}
+	// struct attrlist of sys/attr.h.
+	list := struct {
+		bitmapcount, reserved                            uint16
+		commonattr, volattr, dirattr, fileattr, forkattr uint32
+	}{bitmapcount: 5, commonattr: unix.ATTR_CMN_NAME}
+	// The length of the reply, then an attrreference_t: the offset of the
+	// name from the reference itself, and its length with the NUL.
+	var buf [1100]byte
+	const fsoptNoFollow = 1
+	//lint:ignore SA1019 the libSystem wrapper would need cgo, which osfs does without
+	_, _, errno := unix.Syscall6(unix.SYS_GETATTRLISTAT, uintptr(dir),
+		uintptr(unsafe.Pointer(path)), uintptr(unsafe.Pointer(&list)),
+		uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), fsoptNoFollow)
+	if errno != 0 {
+		return "", errno
+	}
+	start := 4 + int(int32(binary.NativeEndian.Uint32(buf[4:])))
+	end := start + int(binary.NativeEndian.Uint32(buf[8:])) - 1
+	if start < 12 || end < start || end > len(buf) {
+		return "", unix.EINVAL
+	}
+	return string(buf[start:end]), nil
 }

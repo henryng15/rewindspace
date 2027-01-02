@@ -54,7 +54,7 @@ FSEvents is a hint, not a record (S7): one stream covers the whole tree, flags a
 | `fsync`, `syncfs` | The fallback of spec 4.3 step 3: each temporary file and each touched directory is synced with `F_FULLFSYNC` | Go's `File.Sync` is already `F_FULLFSYNC` (p50 0.7 ms on arm64). 1,000 files take about 0.9 s (S8). A faster order (about 0.2 s) would need a spec change and is not proposed. Whether `F_FULLFSYNC` reports a writeback error, which the redo rule of step 3 needs, is not verified (G1). SQLite gets `fullfsync` and `checkpoint_fullfsync` |
 | `/proc/self/mountinfo` | `getfsstat` | `/Users` lives on the Data volume, not on the read-only `/` |
 
-Names are stored as on disk and looked up by exact name, so a rename from `a.txt` to `A.txt` leaves a tombstone. A restore never writes two targets that macOS treats as one file.
+Names are stored as on disk and looked up by exact name, so a rename from `a.txt` to `A.txt` leaves a tombstone. Linux lookups are not checked, so this does not hold in a case-folding ext4 or f2fs folder (`chattr +F`). A restore never writes two targets that macOS treats as one file.
 
 ### 2.4 Folder permissions (TCC)
 

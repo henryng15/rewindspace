@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -390,13 +391,17 @@ func TestSecretFiles(t *testing.T) {
 	t.Run("not secrets", func(t *testing.T) {
 		for _, protect := range []bool{false, true} {
 			s := newScope(t, nil, nil, protect)
+			if runtime.GOOS != "darwin" { // macOS ignores case: TestSecretCase
+				runChecks(t, s, []check{
+					file(".ENV", in()),
+					file("Server.PEM", in()),
+					file("ID_RSA", in()),
+				})
+			}
 			runChecks(t, s, []check{
 				file(".envrc", in()),
 				file("env", in()),
 				file("a.env", in()),
-				file(".ENV", in()),
-				file("Server.PEM", in()),
-				file("ID_RSA", in()),
 				file("credentials.yaml", in()),
 				file("my-credentials.json", in()),
 				file("key", in()),
