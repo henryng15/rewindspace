@@ -84,6 +84,12 @@ func newRegEnv(t *testing.T) regEnv {
 func (e regEnv) dataDir() string { return filepath.Join(e.root, "data", "rewindspace") }
 func (e regEnv) sock() string    { return filepath.Join(e.root, "run", "rewindspace", "daemon.sock") }
 
+// replyWithin bounds the wait for a registration and for the crash it
+// leads to. A first registration on a macOS runner takes over 30 s: the
+// keychain of a temporary HOME does not answer, and the daemon gives up
+// on it after 30 s.
+const replyWithin = time.Minute
+
 // daemonProc is a running daemon.
 type daemonProc struct {
 	cmd  *exec.Cmd
@@ -99,11 +105,6 @@ func startDaemon(t *testing.T, e regEnv, fp string) *daemonProc {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(daemonBinary(t))
-	// HOME must exist: on macOS the keychain call of a daemon with a
-	// missing HOME does not fail, it hangs.
-	if err := os.MkdirAll(filepath.Join(e.root, "home"), 0o700); err != nil {
-		t.Fatal(err)
-	}
 	cmd.Env = append(os.Environ(),
 		"HOME="+filepath.Join(e.root, "home"),
 		"XDG_RUNTIME_DIR="+filepath.Join(e.root, "run"),
@@ -151,8 +152,8 @@ func (p *daemonProc) killed(t *testing.T) {
 	t.Helper()
 	select {
 	case <-p.done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("daemon still running 10 s after its failpoint")
+	case <-time.After(replyWithin):
+		t.Fatal("daemon still running 1 min after its failpoint")
 	}
 	var ee *exec.ExitError
 	if !errors.As(p.err, &ee) {
@@ -183,7 +184,7 @@ func registerCall(t *testing.T, e regEnv, root string) (regReply, error) {
 	defer c.Close()
 	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": proto.MethodWorkspaceRegister,
 		"params": proto.WorkspaceRegisterParams{Root: root}})
-	c.SetDeadline(time.Now().Add(10 * time.Second))
+	c.SetDeadline(time.Now().Add(replyWithin))
 	if _, err := c.Write(append(b, '\n')); err != nil {
 		t.Fatal(err)
 	}
