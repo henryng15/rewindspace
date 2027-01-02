@@ -1,5 +1,3 @@
-//go:build linux
-
 // This file holds the reconcile scanner (T1.2.4, phase 1 sections 5.3 and
 // 5.4, architecture section 3.1): a stat scan of the whole workspace or of
 // one subtree that compares what is on disk with the last known state and
@@ -14,10 +12,8 @@ import (
 	"io/fs"
 	"iter"
 	"os"
-	"path"
 	"slices"
 	"strings"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -248,12 +244,12 @@ func (w *scanner) open(parent *os.File, name, rel string) (*os.File, error) {
 	fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	switch {
 	case err == nil && !w.scope.mountPoint(rel):
-		root, err := mountRoot(fd)
+		root, err := mountRoot(int(parent.Fd()), fd)
 		if err != nil || root {
 			unix.Close(fd)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("statx %s: %w", rel, err)
+			return nil, fmt.Errorf("mount check %s: %w", rel, err)
 		}
 		if root {
 			w.hidden = append(w.hidden, rel)
@@ -301,29 +297,6 @@ func (w *scanner) walk(d *os.File, rel string) error {
 	}
 	return nil
 }
-
-// mountRoot reports whether the open directory fd is the root of a mount:
-// a mount made since the scope's mount table was read (spec 6.3), which
-// the scan must not enter, since it may hide files that were not deleted
-// or be of a refused type. A btrfs subvolume is on another device but is
-// not a mount root, so it is entered. Where statx is refused (ENOSYS,
-// EPERM from a seccomp filter) or does not report mount roots (Linux
-// before 5.8), no folder counts as one: only the mount table shows the
-// new mount, at its next poll.
-func mountRoot(fd int) (bool, error) {
-	var stx unix.Statx_t
-	err := statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW, unix.STATX_TYPE, &stx)
-	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return stx.Attributes_mask&unix.STATX_ATTR_MOUNT_ROOT != 0 && stx.Attributes&unix.STATX_ATTR_MOUNT_ROOT != 0, nil
-}
-
-// statx is unix.Statx; tests replace it to refuse the call.
-var statx = unix.Statx
 
 // scanHook is called with the step ("open", "list" or "stat") and the
 // path just before each system call of the walk. Tests replace it to
@@ -477,102 +450,4 @@ func (e Event) ScanDir() (string, bool) {
 		return e.Path, true
 	}
 	return "", false
-}
-
-// unwatchedPeriod is the period of the stat scan of the directories
-// without a live watch (spec 6.2, scenario S-13).
-const unwatchedPeriod = 30 * time.Second
-
-// UnwatchedLoop protects the directories of one workspace that have no
-// live watch (spec 6.2, scenario S-13, issue #52): every 30 s it retries
-// their watches (Watcher.RetryWatches), then scans each of them with Scan
-// and hands the result to the scheduler as a scan the caller ran
-// (Scheduler.Scanned), whose candidates are read as reconcile changes.
-// A change in an unwatched directory is so offered within 30 s plus the
-// scan time. A scan that fails or cannot read its directory keeps its gap
-// open in scan mode, as for any other scan.
-//
-// The owner of the workspace starts Run and stops it with its context
-// before it closes the watcher and the scheduler.
-type UnwatchedLoop struct {
-	w *Watcher
-	s *Scheduler
-	// ticker returns the channel of a ticker with period d and its stop
-	// function. Tests replace it so they do not wait 30 s.
-	ticker func(d time.Duration) (<-chan time.Time, func())
-}
-
-// NewUnwatchedLoop returns the loop of the workspace that w watches and
-// s schedules. The scans compare with the Path State Table of s.
-func NewUnwatchedLoop(w *Watcher, s *Scheduler) *UnwatchedLoop {
-	s.mu.Lock()
-	s.watched = w.Watched
-	s.mu.Unlock()
-	return &UnwatchedLoop{w: w, s: s, ticker: newTicker}
-}
-
-func newTicker(d time.Duration) (<-chan time.Time, func()) {
-	t := time.NewTicker(d)
-	return t.C, t.Stop
-}
-
-// Run runs Tick every 30 s until ctx is done. A pass that takes longer
-// than the period delays the next one; passes never overlap.
-func (l *UnwatchedLoop) Run(ctx context.Context) {
-	tick, stop := l.ticker(unwatchedPeriod)
-	defer stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick:
-			l.Tick()
-		}
-	}
-}
-
-// Tick runs one pass: it lists the directories without a watch, retries
-// their watches, then scans every listed directory that has no listed
-// ancestor. The scan comes after the retry, so a directory watched again
-// misses nothing: a change from before its watch is found by the scan, a
-// later one comes as an event. A pass with nothing unwatched does
-// nothing.
-func (l *UnwatchedLoop) Tick() {
-	// The retry covers every folder without a watch, also those of .git/
-	// that UnwatchedDirs leaves out while protectGitDir is false: they are
-	// watched for git_op. Only the listed ones are scanned.
-	dirs := l.w.UnwatchedDirs()
-	if len(dirs) == 0 && !l.w.anyUnwatched() {
-		return
-	}
-	listed := make(map[string]bool, len(dirs))
-	for _, d := range dirs {
-		listed[d] = true
-	}
-	tops := slices.DeleteFunc(slices.Clone(dirs), func(d string) bool {
-		return hasAncestorIn(d, listed) // the scan of the ancestor covers d
-	})
-	// Before the retry gives a folder its watch: a barrier still counts it
-	// as unwatched until its scan has reported (spec 2.2).
-	works := make(map[string]Work, len(tops))
-	for _, d := range tops {
-		l.s.Expose(d)
-		works[d] = l.s.TrackScanAt(d, 1)
-	}
-	l.w.RetryWatches()
-	for _, d := range tops {
-		res, err := Scan(l.w.root, l.w.currentScope(), d, l.s.table)
-		l.s.Scanned(works[d], res, err)
-	}
-}
-
-// hasAncestorIn reports whether a directory strictly above rel is in set.
-func hasAncestorIn(rel string, set map[string]bool) bool {
-	for rel != "." {
-		rel = path.Dir(rel)
-		if set[rel] {
-			return true
-		}
-	}
-	return false
 }

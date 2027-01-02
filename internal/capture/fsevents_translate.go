@@ -1,9 +1,6 @@
-//go:build linux
-
 // This file turns FSEvents records of macOS into the events the inotify
 // watcher emits (T1.9.10, phase 1 macOS section 2.2). It does no I/O, so
-// the traces of spike S7 test it on Linux. It is tagged linux only until
-// the events it emits build on macOS (T1.9.4).
+// the traces of spike S7 test it on Linux.
 
 package capture
 

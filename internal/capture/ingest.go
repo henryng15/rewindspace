@@ -1,5 +1,3 @@
-//go:build linux
-
 // This file holds the Git classification of the initial ingest (T1.2.8,
 // phase 1 section 5.3): which in-scope files Git cannot recover, so they
 // are captured first.

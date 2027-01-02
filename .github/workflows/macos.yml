@@ -52,6 +52,9 @@ jobs:
         shell: bash
         run: CGO_ENABLED=1 go test -v -race -timeout 30m $(grep -v '^#' scripts/darwin-packages.txt) 2>&1 | tee "$RUNNER_TEMP/test-race.log"
 
+      - name: time a scan of 100,000 files
+        run: RWS_SCAN_FILES=100000 go test -v -run '^TestScanLargeTree$' ./internal/capture/
+
       - name: list skipped Go tests
         if: always()
         run: |

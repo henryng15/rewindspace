@@ -1,5 +1,3 @@
-//go:build linux
-
 package capture
 
 import (
@@ -10,9 +8,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strconv"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/henryng15/rewindspace/internal/osfs"
 )
 
 // GitObjectsUnprotected is the status cause of Git objects that cannot be
@@ -67,9 +66,9 @@ func (s LinkStatus) Cause() string {
 // path that the scope sends to Git protection (GitObjects).
 //
 // No link is followed at rel or above it, and rel never resolves outside
-// root (openat2 with RESOLVE_BENEATH and RESOLVE_NO_SYMLINKS): the file
-// is linked from that descriptor, so only a regular file of the
-// workspace is linked (LinkVanished otherwise). A link that already
+// root (osfs.OpenBeneath): only a regular file of the workspace is linked
+// (LinkVanished otherwise). Linux links the open file itself; macOS links
+// its name and checks that the link is the open file (osfs.Link). A link that already
 // points to the file is kept; a link to an older file at the same path
 // (Git rewrote the commit-graph through a rename) is replaced. The link's
 // directory is synced before LinkDone, also when the link was already in
@@ -81,22 +80,20 @@ func LinkGitObject(root, rel, gitlinks string) (LinkStatus, error) {
 	if rel == "." || !fs.ValidPath(rel) {
 		return LinkUnknown, fmt.Errorf("capture: Git object path %q is not valid", rel)
 	}
-	rootFD, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	rootFD, err := unix.Open(root, osfs.DirFlags, 0)
 	if err != nil {
 		return LinkUnknown, fmt.Errorf("open root %s: %w", root, err)
 	}
 	defer unix.Close(rootFD)
-	fd, err := unix.Openat2(rootFD, rel, &unix.OpenHow{
-		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
-	})
-	if gone(err) {
+	src, err := openObject(rootFD, rel)
+	if gone(err) || errors.Is(err, errVanished) {
 		return LinkVanished, nil
 	}
 	if err != nil {
 		return LinkUnknown, fmt.Errorf("open %s: %w", rel, err)
 	}
-	defer unix.Close(fd)
+	defer src.close()
+	fd := src.fd
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
 		return LinkUnknown, fmt.Errorf("stat %s: %w", rel, err)
@@ -114,20 +111,19 @@ func LinkGitObject(root, rel, gitlinks string) (LinkStatus, error) {
 		}
 		return LinkDone, nil
 	}
-	if dev, ok := deviceOf(dir); ok && dev != st.Dev {
+	if dev, ok := deviceOf(dir); ok && dev != uint64(st.Dev) {
 		return LinkUnprotected, nil
 	}
 	if err := mkdirAllSync(dir); err != nil {
 		return LinkUnknown, err
 	}
-	// The descriptor is linked through /proc, which needs no capability,
-	// unlike AT_EMPTY_PATH.
-	src := "/proc/self/fd/" + strconv.Itoa(fd)
-	err = linkat(unix.AT_FDCWD, src, unix.AT_FDCWD, dst, unix.AT_SYMLINK_FOLLOW)
+	err = linkObject(src, dst)
 	if errors.Is(err, unix.EEXIST) {
 		err = replaceLink(src, dst)
 	}
 	switch {
+	case errors.Is(err, osfs.ErrLinkMismatch):
+		return LinkVanished, nil // replaced after it was opened
 	case errors.Is(err, unix.EXDEV):
 		return LinkUnprotected, nil
 	case errors.Is(err, unix.ENOENT) && unix.Fstat(fd, &st) == nil && st.Nlink == 0:
@@ -151,7 +147,7 @@ func deviceOf(dir string) (uint64, bool) {
 	for {
 		var st unix.Stat_t
 		if err := unix.Stat(dir, &st); err == nil {
-			return st.Dev, true
+			return uint64(st.Dev), true // int32 on macOS
 		} else if !errors.Is(err, unix.ENOENT) {
 			return 0, false
 		}
@@ -165,13 +161,13 @@ func deviceOf(dir string) (uint64, bool) {
 
 // replaceLink links src to a temporary name next to dst and renames it
 // over dst.
-func replaceLink(src, dst string) error {
+func replaceLink(src objectSource, dst string) error {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return err
 	}
 	tmp := dst + ".tmp-" + hex.EncodeToString(b[:])
-	if err := linkat(unix.AT_FDCWD, src, unix.AT_FDCWD, tmp, unix.AT_SYMLINK_FOLLOW); err != nil {
+	if err := linkObject(src, tmp); err != nil {
 		return err
 	}
 	err := os.Rename(tmp, dst)
@@ -225,10 +221,5 @@ func syncDir(dir string) error {
 	return nil
 }
 
-// linkat is unix.Linkat and dirSync is syncDir, the calls of
-// LinkGitObject that tests replace to simulate another filesystem, a race
-// or a failed sync.
-var (
-	linkat  = unix.Linkat
-	dirSync = syncDir
-)
+// dirSync is syncDir, which tests replace to simulate a failed sync.
+var dirSync = syncDir

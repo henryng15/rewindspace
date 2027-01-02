@@ -1,5 +1,3 @@
-//go:build linux
-
 // This file holds the Git operation detector (T1.3.3, phase 1 section
 // 5.6): it finds the runs of changes to the workspace root's .git/ in the
 // watcher's events and labels each with the newest line of .git/logs/HEAD,
@@ -15,6 +13,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/henryng15/rewindspace/internal/osfs"
 	"github.com/henryng15/rewindspace/internal/store"
 )
 
@@ -226,7 +225,7 @@ func (d *GitDetector) close() {
 // followed and only a regular file is opened. ok is false when there is no
 // such file or line.
 func reflogMessage(root string) (string, bool) {
-	rootFD, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	rootFD, err := unix.Open(root, osfs.DirFlags, 0)
 	if err != nil {
 		return "", false
 	}
@@ -234,10 +233,7 @@ func reflogMessage(root string) (string, bool) {
 	if st, err := statBeneath(rootFD, reflogPath); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return "", false
 	}
-	fd, err := unix.Openat2(rootFD, reflogPath, &unix.OpenHow{
-		Flags:   unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
-	})
+	fd, err := osfs.OpenBeneath(rootFD, reflogPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC)
 	if err != nil {
 		return "", false
 	}
