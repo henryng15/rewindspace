@@ -1688,3 +1688,6 @@ func (r *registry) stopCaptures() []string {
 	wg.Wait()
 	return ids
 }
+
+// fullScan is one periodic scan of the whole workspace (T1.10.2).
+func (c *wsCapture) fullScan() {}
