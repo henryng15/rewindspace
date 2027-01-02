@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 
@@ -174,7 +175,9 @@ var (
 	renameNoReplace = osfs.RenameNoReplace
 	// noSyncfs: there is no syncfs, as on macOS, so the fallback of spec
 	// section 4.3 step 3 applies: each temporary file and each touched
-	// folder is synced, and syncfs is called for each such folder.
+	// folder is synced. syncfs (osfs.SyncFS) is then called once for each
+	// such folder and is a full sync of that folder only, not of the
+	// filesystem.
 	noSyncfs = runtime.GOOS == "darwin"
 )
 
@@ -581,7 +584,11 @@ func (r *run) tempName(i int) string {
 	name, suffix := path.Base(r.items[i].Path), ".rws-tmp-"+strconv.FormatInt(r.id, 10)
 	if len(name)+len(suffix)+1 > 255 {
 		suffix = "~" + strconv.Itoa(i) + suffix
-		name = name[:255-1-len(suffix)]
+		n := 255 - 1 - len(suffix)
+		for n > 0 && !utf8.RuneStart(name[n]) { // APFS takes only UTF-8
+			n--
+		}
+		name = name[:n]
 	}
 	return "." + name + suffix
 }
