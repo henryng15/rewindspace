@@ -26,6 +26,9 @@ type FileStat struct {
 	Inode   uint64
 }
 
+// exchange is osfs.Exchange, a seam for tests.
+var exchange = osfs.Exchange
+
 // SwapDirs atomically swaps the directories a and b.
 func SwapDirs(a, b string) error {
 	dirA, err := unix.Open(filepath.Dir(a), osfs.DirFlags, 0)
@@ -38,7 +41,7 @@ func SwapDirs(a, b string) error {
 		return err
 	}
 	defer unix.Close(dirB)
-	err = osfs.Exchange(dirA, filepath.Base(a), dirB, filepath.Base(b))
+	err = exchange(dirA, filepath.Base(a), dirB, filepath.Base(b))
 	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.ENOTSUP) {
 		err = fmt.Errorf("the filesystem of the data directory cannot swap two directories (%s): %w", swapCall, err)
 	}

@@ -64,8 +64,12 @@ func BootClock() time.Duration {
 func RSS() (int64, error) {
 	// Larger than struct rusage_info_v2.
 	var b [512]byte
-	if _, err := call(procPidRusageAddr, uintptr(os.Getpid()), rusageInfoV2, uintptr(unsafe.Pointer(&b[0]))); err != nil {
-		return 0, fmt.Errorf("proc_pid_rusage: %w", err)
+	// The pointer is converted in the argument list of the system call, not
+	// passed through call: only there does it stay valid when the stack
+	// moves (unsafe.Pointer rule 4).
+	r, _, errno := syscallSyscall(procPidRusageAddr, uintptr(os.Getpid()), rusageInfoV2, uintptr(unsafe.Pointer(&b[0])))
+	if int32(r) == -1 {
+		return 0, fmt.Errorf("proc_pid_rusage: %w", errno)
 	}
 	return int64(binary.NativeEndian.Uint64(b[rusageResidentOff:])), nil
 }

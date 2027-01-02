@@ -1,9 +1,11 @@
 package platform
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -77,6 +79,21 @@ func TestPurgeSwap(t *testing.T) {
 	}
 }
 
+// A filesystem that cannot swap is said so, and the errno is kept.
+func TestSwapDirsRefused(t *testing.T) {
+	old := exchange
+	t.Cleanup(func() { exchange = old })
+	base := t.TempDir()
+	for _, errno := range []unix.Errno{unix.EINVAL, unix.ENOSYS, unix.ENOTSUP, unix.EACCES} {
+		exchange = func(int, string, int, string) error { return errno }
+		err := SwapDirs(filepath.Join(base, "a"), filepath.Join(base, "b"))
+		said := err != nil && strings.Contains(err.Error(), "cannot swap two directories")
+		if !errors.Is(err, errno) || said != (errno != unix.EACCES) {
+			t.Errorf("SwapDirs with %v: %v", errno, err)
+		}
+	}
+}
+
 // T1.9.6: the quota clock counts from boot, by another source of the same
 // time, and advances.
 func TestBootClock(t *testing.T) {
@@ -107,8 +124,7 @@ func TestRSS(t *testing.T) {
 	}
 }
 
-// rssAtDepth calls RSS under depth frames, so that some depth has the stack
-// grow between RSS and the system call.
+// rssAtDepth calls RSS under depth frames.
 func rssAtDepth(depth int) (int64, error) {
 	if depth == 0 {
 		return RSS()
@@ -116,8 +132,9 @@ func rssAtDepth(depth int) (int64, error) {
 	return rssAtDepth(depth - 1)
 }
 
-// A stack that moves must not leave RSS with a pointer to the old one: the
-// kernel then writes there, and RSS reads zero (PR 233 review).
+// RSS reads a value at every stack depth, so also where the stack grows on
+// the way. On darwin the growth comes at syscall.Getpid, before the pointer
+// of RSS is taken: TestUintptrOnlyInSystemCall checks that rule.
 func TestRSSStackMove(t *testing.T) {
 	for depth := range 401 {
 		var rss int64
