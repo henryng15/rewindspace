@@ -74,6 +74,8 @@ type registry struct {
 	// macOS only (spec 6.3 and 7), and are seams for tests.
 	listRoot  func(string) error
 	cloudRoot func(string) bool
+	// cloudDirs are the cloud folders, which no capture enters.
+	cloudDirs []string
 	access    folderAccess
 	// awaiting holds the workspaces awaitAccess waits for, and stopping is
 	// set when the daemon stops; both guarded by mu.

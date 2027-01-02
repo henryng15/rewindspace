@@ -255,3 +255,49 @@ func TestFinishedListingsDropped(t *testing.T) {
 		return len(r.access.last) == 0
 	})
 }
+
+// T1.10.5, owner decision of 2027-01-02: a cloud folder inside a registered
+// root, here the home folder, is not entered, and is reported as an
+// unsupported subtree.
+func TestCloudFolderInsideRootSkipped(t *testing.T) {
+	fastStatus(t)
+	home := realTemp(t)
+	const inDrive = "Library/Mobile Documents/doc/f.txt"
+	const inStorage = "Library/CloudStorage/Dropbox/g.txt"
+	writeFile(t, filepath.Join(home, "a.txt"), "a")
+	writeFile(t, filepath.Join(home, "Library/keep.txt"), "keep")
+	writeFile(t, filepath.Join(home, inDrive), "cloud")
+	r := testRegistry(t, rootExt4)
+	r.cloudDirs = mounts.CloudDirs(home)
+	ctx := context.Background()
+
+	pr, rerr := r.probe(ctx, proto.WorkspaceProbeParams{Root: home})
+	if rerr != nil || !pr.Supported || pr.Estimate == nil || pr.Estimate.Files != 2 {
+		t.Errorf("probe = %+v, %+v; want supported with 2 files", pr, rerr)
+	}
+	id := register(t, r, home, false)
+	waitLatest(t, r, id, "a.txt", content("a"))
+	waitLatest(t, r, id, "Library/keep.txt", content("keep"))
+
+	// CloudStorage does not exist yet, so it is not reported.
+	drive := proto.StatusItem{Path: "Library/Mobile Documents", Detail: "cloud folder"}
+	storage := proto.StatusItem{Path: "Library/CloudStorage", Detail: "cloud folder"}
+	waitStatus(t, r, id, listsOnly(drive))
+
+	// One made later is not entered either.
+	writeFile(t, filepath.Join(home, inStorage), "cloud")
+	writeFile(t, filepath.Join(home, inDrive), "cloud again")
+	waitStatus(t, r, id, listsOnly(storage, drive))
+	b, rerr := r.barrier(ctx, proto.CheckpointBarrierParams{WorkspaceID: id, TimeoutMS: 5000})
+	for _, it := range []proto.StatusItem{storage, drive} {
+		gap := proto.BarrierGap{Path: it.Path, Reason: proto.BarrierUnsupportedFilesystem, FSType: it.Detail}
+		if rerr != nil || !slices.Contains(b.Gaps, gap) {
+			t.Errorf("barrier = %+v, %+v; want the gap %+v", b, rerr, gap)
+		}
+	}
+	for _, rel := range []string{inDrive, inStorage} {
+		if vs := versionsOf(t, r, id, rel); len(vs) != 0 {
+			t.Errorf("versions of %s = %v, want none", rel, vs)
+		}
+	}
+}

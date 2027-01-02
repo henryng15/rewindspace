@@ -327,6 +327,9 @@ func (m Mount) Reason() string {
 const CloudReason = "Rewindspace does not protect iCloud Drive or other cloud folders, where a file that is not downloaded cannot be captured. " +
 	"Move the project to a folder outside them, for example ~/projects."
 
+// CloudDirs returns the cloud folders of the user whose home folder is home.
+func CloudDirs(home string) []string { return nil }
+
 // CloudFolder reports whether p is inside a folder that macOS syncs with a
 // cloud service, for the user whose home folder is home: Library/Mobile
 // Documents (iCloud Drive) and Library/CloudStorage (File Provider
