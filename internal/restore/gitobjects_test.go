@@ -248,9 +248,9 @@ func TestApplyGitObjectCopyAndGoneLink(t *testing.T) {
 	rm := rmGit(e)
 	p, err := e.p.UndoAction(ctx, []int64{rm}, nil)
 	e.must(err)
-	old := linkat
-	t.Cleanup(func() { linkat = old })
-	linkat = func(int, string, int, string, int) error { return unix.EXDEV }
+	old := link
+	t.Cleanup(func() { link = old })
+	link = func(int, int, string, int, string) error { return unix.EXDEV }
 	e.must(os.Remove(filepath.Join(e.p.GitLinks, ".git/objects/pack/pack-2.pack")))
 
 	res, err := a.Apply(ctx, p, PolicySkip)

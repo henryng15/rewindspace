@@ -165,19 +165,18 @@ const batchBytes = 256 << 20
 // Variables so that a test can count the calls, fail them, or change the
 // workspace between the two phases of a batch.
 var (
-	syncfs   = unix.Syncfs
-	fsync    = unix.Fsync
+	syncfs   = osfs.SyncFS
+	fsync    = osfs.Sync
 	renameat = unix.Renameat
 	unlinkat = unix.Unlinkat // of an item, not of a temporary file
-	linkat   = unix.Linkat   // of a Git object from its link (T1.4.8)
+	link     = osfs.Link     // of a Git object from its link (T1.4.8)
 	// renameNoReplace is the rename of an item over no file.
 	renameNoReplace = osfs.RenameNoReplace
-	// noSyncfs: the system syncs one file or folder at a time.
+	// noSyncfs: there is no syncfs, as on macOS, so the fallback of spec
+	// section 4.3 step 3 applies: each temporary file and each touched
+	// folder is synced, and syncfs is called for each such folder.
 	noSyncfs = runtime.GOOS == "darwin"
 )
-
-// statx is unix.Statx; tests replace it.
-var statx = unix.Statx
 
 // run is one apply in the making.
 type run struct {
@@ -330,12 +329,19 @@ func (r *run) blocked(i int) Reason {
 	return r.pre[i].Reason
 }
 
+// syncEach reports whether each file is synced as it is written.
+func (r *run) syncEach() bool { return r.single || noSyncfs }
+
+// dirID is a filesystem, by its device, or with noSyncfs one folder of it.
+type dirID struct{ dev, ino uint64 }
+
 // batch writes the temporary files of the items [start, end), syncs,
 // replaces each target and syncs again.
 func (r *run) batch(ctx context.Context, start, end int) (err error) {
 	// One descriptor per filesystem, opened before anything is written so
-	// that syncfs reports the writeback errors of the batch.
-	devs := map[uint64]int{}
+	// that syncfs reports the writeback errors of the batch; with noSyncfs
+	// one per folder that the batch touches.
+	devs := map[dirID]int{}
 	temps := map[int]bool{} // items with a temporary file
 	defer func() {
 		for i := range temps {
@@ -381,7 +387,7 @@ func (r *run) batch(ctx context.Context, start, end int) (err error) {
 	return syncAll(devs)
 }
 
-func syncAll(devs map[uint64]int) error {
+func syncAll(devs map[dirID]int) error {
 	for _, fd := range devs {
 		err := failpoint.Inject("restore.syncfs")
 		if err == nil {
@@ -452,22 +458,6 @@ var errRoot = errors.New("restore apply: cannot open the workspace root")
 // the mount table was read, it may hide the files to restore.
 var errMount = errors.New("restore apply: on an unknown mount")
 
-// mountID returns the id of the mount that holds fd. ok is false where
-// statx is refused (ENOSYS, EPERM from a seccomp filter) or does not
-// report it (Linux before 5.8): then there is no check. The device number
-// would not do: a btrfs subvolume has its own on the same mount.
-func mountID(fd int) (id uint64, ok bool, err error) {
-	var stx unix.Statx_t
-	err = statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW, unix.STATX_MNT_ID, &stx)
-	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, err
-	}
-	return stx.Mnt_id, stx.Mask&unix.STATX_MNT_ID != 0, nil
-}
-
 // checkMount returns errMount when the folder dir, open as fd, is not on
 // the mount of its deepest known mount point, or else of the root fd.
 func (r *run) checkMount(root, fd int, dir string) error {
@@ -498,20 +488,14 @@ func (r *run) checkMount(root, fd int, dir string) error {
 // the directories that are missing. It fails with errMount rather than
 // open, or make a folder in, one on an unknown mount.
 func (r *run) openParent(rel string, create bool) (int, error) {
-	root, err := unix.Openat2(unix.AT_FDCWD, r.a.Root, &unix.OpenHow{
-		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_NO_SYMLINKS,
-	})
+	root, err := osfs.OpenNoSymlinks(r.a.Root, osfs.DirFlags)
 	if err != nil {
 		return -1, fmt.Errorf("%w %s: %v", errRoot, r.a.Root, err)
 	}
 	defer unix.Close(root)
 	dir := path.Dir(rel)
 	open := func() (int, error) {
-		return unix.Openat2(root, dir, &unix.OpenHow{
-			Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
-			Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
-		})
+		return osfs.OpenBeneath(root, dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC)
 	}
 	checked := func() (int, error) {
 		fd, err := open()
@@ -546,8 +530,8 @@ func (r *run) openParent(rel string, create bool) (int, error) {
 			err = unix.Mkdirat(cur, seg, 0o777)
 		}
 		switch {
-		case err == nil && r.single:
-			// cur may be O_PATH, which cannot be synced.
+		case err == nil && r.syncEach():
+			// cur has osfs.DirFlags, which cannot be synced.
 			p, err := unix.Openat(cur, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 			if err != nil {
 				return -1, err
@@ -560,7 +544,7 @@ func (r *run) openParent(rel string, create bool) (int, error) {
 		case err != nil && !errors.Is(err, unix.EEXIST):
 			return -1, err
 		}
-		next, err := unix.Openat(cur, seg, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		next, err := unix.Openat(cur, seg, osfs.DirFlags|unix.O_NOFOLLOW, 0)
 		if err != nil {
 			return -1, err
 		}
@@ -570,20 +554,24 @@ func (r *run) openParent(rel string, create bool) (int, error) {
 	return checked() // again from the root, in case a folder moved meanwhile
 }
 
-// addDev keeps fd's filesystem in devs.
-func addDev(devs map[uint64]int, fd int) error {
+// addDev keeps fd's filesystem in devs, or with noSyncfs the folder fd.
+func addDev(devs map[dirID]int, fd int) error {
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
 		return err
 	}
-	if _, ok := devs[uint64(st.Dev)]; ok {
+	id := dirID{dev: uint64(st.Dev)}
+	if noSyncfs {
+		id.ino = st.Ino
+	}
+	if _, ok := devs[id]; ok {
 		return nil
 	}
 	dup, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}
-	devs[uint64(st.Dev)] = dup
+	devs[id] = dup
 	return nil
 }
 
@@ -610,7 +598,7 @@ func (r *run) removeTemp(i int) {
 }
 
 // prepare is the first phase of item i: it writes its temporary file.
-func (r *run) prepare(ctx context.Context, i int, devs map[uint64]int, temps map[int]bool) (Reason, error) {
+func (r *run) prepare(ctx context.Context, i int, devs map[dirID]int, temps map[int]bool) (Reason, error) {
 	it := r.items[i]
 	if !fs.ValidPath(it.Path) || it.Path == "." {
 		return BadPath, nil
@@ -674,11 +662,11 @@ func skipOrStop(err error) (Reason, error) {
 }
 
 func times(mtimeNS int64) []unix.Timespec {
-	return []unix.Timespec{{Nsec: unix.UTIME_OMIT}, unix.NsecToTimespec(mtimeNS)}
+	return []unix.Timespec{{Nsec: utimeOmit}, unix.NsecToTimespec(mtimeNS)}
 }
 
 // writeTemp creates the temporary file name in fd with the content, mode
-// and mtime of v, synced for a one-item restore.
+// and mtime of v, synced for a one-item restore or with noSyncfs.
 func (r *run) writeTemp(ctx context.Context, fd int, name string, v Version) (err error) {
 	created := false
 	defer func() {
@@ -726,7 +714,7 @@ func (r *run) writeTemp(ctx context.Context, fd int, name string, v Version) (er
 	if err := unix.UtimesNanoAt(fd, name, times(v.MtimeNS), unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return err
 	}
-	if r.single {
+	if r.syncEach() {
 		return syncFD(tfd)
 	}
 	return nil
@@ -734,7 +722,8 @@ func (r *run) writeTemp(ctx context.Context, fd int, name string, v Version) (er
 
 // linkTemp makes the temporary file name in fd a hard link of the Git
 // object file rel in gitlinks/ (or its v.Link there, T1.4.8), or, when the link fails, a copy
-// of it with its mode and mtime, synced for a one-item restore. A link
+// of it with its mode and mtime, synced for a one-item restore or with
+// noSyncfs. A link
 // that is gone, or is no longer the file the plan saw (another size or
 // mtime), is a missing copy.
 func (r *run) linkTemp(ctx context.Context, fd int, name, rel string, v Version) (err error) {
@@ -745,7 +734,14 @@ func (r *run) linkTemp(ctx context.Context, fd int, name, rel string, v Version)
 	if v.Link != "" {
 		rel = v.Link
 	}
-	src, err := os.OpenFile(filepath.Join(r.a.GitLinks, filepath.FromSlash(rel)), os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	// The folder of the source is opened for link, which may need its name.
+	full := filepath.Join(r.a.GitLinks, filepath.FromSlash(rel))
+	var src *os.File
+	srcDir, err := unix.Open(filepath.Dir(full), osfs.DirFlags, 0)
+	if err == nil {
+		defer unix.Close(srcDir)
+		src, err = os.OpenFile(full, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	}
 	switch {
 	case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ELOOP), errors.Is(err, unix.ENOTDIR):
 		return missing
@@ -760,9 +756,9 @@ func (r *run) linkTemp(ctx context.Context, fd int, name, rel string, v Version)
 	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size != v.Size || st.Mtim.Nano() != v.MtimeNS {
 		return missing
 	}
-	err = linkat(unix.AT_FDCWD, "/proc/self/fd/"+strconv.Itoa(int(src.Fd())), fd, name, unix.AT_SYMLINK_FOLLOW)
+	err = link(int(src.Fd()), srcDir, filepath.Base(full), fd, name)
 	switch {
-	case err == nil && r.single:
+	case err == nil && r.syncEach():
 		// The content is what Git wrote, which Git may not have synced.
 		if err := syncFD(int(src.Fd())); err != nil {
 			_ = unix.Unlinkat(fd, name, 0)
@@ -801,7 +797,7 @@ func (r *run) linkTemp(ctx context.Context, fd int, name, rel string, v Version)
 	if err := unix.UtimesNanoAt(fd, name, times(v.MtimeNS), unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return err
 	}
-	if r.single {
+	if r.syncEach() {
 		return syncFD(tfd)
 	}
 	return nil
@@ -811,7 +807,6 @@ func (r *run) linkTemp(ctx context.Context, fd int, name, rel string, v Version)
 func (r *run) current(ctx context.Context, fd int, name string) (State, Reason, error) {
 	// The descriptor, not a path, so that what is read is what the rename
 	// or unlink below acts on.
-	dir := "/proc/self/fd/" + strconv.Itoa(fd)
 	hash := func(rd io.Reader) ([32]byte, error) { return r.a.Objects.ObjectID(cancelable{ctx, rd}) }
 	for try := 0; try < 5; try++ {
 		var st unix.Stat_t
@@ -827,12 +822,12 @@ func (r *run) current(ctx context.Context, fd int, name string) (State, Reason, 
 		switch {
 		case link:
 			var target string
-			target, res, err = capture.ReadLink(dir, name)
+			target, res, err = capture.ReadLinkAt(fd, name)
 			if err == nil && res.Status == capture.ReadDone {
 				res.ID, err = r.a.Objects.ObjectID(strings.NewReader(target))
 			}
 		case st.Mode&unix.S_IFMT == unix.S_IFREG:
-			res, err = capture.ReadFile(dir, name, hash)
+			res, err = capture.ReadFileAt(fd, name, hash)
 		default:
 			return State{}, Conflict, nil
 		}
@@ -866,7 +861,7 @@ func (c cancelable) Read(p []byte) (int, error) {
 
 // replace is the second phase of item i: the conflict check of spec
 // section 4.2 and, right after it, the rename or unlink.
-func (r *run) replace(ctx context.Context, i int, devs map[uint64]int, temps map[int]bool) (outcome Outcome, why Reason, err error) {
+func (r *run) replace(ctx context.Context, i int, devs map[dirID]int, temps map[int]bool) (outcome Outcome, why Reason, err error) {
 	it := r.items[i]
 	want := State{Absent: true}
 	if it.Target != nil {
@@ -952,7 +947,7 @@ func (r *run) replace(ctx context.Context, i int, devs map[uint64]int, temps map
 		}
 	case cur.Absent:
 		// Never over a file created since the check.
-		err = unix.Renameat2(fd, r.tempName(i), fd, name, unix.RENAME_NOREPLACE)
+		err = renameNoReplace(fd, r.tempName(i), name)
 	default:
 		err = renameat(fd, r.tempName(i), fd, name)
 	}
@@ -990,7 +985,7 @@ func (r *run) setMeta(fd int, name string, v Version) error {
 	if err := unix.UtimesNanoAt(fd, name, times(v.MtimeNS), unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return err
 	}
-	if r.single {
+	if r.syncEach() {
 		return syncFD(f)
 	}
 	return nil

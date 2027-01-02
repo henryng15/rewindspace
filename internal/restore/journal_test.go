@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 	"pgregory.net/rapid"
 
+	"github.com/henryng15/rewindspace/internal/osfs"
 	"github.com/henryng15/rewindspace/internal/store"
 )
 
@@ -489,7 +490,7 @@ func TestRedoSurvivesAnEarlierBatch(t *testing.T) {
 	if rec := e.load(j, j.id); rec.State != store.RestoreApplying || rec.Progress != 1 || rec.Redo != 1 {
 		t.Fatalf("record %+v, want progress 1 and the redo of batch 1", rec)
 	}
-	syncfs = unix.Syncfs
+	syncfs = osfs.SyncFS
 	ino := e.inode("b")
 	got := e.recover(a)
 	wantOutcomes(t, outcomes(got[0].Results), map[string]string{"b": "applied"})
@@ -777,11 +778,11 @@ func TestInvariantIdempotentResume(t *testing.T) {
 			}
 			syncfs = func(fd int) error {
 				defer after()
-				return unix.Syncfs(fd)
+				return osfs.SyncFS(fd)
 			}
 			return ctx, cancel
 		}
-		defer func() { renameat, unlinkat, syncfs, batchItems = unix.Renameat, unix.Unlinkat, unix.Syncfs, batch }()
+		defer func() { renameat, unlinkat, syncfs, batchItems = unix.Renameat, unix.Unlinkat, osfs.SyncFS, batch }()
 		started := false
 		for i, k := range stops {
 			ctx, cancel := stopAt(k)
@@ -798,7 +799,7 @@ func TestInvariantIdempotentResume(t *testing.T) {
 				rt.Fatalf("run %d: %v", i, err)
 			}
 		}
-		renameat, unlinkat, syncfs = unix.Renameat, unix.Unlinkat, unix.Syncfs
+		renameat, unlinkat, syncfs = unix.Renameat, unix.Unlinkat, osfs.SyncFS
 		if !started {
 			_, err := a.Apply(context.Background(), plan, policy)
 			e.must(err)
