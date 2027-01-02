@@ -235,6 +235,10 @@ func (w *scanner) start(rootDir *os.File, dir string) error {
 	return err
 }
 
+// mountCheck is mountRoot; tests replace it to return the error APFS
+// gave once for a folder removed while the scan opened it.
+var mountCheck = mountRoot
+
 // open opens the directory name in parent without following a link. It
 // returns nil and no error when the directory is gone or not readable,
 // or is the root of a mount that the scope does not know as a supported
@@ -245,7 +249,7 @@ func (w *scanner) open(parent *os.File, name, rel string) (*os.File, error) {
 	switch {
 	case err == nil && !w.scope.mountPoint(rel):
 		scanHook("mount", rel)
-		root, err := mountRoot(int(parent.Fd()), fd)
+		root, err := mountCheck(int(parent.Fd()), fd)
 		if err != nil || root {
 			unix.Close(fd)
 		}

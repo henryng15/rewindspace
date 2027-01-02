@@ -636,8 +636,8 @@ func TestScanRaces(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, []string{"deleted d/x.txt", "deleted e/y.txt"}},
-		// APFS gives ENOENT for a stat of a removed folder that is still
-		// open; Linux does not.
+		// The stat of the open folder still works here on both systems;
+		// TestScanMountCheckGone covers the ENOENT APFS gave once.
 		{"dir removed before mount check", "mount", "e", func(t *testing.T, name string) {
 			if err := os.RemoveAll(name); err != nil {
 				t.Fatal(err)
@@ -717,6 +717,34 @@ func TestScanMkdirRmdirStress(t *testing.T) {
 		if _, err := Scan(root, scope, ".", nil); err != nil {
 			t.Fatalf("Scan: %v", err)
 		}
+	}
+}
+
+// TestScanMountCheckGone checks that a folder whose mount check says it
+// is gone is skipped as removed, not an error of the scan: on macos-15 the
+// check of a folder that TestScanMkdirRmdirStress removed and made again
+// gave ENOENT once (run 53273126329), which failed the whole scan.
+func TestScanMountCheckGone(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "ws")
+	put(t, root, "d/x.txt", "x")
+	put(t, root, "e/y.txt", "y")
+	scope := scopeFor(t, root)
+	known := scanOK(t, root, scope, ".", nil).State
+	old := mountCheck
+	t.Cleanup(func() { mountCheck = old })
+	mountCheck = func(parent, fd int) (bool, error) {
+		var st, want unix.Stat_t
+		if unix.Fstat(fd, &st) == nil && unix.Stat(filepath.Join(root, "e"), &want) == nil && st.Ino == want.Ino {
+			return false, unix.ENOENT
+		}
+		return old(parent, fd)
+	}
+	res := scanOK(t, root, scope, ".", known)
+	if _, ok := res.State["e/y.txt"]; ok {
+		t.Errorf("e/y.txt kept in State after its folder's mount check said gone")
+	}
+	if _, ok := res.State["d/x.txt"]; !ok {
+		t.Errorf("d/x.txt missing from State")
 	}
 }
 
