@@ -255,6 +255,9 @@ func TestReasonsInExperience(t *testing.T) {
 			t.Errorf("%s: EXPERIENCE.md has no row %q", c, row)
 		}
 	}
+	if row := "`untested` | `" + caseSensitiveAPFS + "`"; !strings.Contains(doc, row) {
+		t.Errorf("EXPERIENCE.md has no row %q", row)
+	}
 }
 
 // TestParseInfo parses /proc/self/mountinfo (T1.2.16): the mount id, the

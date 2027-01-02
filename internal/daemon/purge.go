@@ -76,12 +76,12 @@ func (r *registry) purgePrepare(ctx context.Context, p proto.HistoryPurgePrepare
 	if n != 1 {
 		return none, invalidParams(errors.New("give exactly one of workspace_id, root and all"))
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	id := p.WorkspaceID
+	// The root is resolved before the lock: resolveRoot opens it, which
+	// can block on a folder macOS protects (T1.10.5).
+	var root string
 	if p.Root != "" {
-		root, rerr := resolveRoot(p.Root)
-		if rerr != nil {
+		var rerr *rpcError
+		if root, rerr = resolveRoot(p.Root); rerr != nil {
 			// A folder that was deleted keeps its history: its path is
 			// looked up cleaned, with the symlinks of its nearest existing
 			// parent resolved (roots are clean real paths).
@@ -90,6 +90,11 @@ func (r *registry) purgePrepare(ctx context.Context, p proto.HistoryPurgePrepare
 			}
 			root = goneRoot(p.Root)
 		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	id := p.WorkspaceID
+	if p.Root != "" {
 		present, rerr := r.openStore(ctx)
 		if rerr != nil {
 			return none, rerr

@@ -550,3 +550,25 @@ func TestPurgeAllGoneStoreFolder(t *testing.T) {
 		})
 	}
 }
+
+// resolveRoot opens the root, which can block on a folder macOS protects,
+// so history.purge.prepare does it before it takes the registry lock.
+func TestPurgePrepareResolvesOutsideLock(t *testing.T) {
+	r := testRegistry(t, rootExt4)
+	old := realPath
+	t.Cleanup(func() { realPath = old })
+	called := false
+	realPath = func(p string) (string, error) {
+		called = true
+		if r.mu.TryLock() {
+			r.mu.Unlock()
+		} else {
+			t.Error("the root is resolved while r.mu is held")
+		}
+		return p, nil
+	}
+	r.purgePrepare(context.Background(), proto.HistoryPurgePrepareParams{Root: t.TempDir()})
+	if !called {
+		t.Error("the root was not resolved")
+	}
+}

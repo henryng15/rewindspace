@@ -31,6 +31,8 @@ func (r *registry) ingestEvents(_ context.Context, p proto.EventsIngestParams) (
 	if err != nil {
 		return none, invalidParams(err)
 	}
+	// Outside r.mu: the open in resolveRoot can block on a folder macOS
+	// protects, on every batch (T1.10.5).
 	root, rerr := resolveRoot(p.Root)
 	if rerr != nil {
 		return none, rerr

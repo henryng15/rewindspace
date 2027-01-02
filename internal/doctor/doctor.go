@@ -7,7 +7,8 @@
 // The parsers are pure functions over readers, so tests run them on fixture
 // files in testdata/. The mounts parser and the filesystem classifier live
 // in internal/mounts, which registration shares (T1.2.2). Collect reads the
-// real files through an fs.FS rooted at "/".
+// real files through an fs.FS rooted at "/". On macOS the WSL and inotify
+// checks say they are not on this system (T1.9.7).
 package doctor
 
 import (
@@ -107,6 +108,9 @@ func ParseLimit(r io.Reader) (int64, error) {
 	return n, nil
 }
 
+// notHere is the value of a check of Linux or WSL on another system.
+const notHere = "not on this system"
+
 // Item is one line of the report.
 type Item struct {
 	Name  string
@@ -133,42 +137,48 @@ func Collect(fsys fs.FS, p string) []Item {
 		add("os", platform, false)
 	}
 
-	if k, err := parseFile(fsys, ParseProcVersion, "proc/version"); err != nil {
-		add("kernel", unknown(err), true)
-		add("wsl", unknown(err), true)
-	} else {
-		add("kernel", k.Release, false)
-		add("wsl", yesNo(k.WSL), false)
-	}
+	addKernel(fsys, add)
 
+	// The name on disk, which registration uses (macOS ignores case).
+	if real, err := mounts.RealPath(p); err == nil {
+		p = real
+	}
 	add("path", p, false)
 	// The shared classifier decides, as registration does (T1.2.2): every
 	// type but ext4, btrfs and xfs is refused (issue #48). The copy goes
 	// on the drvfs line for drvfs and on the filesystem line for every
 	// other refused class.
-	list, err := parseFile(fsys, mounts.Parse, "proc/self/mounts")
+	list, err := mountTable(fsys)
+	drvfs := func(value string, problem bool) {
+		if runtime.GOOS == "darwin" { // there is no WSL to mount a Windows drive
+			value, problem = notHere, false
+		}
+		add("drvfs", value, problem)
+	}
 	m, found := mounts.For(list, p)
 	switch c := m.Class(); {
 	case err != nil:
 		add("filesystem", unknown(err), true)
-		add("drvfs", unknown(err), true)
+		drvfs(unknown(err), true)
 	case !found:
-		err = errors.New("no mount in /proc/self/mounts holds this path")
+		err = errors.New(noMount)
 		add("filesystem", unknown(err), true)
-		add("drvfs", unknown(err), true)
+		drvfs(unknown(err), true)
 	case c == mounts.Drvfs:
 		add("filesystem", m.Type+", mounted at "+m.Dir, false)
-		add("drvfs", "yes. Not supported: "+m.Reason(), true)
+		drvfs("yes. Not supported: "+m.Reason(), true)
 	case c.Refused():
 		add("filesystem", m.Type+", mounted at "+m.Dir+". Not supported: "+m.Reason(), true)
-		add("drvfs", "no", false)
+		drvfs("no", false)
 	default:
 		add("filesystem", m.Type+", mounted at "+m.Dir, false)
-		add("drvfs", "no", false)
+		drvfs("no", false)
 	}
 
 	for _, name := range []string{"max_user_watches", "max_queued_events"} {
-		if n, err := parseFile(fsys, ParseLimit, "proc/sys/fs/inotify/"+name); err != nil {
+		if runtime.GOOS == "darwin" {
+			add(name, notHere, false)
+		} else if n, err := parseFile(fsys, ParseLimit, "proc/sys/fs/inotify/"+name); err != nil {
 			add(name, unknown(err), true)
 		} else {
 			add(name, strconv.FormatInt(n, 10), false)
@@ -206,13 +216,6 @@ func parseFile[T any](fsys fs.FS, parse func(io.Reader) (T, error), names ...str
 }
 
 func unknown(err error) string { return "unknown (" + err.Error() + ")" }
-
-func yesNo(b bool) string {
-	if b {
-		return "yes"
-	}
-	return "no"
-}
 
 // Write prints the report, one "name: value" line per item, values aligned.
 func Write(w io.Writer, items []Item) error {

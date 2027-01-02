@@ -200,15 +200,6 @@ func newRegistry(dataDir string, kc store.Keychain, log *slog.Logger) *registry 
 	}
 }
 
-func readMountTable() ([]mounts.Mount, error) {
-	f, err := os.Open("/proc/self/mountinfo")
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return mounts.ParseInfo(f)
-}
-
 // start runs at daemon start, before the socket listens. On a store that
 // is not damaged it removes leftover .new-* directories and reads the map
 // from root to id. On a damaged store, or one that fails the permission
@@ -402,7 +393,11 @@ func (r *registry) probe(ctx context.Context, p proto.WorkspaceProbeParams) (pro
 	return res, nil
 }
 
-// resolveRoot returns root as an absolute real path. A path that is not
+// realPath is a var so tests can see where resolveRoot runs.
+var realPath = mounts.RealPath
+
+// resolveRoot returns root as an absolute real path, with the names as
+// they are on disk: it is the key of the workspace. A path that is not
 // absolute or not an existing directory is invalid params.
 func resolveRoot(root string) (string, *rpcError) {
 	if !filepath.IsAbs(root) {
@@ -418,6 +413,9 @@ func resolveRoot(root string) (string, *rpcError) {
 	}
 	if !fi.IsDir() {
 		return "", invalidParams(fmt.Errorf("root %s is not a directory", real))
+	}
+	if real, err = realPath(real); err != nil {
+		return "", invalidParams(fmt.Errorf("root: %w", err))
 	}
 	return real, nil
 }
