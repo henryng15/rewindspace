@@ -150,7 +150,7 @@ func TestRootDeniedUnprotected(t *testing.T) {
 func TestCloudRootRefused(t *testing.T) {
 	r := testRegistry(t, rootExt4)
 	root := realTemp(t)
-	r.cloudRoot = func(p string) bool { return p == root }
+	r.cloudDirs = []string{root}
 	r.listRoot = func(dir string) error {
 		t.Errorf("a cloud folder was listed: %s", dir)
 		return nil

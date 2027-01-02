@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -70,11 +71,10 @@ type registry struct {
 	readMounts func() ([]mounts.Mount, error)
 	procFS     fs.FS
 	// listRoot lists a root, to see that the daemon may read it, and
-	// cloudRoot says that a root is in a cloud folder. Both are set on
-	// macOS only (spec 6.3 and 7), and are seams for tests.
+	// cloudDirs are the cloud folders, which are not registered and which
+	// no capture enters. Both are set on macOS only (spec 6.3 and 7), and
+	// are seams for tests.
 	listRoot  func(string) error
-	cloudRoot func(string) bool
-	// cloudDirs are the cloud folders, which no capture enters.
 	cloudDirs []string
 	access    folderAccess
 	// awaiting holds the workspaces awaitAccess waits for, and stopping is
@@ -207,7 +207,7 @@ func newRegistry(dataDir string, kc store.Keychain, log *slog.Logger) *registry 
 		mountPoke:  make(chan struct{}, 1),
 		procFS:     os.DirFS("/"),
 		listRoot:   listRootCheck,
-		cloudRoot:  cloudRootCheck,
+		cloudDirs:  userCloudDirs(),
 		uid:        os.Geteuid(),
 		pid:        os.Getpid(),
 		res:        newResources(log),
@@ -397,7 +397,11 @@ func (r *registry) probe(ctx context.Context, p proto.WorkspaceProbeParams) (pro
 	if denied {
 		return proto.WorkspaceProbeResult{}, folderAccessError(root)
 	}
-	est, ids := estimate(root, list, probeBudget)
+	var cloudBelow []string
+	for _, rel := range r.cloudBelow(root) {
+		cloudBelow = append(cloudBelow, filepath.Join(root, rel))
+	}
+	est, ids := estimate(root, list, probeBudget, cloudBelow...)
 	res.Estimate = &est
 
 	b, err := doctor.UserBudget(r.procFS, r.uid, r.pid)
@@ -490,7 +494,7 @@ func (r *registry) mountFor(root string) (mounts.Mount, []mounts.Mount, *rpcErro
 // the budget. Partial is set when it stops at the budget, skips a mount
 // or cannot read a directory. ids are the identities of the directories
 // it counted, where known.
-func estimate(root string, list []mounts.Mount, budget time.Duration) (est proto.ProbeEstimate, ids []doctor.Watch) {
+func estimate(root string, list []mounts.Mount, budget time.Duration, skip ...string) (est proto.ProbeEstimate, ids []doctor.Watch) {
 	deadline := probeNow().Add(budget)
 	nested := map[string]bool{}
 	for _, m := range list {
@@ -532,7 +536,7 @@ func estimate(root string, list []mounts.Mount, budget time.Duration) (est proto
 				rel := path.Join(dir, d.Name())
 				switch {
 				case d.IsDir():
-					if scope.Decide(rel, true).Class != capture.InScope {
+					if scope.Decide(rel, true).Class != capture.InScope || slices.Contains(skip, filepath.Join(root, rel)) {
 						continue
 					}
 					if nested[filepath.Join(root, filepath.FromSlash(rel))] {

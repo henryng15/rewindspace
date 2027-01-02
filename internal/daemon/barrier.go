@@ -420,7 +420,7 @@ func (c *wsCapture) unsupportedMounts(gaps map[proto.BarrierGap]bool) {
 		gaps[proto.BarrierGap{Path: ".", Reason: proto.BarrierScanFailed}] = true
 		return
 	}
-	fence, _ := mountsIn(c.root, list)
+	fence, _ := c.mountsIn(list)
 	if typ, ok := fence.Unsupported["."]; ok {
 		gaps[proto.BarrierGap{Path: ".", Reason: proto.BarrierUnsupportedFilesystem, FSType: typ}] = true
 		return
@@ -428,7 +428,7 @@ func (c *wsCapture) unsupportedMounts(gaps map[proto.BarrierGap]bool) {
 	c.mu.Lock()
 	scope, protectGitDir := c.scope, c.protectGitDir
 	c.mu.Unlock()
-	for _, it := range unsupportedSubtrees(scope.WithMounts(fence), protectGitDir) {
+	for _, it := range unsupportedSubtrees(c.root, scope.WithMounts(fence), protectGitDir) {
 		gaps[proto.BarrierGap{Path: it.Path, Reason: proto.BarrierUnsupportedFilesystem, FSType: it.Detail}] = true
 	}
 }

@@ -10,9 +10,11 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/henryng15/rewindspace/internal/mounts"
 	"github.com/henryng15/rewindspace/internal/proto"
 )
 
@@ -142,7 +144,7 @@ func (r *registry) startListings() {
 // may not read it. A cloud folder is not opened at all.
 func (r *registry) resolveAccess(root string) (real string, cloud, denied bool, rerr *rpcError) {
 	real, rerr = resolveRootIf(root, func(dir string) bool {
-		if r.cloudRoot != nil && r.cloudRoot(dir) {
+		if r.inCloud(dir) {
 			cloud = true
 			return false
 		}
@@ -150,6 +152,30 @@ func (r *registry) resolveAccess(root string) (real string, cloud, denied bool, 
 		return !denied
 	})
 	return real, cloud, denied, rerr
+}
+
+// cloudFolderType is the type under which a cloud folder inside a workspace
+// is listed as an unsupported subtree (spec 6.3).
+const cloudFolderType = "cloud folder"
+
+// inCloud reports whether dir is, or is inside, a cloud folder.
+func (r *registry) inCloud(dir string) bool {
+	return slices.ContainsFunc(r.cloudDirs, func(cloud string) bool {
+		_, ok := mounts.Below(dir, cloud)
+		return ok
+	})
+}
+
+// cloudBelow returns the cloud folders inside root, relative to it, whether
+// they exist or not.
+func (r *registry) cloudBelow(root string) []string {
+	var out []string
+	for _, cloud := range r.cloudDirs {
+		if rel, ok := mounts.Below(cloud, root); ok && rel != "" {
+			out = append(out, rel)
+		}
+	}
+	return out
 }
 
 func folderAccessError(root string) *rpcError {

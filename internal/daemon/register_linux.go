@@ -6,12 +6,11 @@ import (
 	"github.com/henryng15/rewindspace/internal/mounts"
 )
 
-// listRootCheck and cloudRootCheck are the checks of registry.listRoot and
-// registry.cloudRoot, which Linux does not need.
-var (
-	listRootCheck  func(string) error
-	cloudRootCheck func(string) bool
-)
+// listRootCheck is the check of registry.listRoot, and userCloudDirs gives
+// registry.cloudDirs. Linux needs neither.
+var listRootCheck func(string) error
+
+func userCloudDirs() []string { return nil }
 
 func readMountTable() ([]mounts.Mount, error) {
 	f, err := os.Open("/proc/self/mountinfo")
