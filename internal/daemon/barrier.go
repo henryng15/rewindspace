@@ -238,6 +238,11 @@ func (c *wsCapture) barrier(ctx context.Context, timeout time.Duration) ([]proto
 	rescanned := caughtUp()
 	// And again: a new scope may have brought in folders without a watch.
 	unwatched = append(unwatched, c.watcher.UnwatchedDirs()...)
+	// A file that stays open sent no event: only a scan of the whole
+	// workspace finds what was written to it (spec 2.2, macOS).
+	if c.reg.silentWrites {
+		unwatched = append(unwatched, ".")
+	}
 	c.nudge()
 	// The .git/ folders without a watch are walked now, not at the next
 	// retry of the linker.

@@ -149,9 +149,32 @@ func (s *Scheduler) gc(p string) {
 	}
 }
 
-// exposedNow reports whether a write of p may end with no event.
+// exposedNow reports whether a write of p may end with no event: on macOS
+// any path, since a file that stays open sends none (SilentWrites), on
+// Linux one in scan mode, in an unwatched folder or under an open overflow.
 func (s *Scheduler) exposedNow(p string) bool {
-	return s.inScanMode(p) || s.overflowOpen() || s.watched != nil && !s.watched(path.Dir(p))
+	return s.allExposed || s.inScanMode(p) || s.overflowOpen() || s.watched != nil && !s.watched(path.Dir(p))
+}
+
+// SetSilentWrites sets whether a write of any path may end with no event.
+// NewScheduler sets SilentWrites; the daemon and the tests set it to run
+// the rule of the other system.
+func (s *Scheduler) SetSilentWrites(silent bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.allExposed = silent
+}
+
+// youngGone records the missed marker of the file at p, whose record is d,
+// as it is deleted, replaced or moved away before its pending second read,
+// where every path counts as exposed (spec 2.1, macOS): it may have been
+// written while open with no event. A change that was seen (d.unread) and a
+// second read that is out get their marker elsewhere.
+func (s *Scheduler) youngGone(p string, d *debt) {
+	if f := s.flights[p]; !s.allExposed || d.young == 0 || d.unread != 0 || f != nil && f.d == d {
+		return
+	}
+	s.note(Work{Kind: WorkMissed, Path: p, LastEvent: s.now()})
 }
 
 // lose records a loss: a change of generation gen was deleted or replaced
@@ -293,6 +316,7 @@ func (s *Scheduler) closeFile(p string) int64 {
 		return 0
 	}
 	unread := d.unread
+	s.youngGone(p, d)
 	s.loseDebt(d, s.gen)
 	s.strike(d)
 	delete(s.debts, p)
@@ -314,6 +338,7 @@ func (s *Scheduler) loseMoved(p string, d *debt) {
 	if f := s.flights[p]; f != nil && f.d == d && f.dirtied {
 		f.missed = append(f.missed, f.last)
 	}
+	s.youngGone(p, d)
 	s.loseDebt(d, d.struck)
 	d.moving = false
 }

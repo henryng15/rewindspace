@@ -386,6 +386,7 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 		return fail(err)
 	}
 	c.sched = capture.NewScheduler(c.root, c.scope, c.table, c)
+	c.sched.SetSilentWrites(r.silentWrites)
 	// The kick pumps the scheduler under its lock, which events and
 	// barriers wait for: at the normal priority, not on the pool's
 	// low-priority thread (review of the ingest fix, nit 1).
@@ -452,6 +453,17 @@ func (r *registry) startCapture(ctx context.Context, id string, st *wsState) (*w
 	go c.timelineLoop()
 	go c.restoreEnder()
 	go c.rescanner()
+	if r.silentWrites {
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			loop := capture.NewFullScanLoop(c.fullScan)
+			if r.fullScanAfter != nil {
+				loop.After = r.fullScanAfter
+			}
+			loop.Run(c.ctx)
+		}()
+	}
 	go func() {
 		defer c.wg.Done()
 		c.loop.Run(c.ctx)
@@ -1148,9 +1160,10 @@ func (c *wsCapture) read(j job) capture.Result {
 	if c.restoreTemp(w.Path) { // a scan found it (T1.4.5)
 		return capture.Result{Outcome: capture.OutcomeNotFile}
 	}
-	fi, err := os.Lstat(filepath.Join(c.root, w.Path))
+	// The exact name: os.Lstat ignores case on APFS (issue #243).
+	st, _, err := capture.LstatBorn(c.root, w.Path)
 	if err != nil {
-		fi = nil
+		st = capture.Stat{}
 	}
 	// A file on a mount made since the last poll of the mount table is not
 	// the one at this path (issue #71): the poll applies the mount, and the
@@ -1162,12 +1175,12 @@ func (c *wsCapture) read(j job) capture.Result {
 	if scope.OnUnknownMount(c.root, w.Path) { // before its size is judged
 		return hidden()
 	}
-	if c.over(w.Path, fi) { // out of scope (spec 1.1): not read
+	if c.over(w.Path, st) { // out of scope (spec 1.1): not read
 		return capture.Result{Outcome: capture.OutcomeOverSize}
 	}
 	// Checked from the size before the read: content that grows past the
 	// size refused during it is stored.
-	if fi != nil && (fi.Mode().IsRegular() || fi.Mode()&fs.ModeSymlink != 0) && c.quotaRefuses(fi.Size()) {
+	if t := st.Mode & syscall.S_IFMT; (t == syscall.S_IFREG || t == syscall.S_IFLNK) && c.quotaRefuses(st.Size) {
 		return capture.Result{Outcome: capture.OutcomeStoreFailed, Quota: true}
 	}
 	start := time.Now()
@@ -1687,4 +1700,31 @@ func (r *registry) stopCaptures() []string {
 	}
 	wg.Wait()
 	return ids
+}
+
+// fullScan is one periodic scan of the whole workspace, which finds what
+// was written to files that stay open (T1.10.2). It is no reconcile: the
+// state stays Protected. While the walk of the initial ingest is not queued
+// yet, the new files are left to it.
+func (c *wsCapture) fullScan() {
+	if c.stopped() {
+		return
+	}
+	scope := c.currentScope()
+	// Read before the walk: once the ingest is queued, the table has its
+	// files, and a file new to it was made since the ingest's walk.
+	c.mu.Lock()
+	queued := c.ingestFed
+	c.mu.Unlock()
+	w := c.sched.TrackScan(".")
+	res, err := capture.Scan(c.root, scope, ".", c.table)
+	c.noteShown(scope, res)
+	if c.ingesting.Load() && !queued {
+		res.Changes = slices.DeleteFunc(res.Changes, func(ch capture.Change) bool { return ch.Kind == capture.ChangeCreated })
+	}
+	if c.reg.holdFullScan != nil {
+		c.reg.holdFullScan()
+	}
+	c.sched.Scanned(w, res, err)
+	c.nudge()
 }

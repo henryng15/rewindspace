@@ -112,6 +112,9 @@ func schedOn(t *testing.T, root string, exclude ...string) *sched {
 	t.Helper()
 	h := &sched{t: t, root: root, clock: &fakeClock{t: t0}, w: &fakeWorker{room: -1}, tab: NewTable()}
 	h.s = newScheduler(root, scopeFor(t, root, exclude...), h.tab, h.w, h.clock.now)
+	// The tests state the rule of Linux on every system; those of macOS set
+	// it (silent_test.go).
+	h.s.SetSilentWrites(false)
 	t.Cleanup(h.ledger)
 	return h
 }

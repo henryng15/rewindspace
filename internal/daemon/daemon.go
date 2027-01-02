@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/henryng15/rewindspace/internal/capture"
 	"github.com/henryng15/rewindspace/internal/daemon/platform"
 	"github.com/henryng15/rewindspace/internal/proto"
 	"github.com/henryng15/rewindspace/internal/store"
@@ -53,11 +54,7 @@ func DefaultPaths(getenv func(string) string) (Paths, error) {
 	}
 	home := getenv("HOME")
 	var p Paths
-	if d := xdg("XDG_RUNTIME_DIR"); d != "" {
-		p.StateDir = filepath.Join(d, "rewindspace")
-	} else if home != "" {
-		p.StateDir = filepath.Join(home, ".local", "state", "rewindspace", "run")
-	}
+	p.StateDir = capture.StateDir(getenv)
 	if d := xdg("XDG_STATE_HOME"); d != "" {
 		p.LogDir = filepath.Join(d, "rewindspace", "logs")
 	} else if home != "" {
@@ -99,6 +96,8 @@ func Run(ctx context.Context, p Paths, version string) error {
 	// Closing the file releases the flock. The lock file itself stays:
 	// deleting it would let two daemons lock two different files.
 	defer lock.Close()
+	// Under the lock no other daemon of this state folder has a watcher.
+	staleErr := removeStaleSync(p.StateDir)
 
 	if err := privateDir(p.LogDir); err != nil {
 		return err
@@ -113,6 +112,9 @@ func Run(ctx context.Context, p Paths, version string) error {
 	// marked as not downloaded is still not opened.
 	if err := materializeOff(); err != nil {
 		log.Error("cannot turn off the download of cloud files", "err", err)
+	}
+	if staleErr != nil {
+		log.Warn("removing old sync folders failed", "err", staleErr)
 	}
 
 	reg := newRegistry(p.DataDir, store.OSKeychain{}, log)
@@ -137,6 +139,26 @@ func Run(ctx context.Context, p Paths, version string) error {
 	reason := newServer(version, log, reg).serve(ctx, ln)
 	log.Info("daemon stopped", "reason", reason)
 	return nil
+}
+
+// removeStaleSync removes the sync folders that the watchers of macOS
+// (capture.NewWatcher) left in stateDir, or in the temporary folder they
+// fall back to, when a daemon crashed. A watcher of another daemon that
+// loses its folder in the temporary one makes it again.
+func removeStaleSync(stateDir string) error {
+	var errs []error
+	for _, dir := range []string{stateDir, os.TempDir()} {
+		entries, err := os.ReadDir(dir)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, err)
+		}
+		for _, e := range entries {
+			if e.IsDir() && strings.HasPrefix(e.Name(), capture.SyncDirPrefix) {
+				errs = append(errs, os.RemoveAll(filepath.Join(dir, e.Name())))
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Lock takes the daemon lock, $STATE_DIR/daemon.lock in stateDir, as the

@@ -145,6 +145,12 @@ type registry struct {
 	// failScan is a seam for tests: an error it returns for a folder is
 	// the barrier's scan of it failing.
 	failScan func(string) error
+	// silentWrites is capture.SilentWrites, and holdFullScan a seam for
+	// tests: it runs after the walk of a periodic scan.
+	silentWrites bool
+	holdFullScan func()
+	// fullScanAfter, set by a test, is the clock of the periodic scan.
+	fullScanAfter func(time.Duration) <-chan time.Time
 	// holdMark is a seam for tests: a barrier calls it between listing
 	// the folders without a watch and taking its mark.
 	holdMark func()
@@ -198,19 +204,20 @@ type registry struct {
 func newRegistry(dataDir string, kc store.Keychain, log *slog.Logger) *registry {
 	fillCtx, fillCancel := context.WithCancel(context.Background())
 	return &registry{
-		fillCtx:    fillCtx,
-		fillCancel: fillCancel,
-		dataDir:    dataDir,
-		kc:         kc,
-		log:        log,
-		readMounts: readMountTable,
-		mountPoke:  make(chan struct{}, 1),
-		procFS:     os.DirFS("/"),
-		listRoot:   listRootCheck,
-		cloudDirs:  userCloudDirs(),
-		uid:        os.Geteuid(),
-		pid:        os.Getpid(),
-		res:        newResources(log),
+		fillCtx:      fillCtx,
+		fillCancel:   fillCancel,
+		dataDir:      dataDir,
+		kc:           kc,
+		log:          log,
+		readMounts:   readMountTable,
+		mountPoke:    make(chan struct{}, 1),
+		procFS:       os.DirFS("/"),
+		listRoot:     listRootCheck,
+		cloudDirs:    userCloudDirs(),
+		uid:          os.Geteuid(),
+		pid:          os.Getpid(),
+		res:          newResources(log),
+		silentWrites: capture.SilentWrites,
 	}
 }
 

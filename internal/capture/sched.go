@@ -693,6 +693,8 @@ type Scheduler struct {
 	denied map[string]time.Time
 	// watched says whether a folder has a live watch; nil for all.
 	watched func(dir string) bool
+	// allExposed says every path counts as exposed (SetSilentWrites).
+	allExposed bool
 }
 
 // lagSample is the lag of one read, which ended at at.
@@ -757,6 +759,7 @@ func newScheduler(root string, scope *Scope, table *Table, worker Worker, now fu
 		modes:        map[string]*modeDir{},
 		unstored:     map[string]storeFail{},
 		quotaRefused: map[string]time.Time{},
+		allExposed:   SilentWrites,
 		ingest:       map[string]IngestClass{},
 
 		committing: map[Work]committingRename{},
