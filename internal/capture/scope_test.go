@@ -3,9 +3,9 @@ package capture
 import (
 	"errors"
 	"io/fs"
-	"runtime"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/fstest"
