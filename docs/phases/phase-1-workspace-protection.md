@@ -265,7 +265,7 @@ Atomic-save editors (write temp, rename over target) show up as `IN_MOVED_TO` on
 - `rws doctor` and the registration probe count all inotify watches of the user (from `/proc/*/fdinfo`), not only the daemon's, and warn when the workspace's directories plus the watches in use exceed 80% of `max_user_watches`, printing the `sysctl` command to raise it. Each watch is counted once: for a workspace the daemon already watches, its directories are part of the in-use count and are not added again.
 - Raising `max_queued_events` (16384 on REF-WSL) is suggested only after an `IN_Q_OVERFLOW` gap was recorded, not after an `overflow` from a stale folder rename, which a bigger queue does not prevent.
 
-**Watcher contract** (T1.2.3, `internal/capture/inotify.go`):
+**Watcher contract** (T1.2.3, `internal/capture/inotify_linux.go`):
 
 - Before it delivers any event, the watcher watches every in-scope directory (`capture.WalkDirs` with the scope of T1.2.1; no watch at or below an excluded directory, links never followed). Initial ingest (T1.2.8) walks after that, so no change during ingest is missed.
 - It delivers a typed stream: create, modify, close-write, attrib, delete, moved-from and moved-to with a path relative to the root and the rename cookie, plus `overflow` and `root_gone`. Paths may be excluded (a secret file, a `node_modules` created in a watched directory): the caller applies the scope. Rename pairing for versions is the scheduler's (T1.2.6).

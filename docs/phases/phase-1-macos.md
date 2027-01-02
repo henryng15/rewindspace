@@ -40,7 +40,7 @@ FSEvents is a hint, not a record (S7): one stream covers the whole tree, flags a
 - **Barrier:** create a sync file in a private folder outside the workspace, wait for its event, then scan the workspace. No sync event within the timeout is a `timeout`. The workspace and the private folder must be two paths of **one** stream: with two streams the order broke in 98 to 418 of 1,000 rounds. `FSEventStreamFlushSync` is not used: it missed the last change in 92% or more of rounds.
 - **Barrier evidence (S7):** with the planned layout (private folder, one stream with two paths), no operation came after the sync file in any of 28,439 rounds (run 53164341112), but only 13 of them had a drop flag, and no burst or stalled callback was run. With the sync file inside the root, 39,300 rounds had no operation after it, and every miss carried a drop flag. So `TestSyncNoMiss` and `TestDropIsOverflow` run the two-path stream with a burst (T1.10.1).
 - **Start:** always a full scan, as after a restart on Linux. The event history of macOS is not used: one replay in S7 lost about 90% of 12,502 paths without a flag, cause unknown.
-- **Periodic scan:** every `max(30 s, 100 x the last scan time)`, at most 5 min apart, finds writes to files that stay open. Walking 101,000 entries took 232 to 342 ms on the arm64 runners.
+- **Periodic scan:** every `max(30 s, 100 x the last scan time)`, at most 5 min apart, finds writes to files that stay open. Walking 101,000 entries took 232 to 342 ms on the arm64 runners. A full capture `Scan` of 100,000 files (T1.9.4, macos-15 run 53268757169) took 1.71 s, 1.57 s and 0.67 s, so a scan costs 2 to 7 times the walk, and two of three runs are above the G4 target; T1.10.2 and T1.11.3 use the scan time, not the walk time.
 
 ### 2.3 Filesystem
 
@@ -152,5 +152,5 @@ Refactoring pull requests merge one at a time, each after the full Linux suite. 
 | Restore deletes a file through a name collision | `TestUndoCaseRenameKeepsFile`, written first |
 | A denied folder leaves the daemon blind or hung while it says Protected | Injected `EPERM` and blocked open, then T1.11.4 |
 | Bursts keep a workspace in overflow gaps | S-18 and a checkout of 10,000 files right after T1.10.1 |
-| Scans cost too much on a large tree | Scan 100,000 files on the runner right after T1.9.4 |
+| Scans cost too much on a large tree | Scan 100,000 files on the runner right after T1.9.4. Done: 0.67 to 1.71 s (section 2.2), above the G4 target in two of three runs; T1.11.3 confirms or revises G4 |
 | macOS kills a replaced ad-hoc signed binary | Replace by rename and run again on the runner (T1.11.1), then T1.11.4 |
