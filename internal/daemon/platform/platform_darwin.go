@@ -22,12 +22,15 @@ const swapCall = "renameatx_np RENAME_SWAP"
 
 // Constants of sys/resource.h that x/sys/unix does not define.
 const (
-	prioDarwinThread  = 3
-	iopolTypeDisk     = 0
-	iopolScopeThread  = 1
-	iopolThrottle     = 3
-	rusageInfoV2      = 2
-	rusageResidentOff = 64 // offsetof(struct rusage_info_v2, ri_resident_size)
+	prioDarwinThread             = 3
+	iopolTypeDisk                = 0
+	iopolTypeMaterializeDataless = 3
+	iopolScopeProcess            = 0
+	iopolScopeThread             = 1
+	iopolMaterializeOff          = 1
+	iopolThrottle                = 3
+	rusageInfoV2                 = 2
+	rusageResidentOff            = 64 // offsetof(struct rusage_info_v2, ri_resident_size)
 )
 
 //go:linkname syscallSyscall syscall.syscall
@@ -105,7 +108,17 @@ func Stat(info fs.FileInfo) FileStat {
 	}
 }
 
-// MaterializeOff is not done yet.
-func MaterializeOff() error { return nil }
+// MaterializeOff makes a read of a file that a cloud service has not
+// downloaded fail, for the whole process, instead of downloading it
+// (macOS 10.15 and later).
+func MaterializeOff() error {
+	if _, err := call(setiopolicyAddr, iopolTypeMaterializeDataless, iopolScopeProcess, iopolMaterializeOff); err != nil {
+		return fmt.Errorf("setiopolicy_np: %w", err)
+	}
+	return nil
+}
 
-func materializePolicy() (int, error) { return 0, nil }
+// materializePolicy is the materialization policy of the process.
+func materializePolicy() (int, error) {
+	return call(getiopolicyAddr, iopolTypeMaterializeDataless, iopolScopeProcess, 0)
+}

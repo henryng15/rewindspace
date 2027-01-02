@@ -19,3 +19,7 @@ var (
 	dataless = isDataless
 	readFD   = unix.Read
 )
+
+// refused reports whether err says that the materialization policy refused
+// to download a file.
+func refused(err error) bool { return refusedErrno != nil && errors.Is(err, refusedErrno) }

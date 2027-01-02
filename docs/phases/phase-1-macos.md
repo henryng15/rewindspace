@@ -111,6 +111,7 @@ The preview also keeps the key in the existing 0600 file instead of the Keychain
 | T1.10.4 **H** | Restore targets that collide by case or Unicode form | `internal/restore/` | `TestUndoCaseRenameKeepsFile` | T1.9.5 |
 | T1.10.5 | Denied folders, cloud folders, the new cause, extension copy | `internal/daemon/{register,status}*`, `internal/proto`, `testdata/protocol`, `extension/src` | `TestRootDeniedUnprotected` (injected `EPERM` and a blocked open), `TestCloudRootRefused`, golden files in both languages | T1.9.7 |
 | T1.10.6 **H** | End-to-end, model and fault suites on macOS | `tests/` | All scenarios except S-13 and S-15 (S-14 forces an FSEvents drop with a burst instead of a lowered inotify queue), and 1,000 model sequences, green on the runner; each skip states its reason. `TestUndoDeleteDuringSecondRead` (young files deleted with no barrier first: the undo lists each file whose second read was still pending as `missed_version`, as G2 states, and restores the others) | T1.10.1 - T1.10.5 |
+| T1.10.7 **H** | Files not downloaded from a cloud service | `internal/daemon/platform/`, `internal/capture/` | `TestDatalessNotRead` (a file with `SF_DATALESS` is reported not protected and never opened), `TestMaterializeOff` (the daemon turns off materialization at start on macOS; a read that the policy refuses is reported like a dataless file), both with injected flags and errors; checked on a real Mac in T1.11.4 | T1.9.4, T1.9.6 |
 
 ### M1.11 - Preview release
 
@@ -119,7 +120,7 @@ The preview also keeps the key in the existing 0600 file instead of the Keychain
 | T1.11.1 **H** | Release job for `darwin-arm64`: built with cgo on a macOS runner, ad-hoc signed, then the existing Sigstore and publishing jobs | `release.yml`, `marketplace.yml`, `extension/package.json`, `tests/workflows` | `TestReleaseWorkflowGates`; the VSIX activates and protects a folder in VS Code on the runner; no release tag before T1.11.2 is approved (G1) | T1.10.1 - T1.10.5 |
 | T1.11.2 | APFS evidence run for G1 | `scripts/`, `docs/spikes/` | Report approved by the owner | T1.10.6 |
 | T1.11.3 | Benchmarks: barrier, idle CPU and memory, missed versions, overflow rate (a runner is a VM, so these show trends) | `bench/` | Report; the G4 target confirmed or revised | T1.10.6 |
-| T1.11.4 | Session on a borrowed Mac: folder permission allowed, denied and after an update; sleep and wake; `TestSyncNoMiss`; VS Code closed; iCloud Desktop | Filled checklist | Every denied case shows Unprotected | T1.11.1 |
+| T1.11.4 | Session on a borrowed Mac: folder permission allowed, denied and after an update; sleep and wake; `TestSyncNoMiss`; VS Code closed; iCloud Desktop, with a file not downloaded: the daemon does not download it and reports it (T1.10.7) | Filled checklist | Every denied case shows Unprotected | T1.11.1 |
 | T1.11.5 | User guide, guarantees and limitations pages, extension README | `docs/user/`, `extension/README.md` | Owner review | T1.11.2 - T1.11.4 |
 
 ### Waves
@@ -129,7 +130,7 @@ The preview also keeps the key in the existing 0600 file instead of the Keychain
 | 0 | T1.9.1, T1.9.2 |
 | 1 | T1.9.3, T1.9.7, T1.9.8, T1.9.9, T1.9.10, T1.9.11 |
 | 2 | T1.9.4, T1.9.5, T1.9.6, T1.9.12 |
-| 3 | T1.10.1 - T1.10.5 |
+| 3 | T1.10.1 - T1.10.5, T1.10.7 |
 | 4 | T1.10.6, T1.11.1 |
 | 5 | T1.11.2, T1.11.3, T1.11.4, then T1.11.5 |
 

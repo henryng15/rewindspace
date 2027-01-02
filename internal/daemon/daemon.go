@@ -109,6 +109,11 @@ func Run(ctx context.Context, p Paths, version string) error {
 	}
 	defer logFile.Close()
 	log := slog.New(slog.NewJSONHandler(logFile, nil))
+	// Before any file of a workspace is read (T1.10.7). On failure a file
+	// marked as not downloaded is still not opened.
+	if err := materializeOff(); err != nil {
+		log.Error("cannot turn off the download of cloud files", "err", err)
+	}
 
 	reg := newRegistry(p.DataDir, store.OSKeychain{}, log)
 	reg.tmpDir = filepath.Join(p.StateDir, objectTempDirName)

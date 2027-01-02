@@ -36,7 +36,8 @@ const (
 	// of a directory above it; ReadResult.Err is that error. Spec section
 	// 2.2 keeps such a file pending, never clean, and lists it in every
 	// barrier's gaps until a read succeeds (T1.2.9 adds that outcome to
-	// the scheduler).
+	// the scheduler). So is a file that is not downloaded (ErrDataless),
+	// which is not opened.
 	ReadDenied
 	// ReadRacy is a read not done because the file changed in the
 	// current tick of the coarse clock (spec section 8, racy
@@ -62,7 +63,7 @@ type ReadResult struct {
 	Status ReadStatus
 	Stat   Stat     // ReadDone: the stat before the read, equal to the one after
 	ID     [32]byte // ReadDone: the id put returned
-	Err    error    // ReadDenied: the permission error
+	Err    error    // ReadDenied: the permission error, or ErrDataless
 }
 
 // The ends of a read that are not errors of ReadFile.
@@ -122,9 +123,14 @@ func ReadFileAt(dir int, rel string, put func(io.Reader) ([32]byte, error)) (Rea
 func readFileAt(dir int, rel string, put func(io.Reader) ([32]byte, error), hidden func(fd int, rel string) bool) (ReadResult, error) {
 	// The type comes first, from a stat that opens nothing, so a FIFO or a
 	// device is not opened for reading.
-	st, err := statBeneath(dir, rel)
-	if err == nil && st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return ReadResult{Status: ReadNotRegular, Stat: st}, nil
+	ust, err := osfs.StatBeneath(dir, rel)
+	if err == nil {
+		if st := readStat(&ust); st.Mode&unix.S_IFMT != unix.S_IFREG {
+			return ReadResult{Status: ReadNotRegular, Stat: st}, nil
+		}
+		if dataless(&ust) {
+			err = ErrDataless
+		}
 	}
 	fd := -1
 	if err == nil {
@@ -143,7 +149,6 @@ func readFileAt(dir int, rel string, put func(io.Reader) ([32]byte, error), hidd
 	// The clock is read before the stat: a write after the stat gets a
 	// ctime at or after the sample (spec section 8, racy timestamps).
 	sample := coarseNow()
-	var ust unix.Stat_t
 	if err := unix.Fstat(fd, &ust); err != nil {
 		return ReadResult{}, fmt.Errorf("stat %s: %w", rel, err)
 	}
@@ -152,6 +157,9 @@ func readFileAt(dir int, rel string, put func(io.Reader) ([32]byte, error), hidd
 		// Replaced since the first stat by what O_NOFOLLOW opens: a FIFO,
 		// a socket, a device or a directory.
 		return ReadResult{Status: ReadNotRegular, Stat: before}, nil
+	}
+	if dataless(&ust) { // evicted since the first stat
+		return ReadResult{Status: ReadDenied, Err: ErrDataless}, nil
 	}
 	if racy(before.CtimeNs, sample) {
 		return ReadResult{Status: ReadRacy}, nil
@@ -273,8 +281,10 @@ func fileEnd(err error) (ReadResult, bool) {
 		return ReadResult{Status: ReadChanged}, true
 	case errors.Is(err, errVanished), gone(err):
 		return ReadResult{Status: ReadVanished}, true
-	case denied(err):
+	case denied(err), errors.Is(err, ErrDataless):
 		return ReadResult{Status: ReadDenied, Err: err}, true
+	case refused(err):
+		return ReadResult{Status: ReadDenied, Err: fmt.Errorf("%w: %w", ErrDataless, err)}, true
 	}
 	return ReadResult{}, false
 }
