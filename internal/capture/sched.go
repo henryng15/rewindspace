@@ -1,3 +1,5 @@
+//go:build linux
+
 // This file holds the capture scheduler (T1.2.6, phase 1 sections 5.2,
 // 5.4 and 5.5, spec sections 2.1 and 5): it turns watcher events, scan
 // candidates and ingest paths into work items for the reader and the

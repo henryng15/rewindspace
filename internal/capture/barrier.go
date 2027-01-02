@@ -1,3 +1,5 @@
+//go:build linux
+
 // This file is the scheduler's part of the barrier (T1.2.9, spec section
 // 2.2). Every change the scheduler learns of is owed by the debt record
 // of the file that holds it, and a debt ends in only four ways: it is

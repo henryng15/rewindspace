@@ -1,3 +1,5 @@
+//go:build linux
+
 // This file holds the Git operation detector (T1.3.3, phase 1 section
 // 5.6): it finds the runs of changes to the workspace root's .git/ in the
 // watcher's events and labels each with the newest line of .git/logs/HEAD,
