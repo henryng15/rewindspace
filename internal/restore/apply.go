@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/henryng15/rewindspace/internal/capture"
 	"github.com/henryng15/rewindspace/internal/failpoint"
+	"github.com/henryng15/rewindspace/internal/osfs"
 	"github.com/henryng15/rewindspace/internal/store"
 )
 
@@ -168,6 +170,10 @@ var (
 	renameat = unix.Renameat
 	unlinkat = unix.Unlinkat // of an item, not of a temporary file
 	linkat   = unix.Linkat   // of a Git object from its link (T1.4.8)
+	// renameNoReplace is the rename of an item over no file.
+	renameNoReplace = osfs.RenameNoReplace
+	// noSyncfs: the system syncs one file or folder at a time.
+	noSyncfs = runtime.GOOS == "darwin"
 )
 
 // statx is unix.Statx; tests replace it.
