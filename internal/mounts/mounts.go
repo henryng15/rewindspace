@@ -124,6 +124,9 @@ func unescapeOctal(s string) string {
 
 func isOctal(c byte) bool { return c >= '0' && c <= '7' }
 
+// fsidOf is a var so tests can see which paths For asks the kernel about.
+var fsidOf = statfsID
+
 // For returns the mount that holds p, an absolute path with symlinks
 // already resolved: the deepest mount point that is p or a parent of it.
 // When one directory is mounted more than once, the later line is the

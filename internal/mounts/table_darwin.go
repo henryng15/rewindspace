@@ -50,9 +50,9 @@ func Table() ([]Mount, error) {
 	return list, nil
 }
 
-// fsidOf returns the filesystem id of the filesystem p is on, false when p
+// statfsID returns the filesystem id of the filesystem p is on, false when p
 // cannot be read. No filesystem of Table has a zero id.
-func fsidOf(p string) ([2]int32, bool) {
+func statfsID(p string) ([2]int32, bool) {
 	var st unix.Statfs_t
 	if unix.Statfs(p, &st) != nil || st.Fsid.Val == [2]int32{} {
 		return [2]int32{}, false

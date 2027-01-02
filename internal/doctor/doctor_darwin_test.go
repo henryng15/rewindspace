@@ -32,3 +32,24 @@ func TestDoctorDarwin(t *testing.T) {
 		t.Errorf("filesystem = %q, want %q", v, want)
 	}
 }
+
+// The path line shows the name on disk, which registration uses.
+func TestDoctorDarwinPathCase(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(base, "Proj")
+	if err := os.Mkdir(want, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	typed := filepath.Join(base, "pROJ")
+	if _, err := os.Stat(typed); err != nil {
+		t.Skipf("the volume is case-sensitive: %v", err)
+	}
+	for _, it := range Collect(os.DirFS("/"), typed) {
+		if it.Name == "path" && it.Value != want {
+			t.Errorf("path = %q, want %q", it.Value, want)
+		}
+	}
+}

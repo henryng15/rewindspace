@@ -393,6 +393,9 @@ func (r *registry) probe(ctx context.Context, p proto.WorkspaceProbeParams) (pro
 	return res, nil
 }
 
+// realPath is a var so tests can see where resolveRoot runs.
+var realPath = mounts.RealPath
+
 // resolveRoot returns root as an absolute real path, with the names as
 // they are on disk: it is the key of the workspace. A path that is not
 // absolute or not an existing directory is invalid params.
@@ -411,7 +414,7 @@ func resolveRoot(root string) (string, *rpcError) {
 	if !fi.IsDir() {
 		return "", invalidParams(fmt.Errorf("root %s is not a directory", real))
 	}
-	if real, err = mounts.RealPath(real); err != nil {
+	if real, err = realPath(real); err != nil {
 		return "", invalidParams(fmt.Errorf("root: %w", err))
 	}
 	return real, nil
