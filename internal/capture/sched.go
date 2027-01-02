@@ -2132,13 +2132,15 @@ func (s *Scheduler) queueRead(p string, at, from time.Time, delay time.Duration)
 // the file at p when the scan is reported (Scanned), which can differ
 // from the one the walk saw: the loss of that one is already counted.
 // A file found or read earlier there that is not this one is gone: what of
-// it was not read, or waits for its second read, is lost.
+// it was not read, or waits for its second read, is lost, and a young one
+// gets its missed marker (youngGone).
 func (s *Scheduler) found(p string, ino uint64) {
 	if d := s.debts[p]; d != nil {
 		if seen := cmp.Or(d.nextIno, d.ino); seen != 0 && seen != ino {
 			s.lose(d.unread, s.gen)
 			if d.exposed {
 				s.lose(d.young, s.gen)
+				s.youngGone(p, d)
 				d.young = 0
 			}
 		}
