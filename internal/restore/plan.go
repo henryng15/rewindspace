@@ -68,6 +68,9 @@ const (
 	DestinationExists     Reason = "destination_exists"
 	ChangedSince          Reason = "changed_since"    // changed, and what is there cannot be captured
 	FileFolderSwap        Reason = "file_folder_swap" // a delete that goes with a path left as it is
+	// NameCollision: macOS treats the path and another name, of another
+	// target or on disk, as one file (G7).
+	NameCollision Reason = "name_collision"
 	// GitObjectsUnprotected: some Git objects cannot be hard-linked into
 	// the store (status cause git_objects_unprotected, spec 1.5), so the
 	// objects folder of a Git directory may not be restored in full.
