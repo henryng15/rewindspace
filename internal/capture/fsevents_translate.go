@@ -65,6 +65,9 @@ type fsTranslator struct {
 	expires time.Time
 	// landed is the last pair or folder record whose path holds its file.
 	landed fsRecord
+	// left is the old name of the last pair. inotify reports a file made
+	// there with IN_CREATE, which a rename-away save needs (S-07).
+	left fsRecord
 }
 
 // newFSTranslator returns a translator for the stream of the root
@@ -115,7 +118,7 @@ func (t *fsTranslator) file(r fsRecord, now time.Time, out []Event) []Event {
 		out = append(out,
 			Event{Op: OpMovedFrom, Path: t.held.Path, Dir: dir, Cookie: t.cookie},
 			Event{Op: OpMovedTo, Path: r.Path, Dir: dir, Cookie: t.cookie})
-		t.landed = r
+		t.landed, t.left = r, t.held
 		if !r.Now.Exists && r.Flags&fsRemoved != 0 {
 			out = append(out, Event{Op: OpDelete, Path: r.Path, Dir: dir})
 		}
@@ -133,6 +136,16 @@ func (t *fsTranslator) file(r fsRecord, now time.Time, out []Event) []Event {
 	out = t.flush(out)
 	if r.replacedBy(t.landed) {
 		return out // the move to its name said so
+	}
+	// A file at the old name of the last pair that is not the moved one
+	// was made there after the rename.
+	made := false
+	if r.Path == t.left.Path {
+		made = r.holds() && r.Now.Inode != t.left.Inode
+		t.left = fsRecord{}
+	}
+	if made {
+		out = append(out, Event{Op: OpCreate, Path: r.Path, Dir: r.Now.Dir})
 	}
 	if renamed && !holds {
 		t.hold(r, now)
@@ -158,6 +171,9 @@ func (t *fsTranslator) file(r fsRecord, now time.Time, out []Event) []Event {
 	case !e.Dir && r.Flags&fsModified != 0:
 		e.Op = OpCloseWrite
 	case r.Flags&fsCreated != 0:
+		if made {
+			return out
+		}
 		e.Op = OpCreate
 	}
 	return append(out, e)
