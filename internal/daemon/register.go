@@ -250,11 +250,7 @@ func (r *registry) start(ctx context.Context) {
 			return
 		}
 		r.starting = true
-		if r.listRoot != nil { // at once, so the time limit is spent once
-			for root := range r.roots {
-				r.access.get(r.listRoot, root, true)
-			}
-		}
+		r.startListings()
 		for _, id := range r.roots {
 			r.captureRegistered(ctx, id)
 		}
@@ -329,6 +325,7 @@ func (r *registry) register(ctx context.Context, p proto.WorkspaceRegisterParams
 	if !wasLoaded || wasRefused {
 		// The store opens as at daemon start: every registered
 		// workspace is captured.
+		r.startListings()
 		for _, id := range r.roots {
 			r.captureRegistered(ctx, id)
 		}

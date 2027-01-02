@@ -568,6 +568,9 @@ func (r *registry) pollMounts(stop chan struct{}) {
 				}
 			}
 		}
+		if len(retry) > 0 {
+			r.startListings()
+		}
 		for id := range retry {
 			if r.captures[id] == nil && slices.Contains(slices.Collect(maps.Values(r.roots)), id) {
 				r.captureRegistered(ctx, id)

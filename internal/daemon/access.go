@@ -77,11 +77,23 @@ func (a *folderAccess) get(list func(string) error, root string, fresh bool) *li
 		a.last = map[string]*listing{}
 	}
 	a.last[root] = l
+	keep := listTimeout
 	go func() {
 		l.err = list(root)
 		close(l.done)
+		// Dropped when nobody asks for it: a poll comes far sooner.
+		time.AfterFunc(keep, func() { a.drop(root, l) })
 	}()
 	return l
+}
+
+// drop forgets l, when it is still the listing of root.
+func (a *folderAccess) drop(root string, l *listing) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.last[root] == l {
+		delete(a.last, root)
+	}
 }
 
 // denied lists root and waits for the answer until limit after the listing
@@ -111,6 +123,20 @@ func (a *folderAccess) poll(list func(string) error, root string) (denied, known
 	}
 }
 
+// startListings lists every registered root at once, before their captures
+// start one after another, so the time limit is spent once and not once per
+// held folder. The caller holds r.mu.
+func (r *registry) startListings() {
+	if r.listRoot == nil {
+		return
+	}
+	for root, id := range r.roots {
+		if r.captures[id] == nil {
+			r.access.get(r.listRoot, root, true)
+		}
+	}
+}
+
 // resolveAccess is resolveRoot with the checks of macOS: the root is listed
 // before its names are read, which opens it. denied is true when the daemon
 // may not read it. A cloud folder is not opened at all.
@@ -132,9 +158,10 @@ func folderAccessError(root string) *rpcError {
 
 // awaitAccess starts the capture of the workspace id once the daemon may
 // read root: the user may answer the prompt of macOS after the time limit.
-// The caller holds r.mu.
+// It ends when the workspace goes away or the daemon stops, which waits for
+// it. The caller holds r.mu.
 func (r *registry) awaitAccess(id, root string) {
-	if r.awaiting[id] {
+	if r.stopping || r.awaiting[id] {
 		return
 	}
 	if r.awaiting == nil {
@@ -142,7 +169,9 @@ func (r *registry) awaitAccess(id, root string) {
 	}
 	r.awaiting[id] = true
 	tick := statusTick
+	r.fills.Add(1)
 	go func() {
+		defer r.fills.Done()
 		t := time.NewTicker(tick)
 		defer t.Stop()
 		for {
@@ -151,18 +180,28 @@ func (r *registry) awaitAccess(id, root string) {
 				return
 			case <-t.C:
 			}
-			if denied, known := r.access.poll(r.listRoot, root); denied || !known {
-				continue
+			if r.retryDenied(id, root) {
+				return
 			}
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			delete(r.awaiting, id)
-			// Not when the workspace went away or the store is refused
-			// meanwhile, or the daemon stops.
-			if !r.stopping && r.refused == nil && r.roots[root] == id && errors.Is(r.captureErrs[id], errFolderDenied) {
-				r.captureRegistered(context.Background(), id)
-			}
-			return
 		}
 	}()
+}
+
+// retryDenied starts the capture of id if root can be read now, and
+// reports whether the wait for it is over.
+func (r *registry) retryDenied(id, root string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.stopping && r.roots[root] == id {
+		if denied, known := r.access.poll(r.listRoot, root); denied || !known {
+			return false
+		}
+		// Not while the store is refused, or when a later start went past
+		// the permission.
+		if r.refused == nil && errors.Is(r.captureErrs[id], errFolderDenied) {
+			r.captureRegistered(context.Background(), id)
+		}
+	}
+	delete(r.awaiting, id)
+	return true
 }
