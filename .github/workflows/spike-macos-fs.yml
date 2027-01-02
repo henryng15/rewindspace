@@ -4,7 +4,7 @@ name: spike-macos-fs
 
 on:
   push:
-    branches: [chore/spike-s8-macos-fs]
+    branches: [chore/spike-s8-macos-fs, chore/spike-s8-apfs-ctime]
     paths:
       - bench/spikes/s8/**
       - .github/workflows/spike-macos-fs.yml
@@ -21,7 +21,7 @@ jobs:
       matrix:
         os: [macos-15, macos-26, macos-26-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
@@ -54,8 +54,25 @@ jobs:
           for g in facts resolve handle rename durability time mounts names meta socket proc keychain; do
             "$RUNNER_TEMP/s8" -group "$g" 2>&1 | sed "s|$HOME|\$HOME|g" | tee -a "$f" || { echo "group $g failed"; failed=1; }
           done
-          cat "$f" >> "$GITHUB_STEP_SUMMARY"
           exit $failed
+
+      # Its own step and timeout: one slow write must not lose the results.
+      - name: probe long writes
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          f="$RUNNER_TEMP/results/probe-${{ matrix.os }}.md"
+          failed=0
+          for g in longwrite lateread; do
+            "$RUNNER_TEMP/s8" -group "$g" 2>&1 | sed "s|$HOME|\$HOME|g" | tee -a "$f" || { echo "group $g failed"; failed=1; }
+          done
+          exit $failed
+
+      - name: summary
+        if: always()
+        shell: bash
+        run: cat "$RUNNER_TEMP/results/probe-${{ matrix.os }}.md" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v7
         if: always()
